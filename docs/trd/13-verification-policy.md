@@ -44,12 +44,10 @@ GitHub, PostHog, Stripe, Slack, OpenCode and local CLIs are external. Model *our
 
 ## CI finish gates
 
-Run and keep current once code exists (each context packet repeats the exact commands):
+Run and keep current (`scripts/gates.sh` is canonical and each context packet repeats it):
 
 ```sh
-blood check
-blood lint
-blood test --frozen
+./scripts/gates.sh   # blood check, blood lint, blood test --frozen, rule + tooling checks
 ```
 
 CI must also run proof targets, mutation checks, seeded property runs and contract tests. A PR includes a short verification matrix: changed invariant → spec/model → command run → verdict. Never weaken, skip or delete a gate to pass. Report `.Proved` only when the command ran and returned it.

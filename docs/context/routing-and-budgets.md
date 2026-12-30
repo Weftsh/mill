@@ -36,9 +36,7 @@ depends_on: [TRD-06, TRD-07, TRD-11, INV-ROUTING-BUDGETS]
 ## Commands
 
 ```sh
-blood check
-blood lint
-blood test --frozen
+./scripts/gates.sh   # runs blood check, blood lint, blood test --frozen and the rule checks
 ```
 
 ## Done when

@@ -6,9 +6,17 @@ summary: Current state of the Weft Factory plan and implementation.
 
 # Status
 
-**Phase:** documentation baseline, pre-implementation.
+**Phase:** M0 implementation started.
 
 **Current milestone:** M0 — toolchain and specification de-risking (see `trd/14-failures-and-milestones.md`).
+
+## Implemented
+
+- Blood `0.0.28` pinned in `.blood-version`, `package.blood` and `package.lock` (with `pkg/verify`).
+- Slot capacity and lease core in `src/slots.blood`; verification in `src/slots_verify.blood`: exhaustive slot/lease model reaches `.Proved`, two mutants are caught by `verify.breaks` (`INV-SLOT-1`, `INV-SLOT-2`), `ReachTracker` anti-vacuity passes, and capacity/lease property tests run with fixed seeds. Local CLI concurrency accounting is still pending.
+- Required gates in `scripts/gates.sh` (Blood check/lint/test/build smoke plus rule checks) and CI jobs `blood` and `rules`.
+- Deterministic rules in `RULES.md` enforced by `scripts/ci/check_rules.py` with self-tests in `scripts/ci/test_check_rules.py`.
+- Review/QA/merge flow in `docs/process/agent-workflow.md`, Sonnet 5.6 configs in `.opencode/agents/`, and a deterministic merge guard in `scripts/agents/merge_pr.py` with tests. Lessons log: `docs/process/lessons.md`.
 
 ## Agreed decisions
 
@@ -36,6 +44,9 @@ summary: Current state of the Weft Factory plan and implementation.
 
 ## Next actions
 
-- M0 spike: pin Blood, prototype the control-plane job/lease state machine, prove budget reservation and slot invariants, confirm the SDK bridge and AWS-LC crypto path.
+- Add local CLI concurrency accounting to the slot model; start the job/lease lifecycle and dedupe models (`INV-JOB-*`, `INV-META-*`).
+- Prove budget reservation/reconcile and failover/cooldown guardrails (`INV-BUDGET-*`, `INV-ROUTE-*`).
+- Prototype the control-plane Postgres schema and service layer; confirm the SDK bridge and AWS-LC crypto path.
+- Configure GitHub branch protection / ruleset on `main` requiring the `blood` and `rules` checks once CI has run.
 - Confirm open questions 4–6.
 - Resolve the remaining PostHog webhook-signing capability question (ADR-0007).

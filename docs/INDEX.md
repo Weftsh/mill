@@ -6,9 +6,12 @@ Read [`AGENTS.md`](../AGENTS.md) first. Then load only the context packet and ca
 
 | Doc | Summary |
 |---|---|
+| [`../RULES.md`](../RULES.md) | Deterministic rules R-01..R-14 and enforcement map |
 | [`STATUS.md`](STATUS.md) | Current state, milestone, open questions |
 | [`GLOSSARY.md`](GLOSSARY.md) | Shared terms |
 | [`TRACEABILITY.md`](TRACEABILITY.md) | Requirements → design → invariants |
+| [`process/agent-workflow.md`](process/agent-workflow.md) | Sonnet reviewer/QA and merger flow, verdict format, merge guard |
+| [`process/lessons.md`](process/lessons.md) | Append-only solved-mistake log and the rule each became |
 
 ## PRD
 

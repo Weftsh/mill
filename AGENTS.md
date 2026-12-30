@@ -6,7 +6,7 @@ This repository is the canonical home of the Weft Factory plan and, in time, its
 
 Do **not** read the whole repository. Work from small, linked documents:
 
-1. Read this file.
+1. Read this file and [`RULES.md`](RULES.md).
 2. Open the one context packet in [`docs/context/`](docs/context/README.md) that matches your task.
 3. Follow only the canonical docs and invariants that packet links to.
 4. Use [`docs/INDEX.md`](docs/INDEX.md) when you need to find another document.
@@ -53,13 +53,14 @@ When documents disagree, the requirement ID and the latest ADR win. Fix the stal
 
 ## Commands
 
-Implementation has not started. Once code exists, these are the required finish gates and must be kept current in this section and in each context packet:
+Implementation has started (Blood `0.0.28`, slot core in `src/slots.blood`). The required finish gates are defined in `scripts/gates.sh` and run in CI (`blood`, `rules`):
 
 ```sh
-blood check
-blood lint
-blood test --frozen
+./scripts/gates.sh
+# equivalent to: blood check; blood lint; blood test --frozen; rule + tooling checks
 ```
+
+Pull requests follow [`docs/process/agent-workflow.md`](docs/process/agent-workflow.md): Sonnet 5.6 reviewer and QA agents post verdicts naming the head commit; only `scripts/agents/merge_pr.py --merge` may merge, and only after required CI checks are green. Lessons that become rules go in [`RULES.md`](RULES.md) and [`docs/process/lessons.md`](docs/process/lessons.md).
 
 Never weaken, skip or delete a verification gate to make a change pass. Do not report a proof as passing unless the command ran and the verdict was `.Proved`.
 

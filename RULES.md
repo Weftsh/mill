@@ -1,0 +1,49 @@
+# Rules
+
+Deterministic rules for every contributor and agent in `Weftsh/mill`. Read this with
+[`AGENTS.md`](AGENTS.md). Each rule has an ID, and every checkable rule is enforced by
+`python3 scripts/ci/check_rules.py` and the CI `rules` job.
+
+When a rule is automated, the checker is canonical; prose here explains intent. Never weaken a
+rule or checker to make a change pass. Change the rule first, with a reason, in its own PR.
+
+## Rules
+
+| ID | Rule | Enforced by |
+|---|---|---|
+| R-01 | Weft Factory is **source-available** under `FSL-1.1-ALv2`. Never claim the product, repository or `mill` is open source or MIT. Only imported dependencies may be described as MIT open source. `README.md` and `LICENSE.md` must state `FSL-1.1-ALv2`. | Checker + reviewer |
+| R-02 | Every first-party source file (`src/`, `scripts/`, `.github/`, `package.blood`) starts with `SPDX-License-Identifier: FSL-1.1-ALv2` in its first three lines. Generated files and vendored code follow their own headers. | Checker |
+| R-03 | No secret values in the repository, fixtures, docs, prompts, logs or CI. Only names and environment references are allowed. | Checker + reviewer |
+| R-04 | First-party logic is Blood in `src/`, pinned to the exact version in `.blood-version` with `package.lock` committed. `src/` contains only `.blood` files; non-Blood code is limited to stateless tooling in `scripts/` with no domain logic. | Checker + reviewer |
+| R-05 | Postgres only. No SQLite dependency, import, path or second queue backend anywhere in `src/`, `package.blood` or `package.lock`. | Checker + reviewer |
+| R-06 | Definition of done is `./scripts/gates.sh`: `blood check`, `blood lint`, `blood test --frozen` and the rule checks. CI runs the same scripts on every PR. Never skip, weaken, ignore or delete a gate; no `continue-on-error`, `|| true`, `--skip` or disabled tests. | Checker + reviewer |
+| R-07 | CI has read-only permissions and no secrets (`contents: read`, no `secrets.` references). Pull-request code must never receive repository or provider credentials. | Checker + reviewer |
+| R-08 | Every production module `src/<name>.blood` (except `main.blood`) has `src/<name>_verify.blood` with at least one `test "..."` block. | Checker |
+| R-09 | Critical invariants reach `.Proved` with a finite-state model, `ReachTracker` anti-vacuity and `verify.breaks`/`assert_all_break` mutation coverage. Never accept `.Sampled`, `.Bounded` or `.Unknown` as a proof; never call `requires`/`ensures` proofs. A model test must assert `Proof.Proved` (or the mutation must break), not `assert_ok`. | Checker + reviewer |
+| R-10 | Review, QA and merge use separate agents. Reviewer and QA run on `console-anthropic/claude-sonnet-5-6` and post verdict comments naming the full head commit. Only `scripts/agents/merge_pr.py --merge` may merge, and only when required CI checks are green, `review-pass` and `qa-pass` labels are set, and the latest PASS verdicts for both match the current head commit. | Checker + merger script + reviewer |
+| R-11 | Commit early and often; one scoped change per PR. Update the canonical doc, invariant status, `docs/TRACEABILITY.md` and `docs/STATUS.md` in the same PR when behavior or state changes. Never commit directly to `main`. | Reviewer + merger |
+| R-12 | When the user repeats an instruction, add or tighten a rule here and automate it when possible. When a bug or tool failure takes more than two attempts to solve, append a lesson to [`docs/process/lessons.md`](docs/process/lessons.md) and add a rule or check so it cannot recur. | Reviewer |
+| R-13 | No hand-written cryptography or TLS. Use `crypto.awslc`/`tls.awslc` or terminate TLS at Caddy/nginx/Cloudflare. | Reviewer |
+| R-14 | Gate files and rule/CI/agent files need explicit rule review. A PR touching `RULES.md`, `scripts/ci/`, `scripts/agents/`, `.opencode/agents/` or `.github/workflows/` gets the reviewer's "Rules impact:" line and cannot be merged by QA alone. | Reviewer |
+
+## How enforcement works
+
+- `python3 scripts/ci/check_rules.py` runs in the CI `rules` job and in `scripts/gates-rules.sh`.
+  It is self-tested by `scripts/ci/test_check_rules.py`; a checker that cannot fail a known-bad
+  fixture is a bug.
+- `.opencode/agents/reviewer.md`, `qa.md` and `merger.md` hold the agent instructions.
+- `scripts/agents/merge_pr.py` is the only merge path. Its guard logic is tested in
+  `scripts/agents/test_merge_pr.py`; `--merge` is refused unless every guard passes.
+- Reviewers check the non-automated rules (R-11, R-12, R-13, R-14) and spot-check that automated
+  checks still assert what their names claim.
+- `docs/process/agent-workflow.md` describes the PR flow and verdict formats.
+- `docs/process/lessons.md` is the append-only log of solved mistakes that became rules.
+
+## Adding a rule
+
+1. Write the lesson in `docs/process/lessons.md` (what failed, the exact error, the cause, the fix).
+2. Add or tighten the rule row here with the next free `R-nn` ID.
+3. If automatable, implement it in `scripts/ci/check_rules.py` with a failing fixture in
+   `scripts/ci/test_check_rules.py` (test both clean and violating cases).
+4. If it changes the merge or review flow, update the agent files and `merge_pr.py` tests.
+5. Run `./scripts/gates.sh` and include the rule ID in the PR description.

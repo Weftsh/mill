@@ -36,9 +36,7 @@ depends_on: [TRD-08, TRD-10, INV-SECURITY]
 ## Commands
 
 ```sh
-blood check
-blood lint
-blood test --frozen
+./scripts/gates.sh   # runs blood check, blood lint, blood test --frozen and the rule checks
 ```
 
 ## Done when
