@@ -38,7 +38,7 @@ Check, in order:
 2. Weakened gates: look changes to `RULES.md`, `scripts/ci/`, `scripts/agents/`, `.opencode/agents/`
    and `.github/workflows/` up and down. Name what the old check refused that the new one lets
    through. Give the verdict for rules impact even when the diff looks green.
-3. Rules: scan for R-01..R-14, secrets, SQLite, open-source wording, missing SPDX headers, hand-written
+3. Rules: scan for R-01..R-15, secrets, SQLite, open-source wording, missing SPDX headers, hand-written
    crypto/TLS, metadata-only console violations, secrets reaching PR-head code.
 4. Tests and docs: new production module has `_verify.blood` tests; canonical docs, invariant
    status, `docs/TRACEABILITY.md` and `docs/STATUS.md` updated when behavior/state changed.

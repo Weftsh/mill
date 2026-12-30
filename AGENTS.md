@@ -40,6 +40,7 @@ When documents disagree, the requirement ID and the latest ADR win. Fix the stal
 - **Gate files require human approval.** See `ADR-0008` and `INV-GATE-1`.
 - **Environment profiles are untrusted code.** PR-head changes to setup/startup scripts never receive repo secrets until a human approves. See `ADR-0011`.
 - **Budget and failover guarantees are not bypassable.** See `INV-BUDGET-*`.
+- **Glue first: do not rebuild what exists.** Use MIT `Weftsh/opencode-github-triggers` (pinned) with a thin job hook for inbound GitHub label/webhook triggers; check for an existing MIT library/plugin before custom infrastructure and pin its version (`R-15`, `ADR-0013`). Outbound Slack uses the owner-provided notifier when shared; do not build a duplicate delivery stack. A custom component needs a written reason an existing package does not fit.
 
 ## Language and verification
 
