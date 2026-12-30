@@ -1,0 +1,722 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.broker
+
+// Pure token-broker policy for INV-SEC-3 and INV-SEC-5
+// (docs/trd/08-identity-and-security.md, docs/trd/04-worker-and-sandbox.md, ADR-0002).
+//
+// Responsibilities in this module (all pure, no I/O):
+// - authorize_mint: the control-plane mint decision for a GitHub App installation token,
+//   bound to the authenticated lease-holder worker, leased job, repository, workspace, tenant,
+//   stage↔role mapping and TTL.
+// - resolve_slot/validate_config: optional worker-side REVIEW_TOKEN/QA_TOKEN validation,
+//   identity distinctness and fallback to the matching role app when a token is absent.
+// - authorize_broker_request: the worker broker grant for Reviewer/Gardener/QA comment,
+//   review and label requests, bound to the lease holder, job, repository, head SHA, stage,
+//   role and TTL.
+// - gate_review_is_bot/gate_identity_is_human: configured current/retired token identities and
+//   role-app identities are automation identities, so merge-gate approval parsing must mark
+//   them non-human (is_bot); an unavailable registry fails closed.
+// - SecretStore/control_plane_tokens: worker-side token holder whose public API never returns
+//   values, plus the metadata-only control-plane projection (status + secret reference).
+//
+// Pending outside this pure core: a separate secret-store package/process boundary or KMS
+// (Blood 0.0.28 `priv` is package-readable), GitHub identity/permission validation calls and
+// role-app→bot-account ID mapping, identity-registry persistence, the localhost broker HTTP
+// endpoint, the GitHub transport that finally uses the stored value, merge-gate adapter wiring
+// and job-destruction cleanup.
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Role {
+    Build,
+    Qa,
+    Review,
+    Merge,
+    Ops,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct WorkspaceId {
+    pub value: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct TenantId {
+    pub value: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct RepoId {
+    pub value: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct JobId {
+    pub value: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct IdentityId {
+    pub value: u64,
+}
+
+/// The authenticated worker/server holding a lease. The control plane passes the caller
+/// identity from its authenticated connection, never from the request body.
+@derive(Copy, Eq, Hash, Show)
+pub struct WorkerId {
+    pub value: u64,
+}
+
+/// One-hour maximum lifetime for a minted GitHub App installation token.
+pub const MAX_TOKEN_TTL_SECS: u64 = 3600u64
+
+pub const REVIEW_SECRET_REF: str = "REVIEW_TOKEN"
+pub const QA_SECRET_REF: str = "QA_TOKEN"
+
+/// Five distinct GitHub App role IDs (TRD-08). GitHub's App ID and the app's bot user
+/// identity ID differ; the GitHub adapter must map an App ID to the account identity it
+/// reports (account-identity mapping still pending).
+@derive(Copy, Eq, Show)
+pub struct RoleApps {
+    pub build: u64,
+    pub qa: u64,
+    pub review: u64,
+    pub merge: u64,
+    pub ops: u64,
+}
+
+pub fn role_apps_valid(apps: RoleApps) -> bool {
+    if apps.build == 0u64 || apps.qa == 0u64 || apps.review == 0u64
+        || apps.merge == 0u64 || apps.ops == 0u64 {
+        return false
+    }
+    apps.build != apps.qa && apps.build != apps.review && apps.build != apps.merge
+        && apps.build != apps.ops
+        && apps.qa != apps.review && apps.qa != apps.merge && apps.qa != apps.ops
+        && apps.review != apps.merge && apps.review != apps.ops
+        && apps.merge != apps.ops
+}
+
+pub fn role_app_id(apps: RoleApps, role: Role) -> Option<u64> {
+    if !role_apps_valid(apps) { return Option.None }
+    let id: u64 = match (role) {
+        Role.Build => apps.build,
+        Role.Qa => apps.qa,
+        Role.Review => apps.review,
+        Role.Merge => apps.merge,
+        Role.Ops => apps.ops,
+    }
+    Option.Some { value: id }
+}
+
+pub fn role_for_stage(stage: mill.scheduler.Stage) -> Role {
+    match (stage) {
+        mill.scheduler.Stage.Builder
+        | mill.scheduler.Stage.Fixer
+        | mill.scheduler.Stage.ErrorFixer
+        | mill.scheduler.Stage.Planner
+        | mill.scheduler.Stage.DesignExplorer
+        | mill.scheduler.Stage.IssueChecker => Role.Build,
+        mill.scheduler.Stage.QaTester => Role.Qa,
+        mill.scheduler.Stage.Reviewer | mill.scheduler.Stage.Gardener => Role.Review,
+        mill.scheduler.Stage.Merger | mill.scheduler.Stage.Coordinator => Role.Merge,
+        mill.scheduler.Stage.DeployWatcher
+        | mill.scheduler.Stage.Releaser
+        | mill.scheduler.Stage.ReleaseWatcher
+        | mill.scheduler.Stage.Questions
+        | mill.scheduler.Stage.Scoreboard => Role.Ops,
+    }
+}
+
+/// The scoped review/comment broker serves only Reviewer/Gardener (Review role) and the QA
+/// tester (QA role). Every other stage gets no optional review/QA token grant at all.
+pub fn broker_role_for_stage(stage: mill.scheduler.Stage) -> Option<Role> {
+    match (stage) {
+        mill.scheduler.Stage.Reviewer | mill.scheduler.Stage.Gardener => Option.Some { value: Role.Review },
+        mill.scheduler.Stage.QaTester => Option.Some { value: Role.Qa },
+        _ => Option.None,
+    }
+}
+
+/// A live job lease. The role is bound at lease time; the stage selects the granted identity.
+@derive(Eq, Show)
+pub struct Lease {
+    pub job: JobId,
+    pub repo: RepoId,
+    pub workspace: WorkspaceId,
+    pub tenant: TenantId,
+    pub holder: WorkerId,
+    pub stage: mill.scheduler.Stage,
+    pub role: Role,
+    pub head_sha: str,
+    pub expires_at: u64,
+    pub revoked: bool,
+}
+
+pub fn lease_active(lease: Lease, now: u64) -> bool {
+    !lease.revoked && lease.expires_at > now
+}
+
+pub fn revoke_lease(move lease: Lease) -> Lease {
+    let next: Lease = lease
+    next.revoked = true
+    next
+}
+
+/// A mint request from the worker. All fields must match the current lease.
+@derive(Copy, Eq, Show)
+pub struct TokenRequest {
+    pub job: JobId,
+    pub repo: RepoId,
+    pub workspace: WorkspaceId,
+    pub tenant: TenantId,
+    pub role: Role,
+    pub now: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct TokenGrant {
+    pub job: JobId,
+    pub repo: RepoId,
+    pub workspace: WorkspaceId,
+    pub tenant: TenantId,
+    pub role: Role,
+    pub app_id: u64,
+    pub issued_at: u64,
+    pub expires_at: u64,
+}
+
+/// Mint decision. `caller` is the authenticated worker identity from the control-plane
+/// connection, never a request field. Fails closed for no lease, an expired/revoked lease, a
+/// caller that is not the lease holder, a role that does not match the leased stage, any
+/// field mismatch and a role-app table whose IDs are not five distinct non-zero apps. The
+/// token lifetime never exceeds the lease or one hour.
+pub fn authorize_mint(apps: RoleApps, lease: Option<Lease>, req: TokenRequest, caller: WorkerId) -> Option<TokenGrant> {
+    let .Some { value: l } = lease else { return Option.None }
+    if !lease_active(l, req.now) { return Option.None }
+    if caller != l.holder { return Option.None }
+    if l.role != role_for_stage(l.stage) { return Option.None }
+    if req.job != l.job || req.repo != l.repo || req.workspace != l.workspace
+        || req.tenant != l.tenant || req.role != l.role {
+        return Option.None
+    }
+    let .Some { value: app_id } = role_app_id(apps, l.role) else { return Option.None }
+    let remaining: u64 = l.expires_at - req.now
+    let ttl: u64 = if remaining < MAX_TOKEN_TTL_SECS { remaining } else { MAX_TOKEN_TTL_SECS }
+    Option.Some { value: TokenGrant {
+        job: l.job,
+        repo: l.repo,
+        workspace: l.workspace,
+        tenant: l.tenant,
+        role: l.role,
+        app_id: app_id,
+        issued_at: req.now,
+        expires_at: req.now + ttl,
+    } }
+}
+
+pub fn token_grant_valid(grant: TokenGrant, now: u64) -> bool {
+    grant.expires_at > now
+}
+
+// ---------------------------------------------------------------------------
+// Optional worker-side REVIEW_TOKEN / QA_TOKEN (INV-SEC-5).
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TokenSlot {
+    Review,
+    Qa,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TokenHealth {
+    Valid,
+    Invalid,
+    Expired,
+    InsufficientPermissions,
+}
+
+/// Result of worker-side GitHub identity validation for one optional token. `identity` is
+/// the numeric GitHub account identity ID, never a token value.
+@derive(Copy, Eq, Show)
+pub struct TokenSetting {
+    pub configured: bool,
+    pub health: TokenHealth,
+    pub identity: IdentityId,
+}
+
+pub fn absent_token() -> TokenSetting {
+    TokenSetting { configured: false, health: TokenHealth.Valid, identity: IdentityId { value: 0u64 } }
+}
+
+pub fn configured_token(health: TokenHealth, identity: u64) -> TokenSetting {
+    TokenSetting { configured: true, health: health, identity: IdentityId { value: identity } }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SecurityConfig {
+    pub apps: RoleApps,
+    pub owner: IdentityId,
+    pub review: TokenSetting,
+    pub qa: TokenSetting,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ConfigError {
+    InvalidRoleApps,
+    InvalidOwner,
+    TokenInvalid,
+    TokenExpired,
+    TokenInsufficientPermissions,
+    IdentityCollision,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CredentialSource {
+    RoleApp,
+    ConfiguredToken,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResolvedCredential {
+    pub role: Role,
+    pub identity: IdentityId,
+    pub is_bot: bool,
+    pub source: CredentialSource,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ValidatedConfig {
+    pub review: ResolvedCredential,
+    pub qa: ResolvedCredential,
+    pub owner: IdentityId,
+}
+
+priv fn app_id_in_use(apps: RoleApps, id: u64) -> bool {
+    apps.build == id || apps.qa == id || apps.review == id || apps.merge == id || apps.ops == id
+}
+
+priv fn setting_for(cfg: SecurityConfig, slot: TokenSlot) -> TokenSetting {
+    match (slot) {
+        TokenSlot.Review => cfg.review,
+        TokenSlot.Qa => cfg.qa,
+    }
+}
+
+priv fn other_setting_for(cfg: SecurityConfig, slot: TokenSlot) -> TokenSetting {
+    match (slot) {
+        TokenSlot.Review => cfg.qa,
+        TokenSlot.Qa => cfg.review,
+    }
+}
+
+priv fn role_for_slot(slot: TokenSlot) -> Role {
+    match (slot) {
+        TokenSlot.Review => Role.Review,
+        TokenSlot.Qa => Role.Qa,
+    }
+}
+
+priv fn slot_for_role(role: Role) -> Option<TokenSlot> {
+    match (role) {
+        Role.Review => Option.Some { value: TokenSlot.Review },
+        Role.Qa => Option.Some { value: TokenSlot.Qa },
+        Role.Build | Role.Merge | Role.Ops => Option.None,
+    }
+}
+
+priv fn health_error(health: TokenHealth) -> Option<ConfigError> {
+    match (health) {
+        TokenHealth.Valid => Option.None,
+        TokenHealth.Invalid => Option.Some { value: ConfigError.TokenInvalid },
+        TokenHealth.Expired => Option.Some { value: ConfigError.TokenExpired },
+        TokenHealth.InsufficientPermissions => Option.Some { value: ConfigError.TokenInsufficientPermissions },
+    }
+}
+
+priv fn token_identity_collides(cfg: SecurityConfig, setting: TokenSetting) -> bool {
+    setting.configured && setting.identity.value > 0u64
+        && (setting.identity == cfg.owner || app_id_in_use(cfg.apps, setting.identity.value))
+}
+
+/// Resolve the identity for one slot. Absent tokens use the matching role app identity.
+/// Configured tokens must be valid, non-zero and distinct from the owner, every role app
+/// and the other configured token identity; an identity collision fails the whole
+/// configuration, and invalid/expired configured tokens fail closed (there is no owner,
+/// builder or merge fallback).
+pub fn resolve_slot(cfg: SecurityConfig, slot: TokenSlot) -> Result<ResolvedCredential, ConfigError> {
+    if !role_apps_valid(cfg.apps) { return Result.Err { error: ConfigError.InvalidRoleApps } }
+    if cfg.owner.value == 0u64 { return Result.Err { error: ConfigError.InvalidOwner } }
+    if app_id_in_use(cfg.apps, cfg.owner.value) { return Result.Err { error: ConfigError.IdentityCollision } }
+    if token_identity_collides(cfg, cfg.review) || token_identity_collides(cfg, cfg.qa) {
+        return Result.Err { error: ConfigError.IdentityCollision }
+    }
+    if cfg.review.configured && cfg.qa.configured && cfg.review.identity == cfg.qa.identity {
+        return Result.Err { error: ConfigError.IdentityCollision }
+    }
+    let role: Role = role_for_slot(slot)
+    let setting: TokenSetting = setting_for(cfg, slot)
+    if !setting.configured {
+        let .Some { value: app_id } = role_app_id(cfg.apps, role) else {
+            return Result.Err { error: ConfigError.InvalidRoleApps }
+        }
+        return Result.Ok { value: ResolvedCredential {
+            role: role,
+            identity: IdentityId { value: app_id },
+            is_bot: true,
+            source: CredentialSource.RoleApp,
+        } }
+    }
+    match health_error(setting.health) {
+        Option.Some { value: error } => return Result.Err { error: error },
+        Option.None => {}
+    }
+    if setting.identity.value == 0u64 { return Result.Err { error: ConfigError.TokenInvalid } }
+    let _other: TokenSetting = other_setting_for(cfg, slot)
+    Result.Ok { value: ResolvedCredential {
+        role: role,
+        identity: setting.identity,
+        is_bot: true,
+        source: CredentialSource.ConfiguredToken,
+    } }
+}
+
+/// Full onboarding/rotation validation. Either token may be omitted; at most one configured
+/// token can be invalid without blocking the other slot unless it is that slot's own token.
+pub fn validate_config(cfg: SecurityConfig) -> Result<ValidatedConfig, ConfigError> {
+    let review = match resolve_slot(cfg, TokenSlot.Review) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: error },
+    }
+    let qa = match resolve_slot(cfg, TokenSlot.Qa) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: error },
+    }
+    Result.Ok { value: ValidatedConfig { review: review, qa: qa, owner: cfg.owner } }
+}
+
+/// Non-secret control-plane registry of current and previously configured Review/QA token
+/// identities. The worker reports only account IDs/metadata, never token values. Keeping
+/// rotated identities lets old reviews stay non-human after rotation.
+@derive(Eq, Show)
+pub struct IdentityRegistry {
+    priv available: bool,
+    priv review_current: u64,
+    priv qa_current: u64,
+    priv review_retired: Vec<u64>,
+    priv qa_retired: Vec<u64>,
+}
+
+pub fn IdentityRegistry.new() -> IdentityRegistry {
+    IdentityRegistry {
+        available: true,
+        review_current: 0u64,
+        qa_current: 0u64,
+        review_retired: [],
+        qa_retired: [],
+    }
+}
+
+pub fn IdentityRegistry.unavailable() -> IdentityRegistry {
+    let reg: IdentityRegistry = IdentityRegistry.new()
+    reg.available = false
+    reg
+}
+
+pub fn IdentityRegistry.from_config(cfg: SecurityConfig) -> IdentityRegistry {
+    let reg: IdentityRegistry = IdentityRegistry.new()
+    if cfg.review.configured && cfg.review.identity.value > 0u64 {
+        reg.review_current = cfg.review.identity.value
+    }
+    if cfg.qa.configured && cfg.qa.identity.value > 0u64 {
+        reg.qa_current = cfg.qa.identity.value
+    }
+    reg
+}
+
+pub fn IdentityRegistry.available(reg: IdentityRegistry) -> bool {
+    reg.available
+}
+
+priv fn in_retired(retired: Vec<u64>, identity: u64) -> bool {
+    for i: u64 in 0u64..retired.len() {
+        if retired[i] == identity { return true }
+    }
+    false
+}
+
+priv fn reserved_or_other_role(reg: IdentityRegistry, cfg: SecurityConfig, slot: TokenSlot, identity: u64) -> bool {
+    if identity == cfg.owner.value || app_id_in_use(cfg.apps, identity) { return true }
+    match (slot) {
+        TokenSlot.Review => {
+            if cfg.qa.configured && cfg.qa.identity.value == identity { return true }
+            if reg.qa_current == identity || in_retired(reg.qa_retired, identity) { return true }
+        }
+        TokenSlot.Qa => {
+            if cfg.review.configured && cfg.review.identity.value == identity { return true }
+            if reg.review_current == identity || in_retired(reg.review_retired, identity) { return true }
+        }
+    }
+    false
+}
+
+/// Rotate one role's identity. Rejects unavailable registry, zero identity, owner/merge/other
+/// role-app IDs and IDs already used by the other optional-token role so a rotation cannot
+/// permanently mark the owner or another role's identity non-human.
+pub fn IdentityRegistry.rotate_review(mut reg: IdentityRegistry, cfg: SecurityConfig, identity: u64) -> bool {
+    if !reg.available || identity == 0u64 || reserved_or_other_role(reg, cfg, TokenSlot.Review, identity) {
+        return false
+    }
+    let old: u64 = reg.review_current
+    if old != identity {
+        if old > 0u64 && !in_retired(reg.review_retired, old) {
+            reg.review_retired.push(old)
+        }
+        reg.review_current = identity
+    }
+    true
+}
+
+pub fn IdentityRegistry.rotate_qa(mut reg: IdentityRegistry, cfg: SecurityConfig, identity: u64) -> bool {
+    if !reg.available || identity == 0u64 || reserved_or_other_role(reg, cfg, TokenSlot.Qa, identity) {
+        return false
+    }
+    let old: u64 = reg.qa_current
+    if old != identity {
+        if old > 0u64 && !in_retired(reg.qa_retired, old) {
+            reg.qa_retired.push(old)
+        }
+        reg.qa_current = identity
+    }
+    true
+}
+
+pub fn IdentityRegistry.marks_non_human(reg: IdentityRegistry, identity: u64) -> bool {
+    if identity == 0u64 { return false }
+    if reg.review_current == identity || reg.qa_current == identity { return true }
+    in_retired(reg.review_retired, identity) || in_retired(reg.qa_retired, identity)
+}
+
+/// Some(true) for role apps and current/retired configured token identities; Some(false) for
+/// other (human) accounts when the registry is available; None when the registry is
+/// unavailable and the merge gate must fail closed.
+pub fn identity_is_automation(reg: IdentityRegistry, cfg: SecurityConfig, identity: IdentityId) -> Option<bool> {
+    if !reg.available { return Option.None }
+    if identity.value == 0u64 { return Option.Some { value: false } }
+    if app_id_in_use(cfg.apps, identity.value) { return Option.Some { value: true } }
+    if reg.marks_non_human(identity.value) { return Option.Some { value: true } }
+    if cfg.review.configured && cfg.review.identity == identity { return Option.Some { value: true } }
+    if cfg.qa.configured && cfg.qa.identity == identity { return Option.Some { value: true } }
+    Option.Some { value: false }
+}
+
+/// Configured current/retired token identities and role apps are automation identities for
+/// the merge gate even when the GitHub account has write access. The owner identity stays
+/// human. An unavailable registry fails closed by marking every identity non-human so no
+/// human approval can count until the registry is restored.
+pub fn gate_review_is_bot(reg: IdentityRegistry, cfg: SecurityConfig, identity: IdentityId) -> bool {
+    match identity_is_automation(reg, cfg, identity) {
+        Option.Some { value: is_auto } => is_auto,
+        Option.None => true,
+    }
+}
+
+/// Convenience predicate for a review's human-approval eligibility. Unavailable registry gives
+/// false for everyone (fail closed); configured/retired token and role-app identities are never
+/// human; the owner and other accounts are human when the registry is available.
+pub fn gate_identity_is_human(reg: IdentityRegistry, cfg: SecurityConfig, identity: IdentityId) -> bool {
+    match identity_is_automation(reg, cfg, identity) {
+        Option.Some { value: is_auto } => !is_auto,
+        Option.None => false,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BrokerAction {
+    Comment,
+    Review,
+    Label,
+}
+
+@derive(Eq, Show)
+pub struct BrokerRequest {
+    pub job: JobId,
+    pub repo: RepoId,
+    pub workspace: WorkspaceId,
+    pub tenant: TenantId,
+    pub head_sha: str,
+    pub stage: mill.scheduler.Stage,
+    pub action: BrokerAction,
+    pub now: u64,
+}
+
+@derive(Eq, Show)
+pub struct BrokerGrant {
+    pub job: JobId,
+    pub repo: RepoId,
+    pub workspace: WorkspaceId,
+    pub tenant: TenantId,
+    pub head_sha: str,
+    pub stage: mill.scheduler.Stage,
+    pub role: Role,
+    pub action: BrokerAction,
+    pub identity: IdentityId,
+    pub is_bot: bool,
+    pub source: CredentialSource,
+    pub expires_at: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BrokerDeny {
+    InvalidConfig { error: ConfigError },
+    NotEligibleStage,
+    NoActiveLease,
+    LeaseInactive,
+    WrongHolder,
+    LeaseMismatch,
+    HeadMismatch,
+    RoleMismatch,
+}
+
+@derive(Eq, Show)
+pub enum BrokerDecision {
+    Granted { grant: BrokerGrant },
+    Denied { reason: BrokerDeny },
+}
+
+/// Authorize one scoped Review/Gardener or QA comment/review/label broker request. `caller` is
+/// the authenticated worker identity for the leased job. The grant is bound to the lease
+/// holder, job, repository, workspace, tenant, head SHA, stage, role, action and lease expiry.
+/// The broker decision is metadata only: its type has no raw token field and it never receives
+/// the secret store, so raw REVIEW_TOKEN/QA_TOKEN values stay in the worker secret store and
+/// are attached only by the worker's GitHub transport.
+pub fn authorize_broker_request(cfg: SecurityConfig, lease: Option<Lease>, req: BrokerRequest, caller: WorkerId) -> BrokerDecision {
+    let .Some { value: role } = broker_role_for_stage(req.stage) else {
+        return BrokerDecision.Denied { reason: BrokerDeny.NotEligibleStage }
+    }
+    let .Some { value: l } = lease else {
+        return BrokerDecision.Denied { reason: BrokerDeny.NoActiveLease }
+    }
+    if !lease_active(l, req.now) {
+        return BrokerDecision.Denied { reason: BrokerDeny.LeaseInactive }
+    }
+    if caller != l.holder {
+        return BrokerDecision.Denied { reason: BrokerDeny.WrongHolder }
+    }
+    if l.stage != req.stage || l.role != role {
+        return BrokerDecision.Denied { reason: BrokerDeny.RoleMismatch }
+    }
+    if l.job != req.job || l.repo != req.repo || l.workspace != req.workspace || l.tenant != req.tenant {
+        return BrokerDecision.Denied { reason: BrokerDeny.LeaseMismatch }
+    }
+    if req.head_sha.is_empty() || l.head_sha != req.head_sha {
+        return BrokerDecision.Denied { reason: BrokerDeny.HeadMismatch }
+    }
+    let .Some { value: slot } = slot_for_role(role) else {
+        return BrokerDecision.Denied { reason: BrokerDeny.NotEligibleStage }
+    }
+    let cred: ResolvedCredential = match resolve_slot(cfg, slot) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return BrokerDecision.Denied { reason: BrokerDeny.InvalidConfig { error: error } },
+    }
+    BrokerDecision.Granted { grant: BrokerGrant {
+        job: l.job,
+        repo: l.repo,
+        workspace: l.workspace,
+        tenant: l.tenant,
+        head_sha: l.head_sha.clone(),
+        stage: l.stage,
+        role: role,
+        action: req.action,
+        identity: cred.identity,
+        is_bot: cred.is_bot,
+        source: cred.source,
+        expires_at: l.expires_at,
+    } }
+}
+
+// ---------------------------------------------------------------------------
+// Worker secret store and control-plane metadata projection.
+
+/// Worker-side secret holder for the optional tokens. There is no public getter and no broker
+/// or control-plane API accepts or returns the values. Caveat: Blood 0.0.28 `priv` fields are
+/// readable anywhere in the same package, so this pure struct does not enforce cross-module
+/// isolation by itself; a separate secret-store package/process boundary or KMS is still
+/// pending. Direct tests check the broker decision and control-plane projection never echo a
+/// stored sentinel.
+pub struct SecretStore {
+    priv review_value: Option<str>,
+    priv qa_value: Option<str>,
+}
+
+pub fn SecretStore.new() -> SecretStore {
+    SecretStore { review_value: Option.None, qa_value: Option.None }
+}
+
+pub fn SecretStore.set_review(mut store: SecretStore, move value: str) -> bool {
+    if value.is_empty() { return false }
+    store.review_value = Option.Some { value: value }
+    true
+}
+
+pub fn SecretStore.set_qa(mut store: SecretStore, move value: str) -> bool {
+    if value.is_empty() { return false }
+    store.qa_value = Option.Some { value: value }
+    true
+}
+
+pub fn SecretStore.clear_review(mut store: SecretStore) -> bool {
+    store.review_value = Option.None
+    true
+}
+
+pub fn SecretStore.clear_qa(mut store: SecretStore) -> bool {
+    store.qa_value = Option.None
+    true
+}
+
+pub fn SecretStore.review_configured(store: SecretStore) -> bool {
+    store.review_value.is_some()
+}
+
+pub fn SecretStore.qa_configured(store: SecretStore) -> bool {
+    store.qa_value.is_some()
+}
+
+pub fn SecretStore.configured(store: SecretStore, slot: TokenSlot) -> bool {
+    match (slot) {
+        TokenSlot.Review => store.review_configured(),
+        TokenSlot.Qa => store.qa_configured(),
+    }
+}
+
+/// Control-plane status for the optional tokens. Only status and secret-reference names,
+/// never values.
+@derive(Copy, Eq, Show)
+pub enum TokenStatus {
+    NotConfigured,
+    Configured,
+}
+
+@derive(Eq, Show)
+pub struct SecretRef {
+    pub name: str,
+}
+
+@derive(Eq, Show)
+pub struct ControlPlaneTokens {
+    pub review: TokenStatus,
+    pub review_ref: Option<SecretRef>,
+    pub qa: TokenStatus,
+    pub qa_ref: Option<SecretRef>,
+}
+
+pub fn control_plane_tokens(store: SecretStore) -> ControlPlaneTokens {
+    let review_on: bool = store.review_configured()
+    let qa_on: bool = store.qa_configured()
+    ControlPlaneTokens {
+        review: if review_on { TokenStatus.Configured } else { TokenStatus.NotConfigured },
+        review_ref: if review_on { Option.Some { value: SecretRef { name: REVIEW_SECRET_REF } } } else { Option.None },
+        qa: if qa_on { TokenStatus.Configured } else { TokenStatus.NotConfigured },
+        qa_ref: if qa_on { Option.Some { value: SecretRef { name: QA_SECRET_REF } } } else { Option.None },
+    }
+}

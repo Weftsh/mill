@@ -186,6 +186,104 @@ priv fn env_smoke() -> bool {
         && run_state.running
 }
 
+/// Runs one mint, one scoped Review broker grant and one metadata-only control-plane view.
+priv fn broker_smoke() -> bool {
+    let apps = mill.broker.RoleApps { build: 11u64, qa: 22u64, review: 33u64, merge: 44u64, ops: 55u64 }
+    let lease = mill.broker.Lease {
+        job: mill.broker.JobId { value: 1u64 },
+        repo: mill.broker.RepoId { value: 2u64 },
+        workspace: mill.broker.WorkspaceId { value: 3u64 },
+        tenant: mill.broker.TenantId { value: 4u64 },
+        holder: mill.broker.WorkerId { value: 1u64 },
+        stage: mill.scheduler.Stage.Reviewer,
+        role: mill.broker.Role.Review,
+        head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        expires_at: 10u64,
+        revoked: false,
+    }
+    let req = mill.broker.TokenRequest {
+        job: lease.job,
+        repo: lease.repo,
+        workspace: lease.workspace,
+        tenant: lease.tenant,
+        role: lease.role,
+        now: 5u64,
+    }
+    let holder = mill.broker.WorkerId { value: 1u64 }
+    let .Some { value: minted } = mill.broker.authorize_mint(apps, Option.Some { value: lease }, req, holder) else {
+        return false
+    }
+    if minted.app_id != 33u64 || minted.expires_at != 10u64
+        || !mill.broker.token_grant_valid(minted, 5u64) { return false }
+    let cfg = mill.broker.SecurityConfig {
+        apps: apps,
+        owner: mill.broker.IdentityId { value: 900u64 },
+        review: mill.broker.configured_token(mill.broker.TokenHealth.Valid, 201u64),
+        qa: mill.broker.absent_token(),
+    }
+    let lease2 = mill.broker.Lease {
+        job: mill.broker.JobId { value: 1u64 },
+        repo: mill.broker.RepoId { value: 2u64 },
+        workspace: mill.broker.WorkspaceId { value: 3u64 },
+        tenant: mill.broker.TenantId { value: 4u64 },
+        holder: mill.broker.WorkerId { value: 1u64 },
+        stage: mill.scheduler.Stage.Reviewer,
+        role: mill.broker.Role.Review,
+        head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        expires_at: 10u64,
+        revoked: false,
+    }
+    let request = mill.broker.BrokerRequest {
+        job: lease2.job,
+        repo: lease2.repo,
+        workspace: lease2.workspace,
+        tenant: lease2.tenant,
+        head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        stage: mill.scheduler.Stage.Reviewer,
+        action: mill.broker.BrokerAction.Comment,
+        now: 5u64,
+    }
+    let decision = mill.broker.authorize_broker_request(cfg, Option.Some { value: lease2 }, request, holder)
+    let granted: bool = match decision {
+        mill.broker.BrokerDecision.Granted { grant } => grant.identity.value == 201u64 && grant.is_bot,
+        mill.broker.BrokerDecision.Denied { reason: _ } => false,
+    }
+    let store: mill.broker.SecretStore = mill.broker.SecretStore.new()
+    store.set_review("smoke-secret-placeholder")
+    let view = mill.broker.control_plane_tokens(store)
+    let approved = mill.broker.validate_config(cfg).is_ok()
+    let lease3 = mill.broker.Lease {
+        job: mill.broker.JobId { value: 1u64 },
+        repo: mill.broker.RepoId { value: 2u64 },
+        workspace: mill.broker.WorkspaceId { value: 3u64 },
+        tenant: mill.broker.TenantId { value: 4u64 },
+        holder: mill.broker.WorkerId { value: 1u64 },
+        stage: mill.scheduler.Stage.Reviewer,
+        role: mill.broker.Role.Review,
+        head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        expires_at: 10u64,
+        revoked: false,
+    }
+    let revoked = mill.broker.revoke_lease(lease3)
+    let cleared = store.set_qa("smoke-qa-placeholder") && store.clear_review() && store.clear_qa()
+    let reg: mill.broker.IdentityRegistry = mill.broker.IdentityRegistry.from_config(cfg)
+    let reg_ok: bool = reg.rotate_review(cfg, 203u64) && reg.rotate_qa(cfg, 204u64)
+        && mill.broker.IdentityRegistry.available(reg)
+        && reg.marks_non_human(201u64)
+        && (mill.broker.identity_is_automation(reg, cfg, mill.broker.IdentityId { value: 201u64 }) is Option.Some { value: true })
+        && mill.broker.gate_identity_is_human(reg, cfg, mill.broker.IdentityId { value: 900u64 })
+        && mill.broker.gate_review_is_bot(mill.broker.IdentityRegistry.unavailable(), cfg, mill.broker.IdentityId { value: 900u64 })
+    granted
+        && approved
+        && revoked.revoked
+        && cleared
+        && reg_ok
+        && (view.review is mill.broker.TokenStatus.Configured)
+        && (view.qa is mill.broker.TokenStatus.NotConfigured)
+        && mill.broker.gate_review_is_bot(reg, cfg, mill.broker.IdentityId { value: 201u64 })
+        && (mill.broker.role_for_stage(mill.scheduler.Stage.Reviewer) is mill.broker.Role.Review)
+}
+
 // One delivery through requeue, completion and skip; the built binary's smoke check fails if not.
 priv fn jobs_smoke() -> bool {
     let .Some { value: key } = mill.jobs.job_key("Weftsh/mill", mill.jobs.JobKind.Issue, 1u64, "code", "abc") else { return false }
@@ -280,5 +378,6 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let console: str = if console_smoke() { "" } else { " console=broken" }
     let hook: str = if job_hook_smoke() { "" } else { " job-hook=broken" }
     let env: str = if env_smoke() { "" } else { " env=broken" }
-    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${hook}${env}\n")?
+    let broker: str = if broker_smoke() { "" } else { " broker=broken" }
+    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${hook}${env}${broker}\n")?
 }
