@@ -1,0 +1,336 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.job_hook
+
+// Control-plane side of the opencode-github-triggers v0.2.0 job-hook contract
+// (docs/adr/0013-reuse-opencode-webhook-plugins.md, docs/trd/03-control-plane.md, INV-JOB-4).
+//
+// Pure contract validation and acceptance state only; the HTTP endpoint and Postgres store are
+// not built yet. The receiver stores metadata only: the delivery ID, the derived job key, the
+// job ID and the job state. It never stores payload text, titles, bodies, diffs or secrets.
+//
+// Field rules (documented contract):
+// - `version` must be `1`.
+// - `delivery_id` is an opaque bounded ID: 1..=128 ASCII characters from `[A-Za-z0-9._-]`.
+//   The plugin sends a SHA-256 hex ID, but the receiver never derives or inspects it.
+// - `repo` is `owner/name`: exactly one `/`, owner 1..=39 `[A-Za-z0-9-]`, name 1..=100
+//   `[A-Za-z0-9._-]`; no colon or whitespace.
+// - `kind` is `issue` or `pull_request`.
+// - `number` is at least 1.
+// - `rule`, `agent`, `label` and `url` are non-empty; rule/agent 1..=128, label 1..=128,
+//   url 1..=2048. `rule` and `agent` must not contain `:` because they feed the `job_key`.
+// - `head_sha` is empty for `issue` and exactly 40 ASCII hex digits for `pull_request`.
+// - Authentication: `Authorization: Bearer <secret>` must match the configured non-empty env
+//   secret. The secret is supplied by the caller and is never stored or echoed.
+//
+// Job key: `repo:kind:number:agent:anchor`, matching `mill.jobs.job_key`: `agent` is the stage
+// and the anchor is `head_sha` for pull requests and `rule` for issues (issues have no head).
+//
+// Response mapping:
+// - Created = 201 (new job), Existing = 200 (same delivery ID replayed), Conflict = 409
+//   (new delivery ID while the same job_key is active), Rejected = 401 (unauthorized),
+//   400 (malformed shape/fields) or 422 (invalid field values). A rejected request never
+//   mutates receiver state. The plugin accepts 200/201/202/409 and treats other 4xx as
+//   permanent; retryable transport/5xx/429 failures stay between plugin and transport.
+// - Every delivery ID is recorded even when the delivery collided with an active job, so a
+//   late replay never creates a job. A repeated delivery ID returns Existing (200) with the
+//   recorded job ID/key. A new delivery ID with the same job_key creates a new job only after
+//   the previous job reached a terminal state (re-arm).
+
+@derive(Copy, Eq, Show)
+pub enum HookKind {
+    Issue,
+    PullRequest,
+}
+
+@derive(Eq, Show)
+pub struct Payload {
+    pub version: u64,
+    pub delivery_id: str,
+    pub repo: str,
+    pub kind: str,
+    pub number: u64,
+    pub rule: str,
+    pub agent: str,
+    pub label: str,
+    pub head_sha: str,
+    pub url: str,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Auth {
+    Authorized,
+    Missing,
+    Invalid,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Reject {
+    Unauthorized,
+    Malformed,
+    InvalidRepo,
+    InvalidKind,
+    InvalidNumber,
+    InvalidDeliveryId,
+    InvalidHeadSha,
+    InvalidJobKey,
+}
+
+@derive(Eq, Show)
+pub enum Response {
+    Created { job_id: u64, job_key: str },
+    Existing { job_id: u64, job_key: str },
+    Conflict { job_id: u64, job_key: str },
+    Rejected { reject: Reject },
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PluginOutcome {
+    Accepted,
+    Retry,
+    Permanent,
+}
+
+@derive(Eq)
+pub struct ValidTrigger {
+    pub delivery_id: str,
+    pub job_key: str,
+}
+
+priv fn ascii_alnum(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+priv fn hex_digit(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+}
+
+priv fn delivery_id_char(c: u8) -> bool {
+    ascii_alnum(c) || c == 45u8 || c == 95u8 || c == 46u8
+}
+
+pub fn delivery_id_ok(id: str) -> bool {
+    let n: u64 = id.len()
+    if n == 0u64 || n > 128u64 { return false }
+    for i: u64 in 0u64..n {
+        if !delivery_id_char(id.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn repo_ok(repo: str) -> bool {
+    let n: u64 = repo.len()
+    if n == 0u64 || n > 140u64 { return false }
+    let slash: Option<u64> = Option.None
+    for i: u64 in 0u64..n {
+        if repo.byte(i) == 47u8 {
+            if slash.is_some() { return false }
+            slash = Option.Some { value: i }
+        }
+    }
+    let .Some { value: at } = slash else { return false }
+    if at == 0u64 || at + 1u64 >= n || at > 39u64 || n - at - 1u64 > 100u64 { return false }
+    for i: u64 in 0u64..at {
+        let c: u8 = repo.byte(i)
+        if !(ascii_alnum(c) || c == 45u8) { return false }
+    }
+    for i: u64 in at + 1u64..n {
+        let c: u8 = repo.byte(i)
+        if !(ascii_alnum(c) || c == 45u8 || c == 46u8 || c == 95u8) { return false }
+    }
+    true
+}
+
+pub fn head_sha_ok(kind: HookKind, sha: str) -> bool {
+    match kind {
+        HookKind.Issue => sha.is_empty(),
+        HookKind.PullRequest => {
+            if sha.len() != 40u64 { return false }
+            for i: u64 in 0u64..40u64 {
+                if !hex_digit(sha.byte(i)) { return false }
+            }
+            true
+        }
+    }
+}
+
+/// Compares the bearer header with the configured env secret. Missing configuration or header
+/// is `Missing`; a wrong scheme/token is `Invalid`. The token itself is never stored.
+pub fn authorize(configured: Option<str>, header: Option<str>) -> Auth {
+    let .Some { value: want } = configured else { return Auth.Missing }
+    if want.is_empty() { return Auth.Missing }
+    let .Some { value: raw } = header else { return Auth.Missing }
+    if raw == "Bearer ${want}" { Auth.Authorized } else { Auth.Invalid }
+}
+
+/// Validates a trigger and derives its control-plane job key. Pure and deterministic.
+pub fn validate(p: Payload) -> Result<ValidTrigger, Reject> {
+    if p.version != 1u64 { return Result.Err { error: Reject.Malformed } }
+    if p.delivery_id.is_empty() || p.rule.is_empty() || p.agent.is_empty() || p.label.is_empty() || p.url.is_empty() {
+        return Result.Err { error: Reject.Malformed }
+    }
+    if p.rule.len() > 128u64 || p.agent.len() > 128u64 || p.label.len() > 128u64 || p.url.len() > 2048u64 {
+        return Result.Err { error: Reject.Malformed }
+    }
+    if !repo_ok(p.repo) { return Result.Err { error: Reject.InvalidRepo } }
+    let kind: HookKind = if p.kind == "issue" {
+        HookKind.Issue
+    } else if p.kind == "pull_request" {
+        HookKind.PullRequest
+    } else {
+        return Result.Err { error: Reject.InvalidKind }
+    }
+    if p.number < 1u64 { return Result.Err { error: Reject.InvalidNumber } }
+    if !delivery_id_ok(p.delivery_id) { return Result.Err { error: Reject.InvalidDeliveryId } }
+    if p.rule.contains(":") || p.agent.contains(":") { return Result.Err { error: Reject.InvalidJobKey } }
+    if !head_sha_ok(kind, p.head_sha) { return Result.Err { error: Reject.InvalidHeadSha } }
+    let anchor: str = match kind {
+        HookKind.Issue => p.rule.clone(),
+        HookKind.PullRequest => p.head_sha.clone(),
+    }
+    let job_kind: mill.jobs.JobKind = match kind {
+        HookKind.Issue => mill.jobs.JobKind.Issue,
+        HookKind.PullRequest => mill.jobs.JobKind.Pr,
+    }
+    match mill.jobs.job_key(p.repo, job_kind, p.number, p.agent, anchor) {
+        Option.Some { value: key } => Result.Ok { value: ValidTrigger {
+            delivery_id: p.delivery_id.clone(),
+            job_key: key,
+        } },
+        Option.None => Result.Err { error: Reject.InvalidJobKey },
+    }
+}
+
+pub fn status(response: Response) -> u16 {
+    match response {
+        Response.Created { .. } => 201u16,
+        Response.Existing { .. } => 200u16,
+        Response.Conflict { .. } => 409u16,
+        Response.Rejected { reject } => match reject {
+            Reject.Unauthorized => 401u16,
+            Reject.Malformed => 400u16,
+            Reject.InvalidRepo | Reject.InvalidKind | Reject.InvalidNumber
+            | Reject.InvalidDeliveryId | Reject.InvalidHeadSha | Reject.InvalidJobKey => 422u16,
+        },
+    }
+}
+
+/// Mirrors the plugin's HTTP status classification (opencode-github-triggers src/hook.ts).
+pub fn classify_status(code: u16) -> PluginOutcome {
+    if code == 200u16 || code == 201u16 || code == 202u16 || code == 409u16 {
+        PluginOutcome.Accepted
+    } else if code == 429u16 || code >= 500u16 {
+        PluginOutcome.Retry
+    } else {
+        PluginOutcome.Permanent
+    }
+}
+
+pub fn plugin_outcome(response: Response) -> PluginOutcome {
+    classify_status(status(response))
+}
+
+@derive(Eq, Show)
+pub struct Delivery {
+    pub job_id: u64,
+    pub job_key: str,
+}
+
+@derive(Copy, Eq, Show)
+pub struct HookJob {
+    pub id: u64,
+    pub state: mill.jobs.JobState,
+}
+
+/// Metadata-only job-hook receiver state: seen delivery IDs, jobs and the latest job per key.
+pub struct JobHookReceiver {
+    priv deliveries: std.Map<str, Delivery>,
+    priv jobs: std.Map<u64, mill.jobs.JobState>,
+    priv latest: std.Map<str, u64>,
+    priv next_id: u64,
+}
+
+pub fn JobHookReceiver.new() -> JobHookReceiver {
+    JobHookReceiver {
+        deliveries: std.Map.new<str, Delivery>(),
+        jobs: std.Map.new<u64, mill.jobs.JobState>(),
+        latest: std.Map.new<str, u64>(),
+        next_id: 1u64,
+    }
+}
+
+pub fn JobHookReceiver.delivery(receiver: JobHookReceiver, delivery_id: str) -> Option<Delivery> {
+    receiver.deliveries.lookup(delivery_id)
+}
+
+pub fn JobHookReceiver.job(receiver: JobHookReceiver, job_id: u64) -> Option<HookJob> {
+    match receiver.jobs.lookup(job_id) {
+        Option.Some { value: state } => Option.Some { value: HookJob { id: job_id, state: state } },
+        Option.None => Option.None,
+    }
+}
+
+pub fn JobHookReceiver.job_count(receiver: JobHookReceiver) -> u64 {
+    receiver.jobs.len()
+}
+
+pub fn JobHookReceiver.delivery_count(receiver: JobHookReceiver) -> u64 {
+    receiver.deliveries.len()
+}
+
+/// HTTP entry point once the endpoint exists: authenticate first, then validate, then accept.
+pub fn JobHookReceiver.receive(mut receiver: JobHookReceiver, configured: Option<str>, header: Option<str>, payload: Payload) -> Response {
+    let auth: Auth = authorize(configured, header)
+    receiver.accept(auth, payload)
+}
+
+/// Accepts a validated hook trigger. Unauthorized and malformed triggers are rejected before any
+/// state changes. Delivery IDs are opaque idempotency keys; a repeat returns the recorded job.
+pub fn JobHookReceiver.accept(mut receiver: JobHookReceiver, auth: Auth, payload: Payload) -> Response {
+    if auth != Auth.Authorized { return Response.Rejected { reject: Reject.Unauthorized } }
+    let valid: ValidTrigger = match validate(payload) {
+        Result.Ok { value: value } => value,
+        Result.Err { error } => return Response.Rejected { reject: error },
+    }
+    match receiver.deliveries.lookup(valid.delivery_id.clone()) {
+        Option.Some { value: recorded } => {
+            return Response.Existing { job_id: recorded.job_id, job_key: recorded.job_key }
+        }
+        Option.None => {}
+    }
+    match receiver.latest.lookup(valid.job_key.clone()) {
+        Option.Some { value: existing_id } => {
+            match receiver.jobs.lookup(existing_id) {
+                Option.Some { value: state } => {
+                    if mill.jobs.is_active(state) {
+                        receiver.deliveries.insert(valid.delivery_id.clone(), Delivery {
+                            job_id: existing_id,
+                            job_key: valid.job_key.clone(),
+                        })
+                        return Response.Conflict { job_id: existing_id, job_key: valid.job_key }
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    let id: u64 = receiver.next_id
+    receiver.next_id = id + 1u64
+    receiver.jobs.insert(id, mill.jobs.JobState.Queued)
+    receiver.latest.insert(valid.job_key.clone(), id)
+    receiver.deliveries.insert(valid.delivery_id.clone(), Delivery {
+        job_id: id,
+        job_key: valid.job_key.clone(),
+    })
+    Response.Created { job_id: id, job_key: valid.job_key }
+}
+
+/// Mirrors a job lifecycle transition from `mill.jobs`: only an active job may become terminal,
+/// and an existing terminal state is never overwritten.
+pub fn JobHookReceiver.record_terminal(mut receiver: JobHookReceiver, job_id: u64, state: mill.jobs.JobState) -> bool {
+    if mill.jobs.is_active(state) { return false }
+    let .Some { value: current } = receiver.jobs.lookup(job_id) else { return false }
+    if !mill.jobs.is_active(current) { return false }
+    receiver.jobs.insert(job_id, state)
+    true
+}

@@ -28,6 +28,7 @@ pub enum Msg {
     Filter(Filter),
     SelectJob(u64),
     ClearSelection,
+    ResumeBudget(u64),
 }
 
 @derive(Copy, Eq, Show)
@@ -177,6 +178,22 @@ pub fn update(mut m: Model, move msg: Msg) {
             if shown { m.selected = Option.Some { value: id } }
         },
         Msg.ClearSelection => { m.selected = Option.None },
+        Msg.ResumeBudget(project_id) => {
+            let budgets: Vec<BudgetRow> = []
+            for row in m.dashboard.budgets {
+                if row.project_id == project_id {
+                    match mill.budget.resume(row.plan) {
+                        Option.Some { value: next } => {
+                            budgets.push(BudgetRow { project_id: row.project_id, plan: next })
+                        },
+                        Option.None => budgets.push(row.clone()),
+                    }
+                } else {
+                    budgets.push(row.clone())
+                }
+            }
+            m.dashboard.budgets = budgets
+        },
     }
 }
 

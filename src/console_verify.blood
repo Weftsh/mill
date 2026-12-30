@@ -589,3 +589,226 @@ test "console property: generated external strings never escape untrusted saniti
         ok
     }
 }
+
+priv fn journey_dashboard() -> Dashboard {
+    let projects: Vec<ProjectRow> = [
+        ProjectRow { id: 1u64, name: "Weft", repo_count: 2u64 },
+        ProjectRow { id: 2u64, name: "Other", repo_count: 1u64 },
+    ].to_vec()
+    let jobs: Vec<JobRow> = [
+        JobRow {
+            id: 10u64,
+            project_id: 1u64,
+            repo: "Weftsh/mill",
+            item_number: 5u64,
+            stage: mill.routing.Stage.Builder,
+            state: mill.jobs.JobState.Failed,
+            model: "glm-5",
+            provider: Option.Some { value: mill.routing.Provider.Vercel },
+            tokens: 1200u64,
+            cost_micro_usd: 3400u64,
+            cost_estimated: false,
+            duration_secs: 50u64,
+            failovers: 0u64,
+        },
+        JobRow {
+            id: 11u64,
+            project_id: 2u64,
+            repo: "Weftsh/other",
+            item_number: 9u64,
+            stage: mill.routing.Stage.Reviewer,
+            state: mill.jobs.JobState.Failed,
+            model: "opus",
+            provider: Option.Some { value: mill.routing.Provider.ClaudeCli },
+            tokens: 800u64,
+            cost_micro_usd: 4200u64,
+            cost_estimated: true,
+            duration_secs: 70u64,
+            failovers: 1u64,
+        },
+        JobRow {
+            id: 12u64,
+            project_id: 1u64,
+            repo: "Weftsh/mill",
+            item_number: 6u64,
+            stage: mill.routing.Stage.Fixer,
+            state: mill.jobs.JobState.Running,
+            model: "glm-5",
+            provider: Option.Some { value: mill.routing.Provider.OpenCodeGo },
+            tokens: 300u64,
+            cost_micro_usd: 900u64,
+            cost_estimated: false,
+            duration_secs: 20u64,
+            failovers: 0u64,
+        },
+    ].to_vec()
+    let servers: Vec<ServerRow> = [
+        ServerRow { id: 1u64, name: "worker-a", status: mill.slots.ServerStatus.Online, slots: 4u64, leased: 1u64 },
+    ].to_vec()
+    let plan = console_test_plan()
+    let budgets: Vec<BudgetRow> = [
+        BudgetRow { project_id: 1u64, plan: plan },
+        BudgetRow { project_id: 2u64, plan: plan },
+    ].to_vec()
+    Dashboard {
+        projects: projects,
+        jobs: jobs,
+        servers: servers,
+        budgets: budgets,
+        failover_count: 1u64,
+    }
+}
+
+priv fn monthly_soft_paused_plan() -> mill.budget.Project {
+    let base = mill.budget.new_project(
+        mill.budget.new_period(Option.Some { value: 10000u64 }, Option.Some { value: 20000u64 }),
+        mill.budget.new_period(Option.Some { value: 50u64 }, Option.Some { value: 1000u64 }),
+        10u64,
+    )
+    let backstop = mill.budget.Backstop.ProviderCap { cap_ref: "test" }
+    let caps = mill.budget.JobCaps {
+        max_tokens: Option.Some { value: 1000u64 },
+        max_time_secs: Option.Some { value: 60u64 },
+    }
+    let .Some { value: reserved } = mill.budget.reserve(base, backstop, caps, 100u64) else {
+        assert false
+        return base
+    }
+    let .Some { value: recorded } = mill.budget.record(reserved.project, reserved.reservation, 60u64) else {
+        assert false
+        return base
+    }
+    let .Some { value: closed } = mill.budget.close(recorded.project, recorded.reservation) else {
+        assert false
+        return base
+    }
+    closed.project
+}
+
+test "journey: owner filters failed jobs, selects estimated run, sees safe metadata and clears" {
+    let model = new_model(journey_dashboard())
+    let initial = screen(model)
+    assert initial.title.text == "Weft Factory console"
+    assert initial.sections.len() == 5u64
+    assert initial.sections[0u64].title.text == "Projects"
+    assert initial.sections[1u64].title.text == "Jobs"
+    assert initial.sections[2u64].title.text == "Servers"
+    assert initial.sections[3u64].title.text == "Budgets"
+    assert initial.sections[4u64].title.text == "Summary"
+    assert initial.sections[1u64].rows.len() == 3u64
+    assert initial.sections[1u64].header.len() == 11u64
+    let header = initial.sections[1u64].header
+    assert header[0u64].text == "Id" && header[1u64].text == "Project" && header[2u64].text == "Run"
+    assert header[3u64].text == "State" && header[4u64].text == "Stage" && header[5u64].text == "Model"
+    assert header[6u64].text == "Provider" && header[7u64].text == "Tokens" && header[8u64].text == "Cost"
+    assert header[9u64].text == "Duration" && header[10u64].text == "Failover"
+    assert initial.sections[4u64].rows[1u64].cells[1u64].text == "3"
+
+    update(mut model, Msg.Filter(Filter.State(mill.jobs.JobState.Failed)))
+    let filtered = screen(model)
+    assert filtered.sections[1u64].rows.len() == 2u64
+    assert filtered.sections[1u64].rows[0u64].cells[3u64].text == "Failed"
+    assert filtered.sections[1u64].rows[1u64].cells[3u64].text == "Failed"
+    assert filtered.sections[4u64].rows[1u64].cells[1u64].text == "2"
+    assert filtered.sections[4u64].rows[2u64].cells[1u64].text == "none"
+
+    update(mut model, Msg.SelectJob(11u64))
+    let selected = screen(model)
+    assert model.selected == Option.Some { value: 11u64 }
+    assert !selected.sections[1u64].rows[0u64].selected
+    assert selected.sections[1u64].rows[1u64].selected
+    let row = selected.sections[1u64].rows[1u64]
+    assert row.cells.len() == 11u64
+    assert row.cells[0u64].text == "#11"
+    assert row.cells[1u64].kind == CellKind.Untrusted && row.cells[1u64].text == "Other"
+    assert row.cells[2u64].kind == CellKind.Untrusted && row.cells[2u64].text == "Weftsh/other#9"
+    assert row.cells[3u64].text == "Failed"
+    assert row.cells[4u64].text == "Reviewer"
+    assert row.cells[5u64].kind == CellKind.Untrusted && row.cells[5u64].text == "opus"
+    assert row.cells[6u64].text == "Claude CLI"
+    assert row.cells[7u64].text == "800"
+    assert row.cells[8u64].text == "4200 uUSD (est)"
+    assert row.cells[9u64].text == "70s"
+    assert row.cells[10u64].text == "1"
+    assert selected.sections[4u64].rows[2u64].cells[1u64].text == "#11"
+    assert external_cells_marked(selected)
+    assert all_untrusted_cells_safe(selected)
+
+    update(mut model, Msg.ClearSelection)
+    let cleared = screen(model)
+    assert model.selected == Option.None
+    assert cleared.sections[4u64].rows[2u64].cells[1u64].text == "none"
+
+    update(mut model, Msg.Filter(Filter.All))
+    let all = screen(model)
+    assert model.filter == Filter.All
+    assert all.sections[1u64].rows.len() == 3u64
+    assert all.sections[4u64].rows[1u64].cells[1u64].text == "3"
+}
+
+test "journey: monthly soft pause is visible and owner resume reopens the budget" {
+    let plan = monthly_soft_paused_plan()
+    assert plan.monthly.gate == mill.budget.SoftGate.Paused
+    assert plan.daily.gate == mill.budget.SoftGate.Clear
+    assert budget_state(plan) == BudgetState.SoftPaused
+    assert !mill.budget.can_dispatch(plan)
+
+    let projects: Vec<ProjectRow> = [ProjectRow { id: 1u64, name: "Weft", repo_count: 1u64 }].to_vec()
+    let budgets: Vec<BudgetRow> = [BudgetRow { project_id: 1u64, plan: plan }].to_vec()
+    let dashboard = Dashboard {
+        projects: projects,
+        jobs: [],
+        servers: [],
+        budgets: budgets,
+        failover_count: 0u64,
+    }
+    let model = new_model(dashboard)
+    let paused = screen(model)
+    assert paused.sections[3u64].rows.len() == 1u64
+    assert paused.sections[3u64].rows[0u64].cells[0u64].text == "Weft"
+    assert paused.sections[3u64].rows[0u64].cells[1u64].text == "Soft paused"
+    assert paused.sections[3u64].rows[0u64].cells[2u64].text == "60 uUSD"
+    assert !mill.budget.can_dispatch(model.dashboard.budgets[0u64].plan)
+
+    update(mut model, Msg.ResumeBudget(1u64))
+    let resumed = screen(model)
+    assert resumed.sections[3u64].rows[0u64].cells[1u64].text == "Open"
+    assert model.dashboard.budgets[0u64].plan == (mill.budget.resume(plan) ?? plan)
+    assert mill.budget.can_dispatch(model.dashboard.budgets[0u64].plan)
+    assert model.dashboard.budgets[0u64].plan.monthly.gate != mill.budget.SoftGate.Paused
+
+    let before = model.dashboard.budgets[0u64].plan
+    update(mut model, Msg.ResumeBudget(999u64))
+    assert model.dashboard.budgets[0u64].plan == before
+}
+
+test "journey: hostile metadata stays sanitized through filter, selection and empty-name project" {
+    let model = new_model(untrusted_columns_dashboard())
+    let opened = screen(model)
+    assert external_cells_marked(opened)
+    assert all_untrusted_cells_safe(opened)
+    assert opened.sections[0u64].rows[0u64].cells[1u64].text == "Red evil"
+
+    update(mut model, Msg.Filter(Filter.Project(1u64)))
+    update(mut model, Msg.SelectJob(7u64))
+    let selected = screen(model)
+    assert selected.sections[1u64].rows.len() == 1u64
+    assert selected.sections[1u64].rows[0u64].selected
+    assert selected.sections[1u64].rows[0u64].cells[1u64].kind == CellKind.Untrusted
+    assert selected.sections[1u64].rows[0u64].cells[1u64].text == "Red evil"
+    assert selected.sections[1u64].rows[0u64].cells[2u64].text == "repo name#3"
+    assert selected.sections[1u64].rows[0u64].cells[5u64].text == "model line"
+    assert selected.sections[1u64].rows[0u64].cells[8u64].text == "9 uUSD (est)"
+    assert selected.sections[2u64].rows[0u64].cells[1u64].text == "workerAB"
+    assert external_cells_marked(selected)
+    assert all_untrusted_cells_safe(selected)
+
+    update(mut model, Msg.Filter(Filter.Project(2u64)))
+    let empty_project = screen(model)
+    assert model.selected == Option.None
+    assert empty_project.filters[2u64].label.kind == CellKind.Untrusted
+    assert empty_project.filters[2u64].label.text == ""
+    assert empty_project.sections[1u64].rows.len() == 0u64
+    assert external_cells_marked(empty_project)
+    assert all_untrusted_cells_safe(empty_project)
+}

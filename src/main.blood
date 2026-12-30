@@ -92,6 +92,39 @@ priv fn failover_smoke() -> bool {
         && (lost.phase is mill.failover.Phase.Stopping)
 }
 
+
+/// Runs one authenticated hook trigger and its idempotent replay through the receiver.
+priv fn job_hook_smoke() -> bool {
+    let receiver: mill.job_hook.JobHookReceiver = mill.job_hook.JobHookReceiver.new()
+    let payload = mill.job_hook.Payload {
+        version: 1u64,
+        delivery_id: "smoke-delivery",
+        repo: "Weftsh/mill",
+        kind: "issue",
+        number: 1u64,
+        rule: "smoke",
+        agent: "builder",
+        label: "building",
+        head_sha: "",
+        url: "https://github.com/Weftsh/mill/issues/1",
+    }
+    let unauthorized = receiver.receive(Option.None, Option.None, payload)
+    if mill.job_hook.status(unauthorized) != 401u16
+        || mill.job_hook.plugin_outcome(unauthorized) != mill.job_hook.PluginOutcome.Permanent {
+        return false
+    }
+    let created = receiver.accept(mill.job_hook.Auth.Authorized, payload)
+    if mill.job_hook.status(created) != 201u16
+        || mill.job_hook.plugin_outcome(created) != mill.job_hook.PluginOutcome.Accepted {
+        return false
+    }
+    let replay = receiver.accept(mill.job_hook.Auth.Authorized, payload)
+    if mill.job_hook.status(replay) != 200u16 { return false }
+    if receiver.delivery_count() != 1u64 || receiver.job_count() != 1u64 { return false }
+    if receiver.delivery("smoke-delivery").is_none() || receiver.job(1u64).is_none() { return false }
+    receiver.record_terminal(1u64, mill.jobs.JobState.Succeeded)
+}
+
 // One delivery through requeue, completion and skip; the built binary's smoke check fails if not.
 priv fn jobs_smoke() -> bool {
     let .Some { value: key } = mill.jobs.job_key("Weftsh/mill", mill.jobs.JobKind.Issue, 1u64, "code", "abc") else { return false }
@@ -184,5 +217,6 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     }
     let jobs: str = if jobs_smoke() { "" } else { " jobs=broken" }
     let console: str = if console_smoke() { "" } else { " console=broken" }
-    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}\n")?
+    let hook: str = if job_hook_smoke() { "" } else { " job-hook=broken" }
+    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${hook}\n")?
 }
