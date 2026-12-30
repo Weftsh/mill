@@ -397,6 +397,15 @@ priv fn jobs_smoke() -> bool {
     q.deliver("d2", key) == mill.jobs.Intake.Created && q.close_queued(key, mill.jobs.JobState.Skipped)
 }
 
+/// Runs pure Postgres store planning helpers so the built binary links the store module.
+priv fn store_smoke() -> bool {
+    mill.store.schema_ident_ok("weft_smoke")
+        && !mill.store.schema_ident_ok("bad schema")
+        && mill.store.ordering_group(Option.Some { value: "Weftsh/mill:issue:1" }, "job", "job_1") == "Weftsh/mill:issue:1"
+        && mill.store.job_event_payload(mill.jobs.JobState.Queued, 0u64) == "{\"state\":\"queued\",\"attempt\":0}"
+        && mill.store.job_event_key("job_1", "job.queued", 0u64) == "job_1:job.queued:0"
+}
+
 /// Builds one metadata-only console view and applies a filter/selection without rendering.
 priv fn console_smoke() -> bool {
     let plan = mill.budget.new_project(
@@ -477,9 +486,11 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     }
     let jobs: str = if jobs_smoke() { "" } else { " jobs=broken" }
     let console: str = if console_smoke() { "" } else { " console=broken" }
+    let console_tui: str = if mill.console_tui.smoke() { "" } else { " console-tui=broken" }
     let hook: str = if job_hook_smoke() { "" } else { " job-hook=broken" }
     let env: str = if env_smoke() { "" } else { " env=broken" }
     let broker: str = if broker_smoke() { "" } else { " broker=broken" }
     let posthog: str = if posthog_smoke() { "" } else { " posthog=broken" }
-    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${hook}${env}${broker}${posthog}\n")?
+    let store: str = if store_smoke() { "" } else { " store=broken" }
+    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${console_tui}${hook}${env}${broker}${posthog}${store}\n")?
 }
