@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.slots
+
+/// One slot is 1 core, 2 GB memory and 5 GB disk. Reserves are subtracted from totals
+/// before slots are counted (ADR-0003); momentary free memory/disk is never used.
+pub const SLOT_CORES: u64 = 1u64
+pub const SLOT_MEM_GB: u64 = 2u64
+pub const SLOT_DISK_GB: u64 = 5u64
+pub const RESERVE_MEM_GB: u64 = 1u64
+pub const RESERVE_DISK_GB: u64 = 10u64
+
+@derive(Copy, Eq, Show)
+pub struct Capacity {
+    pub cpu_slots: u64,
+    pub mem_slots: u64,
+    pub disk_slots: u64,
+    pub slots: u64,
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+/// Static slot capacity from reported totals minus fixed reserves, capped by the owner's
+/// ceiling. The ceiling may only lower capacity, never raise it.
+pub fn capacity(cores: u64, mem_gb: u64, disk_gb: u64, ceiling: Option<u64>) -> Capacity {
+    let cpu_slots: u64 = cores / SLOT_CORES
+    let usable_mem: u64 = if mem_gb > RESERVE_MEM_GB { mem_gb - RESERVE_MEM_GB } else { 0u64 }
+    let usable_disk: u64 = if disk_gb > RESERVE_DISK_GB { disk_gb - RESERVE_DISK_GB } else { 0u64 }
+    let mem_slots: u64 = usable_mem / SLOT_MEM_GB
+    let disk_slots: u64 = usable_disk / SLOT_DISK_GB
+    let raw: u64 = min_u64(cpu_slots, min_u64(mem_slots, disk_slots))
+    let slots: u64 = match ceiling {
+        Option.Some { value } => min_u64(raw, value),
+        Option.None => raw,
+    }
+    Capacity { cpu_slots: cpu_slots, mem_slots: mem_slots, disk_slots: disk_slots, slots: slots }
+}
+
+pub fn compute_slots(cores: u64, mem_gb: u64, disk_gb: u64, ceiling: Option<u64>) -> u64 {
+    capacity(cores, mem_gb, disk_gb, ceiling).slots
+}
+
+/// Free slots after occupancy. Occupancy above capacity (after a capacity drop) reports 0,
+/// never an underflow.
+pub fn free_slots(slots: u64, leased: u64) -> u64 {
+    if leased >= slots { 0u64 } else { slots - leased }
+}
+
+/// A lease is allowed only when the job's whole weight fits in free slots. There is no
+/// "runs alone" exception; weight 0 is not a job.
+pub fn can_lease(slots: u64, leased: u64, weight: u64) -> bool {
+    weight > 0u64 && weight <= free_slots(slots, leased)
+}
+
+/// Adds a lease's weight to occupancy. Returns None when the lease does not fit.
+pub fn lease(slots: u64, leased: u64, weight: u64) -> Option<u64> {
+    if !can_lease(slots, leased, weight) { return Option.None }
+    Option.Some { value: leased + weight }
+}
+
+/// Releases a completed, failed or expired lease. Returns None if occupancy does not cover it.
+pub fn release(leased: u64, weight: u64) -> Option<u64> {
+    if weight == 0u64 || weight > leased { return Option.None }
+    Option.Some { value: leased - weight }
+}
