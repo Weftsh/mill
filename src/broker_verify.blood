@@ -1208,13 +1208,14 @@ priv fn token_reach_body(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify
                 },
             },
         }
+        let reg: IdentityRegistry = IdentityRegistry.from_config(cfg)
         let review_id: IdentityId = IdentityId { value: if cfg.review.configured { cfg.review.identity.value } else { cfg.apps.review } }
         if cfg.review.configured {
-            rt.sometimes("gate_configured_token_is_bot", gate_review_is_bot(cfg, review_id))
+            rt.sometimes("gate_configured_token_is_bot", gate_review_is_bot(reg, cfg, review_id))
         } else {
-            rt.sometimes("gate_review_role_app_is_bot", gate_review_is_bot(cfg, review_id))
+            rt.sometimes("gate_review_role_app_is_bot", gate_review_is_bot(reg, cfg, review_id))
         }
-        rt.sometimes("gate_owner_is_human", !gate_review_is_bot(cfg, cfg.owner))
+        rt.sometimes("gate_owner_is_human", !gate_review_is_bot(reg, cfg, cfg.owner))
         let store: SecretStore = SecretStore.new()
         if cfg.review.configured { store.set_review(FAKE_TOKEN_VALUE.clone()) }
         if cfg.qa.configured { store.set_qa(FAKE_TOKEN_VALUE.clone()) }
@@ -1292,9 +1293,10 @@ test "INV-SEC-5: implementation matches the token model on every reachable state
                     assert decision_exposes_raw_secret(got) == mb.exposes_secret
                 }
                 TokenAct.CheckGate => {
+                    let reg: IdentityRegistry = IdentityRegistry.from_config(cfg)
                     for id_value in [0u64, 101u64, 102u64, 103u64, 104u64, 105u64, 201u64, 202u64, 900u64] {
                         let id = IdentityId { value: id_value }
-                        assert gate_review_is_bot(cfg, id) == m_gate_is_bot(m, cfg, id)
+                        assert gate_review_is_bot(reg, cfg, id) == m_gate_is_bot(m, cfg, id)
                     }
                 }
                 TokenAct.ProjectControlPlane => {
@@ -1413,20 +1415,21 @@ test "broker property: every grant is scoped, configured identities stay bot and
                     }
                 }
                 assert validate_config(cfg).is_ok()
-                assert gate_review_is_bot(cfg, grant.identity)
+                assert gate_review_is_bot(IdentityRegistry.from_config(cfg), cfg, grant.identity)
             }
             BrokerDecision.Denied { reason: _ } => {}
         }
+        let reg: IdentityRegistry = IdentityRegistry.from_config(cfg)
         if cfg.review.configured {
-            assert gate_review_is_bot(cfg, cfg.review.identity)
+            assert gate_review_is_bot(reg, cfg, cfg.review.identity)
         }
         if cfg.qa.configured {
-            assert gate_review_is_bot(cfg, cfg.qa.identity)
+            assert gate_review_is_bot(reg, cfg, cfg.qa.identity)
         }
         let owner_collides: bool = (cfg.review.configured && cfg.review.identity == cfg.owner)
             || (cfg.qa.configured && cfg.qa.identity == cfg.owner)
         if !owner_collides {
-            assert !gate_review_is_bot(cfg, cfg.owner)
+            assert !gate_review_is_bot(reg, cfg, cfg.owner)
         }
         true
     }
@@ -1720,11 +1723,12 @@ test "review/comment broker binds stage, role, repo, head and lease and picks th
 
 test "configured token identities are non-human and never satisfy gate-file approval" {
     let cfg = valid_config()
+    let reg: IdentityRegistry = IdentityRegistry.from_config(cfg)
     let head = mill.gate.Head { sha: HEAD_A.clone(), since: 10u64 }
     let token_review = mill.gate.Review {
         reviewer: 201u64,
         permission: mill.gate.Permission.Admin,
-        is_bot: gate_review_is_bot(cfg, IdentityId { value: 201u64 }),
+        is_bot: gate_review_is_bot(reg, cfg, IdentityId { value: 201u64 }),
         state: mill.gate.ReviewState.Approved,
         commit_sha: HEAD_A.clone(),
         submitted_at: 11u64,
@@ -1734,7 +1738,7 @@ test "configured token identities are non-human and never satisfy gate-file appr
     let qa_bot = mill.gate.Review {
         reviewer: 202u64,
         permission: mill.gate.Permission.Admin,
-        is_bot: gate_review_is_bot(cfg, IdentityId { value: 202u64 }),
+        is_bot: gate_review_is_bot(reg, cfg, IdentityId { value: 202u64 }),
         state: mill.gate.ReviewState.Approved,
         commit_sha: HEAD_A.clone(),
         submitted_at: 11u64,
@@ -1744,7 +1748,7 @@ test "configured token identities are non-human and never satisfy gate-file appr
     let role_app_bot = mill.gate.Review {
         reviewer: cfg.apps.review,
         permission: mill.gate.Permission.Admin,
-        is_bot: gate_review_is_bot(cfg, IdentityId { value: cfg.apps.review }),
+        is_bot: gate_review_is_bot(reg, cfg, IdentityId { value: cfg.apps.review }),
         state: mill.gate.ReviewState.Approved,
         commit_sha: HEAD_A.clone(),
         submitted_at: 11u64,
@@ -1754,14 +1758,14 @@ test "configured token identities are non-human and never satisfy gate-file appr
     let owner = mill.gate.Review {
         reviewer: cfg.owner.value,
         permission: mill.gate.Permission.Write,
-        is_bot: gate_review_is_bot(cfg, cfg.owner),
+        is_bot: gate_review_is_bot(reg, cfg, cfg.owner),
         state: mill.gate.ReviewState.Approved,
         commit_sha: HEAD_A.clone(),
         submitted_at: 11u64,
     }
     let owner_reviews: Vec<mill.gate.Review> = [owner]
     assert mill.gate.has_human_approval(head, owner_reviews)
-    assert !gate_review_is_bot(cfg, IdentityId { value: 0u64 })
+    assert !gate_review_is_bot(reg, cfg, IdentityId { value: 0u64 })
 }
 
 test "worker secret store is opaque; control plane sees only status and refs" {
@@ -1821,4 +1825,302 @@ test "each stage maps to its GitHub App role and only Review/Gardener/QA get bro
     assert broker_role_for_stage(mill.scheduler.Stage.Builder).is_none()
     assert broker_role_for_stage(mill.scheduler.Stage.Merger).is_none()
     assert broker_role_for_stage(mill.scheduler.Stage.Coordinator).is_none()
+}
+
+// ---------------------------------------------------------------------------
+// Non-secret identity registry (current + rotated Review/QA identities).
+
+priv fn reg_cfg(code: u8) -> SecurityConfig {
+    if code == 1u8 {
+        SecurityConfig {
+            apps: tok_apps(), owner: tok_owner(),
+            review: configured_token(TokenHealth.Valid, 203u64),
+            qa: configured_token(TokenHealth.Valid, 202u64),
+        }
+    } else if code == 2u8 {
+        SecurityConfig {
+            apps: tok_apps(), owner: tok_owner(),
+            review: configured_token(TokenHealth.Valid, 201u64),
+            qa: configured_token(TokenHealth.Valid, 204u64),
+        }
+    } else {
+        valid_config()
+    }
+}
+
+priv fn reg_registry(code: u8) -> IdentityRegistry {
+    if code == 3u8 { return IdentityRegistry.unavailable() }
+    let base: IdentityRegistry = IdentityRegistry.from_config(valid_config())
+    if code == 1u8 {
+        let _ok: bool = base.rotate_review(203u64)
+    } else if code == 2u8 {
+        let _ok: bool = base.rotate_qa(204u64)
+    }
+    base
+}
+
+priv fn reg_probe_id(code: u8) -> IdentityId {
+    let id: u64 = if code == 0u8 {
+        900u64
+    } else if code == 1u8 {
+        201u64
+    } else if code == 2u8 {
+        202u64
+    } else if code == 3u8 {
+        203u64
+    } else if code == 4u8 {
+        204u64
+    } else if code == 5u8 {
+        103u64
+    } else {
+        0u64
+    }
+    IdentityId { value: id }
+}
+
+/// `bug == 0`: correct registry.
+/// `1`: retired identities are forgotten and count as human.
+/// `2`: an unavailable registry fails open.
+/// `3`: current configured token identity counts as human.
+/// `4`: owner identity is blocked as a bot.
+@derive(Copy)
+struct RegistryModel {
+    pub bug: u8,
+}
+
+@derive(Copy, Eq, Hash)
+struct RegistryState {
+    pub registry: u8,
+    pub probe: u8,
+    pub bad_current: bool,
+    pub bad_retired: bool,
+    pub bad_unavailable: bool,
+    pub bad_owner: bool,
+}
+
+@derive(Copy, Eq, Hash)
+enum RegistryAct {
+    Probe,
+}
+
+@derive(Copy, Eq)
+struct RegistryView {
+    pub available: bool,
+    pub automation: Option<bool>,
+    pub bot: bool,
+}
+
+priv fn m_registry_view(m: RegistryModel, registry: u8, probe: u8) -> RegistryView {
+    if registry == 3u8 && m.bug != 2u8 {
+        return RegistryView { available: false, automation: Option.None, bot: true }
+    }
+    let id: u64 = reg_probe_id(probe).value
+    let current_review: u64 = if registry == 1u8 { 203u64 } else { 201u64 }
+    let current_qa: u64 = if registry == 2u8 { 204u64 } else { 202u64 }
+    let retired_review: u64 = if registry == 1u8 { 201u64 } else { 0u64 }
+    let retired_qa: u64 = if registry == 2u8 { 202u64 } else { 0u64 }
+    let is_role_app: bool = id == 103u64
+    let is_current: bool = (id == current_review || id == current_qa) && m.bug != 3u8
+    let is_retired: bool = (id == retired_review || id == retired_qa) && id != 0u64 && m.bug != 1u8
+    let is_auto: bool = if m.bug == 4u8 { true } else { is_role_app || is_current || is_retired }
+    RegistryView { available: true, automation: Option.Some { value: is_auto }, bot: is_auto }
+}
+
+impl verify.Named<RegistryAct> for RegistryModel {
+    fn action_name(_m: Self, a: RegistryAct) -> str {
+        match (a) {
+            RegistryAct.Probe => "probe identity",
+        }
+    }
+}
+
+impl verify.Model<RegistryState, RegistryAct> for RegistryModel {
+    fn init(_m: Self, mut out: Vec<RegistryState>) {
+        for registry: u8 in 0u8..4u8 {
+            for probe: u8 in 0u8..7u8 {
+                out.push(RegistryState {
+                    registry: registry,
+                    probe: probe,
+                    bad_current: false,
+                    bad_retired: false,
+                    bad_unavailable: false,
+                    bad_owner: false,
+                })
+            }
+        }
+    }
+
+    fn actions(_m: Self, _s: RegistryState, mut out: Vec<RegistryAct>) {
+        out.push(RegistryAct.Probe)
+    }
+
+    fn step(m: Self, s: RegistryState, a: RegistryAct) -> Option<RegistryState> {
+        match (a) {
+            RegistryAct.Probe => {
+                let view: RegistryView = m_registry_view(m, s.registry, s.probe)
+                let n: RegistryState = s
+                let id: u64 = reg_probe_id(s.probe).value
+                if s.registry == 3u8 {
+                    if view.available || view.bot != true || view.automation.is_some() {
+                        n.bad_unavailable = true
+                    }
+                } else {
+                    let is_owner: bool = id == 900u64
+                    let is_current: bool = if s.registry == 1u8 {
+                        id == 203u64 || id == 202u64
+                    } else if s.registry == 2u8 {
+                        id == 201u64 || id == 204u64
+                    } else {
+                        id == 201u64 || id == 202u64
+                    }
+                    let is_retired: bool = (s.registry == 1u8 && id == 201u64)
+                        || (s.registry == 2u8 && id == 202u64)
+                    if is_owner && view.bot { n.bad_owner = true }
+                    if is_current && !view.bot { n.bad_current = true }
+                    if is_retired && !view.bot { n.bad_retired = true }
+                }
+                Option.Some { value: n }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: RegistryState, mut broken: Vec<verify.FailureId>) {
+        if s.bad_current { broken.push(verify.FailureId.invariant("INV-SEC-5", verify.FailureKind.Custom("current-token-counts-human"))) }
+        if s.bad_retired { broken.push(verify.FailureId.invariant("INV-SEC-5", verify.FailureKind.Custom("retired-token-counts-human"))) }
+        if s.bad_unavailable { broken.push(verify.FailureId.invariant("INV-SEC-5", verify.FailureKind.Custom("unavailable-registry-fails-open"))) }
+        if s.bad_owner { broken.push(verify.FailureId.invariant("INV-SEC-5", verify.FailureKind.Custom("owner-blocked-as-bot"))) }
+    }
+}
+
+test "INV-SEC-5: exhaustive identity-registry model is proved" {
+    let sp = verify.spec<RegistryModel, RegistryState, RegistryAct>(RegistryModel { bug: 0u8 })
+    let found = sp.try_explore(.{ name: "broker_registry" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+}
+
+priv fn registry_break(label: str, bug: u8, kind: str) -> verify.BreakVerdict {
+    let proof = verify.spec<RegistryModel, RegistryState, RegistryAct>(RegistryModel { bug: bug })
+        .try_explore(.{ name: "broker_registry_mutant" }).verdict
+    verify.breaks(label, proof, op: .Some("INV-SEC-5"), kind: .Some(verify.FailureKind.Custom(kind.clone())))
+}
+
+test "INV-SEC-5 mutations: forgotten retired/current tokens, fail-open registry and blocked owner are caught" {
+    verify.assert_all_break([
+        registry_break("forgot-retired", 1u8, "retired-token-counts-human"),
+        registry_break("registry-fail-open", 2u8, "unavailable-registry-fails-open"),
+        registry_break("forgot-current", 3u8, "current-token-counts-human"),
+        registry_break("owner-blocked", 4u8, "owner-blocked-as-bot"),
+    ])
+}
+
+priv fn registry_reach_body(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    let m = RegistryModel { bug: 0u8 }
+    for _i: u64 in 0u64..64u64 {
+        let reg_code: u8 = t.pick(4u64).to_u8()
+        let probe: u8 = t.pick(7u64).to_u8()
+        let cfg: SecurityConfig = reg_cfg(reg_code)
+        let registry: IdentityRegistry = reg_registry(reg_code)
+        let id: IdentityId = reg_probe_id(probe)
+        let auto: Option<bool> = identity_is_automation(registry, cfg, id)
+        let bot: bool = gate_review_is_bot(registry, cfg, id)
+        let human: bool = gate_identity_is_human(registry, cfg, id)
+        let view: RegistryView = m_registry_view(m, reg_code, probe)
+        if auto != view.automation || bot != view.bot {
+            return verify.Check.fail("broker_registry_reach", verify.FailureKind.Custom("registry-drift"), "implementation/model registry disagree")
+        }
+        let expected_human: bool = match (view.automation) {
+            Option.Some { value: is_auto } => !is_auto,
+            Option.None => false,
+        }
+        if human != expected_human {
+            return verify.Check.fail("broker_registry_reach", verify.FailureKind.Custom("human-drift"), "human predicate drift")
+        }
+        rt.sometimes("registry_available_human", reg_code != 3u8 && human)
+        rt.sometimes("registry_available_bot", reg_code != 3u8 && bot)
+        rt.sometimes("registry_retired_non_human", reg_code == 1u8 && probe == 1u8 && bot)
+        rt.sometimes("registry_new_current_non_human", reg_code == 1u8 && probe == 3u8 && bot)
+        rt.sometimes("registry_qa_retired_non_human", reg_code == 2u8 && probe == 2u8 && bot)
+        rt.sometimes("registry_role_app_non_human", reg_code != 3u8 && probe == 5u8 && bot)
+        rt.sometimes("registry_unavailable_fails_closed", reg_code == 3u8 && auto.is_none() && bot && !human)
+    }
+    verify.Check.Pass
+}
+
+test "INV-SEC-5 anti-vacuity: identity-registry walk reaches retired, current, role-app, human and unavailable states" {
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "registry_available_human")
+    reach.expect(.Sometimes, "registry_available_bot")
+    reach.expect(.Sometimes, "registry_retired_non_human")
+    reach.expect(.Sometimes, "registry_new_current_non_human")
+    reach.expect(.Sometimes, "registry_qa_retired_non_human")
+    reach.expect(.Sometimes, "registry_role_app_non_human")
+    reach.expect(.Sometimes, "registry_unavailable_fails_closed")
+    let proof = verify.simulate_with(
+        "broker_registry_reach",
+        verify.CampaignOptions { seed: 41u64, trials: 512u64, shrink_replays: 64u64 },
+        mut reach,
+        registry_reach_body,
+    )
+    proof.assert_ok()
+    reach.assert_all()
+}
+
+test "INV-SEC-5: implementation matches the identity-registry model on every state" {
+    let m = RegistryModel { bug: 0u8 }
+    let found = verify.spec<RegistryModel, RegistryState, RegistryAct>(m).try_explore(.{ name: "broker_registry_eq" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let space = found.space
+    for idx: u64 in 0u64..space.states_len() {
+        let .Some { value: s } = space.get_cloned(idx) else { continue }
+        let cfg: SecurityConfig = reg_cfg(s.registry)
+        let registry: IdentityRegistry = reg_registry(s.registry)
+        let id: IdentityId = reg_probe_id(s.probe)
+        let view: RegistryView = m_registry_view(m, s.registry, s.probe)
+        assert identity_is_automation(registry, cfg, id) == view.automation
+        assert gate_review_is_bot(registry, cfg, id) == view.bot
+        assert gate_identity_is_human(registry, cfg, id) == (view.automation == Option.Some { value: false })
+    }
+}
+
+test "identity registry keeps retired token identities non-human and fails closed when unavailable" {
+    let cfg = valid_config()
+    let reg: IdentityRegistry = IdentityRegistry.from_config(cfg)
+    assert IdentityRegistry.available(reg)
+    assert reg.marks_non_human(201u64) && reg.marks_non_human(202u64)
+    let rotated_cfg = SecurityConfig {
+        apps: tok_apps(), owner: tok_owner(),
+        review: configured_token(TokenHealth.Valid, 203u64),
+        qa: configured_token(TokenHealth.Valid, 202u64),
+    }
+    assert reg.rotate_review(203u64)
+    assert !reg.rotate_review(0u64)
+    assert reg.marks_non_human(201u64) && reg.marks_non_human(203u64)
+    let old_id = IdentityId { value: 201u64 }
+    let new_id = IdentityId { value: 203u64 }
+    assert identity_is_automation(reg, rotated_cfg, old_id) == Option.Some { value: true }
+    assert identity_is_automation(reg, rotated_cfg, new_id) == Option.Some { value: true }
+    assert gate_review_is_bot(reg, rotated_cfg, old_id)
+    assert gate_identity_is_human(reg, rotated_cfg, tok_owner())
+    assert reg.rotate_qa(204u64)
+    assert reg.marks_non_human(202u64) && reg.marks_non_human(204u64)
+    let dead: IdentityRegistry = IdentityRegistry.unavailable()
+    assert !IdentityRegistry.available(dead)
+    assert !dead.rotate_review(205u64)
+    assert !dead.rotate_qa(206u64)
+    assert identity_is_automation(dead, cfg, tok_owner()).is_none()
+    assert identity_is_automation(dead, cfg, IdentityId { value: 201u64 }).is_none()
+    assert gate_review_is_bot(dead, cfg, tok_owner())
+    assert gate_review_is_bot(dead, cfg, IdentityId { value: 201u64 })
+    assert !gate_identity_is_human(dead, cfg, tok_owner())
+    let head = mill.gate.Head { sha: HEAD_A.clone(), since: 10u64 }
+    let review = mill.gate.Review {
+        reviewer: cfg.owner.value,
+        permission: mill.gate.Permission.Admin,
+        is_bot: gate_review_is_bot(dead, cfg, cfg.owner),
+        state: mill.gate.ReviewState.Approved,
+        commit_sha: HEAD_A.clone(),
+        submitted_at: 11u64,
+    }
+    let reviews: Vec<mill.gate.Review> = [review]
+    assert !mill.gate.has_human_approval(head, reviews)
 }

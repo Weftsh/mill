@@ -25,7 +25,7 @@ Read [`AGENTS.md`](../AGENTS.md) first. Then load only the context packet and ca
 | [`prd/06-posthog.md`](prd/06-posthog.md) | Errors, feedback, deploy watcher, scoreboard loop |
 | [`prd/07-projects-and-budgets.md`](prd/07-projects-and-budgets.md) | Workspace → project → repos, spend, budgets, reports |
 | [`prd/08-failover.md`](prd/08-failover.md) | Fallback chains, cooldowns, spillover guardrails, reporting |
-| [`prd/09-requirements.md`](prd/09-requirements.md) | Canonical requirement IDs `PRD-1`…`PRD-35` |
+| [`prd/09-requirements.md`](prd/09-requirements.md) | Canonical requirement IDs `PRD-1`…`PRD-36` |
 | [`prd/10-metrics-and-rollout.md`](prd/10-metrics-and-rollout.md) | Success metrics, operational metrics, rollout phases |
 | [`prd/11-licensing-and-risks.md`](prd/11-licensing-and-risks.md) | FSL licensing, risks, open questions |
 

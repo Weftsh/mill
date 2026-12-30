@@ -203,13 +203,21 @@ priv fn broker_smoke() -> bool {
     }
     let revoked = mill.broker.revoke_lease(lease3)
     let cleared = store.set_qa("smoke-qa-placeholder") && store.clear_review() && store.clear_qa()
+    let reg: mill.broker.IdentityRegistry = mill.broker.IdentityRegistry.from_config(cfg)
+    let reg_ok: bool = reg.rotate_review(203u64) && reg.rotate_qa(204u64)
+        && mill.broker.IdentityRegistry.available(reg)
+        && reg.marks_non_human(201u64)
+        && (mill.broker.identity_is_automation(reg, cfg, mill.broker.IdentityId { value: 201u64 }) is Option.Some { value: true })
+        && mill.broker.gate_identity_is_human(reg, cfg, mill.broker.IdentityId { value: 900u64 })
+        && mill.broker.gate_review_is_bot(mill.broker.IdentityRegistry.unavailable(), cfg, mill.broker.IdentityId { value: 900u64 })
     granted
         && approved
         && revoked.revoked
         && cleared
+        && reg_ok
         && (view.review is mill.broker.TokenStatus.Configured)
         && (view.qa is mill.broker.TokenStatus.NotConfigured)
-        && mill.broker.gate_review_is_bot(cfg, mill.broker.IdentityId { value: 201u64 })
+        && mill.broker.gate_review_is_bot(reg, cfg, mill.broker.IdentityId { value: 201u64 })
         && (mill.broker.role_for_stage(mill.scheduler.Stage.Reviewer) is mill.broker.Role.Review)
 }
 
@@ -223,6 +231,56 @@ priv fn jobs_smoke() -> bool {
     let second: u64 = q.grant(key) ?? 0u64
     if !q.start(key, second) || !q.complete(key, second, mill.jobs.JobState.Succeeded) { return false }
     q.deliver("d2", key) == mill.jobs.Intake.Created && q.close_queued(key, mill.jobs.JobState.Skipped)
+}
+
+/// Builds one metadata-only console view and applies a filter/selection without rendering.
+priv fn console_smoke() -> bool {
+    let plan = mill.budget.new_project(
+        mill.budget.new_period(Option.Some { value: 100u64 }, Option.Some { value: 200u64 }),
+        mill.budget.new_period(Option.None, Option.Some { value: 1000u64 }),
+        10u64,
+    )
+    let dashboard = mill.console.Dashboard {
+        projects: [
+            mill.console.ProjectRow { id: 1u64, name: "Weft", repo_count: 1u64 },
+        ].to_vec(),
+        jobs: [
+            mill.console.JobRow {
+                id: 1u64,
+                project_id: 1u64,
+                repo: "Weftsh/mill",
+                item_number: 1u64,
+                stage: mill.routing.Stage.Builder,
+                state: mill.jobs.JobState.Running,
+                model: "glm-5",
+                provider: Option.Some { value: mill.routing.Provider.Vercel },
+                tokens: 10u64,
+                cost_micro_usd: 20u64,
+                cost_estimated: true,
+                duration_secs: 5u64,
+                failovers: 1u64,
+            },
+        ].to_vec(),
+        servers: [
+            mill.console.ServerRow {
+                id: 1u64,
+                name: "worker-1",
+                status: mill.slots.ServerStatus.Online,
+                slots: 4u64,
+                leased: 1u64,
+            },
+        ].to_vec(),
+        budgets: [mill.console.BudgetRow { project_id: 1u64, plan: plan }].to_vec(),
+        failover_count: 1u64,
+    }
+    let model = mill.console.new_model(move dashboard)
+    mill.console.update(mut model, mill.console.Msg.Filter(mill.console.Filter.Project(1u64)))
+    mill.console.update(mut model, mill.console.Msg.SelectJob(1u64))
+    let view = mill.console.screen(model)
+    view.filters.len() > 0u64
+        && view.sections.len() == 5u64
+        && model.selected == Option.Some { value: 1u64 }
+        && mill.console.budget_state(plan) == mill.console.BudgetState.Open
 }
 
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -254,7 +312,8 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
         std.sys.Stdio.write_out("failover smoke failed\n")?
     }
     let jobs: str = if jobs_smoke() { "" } else { " jobs=broken" }
+    let console: str = if console_smoke() { "" } else { " console=broken" }
     let hook: str = if job_hook_smoke() { "" } else { " job-hook=broken" }
     let broker: str = if broker_smoke() { "" } else { " broker=broken" }
-    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${hook}${broker}\n")?
+    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${hook}${broker}\n")?
 }

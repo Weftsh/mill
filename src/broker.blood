@@ -375,14 +375,118 @@ pub fn validate_config(cfg: SecurityConfig) -> Result<ValidatedConfig, ConfigErr
     Result.Ok { value: ValidatedConfig { review: review, qa: qa, owner: cfg.owner } }
 }
 
-/// Configured token identities (and role app identities) are automation identities for the
-/// merge gate even when the GitHub account has write access. The owner identity stays human.
-pub fn gate_review_is_bot(cfg: SecurityConfig, identity: IdentityId) -> bool {
-    if identity.value == 0u64 { return false }
-    if app_id_in_use(cfg.apps, identity.value) { return true }
-    if cfg.review.configured && cfg.review.identity == identity { return true }
-    if cfg.qa.configured && cfg.qa.identity == identity { return true }
+/// Non-secret control-plane registry of current and previously configured Review/QA token
+/// identities. The worker reports only account IDs/metadata, never token values. Keeping
+/// rotated identities lets old reviews stay non-human after rotation.
+@derive(Eq, Show)
+pub struct IdentityRegistry {
+    priv available: bool,
+    priv review_current: u64,
+    priv qa_current: u64,
+    priv review_retired: Vec<u64>,
+    priv qa_retired: Vec<u64>,
+}
+
+pub fn IdentityRegistry.new() -> IdentityRegistry {
+    IdentityRegistry {
+        available: true,
+        review_current: 0u64,
+        qa_current: 0u64,
+        review_retired: [],
+        qa_retired: [],
+    }
+}
+
+pub fn IdentityRegistry.unavailable() -> IdentityRegistry {
+    let reg: IdentityRegistry = IdentityRegistry.new()
+    reg.available = false
+    reg
+}
+
+pub fn IdentityRegistry.from_config(cfg: SecurityConfig) -> IdentityRegistry {
+    let reg: IdentityRegistry = IdentityRegistry.new()
+    if cfg.review.configured && cfg.review.identity.value > 0u64 {
+        reg.review_current = cfg.review.identity.value
+    }
+    if cfg.qa.configured && cfg.qa.identity.value > 0u64 {
+        reg.qa_current = cfg.qa.identity.value
+    }
+    reg
+}
+
+pub fn IdentityRegistry.available(reg: IdentityRegistry) -> bool {
+    reg.available
+}
+
+priv fn in_retired(retired: Vec<u64>, identity: u64) -> bool {
+    for i: u64 in 0u64..retired.len() {
+        if retired[i] == identity { return true }
+    }
     false
+}
+
+pub fn IdentityRegistry.rotate_review(mut reg: IdentityRegistry, identity: u64) -> bool {
+    if !reg.available || identity == 0u64 { return false }
+    let old: u64 = reg.review_current
+    if old != identity {
+        if old > 0u64 && !in_retired(reg.review_retired, old) {
+            reg.review_retired.push(old)
+        }
+        reg.review_current = identity
+    }
+    true
+}
+
+pub fn IdentityRegistry.rotate_qa(mut reg: IdentityRegistry, identity: u64) -> bool {
+    if !reg.available || identity == 0u64 { return false }
+    let old: u64 = reg.qa_current
+    if old != identity {
+        if old > 0u64 && !in_retired(reg.qa_retired, old) {
+            reg.qa_retired.push(old)
+        }
+        reg.qa_current = identity
+    }
+    true
+}
+
+pub fn IdentityRegistry.marks_non_human(reg: IdentityRegistry, identity: u64) -> bool {
+    if identity == 0u64 { return false }
+    if reg.review_current == identity || reg.qa_current == identity { return true }
+    in_retired(reg.review_retired, identity) || in_retired(reg.qa_retired, identity)
+}
+
+/// Some(true) for role apps and current/retired configured token identities; Some(false) for
+/// other (human) accounts when the registry is available; None when the registry is
+/// unavailable and the merge gate must fail closed.
+pub fn identity_is_automation(reg: IdentityRegistry, cfg: SecurityConfig, identity: IdentityId) -> Option<bool> {
+    if !reg.available { return Option.None }
+    if identity.value == 0u64 { return Option.Some { value: false } }
+    if app_id_in_use(cfg.apps, identity.value) { return Option.Some { value: true } }
+    if reg.marks_non_human(identity.value) { return Option.Some { value: true } }
+    if cfg.review.configured && cfg.review.identity == identity { return Option.Some { value: true } }
+    if cfg.qa.configured && cfg.qa.identity == identity { return Option.Some { value: true } }
+    Option.Some { value: false }
+}
+
+/// Configured current/retired token identities and role apps are automation identities for
+/// the merge gate even when the GitHub account has write access. The owner identity stays
+/// human. An unavailable registry fails closed by marking every identity non-human so no
+/// human approval can count until the registry is restored.
+pub fn gate_review_is_bot(reg: IdentityRegistry, cfg: SecurityConfig, identity: IdentityId) -> bool {
+    match identity_is_automation(reg, cfg, identity) {
+        Option.Some { value: is_auto } => is_auto,
+        Option.None => true,
+    }
+}
+
+/// Convenience predicate for a review's human-approval eligibility. Unavailable registry gives
+/// false for everyone (fail closed); configured/retired token and role-app identities are never
+/// human; the owner and other accounts are human when the registry is available.
+pub fn gate_identity_is_human(reg: IdentityRegistry, cfg: SecurityConfig, identity: IdentityId) -> bool {
+    match identity_is_automation(reg, cfg, identity) {
+        Option.Some { value: is_auto } => !is_auto,
+        Option.None => false,
+    }
 }
 
 @derive(Copy, Eq, Hash, Show)
