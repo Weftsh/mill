@@ -21,10 +21,23 @@ priv fn sample_builder_starts() -> bool {
     }
 }
 
+// One delivery through requeue, completion and skip; the built binary's smoke check fails if not.
+priv fn jobs_smoke() -> bool {
+    let .Some { value: key } = mill.jobs.job_key("Weftsh/mill", mill.jobs.JobKind.Issue, 1u64, "code", "abc") else { return false }
+    let q: mill.jobs.JobQueue = mill.jobs.JobQueue.new()
+    if q.deliver("d1", key) != mill.jobs.Intake.Created { return false }
+    let first: u64 = q.grant(key) ?? 0u64
+    if !q.expire(key, first) { return false }
+    let second: u64 = q.grant(key) ?? 0u64
+    if !q.start(key, second) || !q.complete(key, second, mill.jobs.JobState.Succeeded) { return false }
+    q.deliver("d2", key) == mill.jobs.Intake.Created && q.close_queued(key, mill.jobs.JobState.Skipped)
+}
+
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let cap: u64 = mill.slots.compute_slots(4u64, 7u64, 60u64, Option.None)
     let weight: u64 = if sample_builder_starts() { 3u64 } else { 0u64 }
     let leased: u64 = mill.slots.lease(cap, 0u64, weight) ?? 0u64
     let released: u64 = mill.slots.release(leased, 3u64) ?? 0u64
-    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released)}\n")?
+    let jobs: str = if jobs_smoke() { "" } else { " jobs=broken" }
+    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released)}${jobs}\n")?
 }
