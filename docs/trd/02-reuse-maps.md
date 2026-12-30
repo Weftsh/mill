@@ -28,6 +28,14 @@ Checked against `anomalyco/opencode` v2.7.0 and OpenCode docs; `sst/opencode` re
 | Extensions | `@opencode/plugin` | Factory plugin for stage context, start marks, guardrails |
 | Schedules | `/api/experimental/automation` | Not used in v1; control plane owns cron |
 
+## OpenCode webhook plugin reuse map
+
+| Plugin (MIT, pin by commit) | Reuse | Do not rebuild |
+|---|---|---|
+| `Weftsh/opencode-github-triggers` v0.1.0 (`96ec78aa547519729383f52a5c99c7351a672f78`) | GitHub label/`without`/stop rules, polling, optional signed webhook wake, run bookkeeping, worktree concurrency | GitHub label poller, label-rule engine, stop-label/bookkeeping, webhook wake listener (`ADR-0013`) |
+
+Weft Factory wraps the plugin with a thin job hook: matched rules emit metadata-only triggers that create/reuse a Postgres job instead of starting a session directly, so leases/budgets/slots/sandbox still apply. Outbound Slack waits for the owner-provided notifier; `zenibako/opencode-webhooks` is V1-only and not adopted.
+
 ## software-factory reuse map
 
 | Piece | Role |

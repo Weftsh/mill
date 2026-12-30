@@ -28,7 +28,7 @@ def repo_file(rel: str) -> str:
 
 WORKFLOW = repo_file(".github/workflows/ci.yml")
 
-RULES_MD = "# Rules\n\n" + "\n".join(f"| R-{i:02d} | rule | checker |" for i in range(1, 15)) + "\n"
+RULES_MD = "# Rules\n\n" + "\n".join(f"| R-{i:02d} | rule | checker |" for i in range(1, 16)) + "\n"
 
 MERGER = (
     "---\n"
@@ -149,6 +149,10 @@ MINIMAL_FILES = {
     ".opencode/agents/merger.md": MERGER,
     "docs/process/agent-workflow.md": "# Agent workflow\n",
     "docs/process/lessons.md": "# Lessons\n",
+    "THIRD-PARTY-NOTICES.md": (
+        "# Third-Party Notices\n\n"
+        "| `Weftsh/opencode-github-triggers` | MIT | GitHub label triggers |\n"
+    ),
 }
 
 
@@ -721,6 +725,16 @@ class CheckRulesTests(unittest.TestCase):
 
     def test_r12_rules_doc_must_define_all_rule_ids(self) -> None:
         self.assertIn("R-12", rule_ids({"RULES.md": "# Rules\n"}))
+
+    def test_r15_notices_must_name_reused_github_trigger_plugin(self) -> None:
+        bad = MINIMAL_FILES["THIRD-PARTY-NOTICES.md"].replace(
+            "`Weftsh/opencode-github-triggers`", "removed-plugin"
+        )
+        self.assertIn("R-15", rule_ids({"THIRD-PARTY-NOTICES.md": bad}))
+
+    def test_r15_rules_row_deleted_but_mentioned_in_prose_is_rejected(self) -> None:
+        bad = RULES_MD.replace("| R-15 | rule | checker |", "R-15 is mentioned in prose.")
+        self.assertIn("R-12", rule_ids({"RULES.md": bad}))
 
 
 if __name__ == "__main__":

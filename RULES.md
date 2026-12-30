@@ -25,6 +25,7 @@ rule or checker to make a change pass. Change the rule first, with a reason, in 
 | R-12 | When the user repeats an instruction, add or tighten a rule here and automate it when possible. When a bug or tool failure takes more than two attempts to solve, append a lesson to [`docs/process/lessons.md`](docs/process/lessons.md) and add a rule or check so it cannot recur. | Reviewer |
 | R-13 | No hand-written cryptography or TLS. Use `crypto.awslc`/`tls.awslc` or terminate TLS at Caddy/nginx/Cloudflare. | Reviewer |
 | R-14 | Gate files and rule/CI/agent files need explicit rule review. A PR touching `RULES.md`, `scripts/ci/`, `scripts/agents/`, `.opencode/agents/` or `.github/workflows/` gets the reviewer's "Rules impact:" line and cannot be merged by QA alone. | Reviewer |
+| R-15 | Glue first: do not rebuild an existing component. Use `Weftsh/opencode-github-triggers` (MIT, pinned) for inbound GitHub label/webhook triggers: its poller, label/stop rules, run dedupe and optional signed webhook wake; wrap it with a thin job hook that creates a control-plane job instead of starting an OpenCode session directly, so leases, budgets, slots, Postgres dedupe and the sandbox are preserved. Do not write a second GitHub label poller, webhook listener or label-rule engine. Outbound Slack uses the owner-provided notifier when shared; do not build a duplicate delivery stack or adopt an incompatible plugin. Check for an existing package or plugin before custom code; any new custom component needs a written reason an existing package does not fit. Record imports in `THIRD-PARTY-NOTICES.md` and the reuse map (`ADR-0013`). | Checker + reviewer |
 
 ## How enforcement works
 
@@ -34,7 +35,7 @@ rule or checker to make a change pass. Change the rule first, with a reason, in 
 - `.opencode/agents/reviewer.md`, `qa.md` and `merger.md` hold the agent instructions.
 - `scripts/agents/merge_pr.py` is the only merge path. Its guard logic is tested in
   `scripts/agents/test_merge_pr.py`; `--merge` is refused unless every guard passes.
-- Reviewers check the non-automated rules (R-11, R-12, R-13, R-14) and spot-check that automated
+- Reviewers check the non-automated rules (R-11, R-12, R-13, R-14, R-15) and spot-check that automated
   checks still assert what their names claim.
 - `docs/process/agent-workflow.md` describes the PR flow and verdict formats.
 - `docs/process/lessons.md` is the append-only log of solved mistakes that became rules.
