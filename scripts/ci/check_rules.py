@@ -76,7 +76,7 @@ EXPECTED_GATE_DIGESTS = {
     ".github/workflows/ci.yml": "bcd41b2de9ef4b46dc33b5eeadaad8aed585c54b336de023323bba7d75ba5e8c",
     "scripts/gates.sh": "4081adc996a043f232b647c654677f29a87e7ce78551d5a3b71d396d2fe88384",
     "scripts/gates-blood.sh": "376af8a3562451a230d4a73bd74d5aee9d7b7eec5f460e589c15ebc4dcb2c921",
-    "scripts/gates-rules.sh": "667ed17a45d0a3f8ed427e42bbf1f32fa58d253b97c152dcc50f7f272dacc513",
+    "scripts/gates-rules.sh": "d156fe5ab8069d9c0199a4301c7141a2a1e9490f91f33030cea05409c80f6216",
 }
 GATE_ACTIVE_COMMANDS = {
     "scripts/gates-blood.sh": (
@@ -86,8 +86,8 @@ GATE_ACTIVE_COMMANDS = {
     ),
     "scripts/gates-rules.sh": (
         "python3 scripts/ci/check_rules.py",
-        "python3 -m unittest discover -s scripts/ci -p 'test_*.py'",
-        "python3 -m unittest discover -s scripts/agents -p 'test_*.py'",
+        "python3 scripts/ci/test_check_rules.py",
+        "python3 scripts/agents/test_merge_pr.py",
     ),
     "scripts/gates.sh": (
         '"$here/gates-blood.sh"',
@@ -326,6 +326,12 @@ def check_gates(root: Path, files: list[tuple[str, str]]) -> list[Violation]:
         out.append(Violation("R-06", workflow_rel, 1, "CI workflow is required"))
         return out
 
+    for shadow in ("unittest.py", "unittest"):
+        if (root / shadow).exists():
+            out.append(
+                Violation("R-06", shadow, 1, f"repository root must not shadow `{shadow}`")
+            )
+
     for rel, expected_digest in EXPECTED_GATE_DIGESTS.items():
         path = root / rel
         if not path.is_file():
@@ -400,6 +406,24 @@ def check_gates(root: Path, files: list[tuple[str, str]]) -> list[Violation]:
             for token in WEAKENING_TOKENS:
                 if token in line:
                     out.append(Violation("R-06", rel, lineno, f"weakening token `{token}`"))
+
+    rules_script = read_text(root, "scripts/gates-rules.sh") or ""
+    rules_top = [line for _lineno, line in top_level_active(rules_script)]
+    for rel, _text in files:
+        if (
+            rel.startswith("scripts/")
+            and rel.endswith(".py")
+            and Path(rel).name.startswith("test_")
+        ):
+            if f"python3 {rel}" not in rules_top:
+                out.append(
+                    Violation(
+                        "R-06",
+                        "scripts/gates-rules.sh",
+                        1,
+                        f"test file `{rel}` is not run by scripts/gates-rules.sh",
+                    )
+                )
 
     workflow_active = [line for _lineno, line in active_lines(workflow)]
     for rel in ("scripts/gates-blood.sh", "scripts/gates-rules.sh"):
