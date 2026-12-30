@@ -36,6 +36,7 @@ pub const SQL_CLAIM_OUTBOX: str = "WITH heads AS (SELECT DISTINCT ON (COALESCE(o
 pub const SQL_DISPATCH_OUTBOX: str = "UPDATE outbox SET dispatched_at = now() WHERE workspace_id = $1 AND id = $2 AND dispatched_at IS NULL"
 pub const SQL_JOB_ORDER: str = "SELECT repo_id, kind, number FROM job WHERE workspace_id = $1 AND project_id = $2 AND id = $3"
 pub const SQL_JOB_STATE_ONE: str = "SELECT state FROM job WHERE workspace_id = $1 AND project_id = $2 AND id = $3"
+pub const SQL_LIST_JOBS: str = "SELECT id, job_key, state, stage, kind, number, repo_id, created_at::text, updated_at::text FROM job WHERE workspace_id = $1 AND project_id = $2 ORDER BY created_at DESC, id ASC LIMIT 100"
 
 pub const SQL_SET_SCHEMA: str ="SELECT set_config('search_path', $1, false)"
 pub const SQL_CURRENT_SCHEMA: str ="SELECT current_schema()"
@@ -136,6 +137,20 @@ pub struct OutboxRow {
     pub ordering_key: Option<str>,
     pub payload: str,
     pub attempts: i32,
+}
+
+/// Metadata-only job listing row. Contains no transcript, diff, log, prompt or secret fields.
+@derive(Eq, Show)
+pub struct JobRow {
+    pub id: str,
+    pub job_key: str,
+    pub state: str,
+    pub stage: str,
+    pub kind: str,
+    pub number: Option<u64>,
+    pub repo_id: str,
+    pub created_at: str,
+    pub updated_at: str,
 }
 
 pub fn kind_name(kind: mill.jobs.JobKind) -> str {
@@ -1121,4 +1136,48 @@ pub fn job_state(mut conn: pg.Conn, workspace_id: str, project_id: str, job_id: 
     )?
     if res.rows.len() == 0u64 { return Option.None }
     parse_state(text_or_empty(res.rows[0u64][0u64].clone()))
+}
+
+
+/// Lists up to 100 metadata-only jobs for one authorized workspace/project pair, newest first.
+pub fn list_jobs(mut conn: pg.Conn, workspace_id: str, project_id: str) -> Vec<JobRow> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !text_ok(workspace_id, 128u64) || !text_ok(project_id, 128u64) {
+        return []
+    }
+    let res: pg.QueryResult = conn.query(
+        SQL_LIST_JOBS,
+        [pg.Param.text(workspace_id), pg.Param.text(project_id)],
+        0u64,
+        pg.PrepareMode.None,
+    )?
+    let rows: Vec<JobRow> = []
+    for row in res.rows {
+        let number_text: Option<str> = text_cell(row[5u64].clone())
+        let number: Option<u64> = match number_text {
+            Option.Some { value } => {
+                let parsed: Option<u64> = try {
+                    Option.Some { value: std.num.parse_u64(value)? }
+                } catch {
+                    std.Malformed { .. } => Option.None,
+                    std.Overflow { .. } => Option.None,
+                }
+                parsed
+            }
+            Option.None => Option.None,
+        }
+        rows.push(JobRow {
+            id: text_or_empty(row[0u64].clone()),
+            job_key: text_or_empty(row[1u64].clone()),
+            state: text_or_empty(row[2u64].clone()),
+            stage: text_or_empty(row[3u64].clone()),
+            kind: text_or_empty(row[4u64].clone()),
+            number: number,
+            repo_id: text_or_empty(row[6u64].clone()),
+            created_at: text_or_empty(row[7u64].clone()),
+            updated_at: text_or_empty(row[8u64].clone()),
+        })
+    }
+    rows
 }

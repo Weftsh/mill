@@ -287,6 +287,7 @@ test "every tenant SQL statement is parameterized and workspace scoped" {
         SQL_DISPATCH_OUTBOX,
         SQL_JOB_ORDER,
         SQL_JOB_STATE_ONE,
+        SQL_LIST_JOBS,
     ].to_vec()
     for sql in queries {
         assert sql.contains("workspace_id")
@@ -309,4 +310,8 @@ test "every tenant SQL statement is parameterized and workspace scoped" {
     assert !SQL_SET_SCHEMA.contains("search_path =") && SQL_SET_SCHEMA.contains("$1")
     assert SQL_CURRENT_SCHEMA == "SELECT current_schema()"
     assert !SQL_INSERT_OUTBOX.contains("transcript") && !SQL_INSERT_OUTBOX.contains("payload text")
+    assert SQL_LIST_JOBS.contains("workspace_id = $1") && SQL_LIST_JOBS.contains("project_id = $2")
+    assert SQL_LIST_JOBS.contains("LIMIT 100")
+    assert !SQL_LIST_JOBS.contains("transcript") && !SQL_LIST_JOBS.contains("diff")
+    assert !SQL_LIST_JOBS.contains("payload") && !SQL_LIST_JOBS.contains("secret")
 }

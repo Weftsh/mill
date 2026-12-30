@@ -1,0 +1,370 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.http_api
+
+// Offline verification for the pure HTTP request/response policy: config parsing, auth before
+// parsing, body size cap, payload validation, repo binding, deterministic IDs, reply mapping and
+// metadata-only response shapes. The live server + Postgres path is exercised by
+// scripts/testing/postgres_http.py.
+
+priv fn valid_env() -> RawEnv {
+    RawEnv {
+        hook_token: Option.Some { value: "test-cred" },
+        workspace_id: Option.Some { value: "ws_a" },
+        project_id: Option.Some { value: "proj_a" },
+        repo_id: Option.Some { value: "repo_a" },
+        repo_full_name: Option.Some { value: "Weftsh/mill" },
+        database_url: Option.Some { value: "postgres://localhost:5432/db" },
+        database_schema: Option.None,
+        http_port: Option.None,
+        hook_path: Option.None,
+    }
+}
+
+priv fn expect_config(move result: Result<ServiceConfig, ConfigError>) -> ServiceConfig {
+    match result {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => {
+            assert false
+            ServiceConfig {
+                hook_token: Option.None,
+                workspace_id: "",
+                project_id: "",
+                repo_id: "",
+                repo_full_name: "",
+                database_url: "",
+                database_schema: Option.None,
+                http_port: DEFAULT_HTTP_PORT,
+                hook_path: DEFAULT_HOOK_PATH,
+            }
+        }
+    }
+}
+
+priv fn base_config() -> ServiceConfig {
+    expect_config(parse_config(valid_env()))
+}
+
+priv fn issue_payload() -> mill.job_hook.Payload {
+    mill.job_hook.Payload {
+        version: 1u64,
+        delivery_id: "delivery-1",
+        repo: "Weftsh/mill",
+        kind: "issue",
+        number: 1u64,
+        rule: "rule-1",
+        agent: "builder",
+        label: "building",
+        head_sha: "",
+        url: "https://github.com/Weftsh/mill/issues/1",
+    }
+}
+
+priv fn pr_payload() -> mill.job_hook.Payload {
+    mill.job_hook.Payload {
+        version: 1u64,
+        delivery_id: "delivery-pr-1",
+        repo: "Weftsh/mill",
+        kind: "pull_request",
+        number: 7u64,
+        rule: "review",
+        agent: "reviewer",
+        label: "review",
+        head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        url: "https://github.com/Weftsh/mill/pull/7",
+    }
+}
+
+priv fn decide(p: mill.job_hook.Payload, header: Option<str>) -> HookDecision {
+    let cfg: ServiceConfig = base_config()
+    let text: str = std.json.encode(p)
+    let bytes: [u8] = text
+    evaluate_hook(cfg, header, bytes)
+}
+
+test "parse_config defaults, overrides and fail-closed errors" {
+    let cfg: ServiceConfig = base_config()
+    assert cfg.hook_token == Option.Some { value: "test-cred" }
+    assert cfg.workspace_id == "ws_a"
+    assert cfg.project_id == "proj_a"
+    assert cfg.repo_id == "repo_a"
+    assert cfg.repo_full_name == "Weftsh/mill"
+    assert cfg.http_port == 8787u16
+    assert cfg.hook_path == "/api/job-hook"
+
+    let custom = RawEnv {
+        hook_token: Option.None,
+        workspace_id: Option.Some { value: "ws_custom" },
+        project_id: Option.Some { value: "proj_custom" },
+        repo_id: Option.Some { value: "repo_custom" },
+        repo_full_name: Option.Some { value: "Weftsh/other" },
+        database_url: Option.Some { value: "postgresql://localhost/db" },
+        database_schema: Option.Some { value: "weft_http_test" },
+        http_port: Option.Some { value: "9001" },
+        hook_path: Option.Some { value: "/hooks/job" },
+    }
+    let parsed: ServiceConfig = expect_config(parse_config(custom))
+    assert parsed.hook_token.is_none()
+    assert parsed.http_port == 9001u16
+    assert parsed.hook_path == "/hooks/job"
+    assert parsed.database_schema == Option.Some { value: "weft_http_test" }
+
+    let empty_token = RawEnv {
+        hook_token: Option.Some { value: "" },
+        workspace_id: Option.Some { value: "ws_a" },
+        project_id: Option.Some { value: "proj_a" },
+        repo_id: Option.Some { value: "repo_a" },
+        repo_full_name: Option.Some { value: "Weftsh/mill" },
+        database_url: Option.Some { value: "postgres://localhost/db" },
+        database_schema: Option.None,
+        http_port: Option.None,
+        hook_path: Option.None,
+    }
+    assert expect_config(parse_config(empty_token)).hook_token.is_none()
+
+    let missing_ws = RawEnv { workspace_id: Option.None, ..valid_env() }
+    assert parse_config(missing_ws) == Result.Err { error: ConfigError.MissingWorkspace }
+    let missing_project = RawEnv { project_id: Option.None, ..valid_env() }
+    assert parse_config(missing_project) == Result.Err { error: ConfigError.MissingProject }
+    let missing_repo = RawEnv { repo_id: Option.None, ..valid_env() }
+    assert parse_config(missing_repo) == Result.Err { error: ConfigError.MissingRepoId }
+    let missing_repo_name = RawEnv { repo_full_name: Option.None, ..valid_env() }
+    assert parse_config(missing_repo_name) == Result.Err { error: ConfigError.MissingRepo }
+    let missing_db = RawEnv { database_url: Option.None, ..valid_env() }
+    assert parse_config(missing_db) == Result.Err { error: ConfigError.MissingDatabaseUrl }
+
+    for bad_id in ["", "bad\nid", "with\u{7f}del"] {
+        let bad_ws = RawEnv { workspace_id: Option.Some { value: bad_id.clone() }, ..valid_env() }
+        assert parse_config(bad_ws).is_err()
+        let bad_project = RawEnv { project_id: Option.Some { value: bad_id.clone() }, ..valid_env() }
+        assert parse_config(bad_project).is_err()
+    }
+    let long_id: str = "a"
+    for _i in 0u64..129u64 { long_id.push("a") }
+    let bad_repo_id = RawEnv { repo_id: Option.Some { value: long_id }, ..valid_env() }
+    assert parse_config(bad_repo_id) == Result.Err { error: ConfigError.InvalidRepoId }
+
+    let bad_repo = RawEnv { repo_full_name: Option.Some { value: "not-a-repo" }, ..valid_env() }
+    assert parse_config(bad_repo) == Result.Err { error: ConfigError.InvalidRepo }
+    for bad_url in ["", "mysql://localhost/db", "postgres://bad url/db"] {
+        let env = RawEnv { database_url: Option.Some { value: bad_url.clone() }, ..valid_env() }
+        assert parse_config(env).is_err()
+    }
+    for bad_schema in ["", "bad schema", "public;DROP SCHEMA public"] {
+        let env = RawEnv { database_schema: Option.Some { value: bad_schema.clone() }, ..valid_env() }
+        assert parse_config(env) == Result.Err { error: ConfigError.InvalidDatabaseSchema }
+    }
+    for bad_port in ["0", "65536", "abc", "", "-1"] {
+        let env = RawEnv { http_port: Option.Some { value: bad_port.clone() }, ..valid_env() }
+        assert parse_config(env) == Result.Err { error: ConfigError.InvalidPort }
+    }
+    for bad_path in ["", "hooks/job", "/healthz", "/api/jobs", "/a b", "/a?b", "/hooks/{id}", "/a\"b"] {
+        let env = RawEnv { hook_path: Option.Some { value: bad_path.clone() }, ..valid_env() }
+        assert parse_config(env) == Result.Err { error: ConfigError.InvalidHookPath }
+    }
+    assert hook_path_ok("/hooks/job")
+    assert hook_path_ok("/api/v1/job-hook")
+    assert !hook_path_ok("/")
+}
+
+test "evaluate_hook authenticates before parsing and caps body size" {
+    let cfg: ServiceConfig = base_config()
+    let good: str = std.json.encode(issue_payload())
+    let bytes: [u8] = good
+    assert evaluate_hook(cfg, Option.None, bytes) == HookDecision.Unauthorized
+    assert evaluate_hook(cfg, Option.Some { value: "Bearer wrong" }, bytes) == HookDecision.Unauthorized
+    let missing_token: ServiceConfig = base_config()
+    missing_token.hook_token = Option.None
+    assert evaluate_hook(missing_token, Option.Some { value: "Bearer test-cred" }, bytes) == HookDecision.Unauthorized
+
+    let malformed: [u8] = b"{not json"
+    assert evaluate_hook(cfg, Option.None, malformed) == HookDecision.Unauthorized
+    assert evaluate_hook(cfg, Option.Some { value: "Bearer wrong" }, malformed) == HookDecision.Unauthorized
+
+    let huge: Vec<u8> = Vec.filled<u8>(MAX_HOOK_BODY + 1u64, 32u8)
+    assert evaluate_hook(cfg, Option.Some { value: "Bearer test-cred" }, huge.view_of()) == HookDecision.TooLarge
+    let max_body: Vec<u8> = Vec.filled<u8>(MAX_HOOK_BODY, 32u8)
+    assert evaluate_hook(cfg, Option.Some { value: "Bearer test-cred" }, max_body.view_of()) == HookDecision.Malformed
+}
+
+test "evaluate_hook validates JSON shape and trigger fields with documented statuses" {
+    let auth: Option<str> = Option.Some { value: "Bearer test-cred" }
+    let cfg: ServiceConfig = base_config()
+    for bad in ["{", "", "[1,2]", "\"text\""] {
+        let bad_bytes: [u8] = bad
+        assert evaluate_hook(cfg, auth, bad_bytes) == HookDecision.Malformed
+    }
+    let invalid_utf8: [u8] = [0xffu8, 0xfeu8]
+    assert evaluate_hook(cfg, auth, invalid_utf8) == HookDecision.Malformed
+    let missing_field = b"{\"version\":1,\"delivery_id\":\"d1\"}"
+    assert evaluate_hook(cfg, auth, missing_field) == HookDecision.Malformed
+    let wrong_type = b"{\"version\":\"1\",\"delivery_id\":\"d1\",\"repo\":\"Weftsh/mill\",\"kind\":\"issue\",\"number\":1,\"rule\":\"r\",\"agent\":\"builder\",\"label\":\"building\",\"head_sha\":\"\",\"url\":\"https://example.test\"}"
+    assert evaluate_hook(cfg, auth, wrong_type) == HookDecision.Malformed
+
+    let mut_ver = issue_payload()
+    mut_ver.version = 2u64
+    assert decide(mut_ver, auth) == HookDecision.Invalid { status: 400u16 }
+    let empty_url = issue_payload()
+    empty_url.url = ""
+    assert decide(empty_url, auth) == HookDecision.Invalid { status: 400u16 }
+    let long_rule = issue_payload()
+    long_rule.rule = long_id(129u64)
+    assert decide(long_rule, auth) == HookDecision.Invalid { status: 400u16 }
+
+    let bad_repo = issue_payload()
+    bad_repo.repo = "bad repo"
+    assert decide(bad_repo, auth) == HookDecision.Invalid { status: 422u16 }
+    let bad_kind = issue_payload()
+    bad_kind.kind = "push"
+    assert decide(bad_kind, auth) == HookDecision.Invalid { status: 422u16 }
+    let zero_number = issue_payload()
+    zero_number.number = 0u64
+    assert decide(zero_number, auth) == HookDecision.Invalid { status: 422u16 }
+    let bad_delivery = issue_payload()
+    bad_delivery.delivery_id = "bad delivery"
+    assert decide(bad_delivery, auth) == HookDecision.Invalid { status: 422u16 }
+    let issue_with_sha = issue_payload()
+    issue_with_sha.head_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert decide(issue_with_sha, auth) == HookDecision.Invalid { status: 422u16 }
+    let pr_bad_sha = pr_payload()
+    pr_bad_sha.head_sha = "short"
+    assert decide(pr_bad_sha, auth) == HookDecision.Invalid { status: 422u16 }
+    let colon_rule = issue_payload()
+    colon_rule.rule = "bad:rule"
+    assert decide(colon_rule, auth) == HookDecision.Invalid { status: 422u16 }
+}
+
+test "evaluate_hook binds valid triggers to the configured context and denies other repos" {
+    let auth: Option<str> = Option.Some { value: "Bearer test-cred" }
+    let cfg: ServiceConfig = base_config()
+
+    let issue_decision: HookDecision = decide(issue_payload(), auth)
+    match issue_decision {
+        HookDecision.Trigger { trigger } => {
+            assert trigger.workspace_id == "ws_a"
+            assert trigger.project_id == "proj_a"
+            assert trigger.repo_id == "repo_a"
+            assert trigger.delivery_id == "delivery-1"
+            assert trigger.job_id == derive_job_id("ws_a", "delivery-1")
+            assert trigger.job_id.starts_with("job_")
+            assert trigger.job_id.len() <= 128u64
+            assert trigger.job_key == "Weftsh/mill:issue:1:builder:rule-1"
+            assert trigger.kind == mill.jobs.JobKind.Issue
+            assert trigger.number == Option.Some { value: 1u64 }
+            assert trigger.stage == "builder"
+            assert trigger.head_sha.is_none()
+            assert trigger.schedule_slot.is_none()
+        }
+        _ => assert false,
+    }
+
+    let pr_decision: HookDecision = decide(pr_payload(), auth)
+    match pr_decision {
+        HookDecision.Trigger { trigger } => {
+            assert trigger.kind == mill.jobs.JobKind.Pr
+            assert trigger.job_key == "Weftsh/mill:pr:7:reviewer:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            assert trigger.head_sha == Option.Some { value: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+            assert trigger.stage == "reviewer"
+            assert trigger.delivery_id == "delivery-pr-1"
+        }
+        _ => assert false,
+    }
+
+    let wrong_repo = issue_payload()
+    wrong_repo.repo = "Weftsh/other"
+    let wrong_text: str = body_of(wrong_repo)
+    let wrong_bytes: [u8] = wrong_text
+    assert evaluate_hook(cfg, auth, wrong_bytes) == HookDecision.Forbidden
+
+    // A different workspace/repo binding also rejects the original payload's repo.
+    let cfg_other = RawEnv {
+        repo_full_name: Option.Some { value: "Weftsh/other" },
+        project_id: Option.Some { value: "proj_b" },
+        repo_id: Option.Some { value: "repo_b" },
+        ..valid_env()
+    }
+    let other: ServiceConfig = expect_config(parse_config(cfg_other))
+    let issue_text: str = body_of(issue_payload())
+    let issue_bytes: [u8] = issue_text
+    assert evaluate_hook(other, auth, issue_bytes) == HookDecision.Forbidden
+}
+
+priv fn long_id(n: u64) -> str {
+    let out: str = ""
+    for _i in 0u64..n { out.push("a") }
+    out
+}
+
+priv fn body_of(p: mill.job_hook.Payload) -> str {
+    let text: str = std.json.encode(p)
+    text
+}
+
+test "derive_job_id is deterministic, bounded and context-scoped" {
+    let a: str = derive_job_id("ws_a", "delivery-1")
+    let b: str = derive_job_id("ws_a", "delivery-1")
+    let c: str = derive_job_id("ws_a", "delivery-2")
+    let d: str = derive_job_id("ws_b", "delivery-1")
+    assert a == b
+    assert a != c && a != d
+    assert a.starts_with("job_") && a.len() == 68u64
+    let max_delivery = long_id(128u64)
+    let bounded: str = derive_job_id(long_id(128u64), max_delivery)
+    assert bounded.len() == 68u64
+}
+
+test "reply mapping and metadata-only response bodies" {
+    let created = reply_for_accept(mill.store.AcceptResult.Created { job_id: "job_1", job_key: "k" })
+    match created {
+        Result.Ok { value: reply } => {
+            assert reply.http_status == 201u16
+            assert reply.status == "created"
+            let body: HookBody = hook_body(reply)
+            assert body.job_id == "job_1" && body.job_key == "k"
+        }
+        Result.Err { error: _ } => assert false,
+    }
+    match reply_for_accept(mill.store.AcceptResult.Existing { job_id: "job_2", job_key: "k2" }) {
+        Result.Ok { value: reply } => assert reply.http_status == 200u16 && reply.status == "existing",
+        Result.Err { error: _ } => assert false,
+    }
+    match reply_for_accept(mill.store.AcceptResult.Conflict { job_id: "job_3", job_key: "k3" }) {
+        Result.Ok { value: reply } => assert reply.http_status == 409u16 && reply.status == "conflict",
+        Result.Err { error: _ } => assert false,
+    }
+    assert reply_for_accept(mill.store.AcceptResult.Rejected { reason: mill.store.RejectReason.InvalidRepo })
+        == Result.Err { error: 422u16 }
+
+    assert error_code(400u16) == "bad_request"
+    assert error_code(401u16) == "unauthorized"
+    assert error_code(403u16) == "forbidden"
+    assert error_code(413u16) == "payload_too_large"
+    assert error_code(422u16) == "invalid_trigger"
+    assert error_code(503u16) == "store_unavailable"
+
+    let health_json: str = std.json.encode(health_body())
+    assert health_json.contains("\"status\":\"ok\"")
+    assert health_json.contains("\"metadata_only\":true")
+    assert !health_json.contains("test-cred")
+    assert !health_json.contains("postgres")
+
+    let rows: Vec<mill.store.JobRow> = [
+        mill.store.JobRow {
+            id: "job_1", job_key: "Weftsh/mill:issue:1:builder:rule-1", state: "queued",
+            stage: "builder", kind: "issue", number: Option.Some { value: 1u64 },
+            repo_id: "repo_a", created_at: "2026-12-30 00:00:00+00", updated_at: "2026-12-30 00:00:00+00",
+        },
+        mill.store.JobRow {
+            id: "job_2", job_key: "Weftsh/mill:issue:2:builder:rule-2", state: "failed",
+            stage: "builder", kind: "issue", number: Option.None,
+            repo_id: "repo_a", created_at: "2026-12-30 00:00:01+00", updated_at: "2026-12-30 00:00:02+00",
+        },
+    ].to_vec()
+    let listed: JobsResponse = jobs_response("proj_a", rows)
+    assert listed.project_id == "proj_a"
+    assert listed.jobs.len() == 2u64
+    let jobs_json: str = std.json.encode(listed)
+    assert jobs_json.contains("\"project_id\":\"proj_a\"")
+    assert jobs_json.contains("\"state\":\"failed\"")
+    assert !jobs_json.contains("transcript") && !jobs_json.contains("diff")
+    assert !jobs_json.contains("secret") && !jobs_json.contains("prompt")
+}

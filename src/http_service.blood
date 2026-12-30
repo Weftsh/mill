@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.http_service
+
+// Minimal control-plane HTTP service slice (docs/trd/03-control-plane.md, INV-JOB-4).
+//
+// Local/dev entrypoint: binds 127.0.0.1 only (`http.listen`), serves HTTP over plaintext
+// loopback, and uses the same test-only `crypto.Unaudited`/`tls.Disabled` layers as the local
+// Postgres integration harness for a local plaintext Postgres connection. Production must
+// terminate TLS at Caddy/nginx/Cloudflare (R-13) and connect to Postgres through audited
+// crypto/TLS layers or a TLS proxy; no hand-written crypto/TLS lives here.
+//
+// The service is bound to exactly one configured (workspace, project, repo) context from env,
+// authenticated with one bearer secret (`FACTORY_HOOK_TOKEN`). It never guesses a context from
+// the payload or headers and never logs tokens, DB URLs, request bodies or headers.
+
+pub const ROUTE_HEALTH: u32 = 0u32
+pub const ROUTE_JOB_HOOK: u32 = 1u32
+pub const ROUTE_JOBS: u32 = 2u32
+
+/// Single metadata-only log line shape: no token, URL, headers, body or payload fields.
+pub fn log_line(route: u32, status: u16) -> str {
+    "weft-http route=${route} status=${status}"
+}
+
+pub fn metadata_response(move response: http.Response) -> http.Response {
+    response
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+pub fn json_response<T: std.Json>(status: u16, value: T) -> http.Response {
+    metadata_response(http.Response.json<T>(status, value))
+}
+
+pub fn health_response() -> http.Response {
+    json_response(200u16, mill.http_api.health_body())
+}
+
+pub fn error_response(status: u16) -> http.Response {
+    json_response(status, mill.http_api.error_body(status))
+}
+
+pub fn build_routes(mut b: http.RouterBuilder, hook_path: str) fails { http.RouteConflict } {
+    b.add(http.Method.Get, "/healthz", ROUTE_HEALTH)?
+    b.add(http.Method.Post, hook_path, ROUTE_JOB_HOOK)?
+    b.add(http.Method.Get, "/api/jobs", ROUTE_JOBS)?
+}
+
+priv fn execute_trigger(cfg: mill.http_api.ServiceConfig, trigger: mill.store.TriggerRequest) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let outcome: Option<mill.store.AcceptResult> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let result: mill.store.AcceptResult = conn.tx<mill.store.AcceptResult>(|mut c: pg.Conn| -> mill.store.AcceptResult {
+            mill.store.accept_trigger_in_tx(mut c, trigger)?
+        })?
+        Option.Some { value: result }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    match outcome {
+        Option.Some { value: result } => match mill.http_api.reply_for_accept(result) {
+            Result.Ok { value: reply } => {
+                let status: u16 = reply.http_status
+                let body: mill.http_api.HookBody = mill.http_api.hook_body(reply)
+                json_response(status, body)
+            }
+            Result.Err { error: status } => error_response(status),
+        },
+        Option.None => error_response(503u16),
+    }
+}
+
+priv fn handle_hook(cfg: mill.http_api.ServiceConfig, req: http.Request) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let header: Option<str> = req.header("Authorization")
+    let body: [u8] = req.body_bytes()
+    let decision: mill.http_api.HookDecision = mill.http_api.evaluate_hook(cfg, header, body)
+    match decision {
+        mill.http_api.HookDecision.Unauthorized => error_response(401u16),
+        mill.http_api.HookDecision.TooLarge => error_response(413u16),
+        mill.http_api.HookDecision.Malformed => error_response(400u16),
+        mill.http_api.HookDecision.Invalid { status } => error_response(status),
+        mill.http_api.HookDecision.Forbidden => error_response(403u16),
+        mill.http_api.HookDecision.Trigger { trigger } => execute_trigger(cfg, trigger),
+    }
+}
+
+priv fn handle_jobs(cfg: mill.http_api.ServiceConfig, req: http.Request) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.authorized(cfg, req.header("Authorization")) {
+        return error_response(401u16)
+    }
+    let outcome: Option<Vec<mill.store.JobRow>> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let rows: Vec<mill.store.JobRow> = mill.store.list_jobs(mut conn, cfg.workspace_id, cfg.project_id)?
+        Option.Some { value: rows }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    match outcome {
+        Option.Some { value: rows } => {
+            let body: mill.http_api.JobsResponse = mill.http_api.jobs_response(cfg.project_id, rows)
+            json_response(200u16, body)
+        }
+        Option.None => error_response(503u16),
+    }
+}
+
+layer ControlPlaneApp(move cfg: mill.http_api.ServiceConfig): http.App needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        build_routes(mut b, cfg.hook_path)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some { value: answer } {
+            return answer
+        }
+        let route: u32 = req.route_id()
+        let response: http.Response = match route {
+            ROUTE_HEALTH => health_response(),
+            ROUTE_JOB_HOOK => handle_hook(cfg, req),
+            ROUTE_JOBS => handle_jobs(cfg, req),
+            _ => error_response(404u16),
+        }
+        std.sys.Stdio.eprintln(log_line(route, response.status))
+        response
+    }
+}
+
+priv fn run_server(cfg: mill.http_api.ServiceConfig) -> u8 needs {
+    http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio,
+} {
+    try {
+        let listener = http.listen(cfg.http_port)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        let options = http.ServeOptions {
+            config: http.Config { max_body: mill.http_api.MAX_HOOK_BODY },
+        }
+        http.serve_on_signals(listener, signals, options, { _ms: u64 => http.TickAction.Continue })?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("weft-http serve error")
+            1u8
+        }
+        _ => {
+            std.sys.Stdio.eprintln("weft-http route conflict")
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll,
+    std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals,
+} {
+    let raw = mill.http_api.RawEnv {
+        hook_token: std.sys.Env.var("FACTORY_HOOK_TOKEN"),
+        workspace_id: std.sys.Env.var("WEFT_HOOK_WORKSPACE_ID"),
+        project_id: std.sys.Env.var("WEFT_HOOK_PROJECT_ID"),
+        repo_id: std.sys.Env.var("WEFT_HOOK_REPO_ID"),
+        repo_full_name: std.sys.Env.var("WEFT_HOOK_REPO"),
+        database_url: std.sys.Env.var("WEFT_DATABASE_URL"),
+        database_schema: std.sys.Env.var("WEFT_DATABASE_SCHEMA"),
+        http_port: std.sys.Env.var("WEFT_HTTP_PORT"),
+        hook_path: std.sys.Env.var("WEFT_HOOK_PATH"),
+    }
+    let cfg: mill.http_api.ServiceConfig = match mill.http_api.parse_config(raw) {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            std.sys.Stdio.eprintln("weft-http config error: ${error}")
+            return 1u8
+        }
+    }
+    std.sys.Stdio.eprintln("weft-http listening on http://127.0.0.1:${cfg.http_port} hook=${cfg.hook_path}")
+    let server_cfg: mill.http_api.ServiceConfig = cfg.clone()
+    provide { crypto.Unaudited, tls.Disabled, ControlPlaneApp(cfg) } {
+        run_server(server_cfg)
+    }
+}
