@@ -22,6 +22,7 @@ pub enum Window {
 
 /// One budget period. `None` caps mean no cap. `reserved` is the unused remainder of open
 /// reservations; `overrun` is the part of `spent` that was not covered by a reservation.
+/// `has_estimated` is true while `spent` includes estimated usage from `settle_estimated`.
 /// `hard_stop` is latched until the period resets or its hard cap is raised.
 @derive(Copy, Eq, Hash, Show)
 pub struct Period {
@@ -30,6 +31,7 @@ pub struct Period {
     pub reserved: u64,
     pub spent: u64,
     pub overrun: u64,
+    pub has_estimated: bool,
     pub hard_stop: bool,
     pub gate: SoftGate,
 }
@@ -79,7 +81,16 @@ pub enum LeaseBlock {
 }
 
 pub fn new_period(soft: Option<u64>, hard: Option<u64>) -> Period {
-    Period { soft: soft, hard: hard, reserved: 0u64, spent: 0u64, overrun: 0u64, hard_stop: false, gate: SoftGate.Clear }
+    Period {
+        soft: soft,
+        hard: hard,
+        reserved: 0u64,
+        spent: 0u64,
+        overrun: 0u64,
+        has_estimated: false,
+        hard_stop: false,
+        gate: SoftGate.Clear,
+    }
 }
 
 pub fn new_project(daily: Period, monthly: Period, margin: u64) -> Project {
@@ -207,7 +218,15 @@ pub fn settle_estimated(p: Project, r: Reservation) -> Option<Step> {
     if !r.open { return Option.None }
     if r.remaining == 0u64 { return close(p, r) }
     match record(p, r, r.remaining) {
-        Option.Some { value } => close(value.project, value.reservation),
+        Option.Some { value: charged } => match close(charged.project, charged.reservation) {
+            Option.Some { value: done } => {
+                let next: Project = done.project
+                next.daily.has_estimated = true
+                next.monthly.has_estimated = true
+                Option.Some { value: Step { project: next, reservation: done.reservation } }
+            },
+            Option.None => Option.None,
+        },
         Option.None => Option.None,
     }
 }
@@ -216,6 +235,7 @@ priv fn roll(w: Period, margin: u64) -> Period {
     let next: Period = w
     next.spent = 0u64
     next.overrun = 0u64
+    next.has_estimated = false
     next.hard_stop = false
     if w.gate == SoftGate.Acked { next.gate = SoftGate.Clear }
     if near_hard(next, margin) { next.hard_stop = true }
