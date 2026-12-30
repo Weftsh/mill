@@ -1,0 +1,1098 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.job_hook
+
+// Verification for INV-JOB-4: exhaustive model of the job-hook receiver, mutation checks,
+// implementation equivalence, randomized walk and seeded properties.
+
+priv const DELIVERY_IDS: u64 = 2u64
+priv const KEY_IDS: u64 = 2u64
+// Correct runs create at most two jobs (two delivery IDs); mutants may create a few more before
+// the explorer stops. The cap keeps every mutant state space finite.
+priv const MAX_JOBS: u64 = 4u64
+priv const HEAD_SHA: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+@derive(Copy)
+struct HookModel {
+    pub bug: u8,
+}
+
+@derive(Copy, Eq, Hash)
+struct ModelJob {
+    pub id: u64,
+    pub key: u64,
+    pub state: mill.jobs.JobState,
+}
+
+@derive(Copy, Eq, Hash)
+struct ModelDelivery {
+    pub job_id: u64,
+    pub key: u64,
+}
+
+@derive(Copy, Eq, Hash)
+struct HookState {
+    pub d0: Option<ModelDelivery>,
+    pub d1: Option<ModelDelivery>,
+    pub k0: Option<ModelJob>,
+    pub k1: Option<ModelJob>,
+    pub extra: Option<ModelJob>,
+    pub next_id: u64,
+    pub bad_auth: bool,
+    pub bad_validation: bool,
+    pub bad_idempotent: bool,
+    pub bad_active: bool,
+    pub bad_response: bool,
+    pub bad_overwrite: bool,
+}
+
+@derive(Copy, Eq, Hash)
+enum HookAct {
+    Submit { delivery: u64, key: u64, authorized: bool, valid: bool },
+    Finish { key: u64 },
+}
+
+@derive(Copy, Eq, Hash)
+enum RespKind {
+    Created,
+    Existing,
+    Conflict,
+    Rejected,
+}
+
+@derive(Copy, Eq, Hash)
+struct ModelResp {
+    pub kind: RespKind,
+    pub status: u16,
+    pub job_id: u64,
+    pub key: u64,
+}
+
+impl verify.Named<HookAct> for HookModel {
+    fn action_name(_m: Self, a: HookAct) -> str {
+        match (a) {
+            HookAct.Submit { delivery, key, authorized, valid } => "submit d=${delivery} k=${key} auth=${authorized} valid=${valid}",
+            HookAct.Finish { key } => "finish k=${key}",
+        }
+    }
+}
+
+priv fn model_init() -> HookState {
+    HookState {
+        d0: Option.None,
+        d1: Option.None,
+        k0: Option.None,
+        k1: Option.None,
+        extra: Option.None,
+        next_id: 1u64,
+        bad_auth: false,
+        bad_validation: false,
+        bad_idempotent: false,
+        bad_active: false,
+        bad_response: false,
+        bad_overwrite: false,
+    }
+}
+
+// The model restates active states from docs/trd/03-control-plane.md.
+priv fn model_active(state: mill.jobs.JobState) -> bool {
+    state is mill.jobs.JobState.Queued
+        | mill.jobs.JobState.Leased
+        | mill.jobs.JobState.Running
+}
+
+priv fn delivery_rec(s: HookState, slot: u64) -> Option<ModelDelivery> {
+    if slot == 0u64 { s.d0 } else { s.d1 }
+}
+
+priv fn set_delivery(s: HookState, slot: u64, rec: Option<ModelDelivery>) -> HookState {
+    let next: HookState = s
+    if slot == 0u64 { next.d0 = rec } else { next.d1 = rec }
+    next
+}
+
+priv fn key_job(s: HookState, key: u64) -> Option<ModelJob> {
+    if key == 0u64 { s.k0 } else { s.k1 }
+}
+
+priv fn set_key_job(s: HookState, key: u64, job: Option<ModelJob>) -> HookState {
+    let next: HookState = s
+    if key == 0u64 { next.k0 = job } else { next.k1 = job }
+    next
+}
+
+priv fn job_by_id(s: HookState, id: u64) -> Option<ModelJob> {
+    for slot in [s.k0, s.k1, s.extra] {
+        match slot {
+            Option.Some { value: job } => if job.id == id { return Option.Some { value: job } },
+            Option.None => {}
+        }
+    }
+    Option.None
+}
+
+priv fn active_for_key(s: HookState, key: u64) -> u64 {
+    let n: u64 = 0u64
+    for slot in [s.k0, s.k1, s.extra] {
+        match slot {
+            Option.Some { value: job } => {
+                if job.key == key && model_active(job.state) { n = n + 1u64 }
+            }
+            Option.None => {}
+        }
+    }
+    n
+}
+
+priv fn same_core(a: HookState, b: HookState) -> bool {
+    a.d0 == b.d0 && a.d1 == b.d1 && a.k0 == b.k0 && a.k1 == b.k1 && a.extra == b.extra && a.next_id == b.next_id
+}
+
+priv fn resp_matches(a: ModelResp, b: ModelResp) -> bool {
+    a.kind == b.kind && a.status == b.status && a.job_id == b.job_id && a.key == b.key
+}
+
+/// Independent expected response and status mapping for one model action.
+priv fn spec_response(s: HookState, a: HookAct) -> Option<ModelResp> {
+    match a {
+        HookAct.Submit { delivery, key, authorized, valid } => {
+            if !authorized {
+                return Option.Some { value: ModelResp { kind: RespKind.Rejected, status: 401u16, job_id: 0u64, key: 0u64 } }
+            }
+            if !valid {
+                return Option.Some { value: ModelResp { kind: RespKind.Rejected, status: 400u16, job_id: 0u64, key: 0u64 } }
+            }
+            match delivery_rec(s, delivery) {
+                Option.Some { value: rec } => Option.Some { value: ModelResp {
+                    kind: RespKind.Existing, status: 200u16, job_id: rec.job_id, key: rec.key,
+                } },
+                Option.None => match key_job(s, key) {
+                    Option.Some { value: job } => {
+                        if model_active(job.state) {
+                            Option.Some { value: ModelResp { kind: RespKind.Conflict, status: 409u16, job_id: job.id, key: key } }
+                        } else {
+                            Option.Some { value: ModelResp { kind: RespKind.Created, status: 201u16, job_id: s.next_id, key: key } }
+                        }
+                    }
+                    Option.None => Option.Some { value: ModelResp { kind: RespKind.Created, status: 201u16, job_id: s.next_id, key: key } },
+                },
+            }
+        }
+        HookAct.Finish { .. } => Option.None,
+    }
+}
+
+/// Model transition.
+///
+/// `bug == 0`: correct machine.
+/// `bug == 1`: duplicate delivery is processed as new (creates a second job).
+/// `bug == 2`: retry after terminal allocates a duplicate job while returning Existing.
+/// `bug == 3`: payload validation is skipped (malformed trigger accepted).
+/// `bug == 4`: authentication is skipped (unauthorized trigger accepted).
+/// `bug == 5`: a new delivery while the same key is active creates a second active job.
+/// `bug == 6`: a created response is misclassified as Existing/200.
+/// `bug == 7`: a repeated delivery overwrites its recorded job ID with the latest job.
+/// Metadata-only storage is enforced by the Payload/JobHookReceiver field types and direct
+/// implementation tests; it is not claimed as a model-proved invariant.
+priv fn model_step(m: HookModel, s: HookState, a: HookAct) -> Option<HookState> {
+    match a {
+        HookAct.Finish { key } => {
+            match key_job(s, key) {
+                Option.Some { value: job } => {
+                    if !model_active(job.state) { return Option.None }
+                    let done = ModelJob { id: job.id, key: job.key, state: mill.jobs.JobState.Succeeded }
+                    Option.Some { value: set_key_job(s, key, Option.Some { value: done }) }
+                }
+                Option.None => Option.None,
+            }
+        }
+        HookAct.Submit { delivery, key, authorized, valid } => {
+            let .Some { value: spec } = spec_response(s, a) else { return Option.None }
+            let next: HookState = s
+            let resp: ModelResp = spec
+            let auth_ok: bool = authorized || m.bug == 4u8
+            let valid_ok: bool = valid || m.bug == 3u8
+            let old_delivery: Option<ModelDelivery> = delivery_rec(s, delivery)
+            let had_existing: bool = old_delivery.is_some()
+            let existing: Option<ModelDelivery> = old_delivery
+            if !auth_ok {
+                resp = ModelResp { kind: RespKind.Rejected, status: 401u16, job_id: 0u64, key: 0u64 }
+            } else if !valid_ok {
+                resp = ModelResp { kind: RespKind.Rejected, status: 400u16, job_id: 0u64, key: 0u64 }
+            } else {
+                if existing.is_some() && m.bug == 1u8 {
+                    if next.next_id > MAX_JOBS { return Option.None }
+                    let new_id: u64 = next.next_id
+                    next.next_id = new_id + 1u64
+                    let dup = ModelJob { id: new_id, key: key, state: mill.jobs.JobState.Queued }
+                    next = set_key_job(next, key, Option.Some { value: dup })
+                    resp = spec
+                } else if existing.is_some() {
+                    let .Some { value: rec } = existing else { return Option.None }
+                    if m.bug == 2u8 {
+                        let prior: Option<ModelJob> = key_job(s, rec.key)
+                        let prior_active: bool = match prior {
+                            Option.Some { value: job } => model_active(job.state),
+                            Option.None => false,
+                        }
+                        if !prior_active && s.next_id <= MAX_JOBS {
+                            let new_id: u64 = s.next_id
+                            next.next_id = new_id + 1u64
+                            let dup = ModelJob { id: new_id, key: rec.key, state: mill.jobs.JobState.Queued }
+                            next = set_key_job(next, rec.key, Option.Some { value: dup })
+                        }
+                        resp = ModelResp { kind: RespKind.Existing, status: 200u16, job_id: rec.job_id, key: rec.key }
+                    } else if m.bug == 7u8 {
+                        match key_job(s, rec.key) {
+                            Option.Some { value: latest } => {
+                                if latest.id != rec.job_id {
+                                    next = set_delivery(next, delivery, Option.Some { value: ModelDelivery { job_id: latest.id, key: rec.key } })
+                                }
+                                resp = spec
+                            }
+                            Option.None => resp = spec,
+                        }
+                    } else {
+                        resp = spec
+                    }
+                } else {
+                    let latest: Option<ModelJob> = key_job(s, key)
+                    let active_exists: bool = match latest {
+                        Option.Some { value: job } => model_active(job.state),
+                        Option.None => false,
+                    }
+                    if active_exists && m.bug != 5u8 {
+                        let .Some { value: job } = latest else { return Option.None }
+                        next = set_delivery(next, delivery, Option.Some { value: ModelDelivery { job_id: job.id, key: key } })
+                        resp = ModelResp { kind: RespKind.Conflict, status: 409u16, job_id: job.id, key: key }
+                    } else if active_exists && m.bug == 5u8 {
+                        if next.next_id > MAX_JOBS { return Option.None }
+                        let new_id: u64 = next.next_id
+                        next.next_id = new_id + 1u64
+                        let dup = ModelJob { id: new_id, key: key, state: mill.jobs.JobState.Queued }
+                        next.extra = Option.Some { value: dup }
+                        next = set_delivery(next, delivery, Option.Some { value: ModelDelivery { job_id: new_id, key: key } })
+                        next.bad_active = true
+                        resp = ModelResp { kind: RespKind.Created, status: 201u16, job_id: new_id, key: key }
+                    } else {
+                        if next.next_id > MAX_JOBS { return Option.None }
+                        let new_id: u64 = next.next_id
+                        next.next_id = new_id + 1u64
+                        let job = ModelJob { id: new_id, key: key, state: mill.jobs.JobState.Queued }
+                        next = set_key_job(next, key, Option.Some { value: job })
+                        next = set_delivery(next, delivery, Option.Some { value: ModelDelivery { job_id: new_id, key: key } })
+                        resp = ModelResp { kind: RespKind.Created, status: 201u16, job_id: new_id, key: key }
+                    }
+                }
+            }
+            if m.bug == 6u8 && resp.kind == RespKind.Created {
+                resp = ModelResp { kind: RespKind.Existing, status: 200u16, job_id: resp.job_id, key: resp.key }
+            }
+            let response_diff: bool = !resp_matches(resp, spec)
+            if !authorized {
+                if !same_core(s, next) || response_diff { next.bad_auth = true }
+            }
+            if authorized && !valid {
+                if !same_core(s, next) || response_diff { next.bad_validation = true }
+            }
+            if authorized && valid {
+                if had_existing && (s.next_id != next.next_id || s.k0 != next.k0 || s.k1 != next.k1 || s.extra != next.extra) {
+                    next.bad_idempotent = true
+                }
+                if had_existing && delivery_rec(next, delivery) != old_delivery { next.bad_overwrite = true }
+                if response_diff { next.bad_response = true }
+            }
+            Option.Some { value: next }
+        }
+    }
+}
+
+impl verify.Model<HookState, HookAct> for HookModel {
+    fn init(_m: Self, mut out: Vec<HookState>) {
+        out.push(model_init())
+    }
+
+    fn actions(_m: Self, s: HookState, mut out: Vec<HookAct>) {
+        for delivery: u64 in 0u64..DELIVERY_IDS {
+            for key: u64 in 0u64..KEY_IDS {
+                for authorized in [false, true] {
+                    for valid in [false, true] {
+                        out.push(HookAct.Submit {
+                            delivery: delivery,
+                            key: key,
+                            authorized: authorized,
+                            valid: valid,
+                        })
+                    }
+                }
+            }
+        }
+        for key: u64 in 0u64..KEY_IDS {
+            out.push(HookAct.Finish { key: key })
+        }
+    }
+
+    fn step(m: Self, s: HookState, a: HookAct) -> Option<HookState> {
+        model_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: HookState, mut broken: Vec<verify.FailureId>) {
+        if s.bad_auth {
+            broken.push(verify.FailureId.invariant("INV-JOB-4", verify.FailureKind.Custom("auth-required")))
+        }
+        if s.bad_validation {
+            broken.push(verify.FailureId.invariant("INV-JOB-4", verify.FailureKind.Custom("payload-validated")))
+        }
+        if s.bad_idempotent {
+            broken.push(verify.FailureId.invariant("INV-JOB-4", verify.FailureKind.Custom("delivery-idempotent")))
+        }
+        if s.bad_active || active_for_key(s, 0u64) > 1u64 || active_for_key(s, 1u64) > 1u64 {
+            broken.push(verify.FailureId.invariant("INV-JOB-4", verify.FailureKind.Custom("one-active-job")))
+        }
+        if s.bad_response {
+            broken.push(verify.FailureId.invariant("INV-JOB-4", verify.FailureKind.Custom("response-classification")))
+        }
+        if s.bad_overwrite {
+            broken.push(verify.FailureId.invariant("INV-JOB-4", verify.FailureKind.Custom("delivery-record-preserved")))
+        }
+    }
+}
+
+priv fn witnesses(s: HookState, a: HookAct, next: Option<HookState>) -> Vec<str> {
+    let out: Vec<str> = []
+    match a {
+        HookAct.Submit { delivery, key, authorized, valid } => {
+            if !authorized {
+                out.push("rejected_unauthorized")
+            } else if !valid {
+                out.push("rejected_malformed")
+            } else {
+                match delivery_rec(s, delivery) {
+                    Option.Some { value: rec } => {
+                        out.push("delivery_replay")
+                        match job_by_id(s, rec.job_id) {
+                            Option.Some { value: job } => {
+                                if model_active(job.state) {
+                                    out.push("active_replay_existing")
+                                } else {
+                                    out.push("terminal_replay_existing")
+                                }
+                            }
+                            Option.None => out.push("terminal_replay_existing"),
+                        }
+                    }
+                    Option.None => match key_job(s, key) {
+                        Option.Some { value: job } => {
+                            if model_active(job.state) {
+                                out.push("conflict_active_key")
+                            } else {
+                                out.push("rearm_after_terminal")
+                            }
+                        }
+                        Option.None => out.push("job_created"),
+                    },
+                }
+            }
+            match next {
+                Option.Some { value: ns } => {
+                    if active_for_key(ns, 0u64) > 0u64 && active_for_key(ns, 1u64) > 0u64 {
+                        out.push("two_keys_active")
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        HookAct.Finish { .. } => {
+            if next.is_some() { out.push("job_finished") }
+        }
+    }
+    out
+}
+
+priv fn expect_hook_reach(mut rt: verify.ReachTracker) {
+    for name in [
+        "job_created", "rearm_after_terminal", "conflict_active_key", "delivery_replay",
+        "active_replay_existing", "terminal_replay_existing", "rejected_unauthorized",
+        "rejected_malformed", "job_finished", "two_keys_active",
+    ] {
+        rt.expect(.Reachable, name)
+    }
+}
+
+test "INV-JOB-4: exhaustive job-hook receiver model is proved and every behavior is reachable" {
+    let m = HookModel { bug: 0u8 }
+    let sp = verify.spec<HookModel, HookState, HookAct>(m)
+    let found = sp.try_explore(.{ name: "job_hook" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let space = found.space
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    expect_hook_reach(mut rt)
+    for idx: u64 in 0u64..space.states_len() {
+        let .Some { value: st } = space.get_cloned(idx) else { continue }
+        assert st.extra.is_none()
+        assert !st.bad_auth && !st.bad_validation && !st.bad_idempotent
+            && !st.bad_active && !st.bad_response && !st.bad_overwrite
+        let acts: Vec<HookAct> = []
+        verify.Model.actions(m, st, mut acts)
+        for i: u64 in 0u64..acts.len() {
+            let .Some { value: a } = acts.get_cloned(i) else { continue }
+            let next: Option<HookState> = verify.Model.step(m, st, a)
+            for name in witnesses(st, a, next) {
+                rt.reachable(name)
+            }
+        }
+    }
+    rt.assert_all()
+}
+
+priv fn hook_verdict(bug: u8, name: str) -> verify.Proof<HookAct> {
+    verify.spec<HookModel, HookState, HookAct>(HookModel { bug: bug }).try_explore(.{ name: name.clone() }).verdict
+}
+
+priv fn caught(mutant: str, bug: u8, kind: str) -> verify.BreakVerdict {
+    verify.breaks(mutant, hook_verdict(bug, mutant), op: .Some("INV-JOB-4"), kind: .Some(verify.FailureKind.Custom(kind.clone())))
+}
+
+test "INV-JOB-4 mutations: every critical hook invariant has a caught mutant" {
+    verify.assert_all_break([
+        caught("duplicate-creates-second-job", 1u8, "delivery-idempotent"),
+        caught("retry-creates-duplicate", 2u8, "delivery-idempotent"),
+        caught("malformed-accepted", 3u8, "payload-validated"),
+        caught("unauthorized-accepted", 4u8, "auth-required"),
+        caught("active-key-second-active", 5u8, "one-active-job"),
+        caught("response-classification-wrong", 6u8, "response-classification"),
+        caught("delivery-state-overwritten", 7u8, "delivery-record-preserved"),
+    ])
+}
+
+priv fn key_str(key: u64) -> str {
+    if key == 0u64 {
+        "Weftsh/mill:issue:7:builder:issue-building"
+    } else {
+        "Weftsh/mill:pr:7:reviewer:${HEAD_SHA}"
+    }
+}
+
+priv fn payload_for(key: u64, delivery: u64, valid: bool) -> Payload {
+    if key == 0u64 {
+        let p = Payload {
+            version: 1u64,
+            delivery_id: "d-${delivery}",
+            repo: "Weftsh/mill",
+            kind: "issue",
+            number: 7u64,
+            rule: "issue-building",
+            agent: "builder",
+            label: "building",
+            head_sha: "",
+            url: "https://github.com/Weftsh/mill/issues/7",
+        }
+        if !valid { p.version = 2u64 }
+        p
+    } else {
+        let p = Payload {
+            version: 1u64,
+            delivery_id: "d-${delivery}",
+            repo: "Weftsh/mill",
+            kind: "pull_request",
+            number: 7u64,
+            rule: "pr-review",
+            agent: "reviewer",
+            label: "needs-review",
+            head_sha: HEAD_SHA,
+            url: "https://github.com/Weftsh/mill/pull/7",
+        }
+        if !valid { p.version = 2u64 }
+        p
+    }
+}
+
+priv fn build_receiver(s: HookState) -> JobHookReceiver {
+    let r: JobHookReceiver = JobHookReceiver.new()
+    r.next_id = s.next_id
+    match s.d0 {
+        Option.Some { value: rec } => {
+            r.deliveries.insert("d-0", Delivery { job_id: rec.job_id, job_key: key_str(rec.key) })
+        }
+        Option.None => {}
+    }
+    match s.d1 {
+        Option.Some { value: rec } => {
+            r.deliveries.insert("d-1", Delivery { job_id: rec.job_id, job_key: key_str(rec.key) })
+        }
+        Option.None => {}
+    }
+    match s.k0 {
+        Option.Some { value: job } => {
+            r.jobs.insert(job.id, job.state)
+            r.latest.insert(key_str(job.key), job.id)
+        }
+        Option.None => {}
+    }
+    match s.k1 {
+        Option.Some { value: job } => {
+            r.jobs.insert(job.id, job.state)
+            r.latest.insert(key_str(job.key), job.id)
+        }
+        Option.None => {}
+    }
+    match s.extra {
+        Option.Some { value: job } => { r.jobs.insert(job.id, job.state) }
+        Option.None => {}
+    }
+    r
+}
+
+priv fn slot_matches(r: JobHookReceiver, key: u64, expected: Option<ModelJob>) -> bool {
+    let k: str = key_str(key)
+    match expected {
+        Option.Some { value: job } => {
+            if job.key != key { return false }
+            let .Some { value: id } = r.latest.lookup(k) else { return false }
+            if id != job.id { return false }
+            match r.jobs.lookup(id) {
+                Option.Some { value: state } => state == job.state,
+                Option.None => false,
+            }
+        }
+        Option.None => r.latest.lookup(k).is_none(),
+    }
+}
+
+priv fn impl_projection_matches(r: JobHookReceiver, s: HookState) -> bool {
+    if r.next_id != s.next_id { return false }
+    let expected_d: u64 = (if s.d0.is_some() { 1u64 } else { 0u64 }) + (if s.d1.is_some() { 1u64 } else { 0u64 })
+    if r.deliveries.len() != expected_d { return false }
+    match s.d0 {
+        Option.Some { value: rec } => {
+            let .Some { value: got } = r.deliveries.lookup("d-0") else { return false }
+            if got.job_id != rec.job_id || got.job_key != key_str(rec.key) { return false }
+        }
+        Option.None => if r.deliveries.lookup("d-0").is_some() { return false },
+    }
+    match s.d1 {
+        Option.Some { value: rec } => {
+            let .Some { value: got } = r.deliveries.lookup("d-1") else { return false }
+            if got.job_id != rec.job_id || got.job_key != key_str(rec.key) { return false }
+        }
+        Option.None => if r.deliveries.lookup("d-1").is_some() { return false },
+    }
+    let expected_latest: u64 = (if s.k0.is_some() { 1u64 } else { 0u64 }) + (if s.k1.is_some() { 1u64 } else { 0u64 })
+    if r.latest.len() != expected_latest { return false }
+    slot_matches(r, 0u64, s.k0) && slot_matches(r, 1u64, s.k1)
+}
+
+priv fn response_matches(r: Response, expected: ModelResp) -> bool {
+    let st: u16 = status(r)
+    if st != expected.status { return false }
+    match r {
+        Response.Created { job_id, job_key } => expected.kind == RespKind.Created
+            && expected.job_id == job_id && expected.key == key_index(job_key),
+        Response.Existing { job_id, job_key } => expected.kind == RespKind.Existing
+            && expected.job_id == job_id && expected.key == key_index(job_key),
+        Response.Conflict { job_id, job_key } => expected.kind == RespKind.Conflict
+            && expected.job_id == job_id && expected.key == key_index(job_key),
+        Response.Rejected { reject: _ } => expected.kind == RespKind.Rejected,
+    }
+}
+
+priv fn key_index(job_key: str) -> u64 {
+    if job_key == key_str(0u64) { 0u64 } else if job_key == key_str(1u64) { 1u64 } else { 99u64 }
+}
+
+test "INV-JOB-4: model transitions match JobHookReceiver for every reachable state and action" {
+    let m = HookModel { bug: 0u8 }
+    let found = verify.spec<HookModel, HookState, HookAct>(m).try_explore(.{ name: "hook_equiv" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let checked: u64 = 0u64
+    for idx: u64 in 0u64..found.space.states_len() {
+        let .Some { value: st } = found.space.get_cloned(idx) else { continue }
+        let acts: Vec<HookAct> = []
+        verify.Model.actions(m, st, mut acts)
+        for i: u64 in 0u64..acts.len() {
+            let .Some { value: act } = acts.get_cloned(i) else { continue }
+            let rx: JobHookReceiver = build_receiver(st)
+            let next: Option<HookState> = verify.Model.step(m, st, act)
+            match act {
+                HookAct.Submit { delivery, key, authorized, valid } => {
+                    let payload = payload_for(key, delivery, valid)
+                    let auth: Auth = if authorized { Auth.Authorized } else { Auth.Invalid }
+                    let got: Response = rx.accept(auth, payload)
+                    let .Some { value: spec } = spec_response(st, act) else { assert false; continue }
+                    assert response_matches(got, spec)
+                    let .Some { value: ns } = next else { assert false; continue }
+                    assert impl_projection_matches(rx, ns)
+                }
+                HookAct.Finish { key } => {
+                    match next {
+                        Option.Some { value: ns } => {
+                            let .Some { value: job } = key_job(st, key) else { assert false; continue }
+                            assert rx.record_terminal(job.id, mill.jobs.JobState.Succeeded)
+                            assert impl_projection_matches(rx, ns)
+                        }
+                        Option.None => match key_job(st, key) {
+                            Option.Some { value: job } => assert !rx.record_terminal(job.id, mill.jobs.JobState.Succeeded),
+                            Option.None => {}
+                        },
+                    }
+                }
+            }
+            checked = checked + 1u64
+        }
+    }
+    assert checked > 0u64
+}
+
+priv fn hook_walk_body(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    let m = HookModel { bug: 0u8 }
+    let receiver: JobHookReceiver = JobHookReceiver.new()
+    let s: HookState = model_init()
+    for _i: u64 in 0u64..64u64 {
+        let before: HookState = s
+        let acts: Vec<HookAct> = []
+        verify.Model.actions(m, s, mut acts)
+        let enabled: Vec<HookAct> = []
+        for i: u64 in 0u64..acts.len() {
+            let .Some { value: a } = acts.get_cloned(i) else { continue }
+            if verify.Model.step(m, s, a).is_some() { enabled.push(a) }
+        }
+        let pool: Vec<HookAct> = if enabled.len() > 0u64 && t.pick(8u64) != 0u64 { enabled } else { acts }
+        let .Some { value: act } = pool.get_cloned(t.pick(pool.len())) else {
+            return verify.Check.fail("job_hook_walk", verify.FailureKind.Custom("action-get"), "missing action")
+        }
+        let next: Option<HookState> = verify.Model.step(m, s, act)
+        match act {
+            HookAct.Submit { delivery, key, authorized, valid } => {
+                let payload = payload_for(key, delivery, valid)
+                let auth: Auth = if authorized { Auth.Authorized } else { Auth.Invalid }
+                let got: Response = receiver.accept(auth, payload)
+                let .Some { value: spec } = spec_response(s, act) else {
+                    return verify.Check.fail("job_hook_walk", verify.FailureKind.Custom("spec"), "missing expected response")
+                }
+                if !response_matches(got, spec) {
+                    return verify.Check.fail("job_hook_walk", verify.FailureKind.Custom("response-drift"), "implementation response differs from model")
+                }
+            }
+            HookAct.Finish { key } => {
+                match next {
+                    Option.Some { value: _ } => {
+                        let .Some { value: job } = key_job(s, key) else {
+                            return verify.Check.fail("job_hook_walk", verify.FailureKind.Custom("finish"), "missing active job")
+                        }
+                        if !receiver.record_terminal(job.id, mill.jobs.JobState.Succeeded) {
+                            return verify.Check.fail("job_hook_walk", verify.FailureKind.Custom("finish-refused"), "implementation refused finish")
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+        for name in witnesses(before, act, next) {
+            rt.sometimes(name, true)
+        }
+        match next {
+            Option.Some { value: ns } => {
+                if !impl_projection_matches(receiver, ns) {
+                    return verify.Check.fail("job_hook_walk", verify.FailureKind.Custom("state-drift"), "implementation state differs from model")
+                }
+                s = ns
+            }
+            Option.None => {}
+        }
+    }
+    if !impl_projection_matches(receiver, s) {
+        return verify.Check.fail("job_hook_walk", verify.FailureKind.Custom("final-state-drift"), "final state differs from model")
+    }
+    verify.Check.Pass
+}
+
+test "INV-JOB-4 anti-vacuity: randomized walk of JobHookReceiver matches the model and reaches key behaviors" {
+    let walk: verify.ReachTracker = verify.ReachTracker.new()
+    for name in [
+        "job_created", "rearm_after_terminal", "conflict_active_key", "delivery_replay",
+        "active_replay_existing", "terminal_replay_existing", "rejected_unauthorized",
+        "rejected_malformed", "job_finished", "two_keys_active",
+    ] {
+        walk.expect(.Sometimes, name)
+    }
+    let proof = verify.simulate_with(
+        "job_hook_walk",
+        verify.CampaignOptions { seed: 41u64, trials: 512u64, shrink_replays: 64u64 },
+        mut walk,
+        hook_walk_body,
+    )
+    proof.assert_ok()
+    walk.assert_all()
+}
+
+priv fn check_validation_result(p: Payload, spec_ok: bool) -> bool {
+    let first = validate(p)
+    let second = validate(p)
+    let same: bool = match first {
+        Result.Ok { value: a } => match second {
+            Result.Ok { value: b } => a.delivery_id == b.delivery_id && a.job_key == b.job_key,
+            Result.Err { error: _ } => false,
+        },
+        Result.Err { error: ea } => match second {
+            Result.Err { error: eb } => ea == eb,
+            Result.Ok { value: _ } => false,
+        },
+    }
+    let ok: bool = match first {
+        Result.Ok { value: vt } => vt.job_key.len() > 0u64 && vt.delivery_id == p.delivery_id,
+        Result.Err { error: _ } => false,
+    }
+    let reject_ok: bool = match first {
+        Result.Ok { value: _ } => true,
+        Result.Err { error: e } => {
+            let response = Response.Rejected { reject: e }
+            let code: u16 = status(response)
+            (code == 400u16 || code == 401u16 || code == 422u16) && plugin_outcome(response) == PluginOutcome.Permanent
+        }
+    }
+    same && ok == spec_ok && reject_ok
+}
+
+priv fn pick_str(mut t: std.Tape, parts: Vec<str>) -> str {
+    let idx: u64 = t.pick(parts.len())
+    let .Some { value: part } = parts.get_cloned(idx) else { return "" }
+    part.clone()
+}
+
+priv fn spec_payload_ok(p: Payload) -> bool {
+    if p.version != 1u64 { return false }
+    if p.delivery_id.is_empty() || p.rule.is_empty() || p.agent.is_empty() || p.label.is_empty() || p.url.is_empty() {
+        return false
+    }
+    if p.rule.len() > 128u64 || p.agent.len() > 128u64 || p.label.len() > 128u64 || p.url.len() > 2048u64 {
+        return false
+    }
+    if !repo_ok(p.repo) || !delivery_id_ok(p.delivery_id) { return false }
+    if p.rule.contains(":") || p.agent.contains(":") { return false }
+    if p.number < 1u64 { return false }
+    if p.kind == "issue" {
+        if !head_sha_ok(HookKind.Issue, p.head_sha) { return false }
+    } else if p.kind == "pull_request" {
+        if !head_sha_ok(HookKind.PullRequest, p.head_sha) { return false }
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn random_payload(mut t: std.Tape) -> Payload {
+    let versions: Vec<u64> = [1u64, 1u64, 2u64, 0u64]
+    let repos: Vec<str> = ["Weftsh/mill", "o/r", "bad", "a/b/c", "o:/r", ""]
+    let kinds: Vec<str> = ["issue", "pull_request", "pr", ""]
+    let numbers: Vec<u64> = [1u64, 7u64, 0u64]
+    let deliveries: Vec<str> = ["d-0", "d-1", "bad/id", ""]
+    let rules: Vec<str> = ["issue-building", "pr-review", "", "a:b"]
+    let agents: Vec<str> = ["builder", "reviewer", "", "a:b"]
+    let labels: Vec<str> = ["building", "needs-review", ""]
+    let heads: Vec<str> = ["", HEAD_SHA, "abc", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"]
+    let urls: Vec<str> = ["https://github.com/o/r/issues/1", ""]
+    Payload {
+        version: versions[t.pick(versions.len())],
+        delivery_id: pick_str(mut t, deliveries),
+        repo: pick_str(mut t, repos),
+        kind: pick_str(mut t, kinds),
+        number: numbers[t.pick(numbers.len())],
+        rule: pick_str(mut t, rules),
+        agent: pick_str(mut t, agents),
+        label: pick_str(mut t, labels),
+        head_sha: pick_str(mut t, heads),
+        url: pick_str(mut t, urls),
+    }
+}
+
+test "INV-JOB-4 property: trigger validation is deterministic and matches the field contract" {
+    verify.property(name: "job_hook_validation", seed: 61u64, trials: 512u64, shrink_replays: 128u64) { mut t =>
+        let p = random_payload(mut t)
+        let spec_ok: bool = spec_payload_ok(p)
+        check_validation_result(p, spec_ok)
+    }
+}
+
+test "INV-JOB-4 property: repeated deliveries are idempotent and one active job per key holds" {
+    verify.property(name: "job_hook_idempotency", seed: 62u64, trials: 256u64, shrink_replays: 128u64) { mut t =>
+        let r: JobHookReceiver = JobHookReceiver.new()
+        let holds: bool = true
+        for _i: u64 in 0u64..20u64 {
+            let delivery: u64 = t.pick(3u64)
+            let key: u64 = t.pick(2u64)
+            let authorized: bool = t.pick(4u64) != 0u64
+            let valid: bool = t.pick(4u64) != 0u64
+            let did: str = "d-${delivery}"
+            let before_delivery = r.deliveries.lookup(did.clone())
+            let had_delivery: bool = before_delivery.is_some()
+            let before_jobs: u64 = r.jobs.len()
+            let before_deliveries: u64 = r.deliveries.len()
+            let header: Option<str> = if authorized { Option.Some { value: "Bearer test-cred" } } else { Option.None }
+            let payload = payload_for(key, delivery, valid)
+            let resp = r.receive(Option.Some { value: "test-cred" }, header, payload)
+            let code: u16 = status(resp)
+            let accepted: bool = code == 200u16 || code == 201u16 || code == 409u16
+            if accepted {
+                if plugin_outcome(resp) != PluginOutcome.Accepted { holds = false }
+            } else {
+                if plugin_outcome(resp) != PluginOutcome.Permanent { holds = false }
+            }
+            if !authorized || !valid {
+                if !(code == 401u16 || code == 400u16) { holds = false }
+                if r.jobs.len() != before_jobs || r.deliveries.len() != before_deliveries { holds = false }
+            } else if had_delivery {
+                if code != 200u16 { holds = false }
+                if r.jobs.len() != before_jobs || r.deliveries.len() != before_deliveries { holds = false }
+                let .Some { value: rec } = before_delivery else { holds = false; continue }
+                match resp {
+                    Response.Existing { job_id, job_key } => {
+                        if job_id != rec.job_id || job_key != rec.job_key { holds = false }
+                    }
+                    _ => holds = false,
+                }
+            } else if code == 201u16 {
+                if r.jobs.len() != before_jobs + 1u64 || r.deliveries.len() != before_deliveries + 1u64 { holds = false }
+            } else if code == 409u16 {
+                if r.jobs.len() != before_jobs || r.deliveries.len() != before_deliveries + 1u64 { holds = false }
+                let .Some { value: rec } = r.deliveries.lookup(did) else { holds = false; continue }
+                match resp {
+                    Response.Conflict { job_id, job_key: _ } => if job_id != rec.job_id { holds = false },
+                    _ => holds = false,
+                }
+            } else {
+                holds = false
+            }
+            if active_count_impl(r, 0u64) > 1u64 || active_count_impl(r, 1u64) > 1u64 { holds = false }
+            if t.pick(3u64) == 0u64 {
+                let finish_key: u64 = t.pick(2u64)
+                match r.latest.lookup(key_str(finish_key)) {
+                    Option.Some { value: id } => { let _ = r.record_terminal(id, mill.jobs.JobState.Succeeded) }
+                    Option.None => {}
+                }
+            }
+        }
+        holds
+    }
+}
+
+priv fn active_count_impl(r: JobHookReceiver, key: u64) -> u64 {
+    match r.latest.lookup(key_str(key)) {
+        Option.Some { value: id } => match r.jobs.lookup(id) {
+            Option.Some { value: state } => if mill.jobs.is_active(state) { 1u64 } else { 0u64 },
+            Option.None => 0u64,
+        },
+        Option.None => 0u64,
+    }
+}
+
+priv fn repeat_char(c: str, n: u64) -> str {
+    let out: str = ""
+    for _i: u64 in 0u64..n {
+        out.push(c)
+    }
+    out
+}
+
+test "job hook validation rejects each malformed or invalid field" {
+    let issue = payload_for(0u64, 0u64, true)
+    let pr = payload_for(1u64, 0u64, true)
+    match validate(issue) {
+        Result.Ok { value: vt } => {
+            assert vt.job_key == "Weftsh/mill:issue:7:builder:issue-building"
+            assert vt.delivery_id == "d-0"
+        }
+        Result.Err { error: _ } => assert false,
+    }
+    match validate(pr) {
+        Result.Ok { value: vt } => {
+            assert vt.job_key == key_str(1u64)
+            assert HEAD_SHA.len() == 40u64
+        }
+        Result.Err { error: _ } => assert false,
+    }
+    // The derived job keys match mill.jobs.job_key with the documented stage/anchor mapping.
+    assert mill.jobs.job_key("Weftsh/mill", mill.jobs.JobKind.Issue, 7u64, "builder", "issue-building")
+        == Option.Some { value: key_str(0u64) }
+    assert mill.jobs.job_key("Weftsh/mill", mill.jobs.JobKind.Pr, 7u64, "reviewer", HEAD_SHA)
+        == Option.Some { value: key_str(1u64) }
+    // Version and required fields.
+    let wrong_version = payload_for(0u64, 1u64, false)
+    assert validate(wrong_version) == Result.Err { error: Reject.Malformed }
+    for field in [0u64, 1u64, 2u64, 3u64, 4u64] {
+        let bad = payload_for(0u64, 1u64, true)
+        match field {
+            0u64 => bad.delivery_id = "",
+            1u64 => bad.rule = "",
+            2u64 => bad.agent = "",
+            3u64 => bad.label = "",
+            _ => bad.url = "",
+        }
+        assert validate(bad) == Result.Err { error: Reject.Malformed }
+    }
+    // Repo shape.
+    for repo in ["", "noslash", "a/b/c", "/r", "o/", "o na/me", "o:/r", "o/r:x"] {
+        let bad = payload_for(0u64, 1u64, true)
+        bad.repo = repo.clone()
+        assert validate(bad) == Result.Err { error: Reject.InvalidRepo }
+    }
+    // Kind and number.
+    let bad_kind = payload_for(0u64, 1u64, true)
+    bad_kind.kind = "pr"
+    assert validate(bad_kind) == Result.Err { error: Reject.InvalidKind }
+    let zero_number = payload_for(0u64, 1u64, true)
+    zero_number.number = 0u64
+    assert validate(zero_number) == Result.Err { error: Reject.InvalidNumber }
+    // Delivery ID bounds and charset.
+    for did in ["bad/id", "bad id", "bad:id"] {
+        let bad = payload_for(0u64, 1u64, true)
+        bad.delivery_id = did.clone()
+        assert validate(bad) == Result.Err { error: Reject.InvalidDeliveryId }
+    }
+    let long_id = payload_for(0u64, 1u64, true)
+    long_id.delivery_id = repeat_char("x", 129u64)
+    assert long_id.delivery_id.len() == 129u64
+    assert validate(long_id) == Result.Err { error: Reject.InvalidDeliveryId }
+    // Head SHA: issues must be empty; PR needs 40 hex chars.
+    let issue_sha = payload_for(0u64, 1u64, true)
+    issue_sha.head_sha = HEAD_SHA
+    assert validate(issue_sha) == Result.Err { error: Reject.InvalidHeadSha }
+    for sha in ["", "abc", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
+        let bad = payload_for(1u64, 1u64, true)
+        bad.head_sha = sha.clone()
+        assert validate(bad) == Result.Err { error: Reject.InvalidHeadSha }
+    }
+    let upper = payload_for(1u64, 1u64, true)
+    upper.head_sha = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    assert validate(upper) is Result.Ok
+    // Rule/agent key separators and oversized metadata.
+    for bad_colon in [0u64, 1u64] {
+        let p = payload_for(0u64, 1u64, true)
+        if bad_colon == 0u64 { p.rule = "rule:one" } else { p.agent = "agent:one" }
+        assert validate(p) == Result.Err { error: Reject.InvalidJobKey }
+    }
+    let long_rule = payload_for(0u64, 1u64, true)
+    long_rule.rule = repeat_char("r", 129u64)
+    assert long_rule.rule.len() == 129u64
+    assert validate(long_rule) == Result.Err { error: Reject.Malformed }
+    let long_url = payload_for(0u64, 1u64, true)
+    long_url.url = repeat_char("u", 2049u64)
+    assert long_url.url.len() == 2049u64
+    assert validate(long_url) == Result.Err { error: Reject.Malformed }
+    // Reject status mapping.
+    for reject in [
+        Reject.Unauthorized, Reject.Malformed, Reject.InvalidRepo, Reject.InvalidKind,
+        Reject.InvalidNumber, Reject.InvalidDeliveryId, Reject.InvalidHeadSha, Reject.InvalidJobKey,
+    ] {
+        let resp = Response.Rejected { reject: reject }
+        let code: u16 = status(resp)
+        if reject == Reject.Unauthorized {
+            assert code == 401u16
+        } else if reject == Reject.Malformed {
+            assert code == 400u16
+        } else {
+            assert code == 422u16
+        }
+        assert plugin_outcome(resp) == PluginOutcome.Permanent
+    }
+}
+
+test "job hook authentication rejects missing and wrong bearer credentials" {
+    let issue = payload_for(0u64, 0u64, true)
+    let configured = Option.Some { value: "test-cred" }
+    assert authorize(Option.None, Option.Some { value: "Bearer test-cred" }) == Auth.Missing
+    assert authorize(Option.Some { value: "" }, Option.Some { value: "Bearer test-cred" }) == Auth.Missing
+    assert authorize(configured, Option.None) == Auth.Missing
+    assert authorize(configured, Option.Some { value: "test-cred" }) == Auth.Invalid
+    assert authorize(configured, Option.Some { value: "Bearer wrong" }) == Auth.Invalid
+    assert authorize(configured, Option.Some { value: "Bearer test-cred" }) == Auth.Authorized
+    let r: JobHookReceiver = JobHookReceiver.new()
+    let headers: Vec<Option<str>> = [
+        Option.None,
+        Option.Some { value: "Bearer wrong" },
+        Option.Some { value: "test-cred" },
+    ]
+    for header in headers {
+        let resp = r.receive(configured, header, issue)
+        assert status(resp) == 401u16
+        assert resp == Response.Rejected { reject: Reject.Unauthorized }
+        assert plugin_outcome(resp) == PluginOutcome.Permanent
+    }
+    let missing_config = r.receive(Option.None, Option.Some { value: "Bearer test-cred" }, issue)
+    assert missing_config == Response.Rejected { reject: Reject.Unauthorized }
+    assert r.job_count() == 0u64 && r.delivery_count() == 0u64
+}
+
+test "job hook receiver dedupes deliveries, preserves active job and rearms after terminal" {
+    let r: JobHookReceiver = JobHookReceiver.new()
+    let configured = Option.Some { value: "test-cred" }
+    let header = Option.Some { value: "Bearer test-cred" }
+    let key0: str = key_str(0u64)
+    let key1: str = key_str(1u64)
+
+    let first = r.receive(configured, header, payload_for(0u64, 0u64, true))
+    assert first == Response.Created { job_id: 1u64, job_key: key0.clone() }
+    assert status(first) == 201u16 && plugin_outcome(first) == PluginOutcome.Accepted
+    assert r.job_count() == 1u64 && r.delivery_count() == 1u64
+
+    let replay = r.receive(configured, header, payload_for(0u64, 0u64, true))
+    assert replay == Response.Existing { job_id: 1u64, job_key: key0.clone() }
+    assert status(replay) == 200u16 && plugin_outcome(replay) == PluginOutcome.Accepted
+    assert r.job_count() == 1u64 && r.delivery_count() == 1u64
+
+    let conflict = r.receive(configured, header, payload_for(0u64, 1u64, true))
+    assert conflict == Response.Conflict { job_id: 1u64, job_key: key0.clone() }
+    assert status(conflict) == 409u16 && plugin_outcome(conflict) == PluginOutcome.Accepted
+    assert r.job_count() == 1u64 && r.delivery_count() == 2u64
+
+    let conflict_replay = r.receive(configured, header, payload_for(0u64, 1u64, true))
+    assert conflict_replay == Response.Existing { job_id: 1u64, job_key: key0.clone() }
+    assert status(conflict_replay) == 200u16
+    assert r.job_count() == 1u64 && r.delivery_count() == 2u64
+
+    let second_key = r.receive(configured, header, payload_for(1u64, 2u64, true))
+    assert second_key == Response.Created { job_id: 2u64, job_key: key1.clone() }
+    assert status(second_key) == 201u16
+    assert r.job_count() == 2u64 && r.delivery_count() == 3u64
+
+    assert !r.record_terminal(1u64, mill.jobs.JobState.Queued)
+    assert !r.record_terminal(99u64, mill.jobs.JobState.Failed)
+    assert r.record_terminal(1u64, mill.jobs.JobState.Succeeded)
+    assert !r.record_terminal(1u64, mill.jobs.JobState.Failed)
+    assert r.job(1u64) == Option.Some { value: HookJob { id: 1u64, state: mill.jobs.JobState.Succeeded } }
+
+    // Replays after terminal still return the recorded jobs and never allocate.
+    let terminal_replay = r.receive(configured, header, payload_for(0u64, 0u64, true))
+    assert terminal_replay == Response.Existing { job_id: 1u64, job_key: key0.clone() }
+    let late_conflict = r.receive(configured, header, payload_for(0u64, 1u64, true))
+    assert late_conflict == Response.Existing { job_id: 1u64, job_key: key0.clone() }
+    assert r.job_count() == 2u64 && r.delivery_count() == 3u64
+
+    // A new delivery ID may re-arm the key now that its job is terminal.
+    let rearmed = r.receive(configured, header, payload_for(0u64, 3u64, true))
+    assert rearmed == Response.Created { job_id: 3u64, job_key: key0.clone() }
+    assert r.job_count() == 3u64 && r.delivery_count() == 4u64
+    let old_delivery = r.receive(configured, header, payload_for(0u64, 0u64, true))
+    assert old_delivery == Response.Existing { job_id: 1u64, job_key: key0.clone() }
+    let new_replay = r.receive(configured, header, payload_for(0u64, 3u64, true))
+    assert new_replay == Response.Existing { job_id: 3u64, job_key: key0.clone() }
+}
+
+test "job hook response status and plugin outcome mapping" {
+    let key: str = "k"
+    let created = Response.Created { job_id: 1u64, job_key: key.clone() }
+    let existing = Response.Existing { job_id: 1u64, job_key: key.clone() }
+    let conflict = Response.Conflict { job_id: 1u64, job_key: key.clone() }
+    assert status(created) == 201u16 && plugin_outcome(created) == PluginOutcome.Accepted
+    assert status(existing) == 200u16 && plugin_outcome(existing) == PluginOutcome.Accepted
+    assert status(conflict) == 409u16 && plugin_outcome(conflict) == PluginOutcome.Accepted
+    assert classify_status(200u16) == PluginOutcome.Accepted
+    assert classify_status(201u16) == PluginOutcome.Accepted
+    assert classify_status(202u16) == PluginOutcome.Accepted
+    assert classify_status(409u16) == PluginOutcome.Accepted
+    assert classify_status(429u16) == PluginOutcome.Retry
+    assert classify_status(500u16) == PluginOutcome.Retry
+    assert classify_status(503u16) == PluginOutcome.Retry
+    assert classify_status(400u16) == PluginOutcome.Permanent
+    assert classify_status(401u16) == PluginOutcome.Permanent
+    assert classify_status(404u16) == PluginOutcome.Permanent
+    assert classify_status(422u16) == PluginOutcome.Permanent
+}
