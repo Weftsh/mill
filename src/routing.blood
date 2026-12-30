@@ -1,0 +1,412 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.routing
+
+// Pure routing assignment, override merge and attempt guard (TRD-06, ADR-0004).
+// Model IDs come from release presets passed in as data; none are hard-coded here.
+
+/// The 16 stages of prd/05 plus the Feedback classification utility.
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    Coordinator,
+    Merger,
+    IssueChecker,
+    DeployWatcher,
+    ReleaseWatcher,
+    Releaser,
+    Questions,
+    Scoreboard,
+    Builder,
+    Fixer,
+    ErrorFixer,
+    Reviewer,
+    QaTester,
+    Planner,
+    DesignExplorer,
+    Gardener,
+    FeedbackClassification,
+}
+
+pub fn all_stages() -> Vec<Stage> {
+    [
+        Stage.Coordinator, Stage.Merger, Stage.IssueChecker, Stage.DeployWatcher,
+        Stage.ReleaseWatcher, Stage.Releaser, Stage.Questions, Stage.Scoreboard,
+        Stage.Builder, Stage.Fixer, Stage.ErrorFixer, Stage.Reviewer, Stage.QaTester,
+        Stage.Planner, Stage.DesignExplorer, Stage.Gardener, Stage.FeedbackClassification,
+    ].to_vec()
+}
+
+@derive(Copy, Eq, Show)
+pub enum Tier {
+    Ops,
+    Build,
+    Judgment,
+    Utility,
+}
+
+/// None for deterministic script stages: no model, no chain, no usage.
+pub fn tier_of(stage: Stage) -> Option<Tier> {
+    match stage {
+        Stage.Coordinator | Stage.Merger | Stage.IssueChecker | Stage.DeployWatcher
+        | Stage.ReleaseWatcher | Stage.Questions | Stage.Scoreboard => Option.None,
+        Stage.Releaser => Option.Some { value: Tier.Ops },
+        Stage.Builder | Stage.Fixer | Stage.ErrorFixer => Option.Some { value: Tier.Build },
+        Stage.Reviewer | Stage.QaTester | Stage.Planner | Stage.DesignExplorer
+        | Stage.Gardener => Option.Some { value: Tier.Judgment },
+        Stage.FeedbackClassification => Option.Some { value: Tier.Utility },
+    }
+}
+
+pub fn is_model_caller(stage: Stage) -> bool {
+    tier_of(stage) is .Some(_)
+}
+
+pub fn needs_image(stage: Stage) -> bool {
+    stage == Stage.QaTester || stage == Stage.DesignExplorer
+}
+
+@derive(Copy, Eq, Show)
+pub enum Provider {
+    Vercel,
+    OpenRouter,
+    OpenCodeGo,
+    Anthropic,
+    OpenAi,
+    Xai,
+    ClaudeCli,
+    CodexCli,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProviderState {
+    pub provider: Provider,
+    pub ready: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CliStatus {
+    pub installed: bool,
+    pub signed_in: bool,
+}
+
+/// A local CLI is ready only when installed and signed in.
+pub fn cli_ready(status: CliStatus) -> bool {
+    status.installed && status.signed_in
+}
+
+@derive(Eq)
+pub struct CatalogEntry {
+    pub provider: Provider,
+    pub model: str,
+    pub image_input: bool,
+}
+
+/// One release preset row. Order within a tier is the release's model preference.
+@derive(Eq)
+pub struct PresetEntry {
+    pub tier: Tier,
+    pub provider: Provider,
+    pub model: str,
+}
+
+@derive(Eq)
+pub struct Target {
+    pub provider: Provider,
+    pub model: str,
+}
+
+@derive(Eq)
+pub struct Override {
+    pub stage: Stage,
+    pub primary: Target,
+    pub escalation: Option<Target>,
+}
+
+/// `providers` holds only the providers the user selected.
+pub struct Inputs {
+    pub providers: Vec<ProviderState>,
+    pub catalog: Vec<CatalogEntry>,
+    pub presets: Vec<PresetEntry>,
+    pub overrides: Vec<Override>,
+    pub codex_first: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Source {
+    Auto,
+    Override,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Flag {
+    Clear,
+    ProviderRemoved,
+    ProviderNotReady,
+    ModelUnavailable,
+    ConflictingOverrides,
+}
+
+/// `chain` is the one failover chain of a model caller; it is empty for script rows and for
+/// unresolved rows. `pinned` keeps the user's override target, flagged or not.
+@derive(Eq)
+pub struct RouteRow {
+    pub stage: Stage,
+    pub chain: Vec<Target>,
+    pub escalation: Option<Target>,
+    pub source: Source,
+    pub flag: Flag,
+    pub pinned: Option<Target>,
+    pub escalation_flag: Flag,
+}
+
+/// Script stages run without a model. A model caller starts only with a non-empty chain.
+pub fn can_start(row: RouteRow) -> bool {
+    !is_model_caller(row.stage) || (row.flag == Flag.Clear && row.chain.len() > 0u64)
+}
+
+pub fn can_escalate(row: RouteRow) -> bool {
+    can_start(row) && row.escalation_flag == Flag.Clear && (row.escalation is .Some(_))
+}
+
+priv fn copy_target(t: Target) -> Target {
+    Target { provider: t.provider, model: t.model.clone() }
+}
+
+/// Order of provider kinds (TRD-06 steps 2-6): judgment prefers local CLIs, then direct APIs,
+/// then gateways; every other tier prefers gateways, then direct APIs, then local CLIs.
+priv fn provider_rank(tier: Tier, p: Provider, codex_first: bool) -> u64 {
+    let base: u64 = if tier == Tier.Judgment { 0u64 } else { 2u64 }
+    match p {
+        Provider.ClaudeCli => base + (if codex_first { 1u64 } else { 0u64 }),
+        Provider.CodexCli => base + (if codex_first { 0u64 } else { 1u64 }),
+        Provider.Anthropic | Provider.OpenAi | Provider.Xai =>
+            if tier == Tier.Judgment { 2u64 } else { 1u64 },
+        Provider.Vercel | Provider.OpenRouter | Provider.OpenCodeGo =>
+            if tier == Tier.Judgment { 3u64 } else { 0u64 },
+    }
+}
+
+/// Flag.Clear when `t` can be assigned to `stage` with the selected providers and catalog.
+pub fn availability(inputs: Inputs, stage: Stage, t: Target) -> Flag {
+    let selected: bool = false
+    let ready: bool = true
+    for ps in inputs.providers {
+        if ps.provider == t.provider {
+            selected = true
+            ready = ready && ps.ready
+        }
+    }
+    if !selected { return Flag.ProviderRemoved }
+    if !ready { return Flag.ProviderNotReady }
+    let listed: bool = false
+    let image: bool = true
+    for c in inputs.catalog {
+        if c.provider == t.provider && c.model == t.model {
+            listed = true
+            image = image && c.image_input
+        }
+    }
+    if !listed || (needs_image(stage) && !image) { return Flag.ModelUnavailable }
+    Flag.Clear
+}
+
+priv fn candidates(inputs: Inputs, stage: Stage, tier: Tier) -> Vec<Target> {
+    let out: Vec<Target> = []
+    for rank: u64 in 0u64..4u64 {
+        for p in inputs.presets {
+            if p.tier == tier && provider_rank(tier, p.provider, inputs.codex_first) == rank {
+                let t = Target { provider: p.provider, model: p.model.clone() }
+                if availability(inputs, stage, t) == Flag.Clear && !out.contains(t) {
+                    out.push(t)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Moves the first candidate whose model differs from `avoid` to the front.
+priv fn prefer_other_model(chain: Vec<Target>, avoid: str) -> Vec<Target> {
+    let first: u64 = 0u64
+    let found: bool = false
+    for i: u64 in 0u64..chain.len() {
+        if !found && chain[i].model != avoid {
+            first = i
+            found = true
+        }
+    }
+    let out: Vec<Target> = []
+    if found { out.push(copy_target(chain[first])) }
+    for i: u64 in 0u64..chain.len() {
+        if !found || i != first { out.push(copy_target(chain[i])) }
+    }
+    out
+}
+
+priv fn auto_escalation(inputs: Inputs, stage: Stage, tier: Tier, chain: Vec<Target>) -> Option<Target> {
+    if (tier != Tier.Ops && tier != Tier.Build) || chain.len() == 0u64 { return Option.None }
+    for t in candidates(inputs, stage, Tier.Judgment) {
+        if !(t == chain[0u64]) { return Option.Some { value: copy_target(t) } }
+    }
+    Option.None
+}
+
+priv fn empty_row(stage: Stage) -> RouteRow {
+    RouteRow {
+        stage: stage,
+        chain: [],
+        escalation: Option.None,
+        source: Source.Auto,
+        flag: Flag.Clear,
+        pinned: Option.None,
+        escalation_flag: Flag.Clear,
+    }
+}
+
+priv fn same_override(a: Override, b: Override) -> bool {
+    a.stage == b.stage && a.primary == b.primary && a.escalation == b.escalation
+}
+
+priv fn route_stage(inputs: Inputs, stage: Stage, avoid: str) -> RouteRow {
+    let row = empty_row(stage)
+    let .Some { value: tier } = tier_of(stage) else { return row }
+    let chain = candidates(inputs, stage, tier)
+    if avoid != "" { chain = prefer_other_model(chain, avoid) }
+
+    let found: u64 = 0u64
+    let seen: bool = false
+    let conflict: bool = false
+    for i: u64 in 0u64..inputs.overrides.len() {
+        if inputs.overrides[i].stage == stage {
+            if !seen {
+                found = i
+                seen = true
+            } else if !same_override(inputs.overrides[i], inputs.overrides[found]) {
+                conflict = true
+            }
+        }
+    }
+    if !seen {
+        row.escalation = auto_escalation(inputs, stage, tier, chain)
+        row.chain = chain
+        return row
+    }
+
+    row.source = Source.Override
+    if conflict {
+        // No target is chosen, so the result cannot depend on override order.
+        row.flag = Flag.ConflictingOverrides
+        return row
+    }
+    let primary = copy_target(inputs.overrides[found].primary)
+    row.pinned = Option.Some { value: copy_target(primary) }
+    row.flag = availability(inputs, stage, primary)
+    if row.flag == Flag.Clear {
+        let merged: Vec<Target> = []
+        merged.push(primary)
+        for t in chain {
+            if !merged.contains(t) { merged.push(copy_target(t)) }
+        }
+        chain = merged
+    } else {
+        chain = []
+    }
+    match inputs.overrides[found].escalation {
+        Option.Some { value: e } => {
+            row.escalation = Option.Some { value: copy_target(e) }
+            row.escalation_flag = availability(inputs, stage, e)
+        }
+        Option.None => row.escalation = auto_escalation(inputs, stage, tier, chain),
+    }
+    row.chain = chain
+    row
+}
+
+/// One row per stage, in `all_stages` order. Reviewer prefers a model other than the Builder's.
+pub fn assign(inputs: Inputs) -> Vec<RouteRow> {
+    let builder = route_stage(inputs, Stage.Builder, "")
+    let avoid: str = if builder.chain.len() > 0u64 { builder.chain[0u64].model.clone() } else { "" }
+    let out: Vec<RouteRow> = []
+    for stage in all_stages() {
+        out.push(route_stage(inputs, stage, if stage == Stage.Reviewer { avoid } else { "" }))
+    }
+    out
+}
+
+/// Drops the stage's override so the next `assign` returns the automatic row.
+pub fn reset(overrides: Vec<Override>, stage: Stage) -> Vec<Override> {
+    let out: Vec<Override> = []
+    for o in overrides {
+        if o.stage != stage {
+            let escalation: Option<Target> = match o.escalation {
+                Option.Some { value: e } => Option.Some { value: copy_target(e) },
+                Option.None => Option.None,
+            }
+            out.push(Override { stage: o.stage, primary: copy_target(o.primary), escalation: escalation })
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum AttemptKind {
+    Primary,
+    Retry,
+    Escalation,
+    Failover,
+    Classification,
+}
+
+/// `Unknown` (no verified allowance state) is treated as pay-as-you-go.
+@derive(Copy, Eq, Show)
+pub enum Billing {
+    LocalSubscription,
+    IncludedAllowance,
+    PayAsYouGo,
+    Unknown,
+}
+
+/// `Unknown` price class is treated as frontier.
+@derive(Copy, Eq, Show)
+pub enum PriceClass {
+    OpenWeight,
+    Frontier,
+    Unknown,
+}
+
+@derive(Copy, Eq, Show)
+pub enum BudgetPause {
+    Open,
+    SoftPaused,
+    HardPaused,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Attempt {
+    pub stage: Stage,
+    pub kind: AttemptKind,
+    pub billing: Billing,
+    pub price: PriceClass,
+    pub pause: BudgetPause,
+    pub allow_payg_frontier_spillover: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Admission {
+    Allow,
+    ScriptStage,
+    BudgetPaused,
+    SpilloverNotAllowed,
+}
+
+/// Guard for every model attempt. The attempt kind never relaxes a rule. Every tier other than
+/// judgment is a cheap stage, so build escalation to a paid frontier entry also needs opt-in.
+pub fn admit(a: Attempt) -> Admission {
+    let .Some { value: tier } = tier_of(a.stage) else { return Admission.ScriptStage }
+    if a.pause != BudgetPause.Open { return Admission.BudgetPaused }
+    let paid: bool = a.billing == Billing.PayAsYouGo || a.billing == Billing.Unknown
+    let frontier: bool = a.price != PriceClass.OpenWeight
+    if tier != Tier.Judgment && paid && frontier && !a.allow_payg_frontier_spillover {
+        return Admission.SpilloverNotAllowed
+    }
+    Admission.Allow
+}

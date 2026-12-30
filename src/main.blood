@@ -1,6 +1,32 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 namespace mill
 
+/// With no provider selected, no model caller may start and script stages still do.
+priv fn routing_closed_without_providers() -> bool {
+    let inputs = mill.routing.Inputs {
+        providers: [],
+        catalog: [],
+        presets: [],
+        overrides: mill.routing.reset([], mill.routing.Stage.Builder),
+        codex_first: false,
+    }
+    let closed: bool = !mill.routing.cli_ready(mill.routing.CliStatus { installed: false, signed_in: false })
+    for row in mill.routing.assign(inputs) {
+        if mill.routing.can_start(row) == mill.routing.is_model_caller(row.stage) || mill.routing.can_escalate(row) {
+            closed = false
+        }
+    }
+    let paused = mill.routing.Attempt {
+        stage: mill.routing.Stage.Builder,
+        kind: mill.routing.AttemptKind.Failover,
+        billing: mill.routing.Billing.Unknown,
+        price: mill.routing.PriceClass.Unknown,
+        pause: mill.routing.BudgetPause.HardPaused,
+        allow_payg_frontier_spillover: false,
+    }
+    closed && mill.routing.admit(paused) == mill.routing.Admission.BudgetPaused
+}
+
 /// Runs one limit, failover and recovery path so the built binary links the failover core.
 /// Times are seconds; the second job stands for another worker sharing the credential.
 priv fn failover_smoke() -> bool {
@@ -46,6 +72,9 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let draining = mill.slots.set_status(online, mill.slots.ServerStatus.Draining, leased) ?? online
     let held = mill.slots.lease_job(draining, cap, limits, leased, 1u64, Option.None) ?? leased
     let released = mill.slots.release_job(held, 3u64, claude) ?? mill.slots.Occupancy { slots: cap, claude: 0u64, codex: 0u64 }
+    if !routing_closed_without_providers() {
+        std.sys.Stdio.write_out("routing smoke failed\n")?
+    }
     if !failover_smoke() {
         std.sys.Stdio.write_out("failover smoke failed\n")?
     }

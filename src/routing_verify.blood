@@ -1,0 +1,1040 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.routing
+
+// The specification helpers below (`spec_*`) are written independently of routing.blood and
+// check the output of the real `assign`, `reset` and `admit` functions.
+
+priv fn model_target(provider: Provider, model: str) -> Target {
+    Target { provider: provider, model: model.clone() }
+}
+
+priv fn spec_script_stage(s: Stage) -> bool {
+    match s {
+        Stage.Coordinator | Stage.Merger | Stage.IssueChecker | Stage.DeployWatcher
+        | Stage.ReleaseWatcher | Stage.Questions | Stage.Scoreboard => true,
+        _ => false,
+    }
+}
+
+priv fn spec_image_stage(s: Stage) -> bool {
+    s == Stage.QaTester || s == Stage.DesignExplorer
+}
+
+priv fn spec_tier(s: Stage) -> Tier {
+    match s {
+        Stage.Releaser => Tier.Ops,
+        Stage.Builder | Stage.Fixer | Stage.ErrorFixer => Tier.Build,
+        Stage.FeedbackClassification => Tier.Utility,
+        _ => Tier.Judgment,
+    }
+}
+
+priv fn spec_available(inputs: Inputs, stage: Stage, t: Target) -> bool {
+    let selected: bool = false
+    let not_ready: bool = false
+    for ps in inputs.providers {
+        if ps.provider == t.provider {
+            selected = true
+            if !ps.ready { not_ready = true }
+        }
+    }
+    let listed: bool = false
+    let text_only: bool = false
+    for c in inputs.catalog {
+        if c.provider == t.provider && c.model == t.model {
+            listed = true
+            if !c.image_input { text_only = true }
+        }
+    }
+    selected && !not_ready && listed && !(spec_image_stage(stage) && text_only)
+}
+
+priv fn spec_overridden(inputs: Inputs, stage: Stage) -> bool {
+    for o in inputs.overrides {
+        if o.stage == stage { return true }
+    }
+    false
+}
+
+priv fn row_index(rows: Vec<RouteRow>, stage: Stage) -> u64 {
+    for i: u64 in 0u64..rows.len() {
+        if rows[i].stage == stage { return i }
+    }
+    rows.len()
+}
+
+priv fn copy_inputs(inputs: Inputs, rotate: u64, reverse: bool, with_overrides: bool) -> Inputs {
+    let providers: Vec<ProviderState> = []
+    let catalog: Vec<CatalogEntry> = []
+    let presets: Vec<PresetEntry> = []
+    let overrides: Vec<Override> = []
+    let np: u64 = inputs.providers.len()
+    for i: u64 in 0u64..np {
+        let j: u64 = (i + rotate) % np
+        providers.push(inputs.providers[if reverse { np - 1u64 - j } else { j }])
+    }
+    let nc: u64 = inputs.catalog.len()
+    for i: u64 in 0u64..nc {
+        let j: u64 = (i + rotate) % nc
+        let k: u64 = if reverse { nc - 1u64 - j } else { j }
+        catalog.push(CatalogEntry {
+            provider: inputs.catalog[k].provider,
+            model: inputs.catalog[k].model.clone(),
+            image_input: inputs.catalog[k].image_input,
+        })
+    }
+    for p in inputs.presets {
+        presets.push(PresetEntry { tier: p.tier, provider: p.provider, model: p.model.clone() })
+    }
+    let no: u64 = if with_overrides { inputs.overrides.len() } else { 0u64 }
+    for i: u64 in 0u64..no {
+        let j: u64 = (i + rotate) % no
+        let k: u64 = if reverse { no - 1u64 - j } else { j }
+        let escalation: Option<Target> = match inputs.overrides[k].escalation {
+            Option.Some { value: e } => Option.Some { value: model_target(e.provider, e.model) },
+            Option.None => Option.None,
+        }
+        overrides.push(Override {
+            stage: inputs.overrides[k].stage,
+            primary: model_target(inputs.overrides[k].primary.provider, inputs.overrides[k].primary.model),
+            escalation: escalation,
+        })
+    }
+    Inputs {
+        providers: providers,
+        catalog: catalog,
+        presets: presets,
+        overrides: overrides,
+        codex_first: inputs.codex_first,
+    }
+}
+
+// Mutants wrap the real implementation so that each one is a defect a caller could ship.
+
+priv fn mutant_assign(bug: u8, inputs: Inputs) -> Vec<RouteRow> {
+    if bug == 6u8 {
+        // Ignores CLI readiness.
+        let c = copy_inputs(inputs, 0u64, false, true)
+        let ready: Vec<ProviderState> = []
+        for ps in c.providers { ready.push(ProviderState { provider: ps.provider, ready: true }) }
+        c.providers = ready
+        return assign(c)
+    }
+    if bug == 7u8 {
+        // Silently replaces an override whose provider was removed.
+        let c = copy_inputs(inputs, 0u64, false, false)
+        let kept: Vec<Override> = []
+        for o in copy_inputs(inputs, 0u64, false, true).overrides {
+            if !(availability(inputs, o.stage, o.primary) == Flag.ProviderRemoved) {
+                kept.push(Override { stage: o.stage, primary: model_target(o.primary.provider, o.primary.model), escalation: Option.None })
+            }
+        }
+        c.overrides = kept
+        return assign(c)
+    }
+    if bug == 8u8 && inputs.providers.len() > 1u64 {
+        // Drops overrides when the provider selection changes.
+        return assign(copy_inputs(inputs, 0u64, false, false))
+    }
+    let rows = assign(inputs)
+    if bug == 1u8 && inputs.catalog.len() > 0u64 {
+        // Primary depends on catalog order.
+        let i: u64 = row_index(rows, Stage.Planner)
+        if rows[i].chain.len() > 1u64 && rows[i].chain[1u64].provider == inputs.catalog[0u64].provider {
+            let chain: Vec<Target> = []
+            chain.push(model_target(rows[i].chain[1u64].provider, rows[i].chain[1u64].model))
+            chain.push(model_target(rows[i].chain[0u64].provider, rows[i].chain[0u64].model))
+            rows[i].chain = chain
+        }
+    }
+    if bug == 2u8 {
+        let i: u64 = row_index(rows, Stage.Coordinator)
+        rows[i].chain.push(model_target(Provider.Vercel, "flash"))
+    }
+    if bug == 4u8 {
+        let extra = assign(inputs)
+        let i: u64 = row_index(extra, Stage.Builder)
+        rows.push(RouteRow {
+            stage: Stage.Builder,
+            chain: [],
+            escalation: Option.None,
+            source: extra[i].source,
+            flag: extra[i].flag,
+            pinned: Option.None,
+            escalation_flag: Flag.Clear,
+        })
+    }
+    if bug == 5u8 {
+        let i: u64 = row_index(rows, Stage.QaTester)
+        // Iterates presets, whose order is fixed, so only the capability rule is broken.
+        for p in inputs.presets {
+            let t = model_target(p.provider, p.model)
+            if p.tier == Tier.Judgment && !spec_available(inputs, Stage.QaTester, t)
+                && spec_available(inputs, Stage.Planner, t) && !rows[i].chain.contains(t) {
+                rows[i].chain.push(model_target(p.provider, p.model))
+            }
+        }
+    }
+    if bug == 10u8 {
+        // Marks resolved model rows with a flag, so they cannot start.
+        for i: u64 in 0u64..rows.len() {
+            if is_model_caller(rows[i].stage) && rows[i].chain.len() > 0u64 {
+                rows[i].flag = Flag.ModelUnavailable
+            }
+        }
+    }
+    if bug == 11u8 {
+        // Duplicates the first chain entry.
+        for i: u64 in 0u64..rows.len() {
+            if is_model_caller(rows[i].stage) && rows[i].chain.len() > 0u64 {
+                let dup = model_target(rows[i].chain[0u64].provider, rows[i].chain[0u64].model)
+                rows[i].chain.push(dup)
+            }
+        }
+    }
+    if bug == 12u8 {
+        // Leaves an available auto row unresolved.
+        for i: u64 in 0u64..rows.len() {
+            if rows[i].source == Source.Auto && is_model_caller(rows[i].stage) {
+                rows[i].chain = []
+            }
+        }
+    }
+    if bug == 13u8 {
+        // Clears the conflict flag on conflicting overrides.
+        for i: u64 in 0u64..rows.len() {
+            if rows[i].source == Source.Override && rows[i].flag == Flag.ConflictingOverrides {
+                rows[i].flag = Flag.Clear
+            }
+        }
+    }
+    if bug == 14u8 {
+        // Keeps the override pin but does not put the pinned target first.
+        for i: u64 in 0u64..rows.len() {
+            if rows[i].source == Source.Override && rows[i].flag == Flag.Clear && rows[i].chain.len() > 0u64 {
+                if rows[i].chain.len() > 1u64 {
+                    let first = model_target(rows[i].chain[0u64].provider, rows[i].chain[0u64].model)
+                    let second = model_target(rows[i].chain[1u64].provider, rows[i].chain[1u64].model)
+                    rows[i].chain[0u64] = second
+                    rows[i].chain[1u64] = first
+                } else {
+                    rows[i].chain = []
+                }
+            }
+        }
+    }
+    if bug == 15u8 {
+        // Keeps the override source and pin, clears the flag and substitutes the auto chain.
+        let auto = assign(copy_inputs(inputs, 0u64, false, false))
+        for i: u64 in 0u64..rows.len() {
+            if rows[i].source == Source.Override && rows[i].flag != Flag.Clear
+                && rows[i].flag != Flag.ConflictingOverrides {
+                let j: u64 = row_index(auto, rows[i].stage)
+                let chain: Vec<Target> = []
+                for k: u64 in 0u64..auto[j].chain.len() {
+                    chain.push(model_target(auto[j].chain[k].provider, auto[j].chain[k].model))
+                }
+                rows[i].flag = Flag.Clear
+                rows[i].chain = chain
+            }
+        }
+    }
+    if bug == 16u8 {
+        // Drops the override's escalation target.
+        for i: u64 in 0u64..rows.len() {
+            if rows[i].source == Source.Override && (rows[i].pinned is .Some(_)) {
+                rows[i].escalation = Option.None
+            }
+        }
+    }
+    rows
+}
+
+priv fn mutant_can_start(bug: u8, row: RouteRow) -> bool {
+    if bug == 3u8 { true } else { can_start(row) }
+}
+
+priv fn mutant_reset(bug: u8, overrides: Vec<Override>, stage: Stage) -> Vec<Override> {
+    if bug == 9u8 { reset(overrides, Stage.Coordinator) } else { reset(overrides, stage) }
+}
+
+priv fn fail_id(op: str, what: str) -> verify.FailureId {
+    verify.FailureId.invariant(op, verify.FailureKind.Custom(what.clone()))
+}
+
+/// INV-ROUTE-1 and INV-ROUTE-2 over one input configuration.
+priv fn spec_violations(bug: u8, inputs: Inputs, mut broken: Vec<verify.FailureId>) {
+    let rows = mutant_assign(bug, inputs)
+    let stages = all_stages()
+    for stage in stages {
+        let count: u64 = 0u64
+        for i: u64 in 0u64..rows.len() {
+            if rows[i].stage == stage { count = count + 1u64 }
+        }
+        if count != 1u64 {
+            broken.push(fail_id("INV-ROUTE-1", "one-row"))
+            return
+        }
+    }
+    let permuted = copy_inputs(inputs, 1u64, true, true)
+    if !(rows == mutant_assign(bug, permuted)) || !(rows == mutant_assign(bug, inputs)) {
+        broken.push(fail_id("INV-ROUTE-1", "deterministic"))
+        return
+    }
+    for i: u64 in 0u64..rows.len() {
+        let stage = rows[i].stage
+        if spec_script_stage(stage) {
+            if rows[i].chain.len() != 0u64 || (rows[i].escalation is .Some(_)) || (rows[i].pinned is .Some(_)) {
+                broken.push(fail_id("INV-ROUTE-1", "script-no-model"))
+            }
+        } else {
+            if rows[i].chain.len() == 0u64 && mutant_can_start(bug, rows[i]) {
+                broken.push(fail_id("INV-ROUTE-1", "unresolved-cannot-start"))
+            }
+            if rows[i].chain.len() > 0u64 && !mutant_can_start(bug, rows[i]) {
+                broken.push(fail_id("INV-ROUTE-1", "resolved-starts"))
+            }
+            for a: u64 in 0u64..rows[i].chain.len() {
+                if !spec_available(inputs, stage, rows[i].chain[a]) {
+                    let what: str = if spec_image_stage(stage) && spec_available(inputs, Stage.Planner, rows[i].chain[a]) {
+                        "image-capability"
+                    } else {
+                        "selected-ready-only"
+                    }
+                    broken.push(fail_id("INV-ROUTE-1", what))
+                }
+                for b: u64 in 0u64..a {
+                    if rows[i].chain[a] == rows[i].chain[b] {
+                        broken.push(fail_id("INV-ROUTE-1", "distinct-entries"))
+                    }
+                }
+            }
+            if !spec_overridden(inputs, stage) {
+                let any: bool = false
+                for p in inputs.presets {
+                    if p.tier == spec_tier(stage) && spec_available(inputs, stage, model_target(p.provider, p.model)) {
+                        any = true
+                    }
+                }
+                if rows[i].source != Source.Auto || any != (rows[i].chain.len() > 0u64) {
+                    broken.push(fail_id("INV-ROUTE-1", "resolved-iff-available"))
+                }
+            }
+        }
+    }
+    if broken.len() > 0u64 { return }
+    for o in inputs.overrides {
+        if spec_script_stage(o.stage) { continue }
+        let i: u64 = row_index(rows, o.stage)
+        let conflict: bool = false
+        for other in inputs.overrides {
+            if other.stage == o.stage && !(other.primary == o.primary) { conflict = true }
+        }
+        if rows[i].source != Source.Override {
+            broken.push(fail_id("INV-ROUTE-2", "override-survives"))
+        } else if conflict {
+            if rows[i].flag != Flag.ConflictingOverrides || rows[i].chain.len() != 0u64 {
+                broken.push(fail_id("INV-ROUTE-2", "conflict-flagged"))
+            }
+        } else {
+            let kept: bool = match rows[i].pinned {
+                Option.Some { value: p } => p == o.primary,
+                Option.None => false,
+            }
+            if !kept { broken.push(fail_id("INV-ROUTE-2", "override-survives")) }
+            if spec_available(inputs, o.stage, o.primary) {
+                if rows[i].flag != Flag.Clear || rows[i].chain.len() == 0u64 || !(rows[i].chain[0u64] == o.primary) {
+                    broken.push(fail_id("INV-ROUTE-2", "override-applied"))
+                }
+            } else if rows[i].flag == Flag.Clear || rows[i].chain.len() != 0u64 || can_start(rows[i]) {
+                broken.push(fail_id("INV-ROUTE-2", "flagged-never-replaced"))
+            }
+            match o.escalation {
+                Option.Some { value: e } => {
+                    let same: bool = match rows[i].escalation {
+                        Option.Some { value: got } => got == e,
+                        Option.None => false,
+                    }
+                    if !same || spec_available(inputs, o.stage, e) != (rows[i].escalation_flag == Flag.Clear) {
+                        broken.push(fail_id("INV-ROUTE-2", "escalation-override"))
+                    }
+                }
+                Option.None => {}
+            }
+        }
+    }
+    for o in inputs.overrides {
+        let only_stage: bool = true
+        for x in inputs.overrides {
+            if x.stage != o.stage { only_stage = false }
+        }
+        if only_stage {
+            let cleared = copy_inputs(inputs, 0u64, false, true)
+            cleared.overrides = mutant_reset(bug, inputs.overrides, o.stage)
+            if !(mutant_assign(bug, cleared) == mutant_assign(bug, copy_inputs(inputs, 0u64, false, false))) {
+                broken.push(fail_id("INV-ROUTE-2", "reset-restores-auto"))
+            }
+        }
+    }
+}
+
+/// Exhaustive model of provider selection, readiness, image capability, CLI priority, release
+/// presets and overrides, evaluated through `assign`.
+///
+/// `bug == 0`: the implementation. `1` order-dependent primary, `2` script stage gets a chain,
+/// `3` unresolved stage starts, `4` two rows for a stage, `5` text-only model for QA,
+/// `6` CLI readiness ignored, `7` removed-provider override silently replaced,
+/// `8` provider change drops overrides, `9` reset keeps the override,
+/// `10` resolved row flagged and cannot start, `11` duplicate chain entry,
+/// `12` available auto row left unresolved, `13` conflicting override unflagged,
+/// `14` available override pin not applied first, `15` flagged override silently replaced by
+/// the auto chain, `16` override escalation target dropped.
+@derive(Copy)
+struct RouteModel {
+    pub bug: u8,
+}
+
+@derive(Copy, Eq, Hash)
+struct RouteState {
+    pub selected: u64,
+    pub ready: u64,
+    pub images: u64,
+    pub codex_first: bool,
+    pub new_release: bool,
+    pub ovr: u64,
+}
+
+@derive(Copy, Eq, Hash)
+enum RouteAct {
+    Select { bit: u64 },
+    Ready { bit: u64 },
+    Image { bit: u64 },
+    Priority,
+    Release,
+    SetOverride { code: u64 },
+}
+
+impl verify.Named<RouteAct> for RouteModel {
+    fn action_name(_m: Self, a: RouteAct) -> str {
+        match (a) {
+            RouteAct.Select { bit } => "select ${bit}",
+            RouteAct.Ready { bit } => "ready ${bit}",
+            RouteAct.Image { bit } => "image ${bit}",
+            RouteAct.Priority => "priority",
+            RouteAct.Release => "release",
+            RouteAct.SetOverride { code } => "override ${code}",
+        }
+    }
+}
+
+priv fn has_bit(mask: u64, bit: u64) -> bool {
+    let pow: u64 = match bit {
+        0u64 => 1u64,
+        1u64 => 2u64,
+        2u64 => 4u64,
+        _ => 8u64,
+    }
+    (mask / pow) % 2u64 == 1u64
+}
+
+priv fn flip_bit(mask: u64, bit: u64) -> u64 {
+    let pow: u64 = match bit {
+        0u64 => 1u64,
+        1u64 => 2u64,
+        2u64 => 4u64,
+        _ => 8u64,
+    }
+    if has_bit(mask, bit) { mask - pow } else { mask + pow }
+}
+
+priv fn model_provider(i: u64) -> Provider {
+    match i {
+        0u64 => Provider.Vercel,
+        1u64 => Provider.Anthropic,
+        2u64 => Provider.ClaudeCli,
+        _ => Provider.CodexCli,
+    }
+}
+
+priv fn entry(provider: Provider, model: str, image_input: bool) -> CatalogEntry {
+    CatalogEntry { provider: provider, model: model.clone(), image_input: image_input }
+}
+
+priv fn preset(tier: Tier, provider: Provider, model: str) -> PresetEntry {
+    PresetEntry { tier: tier, provider: provider, model: model.clone() }
+}
+
+priv fn model_presets(new_release: bool) -> Vec<PresetEntry> {
+    let first: str = if new_release { "kimi" } else { "glm" }
+    let second: str = if new_release { "glm" } else { "kimi" }
+    [
+        preset(Tier.Ops, Provider.Vercel, "flash"),
+        preset(Tier.Ops, Provider.Anthropic, "sonnet"),
+        preset(Tier.Ops, Provider.ClaudeCli, "sonnet"),
+        preset(Tier.Build, Provider.Vercel, first),
+        preset(Tier.Build, Provider.Vercel, second),
+        preset(Tier.Build, Provider.Anthropic, "opus"),
+        preset(Tier.Build, Provider.ClaudeCli, "opus"),
+        preset(Tier.Build, Provider.CodexCli, "gpt"),
+        preset(Tier.Judgment, Provider.ClaudeCli, "opus"),
+        preset(Tier.Judgment, Provider.CodexCli, "gpt"),
+        preset(Tier.Judgment, Provider.Anthropic, "opus"),
+        preset(Tier.Judgment, Provider.Vercel, "vision"),
+        preset(Tier.Judgment, Provider.Vercel, first),
+        preset(Tier.Utility, Provider.Vercel, "flash"),
+        preset(Tier.Utility, Provider.Anthropic, "sonnet"),
+    ].to_vec()
+}
+
+priv fn model_overrides(code: u64) -> Vec<Override> {
+    let out: Vec<Override> = []
+    if code == 1u64 || code == 4u64 {
+        out.push(Override {
+            stage: Stage.Builder,
+            primary: model_target(Provider.Anthropic, "opus"),
+            escalation: Option.Some { value: model_target(Provider.ClaudeCli, "opus") },
+        })
+    }
+    if code == 2u64 {
+        out.push(Override { stage: Stage.QaTester, primary: model_target(Provider.Vercel, "vision"), escalation: Option.None })
+    }
+    if code == 3u64 {
+        out.push(Override { stage: Stage.Coordinator, primary: model_target(Provider.Vercel, "glm"), escalation: Option.None })
+    }
+    if code == 4u64 {
+        out.push(Override { stage: Stage.Builder, primary: model_target(Provider.Vercel, "kimi"), escalation: Option.None })
+    }
+    out
+}
+
+priv fn model_inputs(s: RouteState) -> Inputs {
+    let providers: Vec<ProviderState> = []
+    for i: u64 in 0u64..4u64 {
+        if has_bit(s.selected, i) {
+            providers.push(ProviderState { provider: model_provider(i), ready: has_bit(s.ready, i) })
+        }
+    }
+    let catalog: Vec<CatalogEntry> = [
+        entry(Provider.Vercel, "flash", false),
+        entry(Provider.Vercel, "glm", false),
+        entry(Provider.Vercel, "kimi", false),
+        entry(Provider.Vercel, "vision", has_bit(s.images, 0u64)),
+        entry(Provider.Anthropic, "sonnet", false),
+        entry(Provider.Anthropic, "opus", has_bit(s.images, 1u64)),
+        entry(Provider.ClaudeCli, "sonnet", false),
+        entry(Provider.ClaudeCli, "opus", has_bit(s.images, 2u64)),
+        entry(Provider.CodexCli, "gpt", false),
+    ].to_vec()
+    Inputs {
+        providers: providers,
+        catalog: catalog,
+        presets: model_presets(s.new_release),
+        overrides: model_overrides(s.ovr),
+        codex_first: s.codex_first,
+    }
+}
+
+impl verify.Model<RouteState, RouteAct> for RouteModel {
+    fn init(_m: Self, mut out: Vec<RouteState>) {
+        out.push(RouteState { selected: 0u64, ready: 0u64, images: 0u64, codex_first: false, new_release: false, ovr: 0u64 })
+    }
+
+    fn actions(_m: Self, s: RouteState, mut out: Vec<RouteAct>) {
+        for bit: u64 in 0u64..4u64 {
+            out.push(RouteAct.Select { bit: bit })
+            if has_bit(s.selected, bit) { out.push(RouteAct.Ready { bit: bit }) }
+        }
+        for bit: u64 in 0u64..3u64 {
+            out.push(RouteAct.Image { bit: bit })
+        }
+        out.push(RouteAct.Priority)
+        out.push(RouteAct.Release)
+        for code: u64 in 0u64..5u64 {
+            if code != s.ovr { out.push(RouteAct.SetOverride { code: code }) }
+        }
+    }
+
+    fn step(_m: Self, s: RouteState, a: RouteAct) -> Option<RouteState> {
+        let n: RouteState = s
+        match (a) {
+            RouteAct.Select { bit } => {
+                n.selected = flip_bit(s.selected, bit)
+                if has_bit(s.ready, bit) { n.ready = flip_bit(s.ready, bit) }
+            }
+            RouteAct.Ready { bit } => n.ready = flip_bit(s.ready, bit),
+            RouteAct.Image { bit } => n.images = flip_bit(s.images, bit),
+            RouteAct.Priority => n.codex_first = !s.codex_first,
+            RouteAct.Release => n.new_release = !s.new_release,
+            RouteAct.SetOverride { code } => n.ovr = code,
+        }
+        Option.Some { value: n }
+    }
+
+    fn check(m: Self, s: RouteState, mut broken: Vec<verify.FailureId>) {
+        spec_violations(m.bug, model_inputs(s), mut broken)
+    }
+}
+
+priv fn route_mutant(bug: u8, name: str, op: str, what: str) -> verify.BreakVerdict {
+    let proof = verify.spec<RouteModel, RouteState, RouteAct>(RouteModel { bug: bug })
+        .try_explore(.{ name: name.clone() }).verdict
+    verify.breaks(name, proof, op: .Some(op.clone()), kind: .Some(verify.FailureKind.Custom(what.clone())))
+}
+
+test "INV-ROUTE-1 and INV-ROUTE-2: exhaustive routing model is proved" {
+    let found = verify.spec<RouteModel, RouteState, RouteAct>(RouteModel { bug: 0u8 })
+        .try_explore(.{ name: "routing" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    // 81 selected/ready combinations x 8 image x 2 priority x 2 release x 5 override codes.
+    assert found.space.states_len() == 12960u64
+}
+
+test "INV-ROUTE-1 mutation: order dependence, script chain, unresolved start and duplicate rows are caught" {
+    verify.assert_all_break([
+        route_mutant(1u8, "route_order", "INV-ROUTE-1", "deterministic"),
+        route_mutant(2u8, "route_script_chain", "INV-ROUTE-1", "script-no-model"),
+        route_mutant(3u8, "route_unresolved_starts", "INV-ROUTE-1", "unresolved-cannot-start"),
+        route_mutant(4u8, "route_two_chains", "INV-ROUTE-1", "one-row"),
+    ])
+}
+
+test "INV-ROUTE-1 mutation: text-only QA model and ignored CLI readiness are caught" {
+    verify.assert_all_break([
+        route_mutant(5u8, "route_text_only_qa", "INV-ROUTE-1", "image-capability"),
+        route_mutant(6u8, "route_not_ready", "INV-ROUTE-1", "selected-ready-only"),
+    ])
+}
+
+test "INV-ROUTE-2 mutation: silent replacement, dropped override and broken reset are caught" {
+    verify.assert_all_break([
+        route_mutant(7u8, "route_silent_replace", "INV-ROUTE-2", "override-survives"),
+        route_mutant(8u8, "route_drop_override", "INV-ROUTE-2", "override-survives"),
+        route_mutant(9u8, "route_bad_reset", "INV-ROUTE-2", "reset-restores-auto"),
+    ])
+}
+
+test "INV-ROUTE-1 mutation: resolved-start, duplicate-chain and availability checks are caught" {
+    verify.assert_all_break([
+        route_mutant(10u8, "route_resolved_flagged", "INV-ROUTE-1", "resolved-starts"),
+        route_mutant(11u8, "route_duplicate_chain", "INV-ROUTE-1", "distinct-entries"),
+        route_mutant(12u8, "route_available_unresolved", "INV-ROUTE-1", "resolved-iff-available"),
+    ])
+}
+
+test "INV-ROUTE-2 mutation: conflict, applied override, flagged replacement and escalation are caught" {
+    verify.assert_all_break([
+        route_mutant(13u8, "route_conflict_unflagged", "INV-ROUTE-2", "conflict-flagged"),
+        route_mutant(14u8, "route_override_not_first", "INV-ROUTE-2", "override-applied"),
+        route_mutant(15u8, "route_flagged_replaced", "INV-ROUTE-2", "flagged-never-replaced"),
+        route_mutant(16u8, "route_escalation_dropped", "INV-ROUTE-2", "escalation-override"),
+    ])
+}
+
+priv fn route_reach_body(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    let m = RouteModel { bug: 0u8 }
+    let s = RouteState { selected: 0u64, ready: 0u64, images: 0u64, codex_first: false, new_release: false, ovr: 0u64 }
+    for _i: u64 in 0u64..32u64 {
+        let acts: Vec<RouteAct> = []
+        verify.Model.actions(m, s, mut acts)
+        let .Some { value: act } = acts.get_cloned(t.pick(acts.len())) else {
+            return verify.Check.fail("routing", verify.FailureKind.Custom("action-get"), "missing action")
+        }
+        let .Some { value: next } = verify.Model.step(m, s, act) else {
+            return verify.Check.fail("routing", verify.FailureKind.Custom("step"), "enabled action refused")
+        }
+        s = next
+        let rows = assign(model_inputs(s))
+        let builder: u64 = row_index(rows, Stage.Builder)
+        let reviewer: u64 = row_index(rows, Stage.Reviewer)
+        let qa: u64 = row_index(rows, Stage.QaTester)
+        rt.sometimes("override_applied", rows[builder].source == Source.Override && rows[builder].flag == Flag.Clear)
+        rt.sometimes("override_provider_removed", rows[builder].flag == Flag.ProviderRemoved)
+        rt.sometimes("override_provider_not_ready", rows[builder].flag == Flag.ProviderNotReady)
+        rt.sometimes("override_model_unavailable", rows[qa].flag == Flag.ModelUnavailable)
+        rt.sometimes("image_stage_unresolved", rows[qa].source == Source.Auto && rows[qa].chain.len() == 0u64 && rows[reviewer].chain.len() > 0u64)
+        rt.sometimes("image_stage_resolved", rows[qa].chain.len() > 0u64)
+        rt.sometimes("reviewer_differs_from_builder", rows[reviewer].chain.len() > 0u64 && rows[builder].chain.len() > 0u64 && rows[reviewer].chain[0u64].model != rows[builder].chain[0u64].model)
+        rt.sometimes("builder_escalates", can_escalate(rows[builder]))
+    }
+    verify.Check.Pass
+}
+
+test "INV-ROUTE-1/2 anti-vacuity: randomized model walk reaches key states" {
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "override_applied")
+    reach.expect(.Sometimes, "override_provider_removed")
+    reach.expect(.Sometimes, "override_provider_not_ready")
+    reach.expect(.Sometimes, "override_model_unavailable")
+    reach.expect(.Sometimes, "image_stage_unresolved")
+    reach.expect(.Sometimes, "image_stage_resolved")
+    reach.expect(.Sometimes, "reviewer_differs_from_builder")
+    reach.expect(.Sometimes, "builder_escalates")
+    let proof = verify.simulate_with(
+        "routing_reach",
+        verify.CampaignOptions { seed: 61u64, trials: 128u64, shrink_replays: 64u64 },
+        mut reach,
+        route_reach_body,
+    )
+    proof.assert_ok()
+    reach.assert_all()
+}
+
+priv fn any_provider(i: u64) -> Provider {
+    match i {
+        0u64 => Provider.Vercel,
+        1u64 => Provider.OpenRouter,
+        2u64 => Provider.OpenCodeGo,
+        3u64 => Provider.Anthropic,
+        4u64 => Provider.OpenAi,
+        5u64 => Provider.Xai,
+        6u64 => Provider.ClaudeCli,
+        _ => Provider.CodexCli,
+    }
+}
+
+priv fn any_model(i: u64) -> str {
+    match i {
+        0u64 => "m0",
+        1u64 => "m1",
+        _ => "m2",
+    }
+}
+
+priv fn any_tier(i: u64) -> Tier {
+    match i {
+        0u64 => Tier.Ops,
+        1u64 => Tier.Build,
+        2u64 => Tier.Judgment,
+        _ => Tier.Utility,
+    }
+}
+
+priv fn any_target(mut t: std.Tape) -> Target {
+    let p: u64 = t.uint_span(0u64, 7u64)
+    let m: u64 = t.uint_span(0u64, 2u64)
+    model_target(any_provider(p), any_model(m))
+}
+
+priv fn any_inputs(mut t: std.Tape) -> Inputs {
+    let providers: Vec<ProviderState> = []
+    let np: u64 = t.uint_span(0u64, 6u64)
+    for _i: u64 in 0u64..np {
+        let p: u64 = t.uint_span(0u64, 7u64)
+        let r: u64 = t.uint_span(0u64, 3u64)
+        providers.push(ProviderState { provider: any_provider(p), ready: r != 0u64 })
+    }
+    let catalog: Vec<CatalogEntry> = []
+    let nc: u64 = t.uint_span(0u64, 16u64)
+    for _i: u64 in 0u64..nc {
+        let p: u64 = t.uint_span(0u64, 7u64)
+        let m: u64 = t.uint_span(0u64, 2u64)
+        let img: u64 = t.uint_span(0u64, 1u64)
+        catalog.push(entry(any_provider(p), any_model(m), img == 1u64))
+    }
+    let presets: Vec<PresetEntry> = []
+    let npr: u64 = t.uint_span(0u64, 16u64)
+    for _i: u64 in 0u64..npr {
+        let tier: u64 = t.uint_span(0u64, 3u64)
+        let target = any_target(mut t)
+        presets.push(PresetEntry { tier: any_tier(tier), provider: target.provider, model: target.model.clone() })
+    }
+    let overrides: Vec<Override> = []
+    let no: u64 = t.uint_span(0u64, 3u64)
+    let stages = all_stages()
+    for _i: u64 in 0u64..no {
+        let s: u64 = t.uint_span(0u64, 16u64)
+        let primary = any_target(mut t)
+        let has_esc: u64 = t.uint_span(0u64, 1u64)
+        let escalation: Option<Target> = if has_esc == 1u64 { Option.Some { value: any_target(mut t) } } else { Option.None }
+        if !spec_overridden_stage(overrides, stages[s]) {
+            overrides.push(Override { stage: stages[s], primary: primary, escalation: escalation })
+        }
+    }
+    let codex: u64 = t.uint_span(0u64, 1u64)
+    Inputs { providers: providers, catalog: catalog, presets: presets, overrides: overrides, codex_first: codex == 1u64 }
+}
+
+priv fn spec_overridden_stage(overrides: Vec<Override>, stage: Stage) -> bool {
+    for o in overrides {
+        if o.stage == stage { return true }
+    }
+    false
+}
+
+test "INV-ROUTE-1/2 properties: random catalogs, permutations, overrides and reset" {
+    verify.property(name: "route_spec", seed: 71u64, trials: 512u64, shrink_replays: 64u64) { mut t =>
+        let inputs = any_inputs(mut t)
+        let rotate: u64 = t.uint_span(0u64, 15u64)
+        let reverse: u64 = t.uint_span(0u64, 1u64)
+        let rows = assign(inputs)
+        let broken: Vec<verify.FailureId> = []
+        spec_violations(0u8, inputs, mut broken)
+        let same: bool = rows == assign(copy_inputs(inputs, rotate, reverse == 1u64, true))
+        let resets: bool = true
+        for stage in all_stages() {
+            let cleared = copy_inputs(inputs, 0u64, false, true)
+            cleared.overrides = reset(inputs.overrides, stage)
+            let after = assign(cleared)
+            let auto = assign(copy_inputs(inputs, 0u64, false, false))
+            let i: u64 = row_index(after, stage)
+            // Reviewer's auto choice depends on Builder's row, which may still be overridden.
+            if stage != Stage.Reviewer && !(after[i] == auto[i]) { resets = false }
+        }
+        broken.len() == 0u64 && same && resets
+    }
+}
+
+test "INV-ROUTE-1: script rows, local CLI readiness, image stages and tier preference" {
+    assert cli_ready(CliStatus { installed: true, signed_in: true })
+    assert !cli_ready(CliStatus { installed: true, signed_in: false })
+    assert !cli_ready(CliStatus { installed: false, signed_in: true })
+    assert all_stages().len() == 17u64
+    let script: u64 = 0u64
+    for stage in all_stages() {
+        if !is_model_caller(stage) { script = script + 1u64 }
+        assert is_model_caller(stage) != spec_script_stage(stage)
+    }
+    assert script == 7u64
+
+    let all = model_inputs(RouteState { selected: 15u64, ready: 15u64, images: 7u64, codex_first: false, new_release: false, ovr: 0u64 })
+    let rows = assign(all)
+    assert rows[row_index(rows, Stage.Releaser)].chain[0u64] == model_target(Provider.Vercel, "flash")
+    assert rows[row_index(rows, Stage.Builder)].chain[0u64] == model_target(Provider.Vercel, "glm")
+    assert rows[row_index(rows, Stage.Planner)].chain[0u64] == model_target(Provider.ClaudeCli, "opus")
+    assert rows[row_index(rows, Stage.FeedbackClassification)].chain[0u64] == model_target(Provider.Vercel, "flash")
+    assert rows[row_index(rows, Stage.Builder)].escalation == Option.Some { value: model_target(Provider.ClaudeCli, "opus") }
+
+    let codex = model_inputs(RouteState { selected: 15u64, ready: 15u64, images: 7u64, codex_first: true, new_release: false, ovr: 0u64 })
+    let crows = assign(codex)
+    assert crows[row_index(crows, Stage.Planner)].chain[0u64] == model_target(Provider.CodexCli, "gpt")
+
+    // Claude CLI only, both for Builder and Reviewer: one model, so Reviewer keeps it.
+    let claude = model_inputs(RouteState { selected: 4u64, ready: 4u64, images: 0u64, codex_first: false, new_release: false, ovr: 0u64 })
+    let lrows = assign(claude)
+    assert lrows[row_index(lrows, Stage.Reviewer)].chain[0u64] == model_target(Provider.ClaudeCli, "opus")
+    assert !can_start(lrows[row_index(lrows, Stage.QaTester)])
+    assert !can_start(lrows[row_index(lrows, Stage.DesignExplorer)])
+    assert !can_start(lrows[row_index(lrows, Stage.FeedbackClassification)])
+    assert can_start(lrows[row_index(lrows, Stage.Coordinator)])
+}
+
+// INV-ROUTE-4
+
+priv fn kind_at(i: u64) -> AttemptKind {
+    match i {
+        0u64 => AttemptKind.Primary,
+        1u64 => AttemptKind.Retry,
+        2u64 => AttemptKind.Escalation,
+        3u64 => AttemptKind.Failover,
+        _ => AttemptKind.Classification,
+    }
+}
+
+priv fn billing_at(i: u64) -> Billing {
+    match i {
+        0u64 => Billing.LocalSubscription,
+        1u64 => Billing.IncludedAllowance,
+        2u64 => Billing.PayAsYouGo,
+        _ => Billing.Unknown,
+    }
+}
+
+priv fn price_at(i: u64) -> PriceClass {
+    match i {
+        0u64 => PriceClass.OpenWeight,
+        1u64 => PriceClass.Frontier,
+        _ => PriceClass.Unknown,
+    }
+}
+
+priv fn pause_at(i: u64) -> BudgetPause {
+    match i {
+        0u64 => BudgetPause.Open,
+        1u64 => BudgetPause.SoftPaused,
+        _ => BudgetPause.HardPaused,
+    }
+}
+
+/// `bug == 0`: the implementation. `1` failover skips the budget pause, `2` escalation skips the
+/// spillover rule, `3` unknown billing treated as included, `4` classification skips the budget
+/// pause, `5` soft pause ignored, `6` unknown price treated as open-weight, `7` Releaser not
+/// treated as a cheap stage, `8` script stage attempts a model, `9` permitted attempt denied.
+@derive(Copy)
+struct GuardModel {
+    pub bug: u8,
+}
+
+@derive(Copy, Eq, Hash)
+struct GuardState {
+    pub stage: u64,
+    pub kind: u64,
+    pub billing: u64,
+    pub price: u64,
+    pub pause: u64,
+    pub allow: bool,
+    pub tried: bool,
+    pub ran: bool,
+}
+
+@derive(Copy, Eq, Hash)
+enum GuardAct {
+    Dispatch,
+}
+
+impl verify.Named<GuardAct> for GuardModel {
+    fn action_name(_m: Self, a: GuardAct) -> str {
+        match (a) {
+            GuardAct.Dispatch => "dispatch",
+        }
+    }
+}
+
+priv fn guard_attempt(s: GuardState) -> Attempt {
+    let stages = all_stages()
+    Attempt {
+        stage: stages[s.stage],
+        kind: kind_at(s.kind),
+        billing: billing_at(s.billing),
+        price: price_at(s.price),
+        pause: pause_at(s.pause),
+        allow_payg_frontier_spillover: s.allow,
+    }
+}
+
+priv fn mutant_admit(bug: u8, a: Attempt) -> Admission {
+    let x: Attempt = a
+    if bug == 1u8 && a.kind == AttemptKind.Failover { x.pause = BudgetPause.Open }
+    if bug == 2u8 && a.kind == AttemptKind.Escalation { x.allow_payg_frontier_spillover = true }
+    if bug == 3u8 && a.billing == Billing.Unknown { x.billing = Billing.IncludedAllowance }
+    if bug == 4u8 && a.kind == AttemptKind.Classification { x.pause = BudgetPause.Open }
+    if bug == 5u8 && a.pause == BudgetPause.SoftPaused { x.pause = BudgetPause.Open }
+    if bug == 6u8 && a.price == PriceClass.Unknown { x.price = PriceClass.OpenWeight }
+    if bug == 7u8 && a.stage == Stage.Releaser { x.allow_payg_frontier_spillover = true }
+    if bug == 8u8 && spec_script_stage(a.stage) { x.stage = Stage.Planner }
+    if bug == 9u8 && !spec_script_stage(a.stage) && a.pause == BudgetPause.Open && !spec_spillover(a) {
+        x.pause = BudgetPause.SoftPaused
+    }
+    admit(x)
+}
+
+priv fn spec_cheap_stage(s: Stage) -> bool {
+    s == Stage.Releaser || s == Stage.Builder || s == Stage.Fixer || s == Stage.ErrorFixer
+        || s == Stage.FeedbackClassification
+}
+
+priv fn spec_spillover(a: Attempt) -> bool {
+    spec_cheap_stage(a.stage)
+        && (a.billing == Billing.PayAsYouGo || a.billing == Billing.Unknown)
+        && (a.price == PriceClass.Frontier || a.price == PriceClass.Unknown)
+        && !a.allow_payg_frontier_spillover
+}
+
+impl verify.Model<GuardState, GuardAct> for GuardModel {
+    fn init(_m: Self, mut out: Vec<GuardState>) {
+        for stage: u64 in 0u64..17u64 {
+            for kind: u64 in 0u64..5u64 {
+                for billing: u64 in 0u64..4u64 {
+                    for price: u64 in 0u64..3u64 {
+                        for pause: u64 in 0u64..3u64 {
+                            for allow in [false, true] {
+                                out.push(GuardState {
+                                    stage: stage,
+                                    kind: kind,
+                                    billing: billing,
+                                    price: price,
+                                    pause: pause,
+                                    allow: allow,
+                                    tried: false,
+                                    ran: false,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn actions(_m: Self, s: GuardState, mut out: Vec<GuardAct>) {
+        if !s.tried { out.push(GuardAct.Dispatch) }
+    }
+
+    fn step(m: Self, s: GuardState, _a: GuardAct) -> Option<GuardState> {
+        if s.tried { return Option.None }
+        let n: GuardState = s
+        n.tried = true
+        n.ran = mutant_admit(m.bug, guard_attempt(s)) == Admission.Allow
+        Option.Some { value: n }
+    }
+
+    fn check(_m: Self, s: GuardState, mut broken: Vec<verify.FailureId>) {
+        if !s.tried { return }
+        let a = guard_attempt(s)
+        if s.ran {
+            if spec_script_stage(a.stage) {
+                broken.push(fail_id("INV-ROUTE-4", "script-never-attempts"))
+            }
+            if a.pause != BudgetPause.Open {
+                broken.push(fail_id("INV-ROUTE-4", "budget-pause"))
+            }
+            if spec_spillover(a) {
+                broken.push(fail_id("INV-ROUTE-4", "spillover-opt-in"))
+            }
+        } else if !spec_script_stage(a.stage) && a.pause == BudgetPause.Open && !spec_spillover(a) {
+            broken.push(fail_id("INV-ROUTE-4", "permitted-runs"))
+        }
+    }
+}
+
+priv fn guard_mutant(bug: u8, name: str, what: str) -> verify.BreakVerdict {
+    let proof = verify.spec<GuardModel, GuardState, GuardAct>(GuardModel { bug: bug })
+        .try_explore(.{ name: name.clone() }).verdict
+    verify.breaks(name, proof, op: .Some("INV-ROUTE-4"), kind: .Some(verify.FailureKind.Custom(what.clone())))
+}
+
+test "INV-ROUTE-4: exhaustive attempt guard model is proved with reachable witness states" {
+    let found = verify.spec<GuardModel, GuardState, GuardAct>(GuardModel { bug: 0u8 })
+        .try_explore(.{ name: "attempt_guard" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "failover_blocked_by_budget")
+    reach.expect(.Sometimes, "escalation_blocked_by_spillover")
+    reach.expect(.Sometimes, "opted_in_spillover_runs")
+    reach.expect(.Sometimes, "included_allowance_frontier_runs")
+    reach.expect(.Sometimes, "judgment_payg_frontier_runs")
+    let space = found.space
+    for idx: u64 in 0u64..space.states_len() {
+        match space.get_cloned(idx) {
+            Option.Some { value: s } => {
+                let a = guard_attempt(s)
+                let paid_frontier: bool = a.billing == Billing.PayAsYouGo && a.price == PriceClass.Frontier
+                reach.sometimes("failover_blocked_by_budget", s.tried && !s.ran && a.kind == AttemptKind.Failover && a.pause == BudgetPause.HardPaused)
+                reach.sometimes("escalation_blocked_by_spillover", s.tried && !s.ran && a.kind == AttemptKind.Escalation && a.pause == BudgetPause.Open && a.stage == Stage.Builder && paid_frontier)
+                reach.sometimes("opted_in_spillover_runs", s.ran && s.allow && a.stage == Stage.Builder && paid_frontier)
+                reach.sometimes("included_allowance_frontier_runs", s.ran && !s.allow && a.stage == Stage.Builder && a.billing == Billing.IncludedAllowance && a.price == PriceClass.Frontier)
+                reach.sometimes("judgment_payg_frontier_runs", s.ran && !s.allow && a.stage == Stage.Reviewer && paid_frontier)
+            }
+            Option.None => {}
+        }
+    }
+    reach.assert_all()
+}
+
+test "INV-ROUTE-4 mutation: budget and spillover bypasses are caught" {
+    verify.assert_all_break([
+        guard_mutant(1u8, "guard_failover_budget", "budget-pause"),
+        guard_mutant(2u8, "guard_escalation_spillover", "spillover-opt-in"),
+        guard_mutant(3u8, "guard_unknown_billing", "spillover-opt-in"),
+        guard_mutant(4u8, "guard_classification_budget", "budget-pause"),
+        guard_mutant(5u8, "guard_soft_pause", "budget-pause"),
+        guard_mutant(6u8, "guard_unknown_price", "spillover-opt-in"),
+        guard_mutant(7u8, "guard_releaser_cheap", "spillover-opt-in"),
+    ])
+}
+
+test "INV-ROUTE-4 mutation: script attempts and wrongly denied permitted attempts are caught" {
+    verify.assert_all_break([
+        guard_mutant(8u8, "guard_script_attempts", "script-never-attempts"),
+        guard_mutant(9u8, "guard_permitted_denied", "permitted-runs"),
+    ])
+}
