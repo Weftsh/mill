@@ -125,6 +125,107 @@ priv fn job_hook_smoke() -> bool {
     receiver.record_terminal(1u64, mill.jobs.JobState.Succeeded)
 }
 
+/// Runs one PostHog delivery, mapping occurrence and deploy-watch decision through the core.
+priv fn posthog_smoke() -> bool {
+    if mill.posthog.timestamp_stale(1000u64, 1300u64) {
+        return false
+    }
+    let config = mill.posthog.RepoConfig { repo_id: 7u64, project_id: 55u64 }
+    let webhook = mill.posthog.Webhook {
+        event_id: "smoke-event",
+        kind: mill.posthog.EventKind.Error,
+        mapping_kind: mill.posthog.MappingKind.Error,
+        mapping_item: "smoke-item",
+        repo_id: 7u64,
+        project_id: 55u64,
+        timestamp: 1000u64,
+        received_at: 1300u64,
+        body_bytes: 128u64,
+        signature: mill.posthog.Signature.Verified,
+    }
+    if mill.posthog.check_webhook(config, webhook).is_some() {
+        return false
+    }
+    let response = mill.posthog.webhook_response(config, webhook)
+    if mill.posthog.response_status(response) != 202u16 {
+        return false
+    }
+    let receiver: mill.posthog.PostHogReceiver = mill.posthog.PostHogReceiver.new()
+    let accepted = receiver.receive(config, webhook)
+    if accepted != mill.posthog.Response.Accepted
+        || receiver.accepted_count() != 1u64
+        || receiver.event(7u64, "smoke-event").is_none() {
+        return false
+    }
+    let key = mill.posthog.error_mapping_key(7u64, Option.None, "smoke-fingerprint")
+    let feedback_key = mill.posthog.feedback_mapping_key(7u64, "smoke-feedback")
+    let deploy_map_key = mill.posthog.deploy_mapping_key(7u64, "smoke-sha")
+    let marker = mill.posthog.hidden_marker(key)
+    if !marker.contains(mill.posthog.canonical_mapping_key(key))
+        || feedback_key.item != "smoke-feedback"
+        || deploy_map_key.item != "smoke-sha" {
+        return false
+    }
+    let issues: Vec<mill.posthog.MarkerIssue> = [
+        mill.posthog.MarkerIssue { issue_number: 1u64, marker: marker.clone() },
+    ]
+    if mill.posthog.lookup_by_marker(issues, key) != (Option.Some { value: 1u64 }) {
+        return false
+    }
+    let store: mill.posthog.PostHogMappingStore = mill.posthog.PostHogMappingStore.new()
+    let _ = store.record_occurrence(key)
+    let _ = store.record_occurrence(key)
+    let issue = store.ensure_issue(key, Option.None)
+    let issue_ok: bool = match issue {
+        mill.posthog.IssueOutcome.Created { issue_number, marker: created } => {
+            issue_number == 1u64 && created == marker
+        }
+        _ => false,
+    }
+    if !issue_ok || store.mapping_count() != 1u64 || store.mapping(key).is_none() {
+        return false
+    }
+    if store.issue_update(key, 100u64) != (mill.posthog.UpdateOutcome.Issued { pending: 1u64 }) {
+        return false
+    }
+    let thresholds = mill.posthog.Thresholds {
+        min_errors_per_min: 5u64,
+        spike_multiplier: 3u64,
+        sustained_min: 3u64,
+        min_absolute_increase: 6u64,
+    }
+    let read = mill.posthog.Read {
+        state: mill.posthog.ReadState.Clean,
+        baseline_per_min: 0u64,
+        post_per_min: 6u64,
+        sustained_min: 3u64,
+    }
+    if !mill.posthog.spike_confirmed(read, thresholds)
+        || mill.posthog.deploy_decision(read, thresholds) != mill.posthog.DeployDecision.OpenRevert {
+        return false
+    }
+    let watcher: mill.posthog.DeployWatcher = mill.posthog.DeployWatcher.new()
+    let deploy_key = mill.posthog.DeployKey { repo_id: 7u64, deploy_sha: "smoke-sha" }
+    if !watcher.observe(deploy_key, read) {
+        return false
+    }
+    if watcher.watch(deploy_key).is_none() {
+        return false
+    }
+    let opened: bool = match watcher.open_revert(deploy_key, "smoke-head-a", thresholds) {
+        mill.posthog.OpenOutcome.Opened { pr_number } => pr_number == 1u64,
+        _ => false,
+    }
+    if !opened
+        || !watcher.push_revert_head(deploy_key, "smoke-head-b")
+        || watcher.approve(deploy_key, "smoke-head-a", true)
+        || watcher.approve(deploy_key, "smoke-head-b", false)
+        || watcher.merge_revert(deploy_key) {
+        return false
+    }
+    watcher.approve(deploy_key, "smoke-head-b", true) && watcher.merge_revert(deploy_key)
+}
+
 /// Runs one profile, lifecycle, trust and cache path through the environment core.
 priv fn env_smoke() -> bool {
     let layers: Vec<Vec<mill.env.EnvEntry>> = [
@@ -379,5 +480,6 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let hook: str = if job_hook_smoke() { "" } else { " job-hook=broken" }
     let env: str = if env_smoke() { "" } else { " env=broken" }
     let broker: str = if broker_smoke() { "" } else { " broker=broken" }
-    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${hook}${env}${broker}\n")?
+    let posthog: str = if posthog_smoke() { "" } else { " posthog=broken" }
+    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${hook}${env}${broker}${posthog}\n")?
 }
