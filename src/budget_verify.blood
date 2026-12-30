@@ -1,0 +1,1085 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.budget
+
+priv fn ok_backstop() -> Backstop {
+    Backstop.ProviderCap { cap_ref: "gateway:test-cap" }
+}
+
+priv fn ok_caps() -> JobCaps {
+    JobCaps { max_tokens: Option.Some { value: 1000u64 }, max_time_secs: Option.Some { value: 60u64 } }
+}
+
+priv fn idle() -> Reservation {
+    Reservation { amount: 0u64, remaining: 0u64, recorded: 0u64, open: false }
+}
+
+priv fn capped(soft: Option<u64>, hard: u64) -> Period {
+    new_period(soft, Option.Some { value: hard })
+}
+
+// The models below restate the ledger rules independently of src/budget.blood; the
+// transition-equivalence tests compare the two on every reachable state.
+
+priv fn m_fits(w: Period, amount: u64, slack: u64) -> bool {
+    match w.hard {
+        Option.Some { value } => w.spent + w.reserved + amount <= value + slack,
+        Option.None => true,
+    }
+}
+
+priv fn m_near(w: Period, margin: u64) -> bool {
+    match w.hard {
+        Option.Some { value } => (w.spent > 0u64 && w.spent + margin >= value) || w.spent + w.reserved > value,
+        Option.None => false,
+    }
+}
+
+priv fn m_charge(w: Period, covered: u64, cost: u64, margin: u64) -> Period {
+    let n: Period = w
+    n.reserved = w.reserved - covered
+    n.spent = w.spent + cost
+    n.overrun = w.overrun + cost - covered
+    if m_near(n, margin) { n.hard_stop = true }
+    if w.gate == SoftGate.Clear {
+        match w.soft {
+            Option.Some { value } => {
+                if n.spent >= value { n.gate = SoftGate.Paused }
+            }
+            Option.None => {}
+        }
+    }
+    n
+}
+
+priv fn m_record(p: Project, r: Reservation, cost: u64) -> Option<Step> {
+    if !r.open || cost == 0u64 { return Option.None }
+    let covered: u64 = if cost > r.remaining { r.remaining } else { cost }
+    let n: Project = p
+    n.daily = m_charge(p.daily, covered, cost, p.margin)
+    n.monthly = m_charge(p.monthly, covered, cost, p.margin)
+    let res: Reservation = r
+    res.remaining = r.remaining - covered
+    res.recorded = r.recorded + cost
+    Option.Some { value: Step { project: n, reservation: res } }
+}
+
+priv fn sat_sub(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+priv fn m_roll(w: Period, margin: u64) -> Period {
+    let n: Period = w
+    n.spent = 0u64
+    n.overrun = 0u64
+    if w.gate == SoftGate.Acked { n.gate = SoftGate.Clear }
+    n.hard_stop = false
+    if m_near(n, margin) { n.hard_stop = true }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// INV-BUDGET-1: money ledger, one project, daily and monthly caps, two jobs.
+
+/// `bug == 0`: correct machine.
+/// `1`: admission may pass a hard cap by one. `2`: monthly check skipped. `3`: daily check
+/// skipped. `4`: a closed reservation can be released again. `5`: close does not release.
+/// `6`: usage does not draw down the reservation. `7`: usage is not bounded by job caps.
+/// `8`: usage is not counted against the month.
+@derive(Copy)
+struct MoneyModel {
+    pub bug: u8,
+}
+
+@derive(Copy, Eq, Hash)
+struct MoneyJob {
+    pub r: Reservation,
+    pub released: u64,
+}
+
+@derive(Copy, Eq, Hash)
+struct MoneyState {
+    pub p: Project,
+    pub a: MoneyJob,
+    pub b: MoneyJob,
+    pub daily_usage: u64,
+    pub monthly_usage: u64,
+}
+
+@derive(Copy, Eq, Hash)
+enum MoneyAct {
+    Reserve { job: u8, amount: u64 },
+    Record { job: u8, cost: u64 },
+    Close { job: u8 },
+    Settle { job: u8 },
+    Reset { window: Window },
+}
+
+impl verify.Named<MoneyAct> for MoneyModel {
+    fn action_name(_m: Self, a: MoneyAct) -> str {
+        match (a) {
+            MoneyAct.Reserve { job, amount } => "reserve job ${job} amount ${amount}",
+            MoneyAct.Record { job, cost } => "record job ${job} cost ${cost}",
+            MoneyAct.Close { job } => "close job ${job}",
+            MoneyAct.Settle { job } => "settle job ${job}",
+            MoneyAct.Reset { window } => match (window) {
+                Window.Daily => "reset daily",
+                Window.Monthly => "reset monthly",
+            },
+        }
+    }
+}
+
+priv fn money_job(s: MoneyState, job: u8) -> MoneyJob {
+    if job == 0u8 { s.a } else { s.b }
+}
+
+priv fn money_put(s: MoneyState, job: u8, j: MoneyJob) -> MoneyState {
+    let n: MoneyState = s
+    if job == 0u8 { n.a = j } else { n.b = j }
+    n
+}
+
+priv fn money_init() -> MoneyState {
+    let job = MoneyJob { r: idle(), released: 0u64 }
+    MoneyState {
+        p: new_project(capped(Option.None, 3u64), capped(Option.None, 5u64), 1u64),
+        a: job,
+        b: job,
+        daily_usage: 0u64,
+        monthly_usage: 0u64,
+    }
+}
+
+priv fn money_reserve(m: MoneyModel, p: Project, amount: u64) -> Option<Step> {
+    if amount == 0u64 || p.daily.hard_stop || p.monthly.hard_stop { return Option.None }
+    if p.daily.gate == SoftGate.Paused || p.monthly.gate == SoftGate.Paused { return Option.None }
+    let slack: u64 = if m.bug == 1u8 { 1u64 } else { 0u64 }
+    if m.bug != 3u8 && !m_fits(p.daily, amount, slack) { return Option.None }
+    if m.bug != 2u8 && !m_fits(p.monthly, amount, slack) { return Option.None }
+    let n: Project = p
+    n.daily.reserved = p.daily.reserved + amount
+    n.monthly.reserved = p.monthly.reserved + amount
+    let r = Reservation { amount: amount, remaining: amount, recorded: 0u64, open: true }
+    Option.Some { value: Step { project: n, reservation: r } }
+}
+
+priv fn money_record(m: MoneyModel, p: Project, r: Reservation, cost: u64) -> Option<Step> {
+    let .Some { value: step } = m_record(p, r, cost) else { return Option.None }
+    let out: Step = step
+    if m.bug == 6u8 {
+        out.project.daily.reserved = p.daily.reserved
+        out.project.monthly.reserved = p.monthly.reserved
+    }
+    if m.bug == 8u8 { out.project.monthly.spent = p.monthly.spent }
+    Option.Some { value: out }
+}
+
+priv fn money_close(m: MoneyModel, p: Project, r: Reservation) -> Option<Step> {
+    let again: bool = m.bug == 4u8 && !r.open && r.amount > 0u64
+    if !r.open && !again { return Option.None }
+    let back: u64 = if again { sat_sub(r.amount, r.recorded) } else { r.remaining }
+    if again && back == 0u64 { return Option.None }
+    let n: Project = p
+    if m.bug != 5u8 {
+        n.daily.reserved = sat_sub(p.daily.reserved, back)
+        n.monthly.reserved = sat_sub(p.monthly.reserved, back)
+    }
+    let res: Reservation = r
+    res.remaining = 0u64
+    res.open = false
+    Option.Some { value: Step { project: n, reservation: res } }
+}
+
+impl verify.Model<MoneyState, MoneyAct> for MoneyModel {
+    fn init(_m: Self, mut out: Vec<MoneyState>) {
+        out.push(money_init())
+    }
+
+    fn actions(m: Self, s: MoneyState, mut out: Vec<MoneyAct>) {
+        for job: u8 in 0u8..2u8 {
+            let j: MoneyJob = money_job(s, job)
+            if !j.r.open {
+                for amount: u64 in 1u64..=2u64 {
+                    if money_reserve(m, s.p, amount) is Option.Some { value: _ } {
+                        out.push(MoneyAct.Reserve { job: job, amount: amount })
+                    }
+                }
+                if m.bug == 4u8 && j.released < 3u64 && sat_sub(j.r.amount, j.r.recorded) > 0u64 {
+                    out.push(MoneyAct.Close { job: job })
+                }
+            } else {
+                // Job caps enforced by the broker: at most one micro-USD past the estimate.
+                let bound: u64 = if m.bug == 7u8 { 6u64 } else { j.r.amount + 1u64 }
+                for cost: u64 in 1u64..=4u64 {
+                    if j.r.recorded + cost <= bound && (cost <= 2u64 || m.bug == 7u8) {
+                        out.push(MoneyAct.Record { job: job, cost: cost })
+                    }
+                }
+                out.push(MoneyAct.Close { job: job })
+                out.push(MoneyAct.Settle { job: job })
+            }
+        }
+        out.push(MoneyAct.Reset { window: Window.Daily })
+        out.push(MoneyAct.Reset { window: Window.Monthly })
+    }
+
+    fn step(m: Self, s: MoneyState, a: MoneyAct) -> Option<MoneyState> {
+        match (a) {
+            MoneyAct.Reserve { job, amount } => {
+                if money_job(s, job).r.open { return Option.None }
+                let .Some { value: st } = money_reserve(m, s.p, amount) else { return Option.None }
+                let n: MoneyState = money_put(s, job, MoneyJob { r: st.reservation, released: 0u64 })
+                n.p = st.project
+                Option.Some { value: n }
+            }
+            MoneyAct.Record { job, cost } => {
+                let j: MoneyJob = money_job(s, job)
+                let .Some { value: st } = money_record(m, s.p, j.r, cost) else { return Option.None }
+                let n: MoneyState = money_put(s, job, MoneyJob { r: st.reservation, released: j.released })
+                n.p = st.project
+                n.daily_usage = s.daily_usage + cost
+                n.monthly_usage = s.monthly_usage + cost
+                Option.Some { value: n }
+            }
+            MoneyAct.Close { job } => {
+                let j: MoneyJob = money_job(s, job)
+                let .Some { value: st } = money_close(m, s.p, j.r) else { return Option.None }
+                let back: u64 = if j.r.open { j.r.remaining } else { sat_sub(j.r.amount, j.r.recorded) }
+                let n: MoneyState = money_put(s, job, MoneyJob { r: st.reservation, released: j.released + back })
+                n.p = st.project
+                Option.Some { value: n }
+            }
+            MoneyAct.Settle { job } => {
+                let j: MoneyJob = money_job(s, job)
+                if !j.r.open { return Option.None }
+                let lost: u64 = j.r.remaining
+                let p: Project = s.p
+                let r: Reservation = j.r
+                if lost > 0u64 {
+                    let .Some { value: st } = money_record(m, p, r, lost) else { return Option.None }
+                    p = st.project
+                    r = st.reservation
+                }
+                let .Some { value: done } = money_close(m, p, r) else { return Option.None }
+                let n: MoneyState = money_put(s, job, MoneyJob { r: done.reservation, released: j.released })
+                n.p = done.project
+                n.daily_usage = s.daily_usage + lost
+                n.monthly_usage = s.monthly_usage + lost
+                Option.Some { value: n }
+            }
+            MoneyAct.Reset { window } => {
+                let n: MoneyState = s
+                match (window) {
+                    Window.Daily => {
+                        n.p.daily = m_roll(s.p.daily, s.p.margin)
+                        n.daily_usage = 0u64
+                    }
+                    Window.Monthly => {
+                        n.p.monthly = m_roll(s.p.monthly, s.p.margin)
+                        n.monthly_usage = 0u64
+                    }
+                }
+                Option.Some { value: n }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: MoneyState, mut broken: Vec<verify.FailureId>) {
+        let hard_d: u64 = s.p.daily.hard ?? 0u64
+        let hard_m: u64 = s.p.monthly.hard ?? 0u64
+        let used_d: u64 = s.p.daily.spent + s.p.daily.reserved
+        let used_m: u64 = s.p.monthly.spent + s.p.monthly.reserved
+        if used_d > hard_d + s.p.daily.overrun {
+            broken.push(verify.FailureId.invariant("INV-BUDGET-1", verify.FailureKind.Custom("daily-hard-cap")))
+        }
+        if used_m > hard_m + s.p.monthly.overrun {
+            broken.push(verify.FailureId.invariant("INV-BUDGET-1", verify.FailureKind.Custom("monthly-hard-cap")))
+        }
+        // Two jobs, each allowed one micro-USD past its estimate.
+        if used_d > hard_d + 2u64 || used_m > hard_m + 2u64 {
+            broken.push(verify.FailureId.invariant("INV-BUDGET-1", verify.FailureKind.Custom("in-flight-bound")))
+        }
+        let open: u64 = s.a.r.remaining + s.b.r.remaining
+        if s.p.daily.reserved != open || s.p.monthly.reserved != open {
+            broken.push(verify.FailureId.invariant("INV-BUDGET-1", verify.FailureKind.Custom("reservation-conservation")))
+        }
+        if s.p.daily.spent != s.daily_usage || s.p.monthly.spent != s.monthly_usage {
+            broken.push(verify.FailureId.invariant("INV-BUDGET-1", verify.FailureKind.Custom("spend-conservation")))
+        }
+        for job: u8 in 0u8..2u8 {
+            let j: MoneyJob = money_job(s, job)
+            let used: u64 = if j.r.recorded < j.r.amount { j.r.recorded } else { j.r.amount }
+            let want: u64 = if j.r.open { 0u64 } else { j.r.amount - used }
+            if j.released != want {
+                broken.push(verify.FailureId.invariant("INV-BUDGET-1", verify.FailureKind.Custom("release-exactly-once")))
+            }
+        }
+    }
+}
+
+test "INV-BUDGET-1: exhaustive money model with two concurrent jobs is proved" {
+    let sp = verify.spec<MoneyModel, MoneyState, MoneyAct>(MoneyModel { bug: 0u8 })
+    let found = sp.try_explore(.{ name: "budget_money" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "two_open_jobs")
+    reach.expect(.Sometimes, "daily_cap_full")
+    reach.expect(.Sometimes, "monthly_cap_binds_alone")
+    reach.expect(.Sometimes, "overrun_past_cap")
+    reach.expect(.Sometimes, "released_unused")
+    reach.expect(.Sometimes, "carried_across_reset")
+    let space = found.space
+    for idx: u64 in 0u64..space.states_len() {
+        match space.get_cloned(idx) {
+            Option.Some { value: s } => {
+                reach.sometimes("two_open_jobs", s.a.r.open && s.b.r.open)
+                reach.sometimes("daily_cap_full", s.p.daily.spent + s.p.daily.reserved == 3u64)
+                reach.sometimes("monthly_cap_binds_alone", !m_fits(s.p.monthly, 1u64, 0u64) && m_fits(s.p.daily, 1u64, 0u64))
+                reach.sometimes("overrun_past_cap", s.p.daily.spent + s.p.daily.reserved > 3u64)
+                reach.sometimes("released_unused", s.a.released > 0u64)
+                reach.sometimes("carried_across_reset", s.p.daily.spent == 0u64 && s.p.daily.reserved > 0u64 && s.p.monthly.spent > 0u64)
+            }
+            Option.None => {}
+        }
+    }
+    reach.assert_all()
+}
+
+priv fn money_break(label: str, bug: u8, kind: str) -> verify.BreakVerdict {
+    let proof = verify.spec<MoneyModel, MoneyState, MoneyAct>(MoneyModel { bug: bug })
+        .try_explore(.{ name: "budget_money_mutant" }).verdict
+    verify.breaks(label, proof, op: .Some("INV-BUDGET-1"), kind: .Some(verify.FailureKind.Custom(kind.clone())))
+}
+
+test "INV-BUDGET-1 mutations: over-reservation, skipped checks, double release, leaks and lost spend are caught" {
+    verify.assert_all_break([
+        money_break("over-reserve-daily", 1u8, "daily-hard-cap"),
+        money_break("skip-monthly", 2u8, "monthly-hard-cap"),
+        money_break("skip-daily", 3u8, "daily-hard-cap"),
+        money_break("double-release", 4u8, "release-exactly-once"),
+        money_break("close-leaks", 5u8, "reservation-conservation"),
+        money_break("no-drawdown", 6u8, "reservation-conservation"),
+        money_break("uncapped-job", 7u8, "in-flight-bound"),
+        money_break("month-not-charged", 8u8, "spend-conservation"),
+    ])
+}
+
+priv fn same_step(got: Option<Step>, want: Option<Step>) {
+    assert got == want
+}
+
+test "INV-BUDGET-1: implementation matches the money model on every reachable state" {
+    let m = MoneyModel { bug: 0u8 }
+    let found = verify.spec<MoneyModel, MoneyState, MoneyAct>(m).try_explore(.{ name: "budget_money_eq" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let space = found.space
+    let backstop: Backstop = ok_backstop()
+    for idx: u64 in 0u64..space.states_len() {
+        let .Some { value: s } = space.get_cloned(idx) else { continue }
+        for job: u8 in 0u8..2u8 {
+            let r: Reservation = money_job(s, job).r
+            if !r.open {
+                for amount: u64 in 0u64..=6u64 {
+                    same_step(reserve(s.p, backstop, ok_caps(), amount), money_reserve(m, s.p, amount))
+                }
+            }
+            for cost: u64 in 0u64..=4u64 {
+                same_step(record(s.p, r, cost), money_record(m, s.p, r, cost))
+            }
+            same_step(close(s.p, r), money_close(m, s.p, r))
+            match verify.Model.step(m, s, MoneyAct.Settle { job: job }) {
+                Option.Some { value: n } => {
+                    let want = Step { project: n.p, reservation: money_job(n, job).r }
+                    same_step(settle_estimated(s.p, r), Option.Some { value: want })
+                }
+                Option.None => same_step(settle_estimated(s.p, r), Option.None),
+            }
+        }
+        for window in [Window.Daily, Window.Monthly] {
+            let .Some { value: n } = verify.Model.step(m, s, MoneyAct.Reset { window: window }) else { continue }
+            assert reset(s.p, window) == n.p
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// INV-BUDGET-2: soft/hard pauses, interrupts, two projects, concurrent jobs.
+
+/// `bug == 0`: correct machine.
+/// `1`: soft pause not enforced. `2`: hard stop not enforced. `3`: retry, failover and
+/// classification skip both. `4`: one project's pause blocks the other. `5`: running jobs are
+/// never interrupted. `6`: resume lifts a hard stop. `7`: a reset lifts a soft pause.
+/// `8`: a monthly soft pause does not block dispatch. `9`: resume leaves a monthly soft pause.
+@derive(Copy)
+struct PauseModel {
+    pub bug: u8,
+}
+
+@derive(Copy, Eq, Hash)
+enum Kind {
+    Primary,
+    Retry,
+    Failover,
+    Classification,
+}
+
+@derive(Copy, Eq, Hash)
+struct PauseJob {
+    pub r: Reservation,
+    pub signaled: bool,
+    pub late: bool,
+}
+
+/// Specification-side history of one project, kept apart from the ledger fields.
+@derive(Copy, Eq, Hash)
+struct Watch {
+    pub day: u64,
+    pub month: u64,
+    pub hold: bool,
+    pub ack_day: bool,
+    pub ack_month: bool,
+    pub stop_day: bool,
+    pub stop_month: bool,
+}
+
+@derive(Copy, Eq, Hash)
+struct PauseState {
+    pub p0: Project,
+    pub p1: Project,
+    pub w0: Watch,
+    pub w1: Watch,
+    pub a: PauseJob,
+    pub b: PauseJob,
+    pub c: PauseJob,
+    pub soft_bypass: bool,
+    pub hard_bypass: bool,
+    pub kind_bypass: bool,
+}
+
+@derive(Copy, Eq, Hash)
+enum PauseAct {
+    Reserve { job: u8, kind: Kind, amount: u64 },
+    Record { job: u8 },
+    Close { job: u8 },
+    Reset { project: u8, window: Window },
+    Resume { project: u8 },
+    Raise { project: u8, window: Window },
+}
+
+impl verify.Named<PauseAct> for PauseModel {
+    fn action_name(_m: Self, a: PauseAct) -> str {
+        match (a) {
+            PauseAct.Reserve { job, kind, amount } => {
+                let k: str = match (kind) {
+                    Kind.Primary => "primary",
+                    Kind.Retry => "retry",
+                    Kind.Failover => "failover",
+                    Kind.Classification => "classification",
+                }
+                "reserve job ${job} ${k} ${amount}"
+            }
+            PauseAct.Record { job } => "record job ${job}",
+            PauseAct.Close { job } => "close job ${job}",
+            PauseAct.Reset { project, window } => "reset ${project} ${window_name(window)}",
+            PauseAct.Resume { project } => "resume ${project}",
+            PauseAct.Raise { project, window } => "raise ${project} ${window_name(window)}",
+        }
+    }
+}
+
+priv fn window_name(w: Window) -> str {
+    match (w) {
+        Window.Daily => "daily",
+        Window.Monthly => "monthly",
+    }
+}
+
+priv fn owner_of(job: u8) -> u8 {
+    if job == 2u8 { 1u8 } else { 0u8 }
+}
+
+priv fn pause_job(s: PauseState, job: u8) -> PauseJob {
+    if job == 0u8 { s.a } else if job == 1u8 { s.b } else { s.c }
+}
+
+priv fn put_job(s: PauseState, job: u8, j: PauseJob) -> PauseState {
+    let n: PauseState = s
+    if job == 0u8 { n.a = j } else if job == 1u8 { n.b = j } else { n.c = j }
+    n
+}
+
+priv fn proj(s: PauseState, i: u8) -> Project {
+    if i == 0u8 { s.p0 } else { s.p1 }
+}
+
+priv fn watch(s: PauseState, i: u8) -> Watch {
+    if i == 0u8 { s.w0 } else { s.w1 }
+}
+
+priv fn put(s: PauseState, i: u8, p: Project, w: Watch) -> PauseState {
+    let n: PauseState = s
+    if i == 0u8 {
+        n.p0 = p
+        n.w0 = w
+    } else {
+        n.p1 = p
+        n.w1 = w
+    }
+    n
+}
+
+priv fn m_soft(p: Project) -> bool {
+    p.daily.gate == SoftGate.Paused || p.monthly.gate == SoftGate.Paused
+}
+
+priv fn m_hard(p: Project) -> bool {
+    p.daily.hard_stop || p.monthly.hard_stop
+}
+
+priv fn pause_admit(m: PauseModel, s: PauseState, i: u8, kind: Kind, amount: u64) -> Option<Step> {
+    let p: Project = proj(s, i)
+    if amount == 0u64 { return Option.None }
+    let bypass: bool = m.bug == 3u8 && kind != Kind.Primary
+    if !bypass {
+        let soft_blocks: bool = if m.bug == 8u8 { p.daily.gate == SoftGate.Paused } else { m_soft(p) }
+        if m.bug != 1u8 && soft_blocks { return Option.None }
+        if m.bug != 2u8 && m_hard(p) { return Option.None }
+    }
+    if m.bug == 4u8 {
+        let other: Project = proj(s, 1u8 - i)
+        if m_soft(other) || m_hard(other) { return Option.None }
+    }
+    if !m_fits(p.daily, amount, 0u64) || !m_fits(p.monthly, amount, 0u64) { return Option.None }
+    let n: Project = p
+    n.daily.reserved = p.daily.reserved + amount
+    n.monthly.reserved = p.monthly.reserved + amount
+    let r = Reservation { amount: amount, remaining: amount, recorded: 0u64, open: true }
+    Option.Some { value: Step { project: n, reservation: r } }
+}
+
+priv fn pause_resume(m: PauseModel, p: Project) -> Option<Project> {
+    if !m_soft(p) { return Option.None }
+    let n: Project = p
+    if p.daily.gate == SoftGate.Paused {
+        n.daily.gate = if p.daily.spent >= (p.daily.soft ?? 0u64) { SoftGate.Acked } else { SoftGate.Clear }
+    }
+    if p.monthly.gate == SoftGate.Paused && m.bug != 9u8 {
+        n.monthly.gate = if p.monthly.spent >= (p.monthly.soft ?? 0u64) { SoftGate.Acked } else { SoftGate.Clear }
+    }
+    if m.bug == 6u8 {
+        n.daily.hard_stop = false
+        n.monthly.hard_stop = false
+    }
+    Option.Some { value: n }
+}
+
+priv fn pause_reset(m: PauseModel, p: Project, window: Window) -> Project {
+    let n: Project = p
+    match (window) {
+        Window.Daily => {
+            n.daily = m_roll(p.daily, p.margin)
+            if m.bug == 7u8 { n.daily.gate = SoftGate.Clear }
+        }
+        Window.Monthly => {
+            n.monthly = m_roll(p.monthly, p.margin)
+            if m.bug == 7u8 { n.monthly.gate = SoftGate.Clear }
+        }
+    }
+    n
+}
+
+priv fn pause_raise(p: Project, window: Window, to: u64) -> Option<Project> {
+    let w: Period = match (window) {
+        Window.Daily => p.daily,
+        Window.Monthly => p.monthly,
+    }
+    let .Some { value: old } = w.hard else { return Option.None }
+    if to <= old { return Option.None }
+    let next: Period = w
+    next.hard = Option.Some { value: to }
+    next.hard_stop = m_near(next, p.margin)
+    let n: Project = p
+    match (window) {
+        Window.Daily => { n.daily = next }
+        Window.Monthly => { n.monthly = next }
+    }
+    Option.Some { value: n }
+}
+
+priv fn signal(m: PauseModel, s: PauseState) -> PauseState {
+    let n: PauseState = s
+    for job: u8 in 0u8..3u8 {
+        let j: PauseJob = pause_job(s, job)
+        let on: bool = m.bug != 5u8 && j.r.open && m_hard(proj(s, owner_of(job)))
+        n = put_job(n, job, PauseJob { r: j.r, signaled: on, late: on && j.late })
+    }
+    n
+}
+
+priv fn watched_spend(w: Watch, p: Project) -> Watch {
+    let n: Watch = w
+    n.day = w.day + 1u64
+    n.month = w.month + 1u64
+    match p.daily.soft {
+        Option.Some { value } => {
+            if n.day >= value && !n.ack_day { n.hold = true }
+        }
+        Option.None => {}
+    }
+    match p.monthly.soft {
+        Option.Some { value } => {
+            if n.month >= value && !n.ack_month { n.hold = true }
+        }
+        Option.None => {}
+    }
+    if should_stop(n.day, p.daily, p.margin) { n.stop_day = true }
+    if should_stop(n.month, p.monthly, p.margin) { n.stop_month = true }
+    n
+}
+
+priv fn should_stop(used: u64, w: Period, margin: u64) -> bool {
+    match w.hard {
+        Option.Some { value } => (used > 0u64 && used + margin >= value) || used + w.reserved > value,
+        Option.None => false,
+    }
+}
+
+priv fn pause_init() -> PauseState {
+    let job = PauseJob { r: idle(), signaled: false, late: false }
+    let clean = Watch { day: 0u64, month: 0u64, hold: false, ack_day: false, ack_month: false, stop_day: false, stop_month: false }
+    PauseState {
+        p0: new_project(capped(Option.Some { value: 1u64 }, 4u64), capped(Option.Some { value: 2u64 }, 5u64), 1u64),
+        p1: new_project(capped(Option.None, 1u64), capped(Option.None, 1u64), 1u64),
+        w0: clean,
+        w1: clean,
+        a: job,
+        b: job,
+        c: job,
+        soft_bypass: false,
+        hard_bypass: false,
+        kind_bypass: false,
+    }
+}
+
+impl verify.Model<PauseState, PauseAct> for PauseModel {
+    fn init(_m: Self, mut out: Vec<PauseState>) {
+        out.push(pause_init())
+    }
+
+    fn actions(m: Self, s: PauseState, mut out: Vec<PauseAct>) {
+        for job: u8 in 0u8..3u8 {
+            let j: PauseJob = pause_job(s, job)
+            let i: u8 = owner_of(job)
+            if !j.r.open {
+                for kind in [Kind.Primary, Kind.Retry, Kind.Failover, Kind.Classification] {
+                    if pause_admit(m, s, i, kind, 1u64) is Option.Some { value: _ } {
+                        out.push(PauseAct.Reserve { job: job, kind: kind, amount: 1u64 })
+                    }
+                }
+            } else {
+                // An interrupted job can still deliver one final response.
+                if j.r.recorded <= j.r.amount && !(j.signaled && j.late) {
+                    out.push(PauseAct.Record { job: job })
+                }
+                out.push(PauseAct.Close { job: job })
+            }
+        }
+        for i: u8 in 0u8..2u8 {
+            out.push(PauseAct.Reset { project: i, window: Window.Daily })
+            out.push(PauseAct.Reset { project: i, window: Window.Monthly })
+            if m_soft(proj(s, i)) { out.push(PauseAct.Resume { project: i }) }
+        }
+        if (s.p0.daily.hard ?? 0u64) == 4u64 { out.push(PauseAct.Raise { project: 0u8, window: Window.Daily }) }
+        if (s.p0.monthly.hard ?? 0u64) == 5u64 { out.push(PauseAct.Raise { project: 0u8, window: Window.Monthly }) }
+    }
+
+    fn step(m: Self, s: PauseState, a: PauseAct) -> Option<PauseState> {
+        match (a) {
+            PauseAct.Reserve { job, kind, amount } => {
+                let j: PauseJob = pause_job(s, job)
+                if j.r.open { return Option.None }
+                let i: u8 = owner_of(job)
+                let .Some { value: st } = pause_admit(m, s, i, kind, amount) else { return Option.None }
+                let w: Watch = watch(s, i)
+                let stopped: bool = w.stop_day || w.stop_month
+                let n: PauseState = put(put_job(s, job, PauseJob { r: st.reservation, signaled: false, late: false }), i, st.project, w)
+                if kind == Kind.Primary {
+                    if w.hold { n.soft_bypass = true }
+                    if stopped { n.hard_bypass = true }
+                } else if w.hold || stopped {
+                    n.kind_bypass = true
+                }
+                Option.Some { value: signal(m, n) }
+            }
+            PauseAct.Record { job } => {
+                let j: PauseJob = pause_job(s, job)
+                let i: u8 = owner_of(job)
+                let .Some { value: st } = m_record(proj(s, i), j.r, 1u64) else { return Option.None }
+                let next = PauseJob { r: st.reservation, signaled: j.signaled, late: j.signaled }
+                let n: PauseState = put(put_job(s, job, next), i, st.project, watched_spend(watch(s, i), st.project))
+                Option.Some { value: signal(m, n) }
+            }
+            PauseAct.Close { job } => {
+                let j: PauseJob = pause_job(s, job)
+                if !j.r.open { return Option.None }
+                let i: u8 = owner_of(job)
+                let p: Project = proj(s, i)
+                p.daily.reserved = p.daily.reserved - j.r.remaining
+                p.monthly.reserved = p.monthly.reserved - j.r.remaining
+                let n: PauseState = put(put_job(s, job, PauseJob { r: idle(), signaled: false, late: false }), i, p, watch(s, i))
+                Option.Some { value: signal(m, n) }
+            }
+            PauseAct.Reset { project, window } => {
+                let w: Watch = watch(s, project)
+                match (window) {
+                    Window.Daily => {
+                        w.day = 0u64
+                        w.ack_day = false
+                        w.stop_day = false
+                    }
+                    Window.Monthly => {
+                        w.month = 0u64
+                        w.ack_month = false
+                        w.stop_month = false
+                    }
+                }
+                let n: PauseState = put(s, project, pause_reset(m, proj(s, project), window), w)
+                Option.Some { value: signal(m, n) }
+            }
+            PauseAct.Resume { project } => {
+                let .Some { value: p } = pause_resume(m, proj(s, project)) else { return Option.None }
+                let w: Watch = watch(s, project)
+                w.hold = false
+                w.ack_day = w.day >= (p.daily.soft ?? 0u64) && (p.daily.soft is Option.Some { value: _ })
+                w.ack_month = w.month >= (p.monthly.soft ?? 0u64) && (p.monthly.soft is Option.Some { value: _ })
+                Option.Some { value: signal(m, put(s, project, p, w)) }
+            }
+            PauseAct.Raise { project, window } => {
+                let old: Project = proj(s, project)
+                let to: u64 = match (window) {
+                    Window.Daily => (old.daily.hard ?? 0u64) + 1u64,
+                    Window.Monthly => (old.monthly.hard ?? 0u64) + 1u64,
+                }
+                let .Some { value: p } = pause_raise(old, window, to) else { return Option.None }
+                let w: Watch = watch(s, project)
+                match (window) {
+                    Window.Daily => { w.stop_day = should_stop(w.day, p.daily, p.margin) }
+                    Window.Monthly => { w.stop_month = should_stop(w.month, p.monthly, p.margin) }
+                }
+                Option.Some { value: signal(m, put(s, project, p, w)) }
+            }
+        }
+    }
+
+    fn check(m: Self, s: PauseState, mut broken: Vec<verify.FailureId>) {
+        if s.soft_bypass {
+            broken.push(verify.FailureId.invariant("INV-BUDGET-2", verify.FailureKind.Custom("soft-blocks-dispatch")))
+        }
+        if s.hard_bypass {
+            broken.push(verify.FailureId.invariant("INV-BUDGET-2", verify.FailureKind.Custom("hard-blocks-dispatch")))
+        }
+        if s.kind_bypass {
+            broken.push(verify.FailureId.invariant("INV-BUDGET-2", verify.FailureKind.Custom("no-attempt-bypass")))
+        }
+        for job: u8 in 0u8..3u8 {
+            let j: PauseJob = pause_job(s, job)
+            let w: Watch = watch(s, owner_of(job))
+            if j.r.open && (w.stop_day || w.stop_month) && !j.signaled {
+                broken.push(verify.FailureId.invariant("INV-BUDGET-2", verify.FailureKind.Custom("interrupt-near-cap")))
+            }
+        }
+        for i: u8 in 0u8..2u8 {
+            let w: Watch = watch(s, i)
+            let p: Project = proj(s, i)
+            if !w.hold && m_soft(p) {
+                broken.push(verify.FailureId.invariant("INV-BUDGET-2", verify.FailureKind.Custom("soft-resume")))
+            }
+            let free: bool = !w.hold && !w.stop_day && !w.stop_month
+            if free && m_fits(p.daily, 1u64, 0u64) && m_fits(p.monthly, 1u64, 0u64) {
+                if pause_admit(m, s, i, Kind.Primary, 1u64) is Option.None {
+                    broken.push(verify.FailureId.invariant("INV-BUDGET-2", verify.FailureKind.Custom("other-projects-continue")))
+                }
+            }
+        }
+    }
+}
+
+test "INV-BUDGET-2: exhaustive pause model with two projects and concurrent jobs is proved" {
+    let sp = verify.spec<PauseModel, PauseState, PauseAct>(PauseModel { bug: 0u8 })
+    let found = sp.try_explore(.{ name: "budget_pause" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "soft_paused_with_running_job")
+    reach.expect(.Sometimes, "both_jobs_interrupted")
+    reach.expect(.Sometimes, "hard_stop_without_soft_pause")
+    reach.expect(.Sometimes, "other_project_dispatches")
+    reach.expect(.Sometimes, "owner_resumed")
+    reach.expect(.Sometimes, "daily_cap_raised")
+    reach.expect(.Sometimes, "final_response_after_interrupt")
+    reach.expect(.Sometimes, "soft_pause_survives_reset")
+    reach.expect(.Sometimes, "monthly_only_soft_pause")
+    reach.expect(.Sometimes, "monthly_soft_resumed")
+    reach.expect(.Sometimes, "monthly_pause_survives_reset")
+    let space = found.space
+    for idx: u64 in 0u64..space.states_len() {
+        match space.get_cloned(idx) {
+            Option.Some { value: s } => {
+                reach.sometimes("soft_paused_with_running_job", m_soft(s.p0) && s.a.r.open && !m_hard(s.p0))
+                reach.sometimes("both_jobs_interrupted", s.a.signaled && s.b.signaled)
+                reach.sometimes("hard_stop_without_soft_pause", m_hard(s.p0) && !m_soft(s.p0))
+                reach.sometimes("other_project_dispatches", m_hard(s.p0) && s.c.r.open)
+                reach.sometimes("owner_resumed", s.p0.daily.gate == SoftGate.Acked && s.a.r.open)
+                reach.sometimes("daily_cap_raised", (s.p0.daily.hard ?? 0u64) == 5u64 && s.p0.daily.spent == 3u64)
+                reach.sometimes("final_response_after_interrupt", s.a.late)
+                reach.sometimes("soft_pause_survives_reset", m_soft(s.p0) && s.p0.daily.spent == 0u64 && s.p0.monthly.spent == 0u64)
+                reach.sometimes("monthly_only_soft_pause", s.p0.monthly.gate == SoftGate.Paused && s.p0.daily.gate != SoftGate.Paused && !m_hard(s.p0))
+                reach.sometimes("monthly_soft_resumed", s.p0.monthly.gate == SoftGate.Acked && s.w0.ack_month && !m_soft(s.p0))
+                reach.sometimes("monthly_pause_survives_reset", s.p0.monthly.gate == SoftGate.Paused && s.p0.monthly.spent == 0u64 && s.p0.daily.gate != SoftGate.Paused)
+            }
+            Option.None => {}
+        }
+    }
+    reach.assert_all()
+}
+
+priv fn pause_break(label: str, bug: u8, kind: str) -> verify.BreakVerdict {
+    let proof = verify.spec<PauseModel, PauseState, PauseAct>(PauseModel { bug: bug })
+        .try_explore(.{ name: "budget_pause_mutant" }).verdict
+    verify.breaks(label, proof, op: .Some("INV-BUDGET-2"), kind: .Some(verify.FailureKind.Custom(kind.clone())))
+}
+
+test "INV-BUDGET-2 mutations: pause bypass, leakage, missing interrupt and wrong resume/reset are caught" {
+    verify.assert_all_break([
+        pause_break("soft-ignored", 1u8, "soft-blocks-dispatch"),
+        pause_break("hard-ignored", 2u8, "hard-blocks-dispatch"),
+        pause_break("retry-bypass", 3u8, "no-attempt-bypass"),
+        pause_break("global-pause", 4u8, "other-projects-continue"),
+        pause_break("no-interrupt", 5u8, "interrupt-near-cap"),
+        pause_break("resume-lifts-hard", 6u8, "interrupt-near-cap"),
+        pause_break("reset-lifts-soft", 7u8, "soft-blocks-dispatch"),
+        pause_break("monthly-soft-ignored", 8u8, "soft-blocks-dispatch"),
+        pause_break("monthly-resume-lost", 9u8, "soft-resume"),
+    ])
+}
+
+test "INV-BUDGET-2: implementation matches the pause model on every reachable state" {
+    let m = PauseModel { bug: 0u8 }
+    let found = verify.spec<PauseModel, PauseState, PauseAct>(m).try_explore(.{ name: "budget_pause_eq" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let space = found.space
+    let backstop: Backstop = ok_backstop()
+    for idx: u64 in 0u64..space.states_len() {
+        let .Some { value: s } = space.get_cloned(idx) else { continue }
+        for job: u8 in 0u8..3u8 {
+            let j: PauseJob = pause_job(s, job)
+            let p: Project = proj(s, owner_of(job))
+            assert should_interrupt(p, j.r) == j.signaled
+            if !j.r.open {
+                for amount: u64 in 0u64..=5u64 {
+                    same_step(reserve(p, backstop, ok_caps(), amount), pause_admit(m, s, owner_of(job), Kind.Primary, amount))
+                }
+            }
+            for cost: u64 in 0u64..=3u64 {
+                same_step(record(p, j.r, cost), m_record(p, j.r, cost))
+            }
+            match close(p, j.r) {
+                Option.Some { value } => {
+                    let .Some { value: n } = verify.Model.step(m, s, PauseAct.Close { job: job }) else {
+                        assert false
+                        continue
+                    }
+                    assert value.project == proj(n, owner_of(job))
+                    assert !value.reservation.open && value.reservation.remaining == 0u64
+                }
+                Option.None => assert !j.r.open,
+            }
+        }
+        for i: u8 in 0u8..2u8 {
+            let p: Project = proj(s, i)
+            assert can_dispatch(p) == (!m_soft(p) && !m_hard(p))
+            assert resume(p) == pause_resume(m, p)
+            for window in [Window.Daily, Window.Monthly] {
+                assert reset(p, window) == pause_reset(m, p, window)
+                for to: u64 in 0u64..=6u64 {
+                    assert raise_hard(p, window, to) == pause_raise(p, window, to)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// INV-BUDGET-3: backstop and per-job caps (pure validation; properties, not a model).
+
+priv fn open_project(daily: Option<u64>, monthly: Option<u64>) -> Project {
+    new_project(new_period(Option.None, daily), new_period(Option.None, monthly), 1u64)
+}
+
+test "INV-BUDGET-3: a hard-capped project without a backstop cannot lease" {
+    for p in [
+        open_project(Option.Some { value: 100u64 }, Option.None),
+        open_project(Option.None, Option.Some { value: 100u64 }),
+        open_project(Option.Some { value: 100u64 }, Option.Some { value: 100u64 }),
+    ] {
+        for bad in [
+            Backstop.Missing,
+            Backstop.ProviderCap { cap_ref: "" },
+            Backstop.DedicatedKey { key_ref: "", cap_micro_usd: 5u64 },
+            Backstop.DedicatedKey { key_ref: "worker:key", cap_micro_usd: 0u64 },
+        ] {
+            assert lease_block(p, bad, ok_caps()) == Option.Some { value: LeaseBlock.MissingBackstop }
+            assert reserve(p, bad, ok_caps(), 1u64) is Option.None
+        }
+        assert reserve(p, ok_backstop(), ok_caps(), 1u64) is Option.Some { value: _ }
+        assert reserve(p, Backstop.DedicatedKey { key_ref: "worker:key", cap_micro_usd: 100u64 }, ok_caps(), 1u64) is Option.Some { value: _ }
+    }
+    assert reserve(open_project(Option.None, Option.None), Backstop.Missing, ok_caps(), 1u64) is Option.Some { value: _ }
+}
+
+priv fn limit_from(n: u64) -> Option<u64> {
+    if n == 0u64 { Option.None } else { Option.Some { value: n - 1u64 } }
+}
+
+test "INV-BUDGET-3 property: every lease has both job caps, and a backstop when hard capped" {
+    verify.property(name: "lease_requirements", seed: 71u64, trials: 512u64, shrink_replays: 64u64) { mut t =>
+        let daily: Option<u64> = limit_from(t.uint_span(0u64, 4u64))
+        let monthly: Option<u64> = limit_from(t.uint_span(0u64, 4u64))
+        let tokens: Option<u64> = limit_from(t.uint_span(0u64, 3u64))
+        let secs: Option<u64> = limit_from(t.uint_span(0u64, 3u64))
+        let has: bool = t.uint_span(0u64, 1u64) == 1u64
+        let p: Project = open_project(daily, monthly)
+        let backstop: Backstop = if has { ok_backstop() } else { Backstop.Missing }
+        let caps = JobCaps { max_tokens: tokens, max_time_secs: secs }
+        let needs_backstop: bool = (daily is Option.Some { value: _ }) || (monthly is Option.Some { value: _ })
+        let allowed: bool = (tokens ?? 0u64) > 0u64 && (secs ?? 0u64) > 0u64 && (has || !needs_backstop)
+        let fits_caps: bool = (daily ?? 1u64) >= 1u64 && (monthly ?? 1u64) >= 1u64
+        let blocked: bool = lease_block(p, backstop, caps) is Option.Some { value: _ }
+        let leased: bool = reserve(p, backstop, caps, 1u64) is Option.Some { value: _ }
+        blocked == !allowed && leased == (allowed && fits_caps)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Seeded money properties over micro-USD amounts.
+
+priv fn walk_body(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    let margin: u64 = 50000u64
+    let p: Project = new_project(
+        capped(Option.Some { value: 4000000u64 }, 5000000u64),
+        capped(Option.Some { value: 16000000u64 }, 20000000u64),
+        margin,
+    )
+    let jobs: Vec<Reservation> = [idle(), idle(), idle()]
+    let day: u64 = 0u64
+    let month: u64 = 0u64
+    let backstop: Backstop = ok_backstop()
+    for _i: u64 in 0u64..80u64 {
+        let k: u64 = t.pick(3u64)
+        let .Some { value: r } = jobs.get_cloned(k) else {
+            return verify.Check.fail("budget", verify.FailureKind.Custom("job-get"), "missing job")
+        }
+        let before: Project = p
+        let op: u64 = t.uint_span(0u64, 7u64)
+        let next: Option<Step> = if op == 0u64 {
+            if r.open { Option.None } else { reserve(p, backstop, ok_caps(), t.uint_span(1u64, 2000000u64)) }
+        } else if op == 1u64 || op == 2u64 {
+            // Broker caps bound total usage to the estimate plus one margin.
+            let room: u64 = sat_sub(r.amount + margin, r.recorded)
+            if room == 0u64 { Option.None } else { record(p, r, t.uint_span(1u64, room)) }
+        } else if op == 3u64 {
+            close(p, r)
+        } else if op == 4u64 {
+            settle_estimated(p, r)
+        } else {
+            Option.None
+        }
+        match next {
+            Option.Some { value: st } => {
+                let spent: u64 = st.project.daily.spent - before.daily.spent
+                if st.project.monthly.spent - before.monthly.spent != spent {
+                    return verify.Check.fail("budget", verify.FailureKind.Custom("periods-agree"), "daily and monthly charged differently")
+                }
+                day = day + spent
+                month = month + spent
+                try { jobs.set(k, st.reservation)? } catch {
+                    std.NotFound { .. } => return verify.Check.fail("budget", verify.FailureKind.Custom("job-set"), "missing job"),
+                }
+                p = st.project
+                rt.sometimes("step_applied", true)
+                if r.open && !st.reservation.open {
+                    rt.sometimes("released", true)
+                    if close(p, st.reservation) is Option.Some { value: _ } || settle_estimated(p, st.reservation) is Option.Some { value: _ } {
+                        return verify.Check.fail("budget", verify.FailureKind.Custom("released-twice"), "closed reservation released again")
+                    }
+                }
+            }
+            Option.None => {}
+        }
+        if op == 5u64 && t.pick(8u64) == 0u64 {
+            let other: Period = p.monthly
+            p = reset(p, Window.Daily)
+            day = 0u64
+            if p.monthly != other { return verify.Check.fail("budget", verify.FailureKind.Custom("independent"), "daily reset changed month") }
+        } else if op == 6u64 && t.pick(16u64) == 0u64 {
+            let other: Period = p.daily
+            p = reset(p, Window.Monthly)
+            month = 0u64
+            if p.daily != other { return verify.Check.fail("budget", verify.FailureKind.Custom("independent"), "monthly reset changed day") }
+        } else if op == 7u64 {
+            match resume(p) {
+                Option.Some { value } => {
+                    p = value
+                    rt.sometimes("resumed", true)
+                }
+                Option.None => {}
+            }
+        }
+        let open: u64 = 0u64
+        for n: u64 in 0u64..3u64 {
+            let .Some { value: j } = jobs.get_cloned(n) else { continue }
+            open = open + j.remaining
+        }
+        if p.daily.reserved != open || p.monthly.reserved != open || p.daily.spent != day || p.monthly.spent != month {
+            return verify.Check.fail("budget", verify.FailureKind.Custom("conservation"), "ledger does not add up")
+        }
+        for w in [p.daily, p.monthly] {
+            let used: u64 = w.spent + w.reserved
+            let hard: u64 = w.hard ?? 0u64
+            if used > hard + w.overrun || used > hard + 3u64 * margin {
+                return verify.Check.fail("budget", verify.FailureKind.Custom("over-cap"), "past hard cap beyond in-flight bound")
+            }
+            rt.sometimes("hard_stopped", w.hard_stop)
+        }
+    }
+    verify.Check.Pass
+}
+
+test "INV-BUDGET-1 property: conservation, cap bound, independence and single release over random walks" {
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "step_applied")
+    reach.expect(.Sometimes, "released")
+    reach.expect(.Sometimes, "resumed")
+    reach.expect(.Sometimes, "hard_stopped")
+    let proof = verify.simulate_with(
+        "budget_walk",
+        verify.CampaignOptions { seed: 72u64, trials: 256u64, shrink_replays: 64u64 },
+        mut reach,
+        walk_body,
+    )
+    proof.assert_ok()
+    reach.assert_all()
+}
+
+test "INV-BUDGET-1 property: admission is exact and raising a cap never removes room" {
+    verify.property(name: "admission", seed: 73u64, trials: 512u64, shrink_replays: 64u64) { mut t =>
+        let hard_d: u64 = t.uint_span(0u64, 1000000000u64)
+        let hard_m: u64 = t.uint_span(0u64, 1000000000u64)
+        let amount: u64 = t.uint_span(0u64, 1000000000u64)
+        let raise: u64 = t.uint_span(1u64, 1000000u64)
+        let p: Project = new_project(capped(Option.None, hard_d), capped(Option.None, hard_m), 1u64)
+        let ok: bool = reserve(p, ok_backstop(), ok_caps(), amount) is Option.Some { value: _ }
+        let .Some { value: more } = raise_hard(p, Window.Daily, hard_d + raise) else { return false }
+        let still: bool = reserve(more, ok_backstop(), ok_caps(), amount) is Option.Some { value: _ }
+        ok == (amount > 0u64 && amount <= hard_d && amount <= hard_m) && (!ok || still) && raise_hard(p, Window.Daily, hard_d) is Option.None
+    }
+}
