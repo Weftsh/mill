@@ -38,6 +38,8 @@ COMMIT_LINE = re.compile(r"(?m)^Commit\s+`([0-9a-f]{40})`\s*$")
 RULES_IMPACT = re.compile(r"(?m)^Rules impact:[ \t]*\S.*$")
 SIG_REVIEWER = "— Reviewer"
 SIG_QA = "— QA"
+QA_SHAPE = re.compile(r"(?i)(?<![A-Za-z0-9])TEST\s+VERDICT(?![A-Za-z0-9])")
+REVIEW_SHAPE = re.compile(r"(?i)(?<![A-Za-z0-9])VERDICT(?![A-Za-z0-9])")
 PASS_BUCKET = "pass"
 BLOCKING_LABELS = ("needs-fix",)
 
@@ -72,12 +74,18 @@ def _signed_by(body: str, signature: str) -> bool:
     return any(line.strip() == signature for line in body.splitlines())
 
 
+def _verdict_shaped(first_line: str, *, is_qa: bool) -> bool:
+    if is_qa:
+        return bool(QA_SHAPE.search(first_line))
+    return bool(REVIEW_SHAPE.search(QA_SHAPE.sub("", first_line)))
+
+
 def _latest_verdict(
     comments: list[Any],
     *,
-    shape_re: re.Pattern[str],
     verdict_re: re.Pattern[str],
     signature: str,
+    is_qa: bool,
 ) -> tuple[str, str | None, str, bool, bool] | None:
     """Return the newest verdict-shaped or signed comment for this role.
 
@@ -92,7 +100,7 @@ def _latest_verdict(
         body = comment.get("body", "")
         first = next((line.strip() for line in body.splitlines() if line.strip()), "")
         signed = _signed_by(body, signature)
-        if not signed and not shape_re.match(first):
+        if not signed and not _verdict_shaped(first, is_qa=is_qa):
             continue
         association = comment.get("authorAssociation")
         trusted = association in TRUSTED_ASSOCIATIONS
@@ -142,9 +150,9 @@ def evaluate(pr: dict[str, Any], checks: list[dict[str, Any]], comments: list[An
 
     review = _latest_verdict(
         comments,
-        shape_re=re.compile(r"^[\s*_#`>]*VERDICT\b"),
         verdict_re=REVIEW_VERDICT,
         signature=SIG_REVIEWER,
+        is_qa=False,
     )
     if review is None:
         reasons.append("missing trusted reviewer verdict signed — Reviewer")
@@ -167,9 +175,9 @@ def evaluate(pr: dict[str, Any], checks: list[dict[str, Any]], comments: list[An
 
     qa = _latest_verdict(
         comments,
-        shape_re=re.compile(r"^[\s*_#`>]*TEST\s+VERDICT\b"),
         verdict_re=QA_VERDICT,
         signature=SIG_QA,
+        is_qa=True,
     )
     if qa is None:
         reasons.append("missing trusted QA verdict signed — QA")
