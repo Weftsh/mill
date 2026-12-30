@@ -19,8 +19,8 @@ depends_on: [TRD-03, TRD-10, TRD-11]
 | INV-PH-1 | PostHog webhook with invalid/missing signature, timestamp older than 5 minutes, wrong project or oversized body is rejected before creating a job or mapping row; valid delivery returns 202 without a model call. | T | receiver contract test with test vectors | planned |
 | INV-PH-2 | Duplicate PostHog occurrences for the same mapping key never create a second issue or start a second run; an issued GitHub update is batched at most once per 5 minutes per issue; a crash between DB reserve and GitHub create recovers via the hidden marker. | M | PostHog mapping state model | planned |
 | INV-PH-3 | A revert PR is never opened without a confirmed spike meeting configured absolute and multiplier thresholds and a clean PostHog read; at most one revert PR per deploy SHA; revert merging requires human approval in v1. | M + T | deploy-watcher model; fake PostHog tests | planned |
-| INV-USAGE-1 | Each usage write is idempotent by `(run, attempt, model)`; every attempt has one attribution row (estimated if unreported); cached tokens are priced separately from input tokens. | M + P | usage ledger model; cost property test | planned |
-| INV-USAGE-2 | A repository belongs to one project per workspace; moving a repo affects future attribution only; historical rows never change project. | P | attribution property test | planned |
+| INV-USAGE-1 | Each usage write is idempotent by `(run, attempt, model)`; every attempt has one attribution row (estimated if unreported); cached tokens are priced separately from input tokens. | M + P | `src/usage_verify.blood` (usage ledger model) | core model proved + implementation transition equivalence; Postgres persistence, worker reporting and price-table release data pending |
+| INV-USAGE-2 | A repository belongs to one project per workspace; moving a repo affects future attribution only; historical rows never change project. | M + P | `src/usage_verify.blood` (attribution model) | core model proved + implementation transition equivalence; Postgres `project_repo` persistence and console/worker wiring pending |
 
 ## Notes
 

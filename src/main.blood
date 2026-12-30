@@ -125,6 +125,53 @@ priv fn job_hook_smoke() -> bool {
     receiver.record_terminal(1u64, mill.jobs.JobState.Succeeded)
 }
 
+/// One attribution, duplicate usage and repo-move path so the built binary links the usage core.
+priv fn usage_smoke() -> bool {
+    let workspace = mill.usage.WorkspaceId { raw: 1u64 }
+    let p0 = mill.usage.ProjectId { raw: 10u64 }
+    let p1 = mill.usage.ProjectId { raw: 11u64 }
+    let repo = mill.usage.RepoId { raw: 100u64 }
+    let projects: Vec<mill.usage.Project> = [
+        mill.usage.Project { id: p0, workspace: workspace },
+        mill.usage.Project { id: p1, workspace: workspace },
+    ]
+    let rows: Vec<mill.usage.RepoAssignment> = []
+    let .Ok { value: assigned } = mill.usage.assign_repo(rows, projects, workspace, repo, p0) else { return false }
+    let .Ok { value: ctx } = mill.usage.start_run(assigned, workspace, repo, mill.usage.RunId { raw: 1u64 }, "builder") else { return false }
+    let table = mill.usage.PriceTable {
+        model: "smoke-model",
+        version: "smoke-v1",
+        effective_from: 0u64,
+        effective_until: Option.None,
+        input_rate: 1_000_000u64,
+        cached_rate: 1_000_000u64,
+        output_rate: 1_000_000u64,
+    }
+    let .Some { value: price } = mill.usage.select_price([table], "smoke-model", 1u64) else { return false }
+    let ledger = mill.usage.UsageLedger.new()
+    let report = mill.usage.UsageReport {
+        input_tokens: 1u64,
+        cached_tokens: 1u64,
+        output_tokens: 1u64,
+        billing: mill.usage.BillingKind.Api,
+        estimated: false,
+    }
+    let first = ledger.record(ctx, 0u64, "smoke-model", report, price, 1u64)
+    let again = ledger.record(ctx, 0u64, "smoke-model", report, price, 2u64)
+    if first.kind != mill.usage.WriteKind.Recorded || again.kind != mill.usage.WriteKind.Duplicate {
+        return false
+    }
+    if !ledger.attempt_attributed(ctx.run, 0u64) || ledger.row_count() != 1u64 || ledger.charged_micro_usd() != 3u64 {
+        return false
+    }
+    let .Some { value: row } = ledger.row(ctx.run, 0u64, "smoke-model") else { return false }
+    if row.cost_micro_usd != 3u64 || row.project != p0 { return false }
+    let .Ok { value: moved } = mill.usage.assign_repo(assigned, projects, workspace, repo, p1) else { return false }
+    let .Ok { value: next_ctx } = mill.usage.start_run(moved, workspace, repo, mill.usage.RunId { raw: 2u64 }, "builder") else { return false }
+    let estimated = ledger.close_attempt(next_ctx, 1u64, "smoke-model", 7u64, mill.usage.BillingKind.Api, "smoke-v1", 3u64)
+    estimated.kind == mill.usage.WriteKind.Recorded
+}
+
 // One delivery through requeue, completion and skip; the built binary's smoke check fails if not.
 priv fn jobs_smoke() -> bool {
     let .Some { value: key } = mill.jobs.job_key("Weftsh/mill", mill.jobs.JobKind.Issue, 1u64, "code", "abc") else { return false }
@@ -167,5 +214,6 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     }
     let jobs: str = if jobs_smoke() { "" } else { " jobs=broken" }
     let hook: str = if job_hook_smoke() { "" } else { " job-hook=broken" }
-    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${hook}\n")?
+    let usage: str = if usage_smoke() { "" } else { " usage=broken" }
+    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${hook}${usage}\n")?
 }

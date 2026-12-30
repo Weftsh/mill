@@ -1,0 +1,1571 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.usage
+
+// Verification for INV-USAGE-1 and INV-USAGE-2: exhaustive usage ledger and attribution models,
+// mutation checks, implementation equivalence, randomized walks and seeded properties.
+
+priv const RESERVED_COST: u64 = 7u64;
+priv const MAX_COUNTED: u64 = 512u64;
+
+priv fn model_name(model: u8) -> str {
+    if model == 0u8 { "m0" } else { "m1" }
+}
+
+priv fn input_rate_per_million(model: u8) -> u64 {
+    if model == 0u8 { 2_000_000u64 } else { 3_000_000u64 }
+}
+
+priv fn cached_rate_per_million(_model: u8) -> u64 {
+    1_000_000u64
+}
+
+priv fn output_rate_per_million(model: u8) -> u64 {
+    if model == 0u8 { 4_000_000u64 } else { 6_000_000u64 }
+}
+
+/// Rates are whole micro-USD per token for the model, so the model arithmetic and the
+/// integer micro-USD price table agree without any rounding.
+priv fn exact_model_cost(model: u8, input: u64, cached: u64, output: u64) -> u64 {
+    input * (input_rate_per_million(model) / 1_000_000u64)
+        + cached * (cached_rate_per_million(model) / 1_000_000u64)
+        + output * (output_rate_per_million(model) / 1_000_000u64)
+}
+
+priv fn model_price(model: u8) -> PriceTable {
+    PriceTable {
+        model: model_name(model),
+        version: "v1",
+        effective_from: 0u64,
+        effective_until: Option.None,
+        input_rate: input_rate_per_million(model),
+        cached_rate: cached_rate_per_million(model),
+        output_rate: output_rate_per_million(model),
+    }
+}
+
+priv fn model_ctx() -> RunContext {
+    RunContext {
+        run: RunId { raw: 1u64 },
+        workspace: WorkspaceId { raw: 1u64 },
+        project: ProjectId { raw: 10u64 },
+        repo: RepoId { raw: 100u64 },
+        stage: "builder",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// INV-USAGE-1: usage ledger model, two attempts and two models.
+
+/// `bug == 0`: correct machine.
+/// `bug == 1`: duplicate write double-counts.
+/// `bug == 2`: duplicate write overwrites the original row.
+/// `bug == 3`: finishing an unreported attempt adds no attribution row.
+/// `bug == 4`: cached tokens are priced at the input rate.
+/// `bug == 5`: estimated row is not flagged estimated.
+/// `bug == 6`: estimated row does not use the reserved amount.
+/// `bug == 7`: usage key ignores the model.
+/// `bug == 8`: usage key ignores the attempt.
+/// `bug == 9`: finishing a reported attempt adds an extra estimated charge.
+@derive(Copy)
+struct UsageModel {
+    pub bug: u8,
+}
+
+@derive(Copy, Eq, Hash)
+struct ModelRow {
+    pub input: u64,
+    pub cached: u64,
+    pub output: u64,
+    pub cost: u64,
+    pub estimated: bool,
+}
+
+@derive(Copy, Eq, Hash)
+enum UsageViolation {
+    Clean,
+    DuplicateOverwrites,
+    KeyIgnoresModel,
+    KeyIgnoresAttempt,
+}
+
+@derive(Copy, Eq, Hash)
+struct UsageState {
+    pub r00: Option<ModelRow>,
+    pub r01: Option<ModelRow>,
+    pub r10: Option<ModelRow>,
+    pub r11: Option<ModelRow>,
+    pub closed0: bool,
+    pub closed1: bool,
+    pub unreported0: bool,
+    pub unreported1: bool,
+    pub counted_cost: u64,
+    pub counted_rows: u64,
+    pub violation: UsageViolation,
+}
+
+@derive(Copy, Eq, Hash)
+enum ReportKind {
+    Standard,
+    Alt,
+}
+
+@derive(Copy, Eq, Hash)
+enum UsageAct {
+    Write { attempt: u8, model: u8, kind: ReportKind },
+    Finish { attempt: u8, model: u8 },
+}
+
+impl verify.Named<UsageAct> for UsageModel {
+    fn action_name(_m: Self, a: UsageAct) -> str {
+        match (a) {
+            UsageAct.Write { attempt, model, kind } => {
+                let k: str = match kind { ReportKind.Standard => "standard", ReportKind.Alt => "alt" }
+                "write a=${attempt} m=${model} ${k}"
+            }
+            UsageAct.Finish { attempt, model } => "finish a=${attempt} m=${model}",
+        }
+    }
+}
+
+priv fn usage_init() -> UsageState {
+    UsageState {
+        r00: Option.None,
+        r01: Option.None,
+        r10: Option.None,
+        r11: Option.None,
+        closed0: false,
+        closed1: false,
+        unreported0: false,
+        unreported1: false,
+        counted_cost: 0u64,
+        counted_rows: 0u64,
+        violation: UsageViolation.Clean,
+    }
+}
+
+priv fn usage_slot(s: UsageState, attempt: u8, model: u8) -> Option<ModelRow> {
+    if attempt == 0u8 {
+        if model == 0u8 { s.r00 } else { s.r01 }
+    } else {
+        if model == 0u8 { s.r10 } else { s.r11 }
+    }
+}
+
+priv fn usage_put(s: UsageState, attempt: u8, model: u8, row: Option<ModelRow>) -> UsageState {
+    let n: UsageState = s
+    if attempt == 0u8 {
+        if model == 0u8 { n.r00 = row } else { n.r01 = row }
+    } else {
+        if model == 0u8 { n.r10 = row } else { n.r11 = row }
+    }
+    n
+}
+
+priv fn usage_has_row(s: UsageState, attempt: u8) -> bool {
+    usage_slot(s, attempt, 0u8).is_some() || usage_slot(s, attempt, 1u8).is_some()
+}
+
+priv fn usage_has_estimated(s: UsageState, attempt: u8) -> bool {
+    let found: bool = false
+    for model: u8 in 0u8..2u8 {
+        match usage_slot(s, attempt, model) {
+            Option.Some { value: r } => if r.estimated { found = true },
+            Option.None => {}
+        }
+    }
+    found
+}
+
+priv fn usage_estimated_cost(s: UsageState, attempt: u8) -> u64 {
+    for model: u8 in 0u8..2u8 {
+        match usage_slot(s, attempt, model) {
+            Option.Some { value: r } => if r.estimated { return r.cost },
+            Option.None => {}
+        }
+    }
+    0u64
+}
+
+priv fn usage_report(kind: ReportKind) -> UsageReport {
+    match kind {
+        ReportKind.Standard => UsageReport {
+            input_tokens: 2u64, cached_tokens: 1u64, output_tokens: 1u64,
+            billing: BillingKind.Api, estimated: false,
+        },
+        ReportKind.Alt => UsageReport {
+            input_tokens: 1u64, cached_tokens: 2u64, output_tokens: 1u64,
+            billing: BillingKind.Api, estimated: false,
+        },
+    }
+}
+
+priv fn usage_row_cost(m: UsageModel, model: u8, report: UsageReport) -> u64 {
+    let input: u64 = report.input_tokens
+    let cached: u64 = report.cached_tokens
+    let output: u64 = report.output_tokens
+    let cached_rate: u64 = if m.bug == 4u8 {
+        input_rate_per_million(model)
+    } else {
+        cached_rate_per_million(model)
+    }
+    (input * input_rate_per_million(model) + cached * cached_rate + output * output_rate_per_million(model)) / 1_000_000u64
+}
+
+priv fn usage_write(m: UsageModel, s: UsageState, attempt: u8, model: u8, kind: ReportKind) -> Option<UsageState> {
+    let report: UsageReport = usage_report(kind)
+    let cost: u64 = usage_row_cost(m, model, report)
+    let existing: Option<ModelRow> = usage_slot(s, attempt, model)
+    let other_model: Option<ModelRow> = usage_slot(s, attempt, 1u8 - model)
+    let other_attempt: Option<ModelRow> = usage_slot(s, 1u8 - attempt, model)
+    match existing {
+        Option.Some { value: prior } => {
+            if m.bug == 1u8 {
+                let n: UsageState = s
+                let next_cost: u64 = s.counted_cost + cost
+                if next_cost > MAX_COUNTED || s.counted_rows >= 32u64 { return Option.Some { value: n } }
+                n.counted_cost = next_cost
+                n.counted_rows = s.counted_rows + 1u64
+                return Option.Some { value: n }
+            }
+            if m.bug == 2u8 {
+                let row = ModelRow {
+                    input: report.input_tokens,
+                    cached: report.cached_tokens,
+                    output: report.output_tokens,
+                    cost: cost,
+                    estimated: report.estimated,
+                }
+                let n: UsageState = usage_put(s, attempt, model, Option.Some { value: row })
+                n.counted_cost = s.counted_cost - prior.cost + cost
+                n.violation = UsageViolation.DuplicateOverwrites
+                return Option.Some { value: n }
+            }
+            return Option.Some { value: s }
+        }
+        Option.None => {}
+    }
+    if m.bug == 7u8 && other_model.is_some() {
+        let n: UsageState = s
+        n.violation = UsageViolation.KeyIgnoresModel
+        return Option.Some { value: n }
+    }
+    if m.bug == 8u8 && other_attempt.is_some() {
+        let n: UsageState = s
+        n.violation = UsageViolation.KeyIgnoresAttempt
+        return Option.Some { value: n }
+    }
+    if s.counted_cost + cost > MAX_COUNTED || s.counted_rows >= 32u64 { return Option.None }
+    let row = ModelRow {
+        input: report.input_tokens,
+        cached: report.cached_tokens,
+        output: report.output_tokens,
+        cost: cost,
+        estimated: report.estimated,
+    }
+    let n: UsageState = usage_put(s, attempt, model, Option.Some { value: row })
+    n.counted_cost = s.counted_cost + cost
+    n.counted_rows = s.counted_rows + 1u64
+    Option.Some { value: n }
+}
+
+priv fn usage_finish(m: UsageModel, s: UsageState, attempt: u8, model: u8) -> Option<UsageState> {
+    let closed: bool = if attempt == 0u8 { s.closed0 } else { s.closed1 }
+    if closed { return Option.None }
+    let reported: bool = usage_has_row(s, attempt)
+    let n: UsageState = s
+    if attempt == 0u8 { n.closed0 = true } else { n.closed1 = true }
+    if reported {
+        if m.bug == 9u8 {
+            let next_cost: u64 = s.counted_cost + RESERVED_COST
+            if next_cost > MAX_COUNTED || s.counted_rows >= 32u64 { return Option.Some { value: n } }
+            n.counted_cost = next_cost
+            n.counted_rows = s.counted_rows + 1u64
+        }
+        return Option.Some { value: n }
+    }
+    if attempt == 0u8 { n.unreported0 = true } else { n.unreported1 = true }
+    if m.bug == 3u8 { return Option.Some { value: n } }
+    let est_cost: u64 = if m.bug == 6u8 { RESERVED_COST - 1u64 } else { RESERVED_COST }
+    let row = ModelRow {
+        input: 0u64,
+        cached: 0u64,
+        output: 0u64,
+        cost: est_cost,
+        estimated: m.bug != 5u8,
+    }
+    let inserted: UsageState = usage_put(s, attempt, model, Option.Some { value: row })
+    inserted.closed0 = if attempt == 0u8 { true } else { inserted.closed0 }
+    inserted.closed1 = if attempt == 1u8 { true } else { inserted.closed1 }
+    inserted.unreported0 = if attempt == 0u8 { true } else { inserted.unreported0 }
+    inserted.unreported1 = if attempt == 1u8 { true } else { inserted.unreported1 }
+    inserted.counted_cost = s.counted_cost + est_cost
+    inserted.counted_rows = s.counted_rows + 1u64
+    Option.Some { value: inserted }
+}
+
+impl verify.Model<UsageState, UsageAct> for UsageModel {
+    fn init(_m: Self, mut out: Vec<UsageState>) {
+        out.push(usage_init())
+    }
+
+    fn actions(m: Self, s: UsageState, mut out: Vec<UsageAct>) {
+        for attempt: u8 in 0u8..2u8 {
+            for model: u8 in 0u8..2u8 {
+                for kind in [ReportKind.Standard, ReportKind.Alt] {
+                    out.push(UsageAct.Write { attempt: attempt, model: model, kind: kind })
+                }
+                let closed: bool = if attempt == 0u8 { s.closed0 } else { s.closed1 }
+                if !closed { out.push(UsageAct.Finish { attempt: attempt, model: model }) }
+            }
+        }
+    }
+
+    fn step(m: Self, s: UsageState, a: UsageAct) -> Option<UsageState> {
+        match (a) {
+            UsageAct.Write { attempt, model, kind } => usage_write(m, s, attempt, model, kind),
+            UsageAct.Finish { attempt, model } => usage_finish(m, s, attempt, model),
+        }
+    }
+
+    fn check(_m: Self, s: UsageState, mut broken: Vec<verify.FailureId>) {
+        match s.violation {
+            UsageViolation.Clean => {}
+            UsageViolation.DuplicateOverwrites => broken.push(verify.FailureId.invariant("INV-USAGE-1", verify.FailureKind.Custom("duplicate-preserves-row"))),
+            UsageViolation.KeyIgnoresModel => broken.push(verify.FailureId.invariant("INV-USAGE-1", verify.FailureKind.Custom("key-includes-model"))),
+            UsageViolation.KeyIgnoresAttempt => broken.push(verify.FailureId.invariant("INV-USAGE-1", verify.FailureKind.Custom("key-includes-attempt"))),
+        }
+        for attempt: u8 in 0u8..2u8 {
+            let closed: bool = if attempt == 0u8 { s.closed0 } else { s.closed1 }
+            let unreported: bool = if attempt == 0u8 { s.unreported0 } else { s.unreported1 }
+            if closed && !usage_has_row(s, attempt) {
+                broken.push(verify.FailureId.invariant("INV-USAGE-1", verify.FailureKind.Custom("attempt-attributed")))
+            }
+            if closed && unreported && usage_has_row(s, attempt) {
+                if !usage_has_estimated(s, attempt) {
+                    broken.push(verify.FailureId.invariant("INV-USAGE-1", verify.FailureKind.Custom("estimated-flag")))
+                } else if usage_estimated_cost(s, attempt) != RESERVED_COST {
+                    broken.push(verify.FailureId.invariant("INV-USAGE-1", verify.FailureKind.Custom("estimated-cost")))
+                }
+            }
+        }
+        let sum: u64 = 0u64
+        let count: u64 = 0u64
+        for attempt: u8 in 0u8..2u8 {
+            for model: u8 in 0u8..2u8 {
+                match usage_slot(s, attempt, model) {
+                    Option.Some { value: r } => {
+                        sum = sum + r.cost
+                        count = count + 1u64
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+        if s.counted_cost != sum || s.counted_rows != count {
+            broken.push(verify.FailureId.invariant("INV-USAGE-1", verify.FailureKind.Custom("billed-conserved")))
+        }
+        for attempt: u8 in 0u8..2u8 {
+            for model: u8 in 0u8..2u8 {
+                match usage_slot(s, attempt, model) {
+                    Option.Some { value: r } => {
+                        if !r.estimated && r.cost != exact_model_cost(model, r.input, r.cached, r.output) {
+                            broken.push(verify.FailureId.invariant("INV-USAGE-1", verify.FailureKind.Custom("cost-exact")))
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+    }
+}
+
+priv fn usage_slot_changed(a: Option<ModelRow>, b: Option<ModelRow>) -> bool {
+    a != b
+}
+
+priv fn observe_usage(mut rt: verify.ReachTracker, s: UsageState, a: UsageAct, next: Option<UsageState>) {
+    match (a) {
+        UsageAct.Write { attempt, model, kind: _ } => {
+            match next {
+                Option.Some { value: ns } => {
+                    let before: Option<ModelRow> = usage_slot(s, attempt, model)
+                    let after: Option<ModelRow> = usage_slot(ns, attempt, model)
+                    let closed: bool = if attempt == 0u8 { s.closed0 } else { s.closed1 }
+                    if closed { rt.reachable("late_write_after_finish") }
+                    if before.is_some() {
+                        rt.reachable("duplicate_write")
+                        if !usage_slot_changed(before, after) && ns.counted_rows == s.counted_rows {
+                            rt.reachable("duplicate_ignored")
+                        }
+                    } else if after.is_some() {
+                        rt.reachable("write_recorded")
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        UsageAct.Finish { attempt, model: _ } => {
+            match next {
+                Option.Some { value: ns } => {
+                    if usage_has_row(s, attempt) {
+                        rt.reachable("finish_after_report")
+                    } else {
+                        rt.reachable("finish_unreported")
+                        if ns.counted_rows > s.counted_rows { rt.reachable("finish_inserts_estimate") }
+                    }
+                }
+                Option.None => {}
+            }
+        }
+    }
+}
+
+priv fn usage_state_names(mut rt: verify.ReachTracker, s: UsageState) {
+    let reported: bool = false
+    let estimated: bool = false
+    for attempt: u8 in 0u8..2u8 {
+        for model: u8 in 0u8..2u8 {
+            match usage_slot(s, attempt, model) {
+                Option.Some { value: r } => {
+                    if r.estimated { estimated = true } else { reported = true }
+                }
+                Option.None => {}
+            }
+        }
+    }
+    if reported { rt.reachable("reported_row") }
+    if estimated { rt.reachable("estimated_row") }
+    if reported && estimated { rt.reachable("reported_and_estimated") }
+    if (s.r00.is_some() && s.r01.is_some()) || (s.r10.is_some() && s.r11.is_some()) {
+        rt.reachable("escalation_same_attempt")
+    }
+    if usage_has_row(s, 0u8) && usage_has_row(s, 1u8) { rt.reachable("failover_across_attempts") }
+    if (s.closed0 && usage_has_row(s, 0u8) && !s.unreported0)
+        || (s.closed1 && usage_has_row(s, 1u8) && !s.unreported1) {
+        rt.reachable("closed_reported")
+    }
+}
+
+test "INV-USAGE-1: exhaustive usage ledger model is proved and key behaviors are reachable" {
+    let m = UsageModel { bug: 0u8 }
+    let sp = verify.spec<UsageModel, UsageState, UsageAct>(m)
+    let found = sp.try_explore(.{ name: "usage_ledger" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let space = found.space
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    for name in [
+        "reported_row", "estimated_row", "escalation_same_attempt", "failover_across_attempts",
+        "closed_reported", "duplicate_write", "duplicate_ignored", "write_recorded",
+        "finish_unreported", "finish_inserts_estimate", "finish_after_report",
+        "late_write_after_finish",
+    ] {
+        rt.expect(.Reachable, name)
+    }
+    for idx: u64 in 0u64..space.states_len() {
+        let .Some { value: s } = space.get_cloned(idx) else { continue }
+        usage_state_names(mut rt, s)
+        let acts: Vec<UsageAct> = []
+        verify.Model.actions(m, s, mut acts)
+        for i: u64 in 0u64..acts.len() {
+            let .Some { value: a } = acts.get_cloned(i) else { continue }
+            observe_usage(mut rt, s, a, verify.Model.step(m, s, a))
+        }
+    }
+    rt.assert_all()
+}
+
+priv fn usage_mutant_break(label: str, bug: u8, kind: str) -> verify.BreakVerdict {
+    let proof = verify.spec<UsageModel, UsageState, UsageAct>(UsageModel { bug: bug })
+        .try_explore(.{ name: "usage_ledger_mutant" }).verdict
+    verify.breaks(label, proof, op: .Some("INV-USAGE-1"), kind: .Some(verify.FailureKind.Custom(kind.clone())))
+}
+
+test "INV-USAGE-1 mutations: duplicate double count, overwrite and estimate double count are caught" {
+    verify.assert_all_break([
+        usage_mutant_break("duplicate-double-counts", 1u8, "billed-conserved"),
+        usage_mutant_break("duplicate-overwrites-row", 2u8, "duplicate-preserves-row"),
+        usage_mutant_break("Finish-estimated-double-counts", 9u8, "billed-conserved"),
+    ])
+}
+
+test "INV-USAGE-1 mutations: missing attribution row, bad estimate flag and wrong estimate cost are caught" {
+    verify.assert_all_break([
+        usage_mutant_break("missing-attribution-row", 3u8, "attempt-attributed"),
+        usage_mutant_break("unreported-not-estimated", 5u8, "estimated-flag"),
+        usage_mutant_break("estimate-not-reservation", 6u8, "estimated-cost"),
+    ])
+}
+
+test "INV-USAGE-1 mutations: cached-as-input pricing and incomplete usage keys are caught" {
+    verify.assert_all_break([
+        usage_mutant_break("cached-priced-as-input", 4u8, "cost-exact"),
+        usage_mutant_break("key-ignores-model", 7u8, "key-includes-model"),
+        usage_mutant_break("key-ignores-attempt", 8u8, "key-includes-attempt"),
+    ])
+}
+
+priv fn build_usage_ledger(s: UsageState) -> UsageLedger {
+    let l: UsageLedger = UsageLedger.new()
+    let ctx: RunContext = model_ctx()
+    for attempt: u8 in 0u8..2u8 {
+        for model: u8 in 0u8..2u8 {
+            match usage_slot(s, attempt, model) {
+                Option.Some { value: r } => {
+                    let key = UsageKey { run: ctx.run, attempt: attempt.to_u64(), model: model_name(model) }
+                    l.rows.insert(key, UsageRow {
+                        run: ctx.run,
+                        attempt: attempt.to_u64(),
+                        workspace: ctx.workspace,
+                        project: ctx.project,
+                        repo: ctx.repo,
+                        stage: ctx.stage.clone(),
+                        model: model_name(model),
+                        input_tokens: r.input,
+                        cached_tokens: r.cached,
+                        output_tokens: r.output,
+                        cost_micro_usd: r.cost,
+                        billing: BillingKind.Api,
+                        price_version: "v1",
+                        estimated: r.estimated,
+                        recorded_at: 0u64,
+                    })
+                    l.attributed.insert(AttemptKey { run: ctx.run, attempt: attempt.to_u64() })
+                }
+                Option.None => {}
+            }
+        }
+    }
+    l.charged_micro_usd = s.counted_cost
+    l
+}
+
+priv fn usage_ledger_matches(l: UsageLedger, s: UsageState) -> bool {
+    let ctx: RunContext = model_ctx()
+    if l.charged_micro_usd() != s.counted_cost || l.row_count() != s.counted_rows { return false }
+    for attempt: u8 in 0u8..2u8 {
+        let want_attr: bool = usage_has_row(s, attempt)
+        if l.attempt_attributed(ctx.run, attempt.to_u64()) != want_attr { return false }
+        for model: u8 in 0u8..2u8 {
+            let want: Option<ModelRow> = usage_slot(s, attempt, model)
+            let got: Option<UsageRow> = l.row(ctx.run, attempt.to_u64(), model_name(model))
+            match (want, got) {
+                (Option.None, Option.None) => {}
+                (Option.Some { value: w }, Option.Some { value: g }) => {
+                    if g.input_tokens != w.input || g.cached_tokens != w.cached || g.output_tokens != w.output
+                        || g.cost_micro_usd != w.cost || g.estimated != w.estimated
+                        || g.workspace != ctx.workspace || g.project != ctx.project || g.repo != ctx.repo
+                        || g.stage != ctx.stage || g.price_version != "v1" {
+                        return false
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+priv fn usage_impl_apply(mut l: UsageLedger, a: UsageAct) -> WriteOutcome {
+    match a {
+        UsageAct.Write { attempt, model, kind } => {
+            let report: UsageReport = usage_report(kind)
+            l.record(model_ctx(), attempt.to_u64(), model_name(model), report, model_price(model), 0u64)
+        }
+        UsageAct.Finish { attempt, model } => {
+            l.close_attempt(model_ctx(), attempt.to_u64(), model_name(model), RESERVED_COST, BillingKind.Api, "v1", 0u64)
+        }
+    }
+}
+
+test "INV-USAGE-1: model writes, duplicates, finish, estimates and late writes match the ledger" {
+    let m = UsageModel { bug: 0u8 }
+    let found = verify.spec<UsageModel, UsageState, UsageAct>(m).try_explore(.{ name: "usage_equiv" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let space = found.space
+    for idx: u64 in 0u64..space.states_len() {
+        let .Some { value: s } = space.get_cloned(idx) else { continue }
+        let acts: Vec<UsageAct> = []
+        verify.Model.actions(m, s, mut acts)
+        for i: u64 in 0u64..acts.len() {
+            let .Some { value: a } = acts.get_cloned(i) else { continue }
+            let .Some { value: want } = verify.Model.step(m, s, a) else { continue }
+            let l: UsageLedger = build_usage_ledger(s)
+            let outcome: WriteOutcome = usage_impl_apply(mut l, a)
+            match (a) {
+                UsageAct.Write { attempt, model, .. } => {
+                    let had: bool = usage_slot(s, attempt, model).is_some()
+                    assert outcome.kind == if had { WriteKind.Duplicate } else { WriteKind.Recorded }
+                }
+                UsageAct.Finish { attempt, .. } => {
+                    let had: bool = usage_has_row(s, attempt)
+                    assert outcome.kind == if had { WriteKind.Duplicate } else { WriteKind.Recorded }
+                }
+            }
+            assert usage_ledger_matches(l, want)
+        }
+    }
+}
+
+priv fn usage_walk_body(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    let m = UsageModel { bug: 0u8 }
+    let s: UsageState = usage_init()
+    let l: UsageLedger = UsageLedger.new()
+    for _i: u64 in 0u64..48u64 {
+        let acts: Vec<UsageAct> = []
+        verify.Model.actions(m, s, mut acts)
+        if acts.len() == 0u64 { break }
+        let idx: u64 = t.pick(acts.len())
+        let .Some { value: a } = acts.get_cloned(idx) else {
+            return verify.Check.fail("usage", verify.FailureKind.Custom("action-get"), "missing action")
+        }
+        let .Some { value: ns } = verify.Model.step(m, s, a) else {
+            return verify.Check.fail("usage", verify.FailureKind.Custom("step"), "enabled action refused")
+        }
+        observe_usage(mut rt, s, a, Option.Some { value: ns })
+        let outcome: WriteOutcome = usage_impl_apply(mut l, a)
+        match (a) {
+            UsageAct.Write { attempt, model, .. } => {
+                let had: bool = usage_slot(s, attempt, model).is_some()
+                if outcome.kind != (if had { WriteKind.Duplicate } else { WriteKind.Recorded }) {
+                    return verify.Check.fail("usage", verify.FailureKind.Custom("kind-drift"), "outcome kind drift")
+                }
+            }
+            UsageAct.Finish { attempt, .. } => {
+                let had: bool = usage_has_row(s, attempt)
+                if outcome.kind != (if had { WriteKind.Duplicate } else { WriteKind.Recorded }) {
+                    return verify.Check.fail("usage", verify.FailureKind.Custom("kind-drift"), "outcome kind drift")
+                }
+            }
+        }
+        if !usage_ledger_matches(l, ns) {
+            return verify.Check.fail("usage", verify.FailureKind.Custom("ledger-drift"), "implementation ledger differs from model")
+        }
+        s = ns
+    }
+    verify.Check.Pass
+}
+
+test "INV-USAGE-1 anti-vacuity: randomized ledger walk matches the model" {
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    for name in ["duplicate_write", "duplicate_ignored", "finish_unreported", "late_write_after_finish"] {
+        reach.expect(.Reachable, name)
+    }
+    let proof = verify.simulate_with(
+        "usage_walk",
+        verify.CampaignOptions { seed: 31u64, trials: 512u64, shrink_replays: 64u64 },
+        mut reach,
+        usage_walk_body,
+    )
+    proof.assert_ok()
+    reach.assert_all()
+}
+
+@derive(Copy)
+priv struct CostInput {
+    priv model: u8,
+    priv input: u64,
+    priv cached: u64,
+    priv output: u64,
+}
+
+priv fn pick_cost_input(mut t: std.Tape) -> CostInput {
+    let model: u8 = if t.pick(2u64) == 0u64 { 0u8 } else { 1u8 }
+    let scale: u64 = [0u64, 1u64, 2u64, 7u64, 1000u64, 1_000_000u64][t.pick(6u64)]
+    CostInput {
+        model: model,
+        input: t.uint_span(0u64, 10u64) * scale,
+        cached: t.uint_span(0u64, 10u64) * scale,
+        output: t.uint_span(0u64, 10u64) * scale,
+    }
+}
+
+priv fn cost_property(mut t: std.Tape, cached_as_input: bool) -> bool {
+    let x: CostInput = pick_cost_input(mut t)
+    let table: PriceTable = model_price(x.model)
+    let cost: u64 = cost_micro_usd(table, x.input, x.cached, x.output)
+    let want: u64 = token_cost(x.input, input_rate_per_million(x.model))
+        + token_cost(x.cached, if cached_as_input { input_rate_per_million(x.model) } else { cached_rate_per_million(x.model) })
+        + token_cost(x.output, output_rate_per_million(x.model))
+    if cost != want { return false }
+    let zero: u64 = cost_micro_usd(model_price(x.model), 0u64, 0u64, 0u64)
+    cost >= zero
+}
+
+priv const COST_REGRESS: str = "bt1_17_usage_cost_mutant_13098184683160406288_0_1_0_1_0";
+
+test "INV-USAGE-1 property: cost math is exact integer micro-USD with separate cached pricing" {
+    verify.property(name: "usage_cost", seed: 41u64, trials: 512u64, shrink_replays: 128u64, regress: [COST_REGRESS.clone()]) { mut t =>
+        cost_property(mut t, false)
+    }
+    asserts_cost_examples()
+    let replayed = verify.check(replay: COST_REGRESS.clone()) { mut t => cost_property(mut t, true) }
+    assert replayed is verify.Proof.Violated { .. }
+}
+
+priv fn asserts_cost_examples() {
+    let t0: PriceTable = model_price(0u8)
+    assert cost_micro_usd(t0, 0u64, 0u64, 0u64) == 0u64
+    assert cost_micro_usd(t0, 2u64, 1u64, 1u64) == 9u64
+    assert cost_micro_usd(t0, 2u64, 0u64, 0u64) == 4u64
+    assert cost_micro_usd(t0, 0u64, 2u64, 0u64) == 2u64
+    assert cost_micro_usd(t0, 1u64, 2u64, 1u64) == 8u64
+    assert cost_micro_usd(t0, 0u64, 2u64, 0u64) != cost_micro_usd(t0, 2u64, 0u64, 0u64)
+    assert token_cost(0u64, 1u64) == 0u64
+    assert token_cost(1u64, 1u64) == 1u64
+    assert token_cost(1_000_000u64, 1_000_000u64) == 1_000_000u64
+    assert token_cost(1_000_001u64, 1u64) == 2u64
+
+    let v1 = PriceTable {
+        model: "m0", version: "2026-01", effective_from: 100u64, effective_until: Option.Some { value: 200u64 },
+        input_rate: 1_000_000u64, cached_rate: 100_000u64, output_rate: 2_000_000u64,
+    }
+    let v2 = PriceTable {
+        model: "m0", version: "2026-06", effective_from: 200u64, effective_until: Option.None,
+        input_rate: 2_000_000u64, cached_rate: 500_000u64, output_rate: 4_000_000u64,
+    }
+    let other = PriceTable {
+        model: "m1", version: "2026-01", effective_from: 0u64, effective_until: Option.None,
+        input_rate: 9_000_000u64, cached_rate: 9_000_000u64, output_rate: 9_000_000u64,
+    }
+    let tables: Vec<PriceTable> = [v1.clone(), v2.clone(), other.clone()]
+    match select_price(tables, "m0", 150u64) {
+        Option.Some { value: p } => assert p.version == "2026-01",
+        Option.None => assert false,
+    }
+    match select_price([v1.clone(), v2.clone(), other.clone()], "m0", 250u64) {
+        Option.Some { value: p } => assert p.version == "2026-06",
+        Option.None => assert false,
+    }
+    match select_price([v1.clone(), v2.clone(), other.clone()], "m1", 250u64) {
+        Option.Some { value: p } => assert p.version == "2026-01",
+        Option.None => assert false,
+    }
+    assert select_price([v1.clone(), v2.clone(), other.clone()], "m0", 50u64) is Option.None
+    let overlap = PriceTable {
+        model: "m0", version: "bad", effective_from: 150u64, effective_until: Option.Some { value: 220u64 },
+        input_rate: 1u64, cached_rate: 1u64, output_rate: 1u64,
+    }
+    assert select_price([v1.clone(), v2.clone(), overlap], "m0", 160u64) is Option.None
+}
+
+test "INV-USAGE-1 property: price table selection uses effective dates and versions" {
+    verify.property(name: "usage_price_select", seed: 42u64, trials: 256u64, shrink_replays: 64u64) { mut t =>
+        let start: u64 = t.pick(500u64)
+        let len: u64 = t.pick(200u64) + 1u64
+        let a = PriceTable {
+            model: "m0", version: "a", effective_from: start, effective_until: Option.Some { value: start + len },
+            input_rate: 1_000_000u64, cached_rate: 100_000u64, output_rate: 2_000_000u64,
+        }
+        let b = PriceTable {
+            model: "m0", version: "b", effective_from: start + len, effective_until: Option.None,
+            input_rate: 2_000_000u64, cached_rate: 500_000u64, output_rate: 4_000_000u64,
+        }
+        let at: u64 = t.pick(1000u64)
+        let picked = select_price([a, b], "m0", at)
+        if at < start {
+            picked is Option.None
+        } else {
+            match picked {
+                Option.Some { value: p } => price_in_effect(p, at) && p.model == "m0",
+                Option.None => false,
+            }
+        }
+    }
+}
+
+test "INV-USAGE-1 implementation: idempotent writes, escalation, estimate and late writes" {
+    let ctx: RunContext = model_ctx()
+    let l: UsageLedger = UsageLedger.new()
+    let std: UsageReport = usage_report(ReportKind.Standard)
+    let alt: UsageReport = usage_report(ReportKind.Alt)
+    let r1: WriteOutcome = l.record(ctx, 0u64, "m0", std, model_price(0u8), 10u64)
+    assert r1.kind == WriteKind.Recorded && r1.cost_micro_usd == 9u64
+    let dup: WriteOutcome = l.record(ctx, 0u64, "m0", alt, model_price(0u8), 11u64)
+    assert dup.kind == WriteKind.Duplicate && dup.cost_micro_usd == 9u64
+    assert l.row_count() == 1u64 && l.charged_micro_usd() == 9u64
+    match l.row(ctx.run, 0u64, "m0") {
+        Option.Some { value: row } => {
+            assert row.input_tokens == 2u64 && row.cached_tokens == 1u64 && row.output_tokens == 1u64
+            assert row.cost_micro_usd == 9u64 && !row.estimated
+            assert row.project == ctx.project && row.workspace == ctx.workspace && row.repo == ctx.repo
+            assert row.price_version == "v1"
+        }
+        Option.None => assert false,
+    }
+    let second: WriteOutcome = l.record(ctx, 0u64, "m1", std, model_price(1u8), 12u64)
+    assert second.kind == WriteKind.Recorded && second.cost_micro_usd == 13u64
+    assert l.row_count() == 2u64 && l.charged_micro_usd() == 22u64
+    match l.row(ctx.run, 0u64, "m1") {
+        Option.Some { value: row } => assert row.cost_micro_usd == 13u64 && !row.estimated,
+        Option.None => assert false,
+    }
+    let finished_reported: WriteOutcome = l.close_attempt(ctx, 0u64, "m0", RESERVED_COST, BillingKind.Api, "v1", 13u64)
+    assert finished_reported.kind == WriteKind.Duplicate
+    assert l.row_count() == 2u64 && l.charged_micro_usd() == 22u64
+    let finished_missing: WriteOutcome = l.close_attempt(ctx, 1u64, "m0", RESERVED_COST, BillingKind.Api, "v1", 14u64)
+    assert finished_missing.kind == WriteKind.Recorded && finished_missing.cost_micro_usd == RESERVED_COST
+    assert l.row_count() == 3u64 && l.charged_micro_usd() == 29u64
+    match l.row(ctx.run, 1u64, "m0") {
+        Option.Some { value: row } => {
+            assert row.estimated && row.cost_micro_usd == RESERVED_COST
+            assert row.input_tokens == 0u64 && row.cached_tokens == 0u64 && row.output_tokens == 0u64
+        }
+        Option.None => assert false,
+    }
+    let finished_again: WriteOutcome = l.close_attempt(ctx, 1u64, "m0", RESERVED_COST, BillingKind.Api, "v1", 15u64)
+    assert finished_again.kind == WriteKind.Duplicate
+    assert l.row_count() == 3u64 && l.charged_micro_usd() == 29u64
+    let late_duplicate: WriteOutcome = l.record(ctx, 1u64, "m0", std, model_price(0u8), 16u64)
+    assert late_duplicate.kind == WriteKind.Duplicate && late_duplicate.cost_micro_usd == RESERVED_COST
+    match l.row(ctx.run, 1u64, "m0") {
+        Option.Some { value: row } => assert row.estimated && row.cost_micro_usd == RESERVED_COST,
+        Option.None => assert false,
+    }
+    let late_other_model: WriteOutcome = l.record(ctx, 1u64, "m1", alt, model_price(1u8), 17u64)
+    assert late_other_model.kind == WriteKind.Recorded && late_other_model.cost_micro_usd == 11u64
+    assert l.row_count() == 4u64 && l.charged_micro_usd() == 40u64
+}
+
+// ---------------------------------------------------------------------------
+// INV-USAGE-2: repo assignment and immutable historical attribution.
+
+/// `bug == 0`: correct machine.
+/// `bug == 1`: duplicate repo assignment row in one workspace.
+/// `bug == 2`: project from another workspace accepted.
+/// `bug == 3`: moving a repo rewrites historical rows to the new project.
+/// `bug == 4`: moving a repo does not update future attribution.
+/// `bug == 5`: assigning in one workspace clobbers the same repo in another workspace.
+/// `bug == 6`: unassigned repo may start a run.
+/// `bug == 7`: usage recorded after a move uses the current project instead of run start.
+/// `bug == 8`: repo lookup ignores the workspace.
+@derive(Copy)
+struct AttribModel {
+    pub bug: u8,
+}
+
+@derive(Copy, Eq, Hash)
+struct RunSnap {
+    pub workspace: u8,
+    pub captured: u8,
+    pub expected: Option<u8>,
+    pub row: Option<u8>,
+}
+
+@derive(Copy, Eq, Hash)
+struct AttribState {
+    pub w0: Option<u8>,
+    pub w1: Option<u8>,
+    pub n0: u8,
+    pub n1: u8,
+    pub ever0: bool,
+    pub ever1: bool,
+    pub run_a: Option<RunSnap>,
+    pub run_b: Option<RunSnap>,
+}
+
+@derive(Copy, Eq, Hash)
+enum AttribAct {
+    Assign { workspace: u8, project: u8 },
+    Start { slot: u8, workspace: u8 },
+    Record { slot: u8 },
+}
+
+impl verify.Named<AttribAct> for AttribModel {
+    fn action_name(_m: Self, a: AttribAct) -> str {
+        match (a) {
+            AttribAct.Assign { workspace, project } => "assign ws=${workspace} p=${project}",
+            AttribAct.Start { slot, workspace } => "start slot=${slot} ws=${workspace}",
+            AttribAct.Record { slot } => "record slot=${slot}",
+        }
+    }
+}
+
+priv fn project_ws(project: u8) -> u8 {
+    if project < 2u8 { 0u8 } else { 1u8 }
+}
+
+priv fn attrib_init() -> AttribState {
+    AttribState {
+        w0: Option.None,
+        w1: Option.None,
+        n0: 0u8,
+        n1: 0u8,
+        ever0: false,
+        ever1: false,
+        run_a: Option.None,
+        run_b: Option.None,
+    }
+}
+
+priv fn attrib_run(s: AttribState, slot: u8) -> Option<RunSnap> {
+    if slot == 0u8 { s.run_a } else { s.run_b }
+}
+
+priv fn attrib_put_run(s: AttribState, slot: u8, run: Option<RunSnap>) -> AttribState {
+    let n: AttribState = s
+    if slot == 0u8 { n.run_a = run } else { n.run_b = run }
+    n
+}
+
+priv fn attrib_rewrite_run(r: RunSnap, project: u8) -> RunSnap {
+    RunSnap {
+        workspace: r.workspace,
+        captured: r.captured,
+        expected: r.expected,
+        row: Option.Some { value: project },
+    }
+}
+
+priv fn attrib_assign(m: AttribModel, s: AttribState, workspace: u8, project: u8) -> Option<AttribState> {
+    if project_ws(project) != workspace && m.bug != 2u8 { return Option.None }
+    let n: AttribState = s
+    if workspace == 0u8 {
+        n.w0 = Option.Some { value: project }
+        n.ever0 = true
+        if m.bug == 1u8 {
+            if s.n0 >= 2u8 { n.n0 = 2u8 } else { n.n0 = s.n0 + 1u8 }
+        } else {
+            n.n0 = 1u8
+        }
+        if m.bug == 5u8 {
+            n.w1 = Option.None
+            n.n1 = 0u8
+        }
+    } else {
+        n.w1 = Option.Some { value: project }
+        n.ever1 = true
+        if m.bug == 1u8 {
+            if s.n1 >= 2u8 { n.n1 = 2u8 } else { n.n1 = s.n1 + 1u8 }
+        } else {
+            n.n1 = 1u8
+        }
+        if m.bug == 5u8 {
+            n.w0 = Option.None
+            n.n0 = 0u8
+        }
+    }
+    if m.bug == 3u8 {
+        match s.run_a {
+            Option.Some { value: r } => if r.row.is_some() { n.run_a = Option.Some { value: attrib_rewrite_run(r, project) } },
+            Option.None => {}
+        }
+        match s.run_b {
+            Option.Some { value: r } => if r.row.is_some() { n.run_b = Option.Some { value: attrib_rewrite_run(r, project) } },
+            Option.None => {}
+        }
+    }
+    Option.Some { value: n }
+}
+
+priv fn attrib_start(m: AttribModel, s: AttribState, slot: u8, workspace: u8) -> Option<AttribState> {
+    if attrib_run(s, slot).is_some() { return Option.None }
+    let current: Option<u8> = if workspace == 0u8 { s.w0 } else { s.w1 }
+    let expected: Option<u8> = current
+    let captured: u8 = match current {
+        Option.Some { value: p } => {
+            let cap: u8 = p
+            if m.bug == 4u8 && workspace == 0u8 && p == 1u8 { cap = 0u8 }
+            if m.bug == 8u8 {
+                let other: Option<u8> = if workspace == 0u8 { s.w1 } else { s.w0 }
+                match other {
+                    Option.Some { value: o } => cap = o,
+                    Option.None => {}
+                }
+            }
+            cap
+        }
+        Option.None => {
+            if m.bug != 6u8 { return Option.None }
+            if workspace == 0u8 { 0u8 } else { 2u8 }
+        }
+    }
+    let run = RunSnap { workspace: workspace, captured: captured, expected: expected, row: Option.None }
+    Option.Some { value: attrib_put_run(s, slot, Option.Some { value: run }) }
+}
+
+priv fn attrib_record(m: AttribModel, s: AttribState, slot: u8) -> Option<AttribState> {
+    let .Some { value: run } = attrib_run(s, slot) else { return Option.None }
+    let next_row: u8 = if m.bug == 7u8 {
+        let current: Option<u8> = if run.workspace == 0u8 { s.w0 } else { s.w1 }
+        match current {
+            Option.Some { value: p } => p,
+            Option.None => run.captured,
+        }
+    } else {
+        match run.row {
+            Option.Some { value: existing } => existing,
+            Option.None => run.captured,
+        }
+    }
+    let updated = RunSnap { workspace: run.workspace, captured: run.captured, expected: run.expected, row: Option.Some { value: next_row } }
+    Option.Some { value: attrib_put_run(s, slot, Option.Some { value: updated }) }
+}
+
+impl verify.Model<AttribState, AttribAct> for AttribModel {
+    fn init(_m: Self, mut out: Vec<AttribState>) {
+        out.push(attrib_init())
+    }
+
+    fn actions(_m: Self, s: AttribState, mut out: Vec<AttribAct>) {
+        for workspace: u8 in 0u8..2u8 {
+            for project: u8 in 0u8..3u8 {
+                out.push(AttribAct.Assign { workspace: workspace, project: project })
+            }
+        }
+        for slot: u8 in 0u8..2u8 {
+            if attrib_run(s, slot).is_none() {
+                for workspace: u8 in 0u8..2u8 {
+                    out.push(AttribAct.Start { slot: slot, workspace: workspace })
+                }
+            } else {
+                out.push(AttribAct.Record { slot: slot })
+            }
+        }
+    }
+
+    fn step(m: Self, s: AttribState, a: AttribAct) -> Option<AttribState> {
+        match (a) {
+            AttribAct.Assign { workspace, project } => attrib_assign(m, s, workspace, project),
+            AttribAct.Start { slot, workspace } => attrib_start(m, s, slot, workspace),
+            AttribAct.Record { slot } => attrib_record(m, s, slot),
+        }
+    }
+
+    fn check(_m: Self, s: AttribState, mut broken: Vec<verify.FailureId>) {
+        if s.n0 > 1u8 || s.n1 > 1u8 {
+            broken.push(verify.FailureId.invariant("INV-USAGE-2", verify.FailureKind.Custom("single-repo-assignment")))
+        }
+        match s.w0 {
+            Option.Some { value: p } => if project_ws(p) != 0u8 {
+                broken.push(verify.FailureId.invariant("INV-USAGE-2", verify.FailureKind.Custom("assignment-workspace")))
+            }
+            Option.None => {}
+        }
+        match s.w1 {
+            Option.Some { value: p } => if project_ws(p) != 1u8 {
+                broken.push(verify.FailureId.invariant("INV-USAGE-2", verify.FailureKind.Custom("assignment-workspace")))
+            }
+            Option.None => {}
+        }
+        if (s.ever0 && s.w0.is_none()) || (s.ever1 && s.w1.is_none()) {
+            broken.push(verify.FailureId.invariant("INV-USAGE-2", verify.FailureKind.Custom("workspace-isolated")))
+        }
+        for slot: u8 in 0u8..2u8 {
+            match attrib_run(s, slot) {
+                Option.Some { value: run } => {
+                    match run.expected {
+                        Option.None => {
+                            broken.push(verify.FailureId.invariant("INV-USAGE-2", verify.FailureKind.Custom("start-requires-assignment")))
+                        }
+                        Option.Some { value: expected } => {
+                            match run.row {
+                                Option.Some { value: row } => if row != run.captured {
+                                    broken.push(verify.FailureId.invariant("INV-USAGE-2", verify.FailureKind.Custom("history-keeps-original-project")))
+                                }
+                                Option.None => {}
+                            }
+                            if project_ws(run.captured) != run.workspace {
+                                broken.push(verify.FailureId.invariant("INV-USAGE-2", verify.FailureKind.Custom("workspace-scoped-lookup")))
+                            } else if run.captured != expected {
+                                broken.push(verify.FailureId.invariant("INV-USAGE-2", verify.FailureKind.Custom("future-uses-current-assignment")))
+                            }
+                        }
+                    }
+                }
+                Option.None => {}
+            }
+        }
+    }
+}
+
+priv fn attrib_current_project(s: AttribState, workspace: u8) -> Option<u8> {
+    if workspace == 0u8 { s.w0 } else { s.w1 }
+}
+
+priv fn attrib_history_after_move(s: AttribState) -> bool {
+    let hit: bool = false
+    for slot: u8 in 0u8..2u8 {
+        match attrib_run(s, slot) {
+            Option.Some { value: run } => {
+                match run.row {
+                    Option.Some { value: row } => {
+                        match attrib_current_project(s, run.workspace) {
+                            Option.Some { value: current } => {
+                                if row == run.captured && current != run.captured { hit = true }
+                            }
+                            Option.None => {}
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+    }
+    hit
+}
+
+priv fn observe_attrib(mut rt: verify.ReachTracker, s: AttribState, a: AttribAct, next: Option<AttribState>) {
+    match (a) {
+        AttribAct.Assign { workspace, project } => {
+            match next {
+                Option.Some { value: ns } => {
+                    let prior: Option<u8> = attrib_current_project(s, workspace)
+                    match prior {
+                        Option.Some { value: old } => if old != project { rt.reachable("moved_project") },
+                        Option.None => {}
+                    }
+                    if ns.w0.is_some() && ns.w1.is_some() { rt.reachable("same_repo_both_workspaces") }
+                }
+                Option.None => {}
+            }
+        }
+        AttribAct.Start { slot: _, workspace: _ } => {
+            match next {
+                Option.Some { value: ns } => if attrib_run(ns, 0u8).is_some() || attrib_run(ns, 1u8).is_some() {
+                    rt.reachable("run_started")
+                },
+                Option.None => {}
+            }
+        }
+        AttribAct.Record { slot } => {
+            match next {
+                Option.Some { value: ns } => {
+                    let before = attrib_run(s, slot)
+                    let after = attrib_run(ns, slot)
+                    match (before, after) {
+                        (Option.Some { value: b }, Option.Some { value: af }) => {
+                            match b.row {
+                                Option.None => if af.row.is_some() { rt.reachable("row_recorded") },
+                                Option.Some { value: _ } => {
+                                    if b.row == af.row { rt.reachable("duplicate_record_ignored") }
+                                }
+                            }
+                            match attrib_current_project(s, b.workspace) {
+                                Option.Some { value: current } => if current != b.captured && b.row.is_some() {
+                                    rt.reachable("record_after_move")
+                                },
+                                Option.None => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+    }
+}
+
+priv fn attrib_state_names(mut rt: verify.ReachTracker, s: AttribState) {
+    if s.w0.is_some() && s.w1.is_some() { rt.reachable("same_repo_both_workspaces") }
+    if attrib_history_after_move(s) { rt.reachable("history_after_move") }
+    match (s.run_a, s.run_b) {
+        (Option.Some { value: a }, Option.Some { value: b }) => {
+            if a.captured != b.captured && a.row.is_some() && b.row.is_some() {
+                rt.reachable("old_and_new_attribution")
+            }
+        }
+        _ => {}
+    }
+}
+
+test "INV-USAGE-2: exhaustive attribution model is proved and key behaviors are reachable" {
+    let m = AttribModel { bug: 0u8 }
+    let sp = verify.spec<AttribModel, AttribState, AttribAct>(m)
+    let found = sp.try_explore(.{ name: "usage_attribution" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let space = found.space
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    for name in [
+        "moved_project", "same_repo_both_workspaces", "run_started", "row_recorded",
+        "duplicate_record_ignored", "history_after_move", "old_and_new_attribution",
+        "record_after_move",
+    ] {
+        rt.expect(.Reachable, name)
+    }
+    for idx: u64 in 0u64..space.states_len() {
+        let .Some { value: s } = space.get_cloned(idx) else { continue }
+        attrib_state_names(mut rt, s)
+        let acts: Vec<AttribAct> = []
+        verify.Model.actions(m, s, mut acts)
+        for i: u64 in 0u64..acts.len() {
+            let .Some { value: a } = acts.get_cloned(i) else { continue }
+            observe_attrib(mut rt, s, a, verify.Model.step(m, s, a))
+        }
+    }
+    rt.assert_all()
+}
+
+priv fn attrib_mutant_break(label: str, bug: u8, kind: str) -> verify.BreakVerdict {
+    let proof = verify.spec<AttribModel, AttribState, AttribAct>(AttribModel { bug: bug })
+        .try_explore(.{ name: "usage_attribution_mutant" }).verdict
+    verify.breaks(label, proof, op: .Some("INV-USAGE-2"), kind: .Some(verify.FailureKind.Custom(kind.clone())))
+}
+
+test "INV-USAGE-2 mutations: duplicate and cross-workspace assignment are caught" {
+    verify.assert_all_break([
+        attrib_mutant_break("duplicate-repo-assignment", 1u8, "single-repo-assignment"),
+        attrib_mutant_break("cross-workspace-project", 2u8, "assignment-workspace"),
+        attrib_mutant_break("other-workspace-clobbered", 5u8, "workspace-isolated"),
+    ])
+}
+
+test "INV-USAGE-2 mutations: mutating history, stale future attribution and bad lookup are caught" {
+    verify.assert_all_break([
+        attrib_mutant_break("move-rewrites-history", 3u8, "history-keeps-original-project"),
+        attrib_mutant_break("move-leaves-stale-future", 4u8, "future-uses-current-assignment"),
+        attrib_mutant_break("start-unassigned-repo", 6u8, "start-requires-assignment"),
+        attrib_mutant_break("record-uses-current-project", 7u8, "history-keeps-original-project"),
+        attrib_mutant_break("lookup-ignores-workspace", 8u8, "workspace-scoped-lookup"),
+    ])
+}
+
+priv fn attr_ws_id(workspace: u8) -> WorkspaceId {
+    WorkspaceId { raw: workspace.to_u64() }
+}
+
+priv fn attr_project_id(project: u8) -> ProjectId {
+    ProjectId { raw: project.to_u64() }
+}
+
+priv fn attr_repo_id() -> RepoId {
+    RepoId { raw: 7u64 }
+}
+
+priv fn attr_projects() -> Vec<Project> {
+    [
+        Project { id: ProjectId { raw: 0u64 }, workspace: WorkspaceId { raw: 0u64 } },
+        Project { id: ProjectId { raw: 1u64 }, workspace: WorkspaceId { raw: 0u64 } },
+        Project { id: ProjectId { raw: 2u64 }, workspace: WorkspaceId { raw: 1u64 } },
+    ]
+}
+
+priv fn attr_rows(s: AttribState) -> Vec<RepoAssignment> {
+    let rows: Vec<RepoAssignment> = []
+    match s.w0 {
+        Option.Some { value: p } => rows.push(RepoAssignment {
+            workspace: WorkspaceId { raw: 0u64 },
+            repo: RepoId { raw: 7u64 },
+            project: ProjectId { raw: p.to_u64() },
+        }),
+        Option.None => {}
+    }
+    match s.w1 {
+        Option.Some { value: p } => rows.push(RepoAssignment {
+            workspace: WorkspaceId { raw: 1u64 },
+            repo: RepoId { raw: 7u64 },
+            project: ProjectId { raw: p.to_u64() },
+        }),
+        Option.None => {}
+    }
+    rows
+}
+
+priv fn attr_rows_match(rows: Vec<RepoAssignment>, s: AttribState) -> bool {
+    let ws0: Option<u8> = Option.None
+    let ws1: Option<u8> = Option.None
+    let c0: u8 = 0u8
+    let c1: u8 = 0u8
+    for i: u64 in 0u64..rows.len() {
+        let row: RepoAssignment = rows[i]
+        if row.workspace.raw == 0u64 && row.repo.raw == 7u64 {
+            ws0 = Option.Some { value: row.project.raw.to_u8() }
+            c0 = c0 + 1u8
+        } else if row.workspace.raw == 1u64 && row.repo.raw == 7u64 {
+            ws1 = Option.Some { value: row.project.raw.to_u8() }
+            c1 = c1 + 1u8
+        } else {
+            return false
+        }
+    }
+    ws0 == s.w0 && ws1 == s.w1 && c0 == s.n0 && c1 == s.n1
+}
+
+priv fn attr_start_impl(rows: Vec<RepoAssignment>, slot: u8, workspace: u8) -> Option<RunContext> {
+    let run = RunId { raw: slot.to_u64() + 1u64 }
+    match start_run(rows, attr_ws_id(workspace), attr_repo_id(), run, "builder") {
+        Result.Ok { value: ctx } => Option.Some { value: ctx },
+        Result.Err { error: _ } => Option.None,
+    }
+}
+
+priv fn attr_run_matches(ctx: RunContext, slot: u8, next: AttribState) -> bool {
+    let .Some { value: run } = attrib_run(next, slot) else { return false }
+    match run.expected {
+        Option.Some { value: expected } => {
+            ctx.workspace.raw.to_u8() == run.workspace
+                && ctx.project.raw.to_u8() == run.captured
+                && run.captured == expected
+                && ctx.repo.raw == 7u64
+                && run.row.is_none()
+        }
+        Option.None => false,
+    }
+}
+
+test "INV-USAGE-2: assignment, moves, starts and records match the implementation" {
+    let m = AttribModel { bug: 0u8 }
+    let found = verify.spec<AttribModel, AttribState, AttribAct>(m).try_explore(.{ name: "usage_attribution_eq" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let space = found.space
+    for idx: u64 in 0u64..space.states_len() {
+        let .Some { value: s } = space.get_cloned(idx) else { continue }
+        let acts: Vec<AttribAct> = []
+        verify.Model.actions(m, s, mut acts)
+        for i: u64 in 0u64..acts.len() {
+            let .Some { value: a } = acts.get_cloned(i) else { continue }
+            let want: Option<AttribState> = verify.Model.step(m, s, a)
+            let rows: Vec<RepoAssignment> = attr_rows(s)
+            let projects: Vec<Project> = attr_projects()
+            match a {
+                AttribAct.Assign { workspace, project } => {
+                    let got = assign_repo(
+                        rows,
+                        projects,
+                        attr_ws_id(workspace),
+                        attr_repo_id(),
+                        attr_project_id(project),
+                    )
+                    match (want, got) {
+                        (Option.Some { value: ns }, Result.Ok { value: new_rows }) => {
+                            assert attr_rows_match(new_rows, ns)
+                        }
+                        (Option.None, Result.Err { error: AssignError.WrongWorkspace }) => {}
+                        _ => assert false,
+                    }
+                }
+                AttribAct.Start { slot, workspace } => {
+                    let got: Option<RunContext> = attr_start_impl(rows, slot, workspace)
+                    match (want, got) {
+                        (Option.Some { value: ns }, Option.Some { value: ctx }) => {
+                            assert attr_run_matches(ctx, slot, ns)
+                        }
+                        (Option.None, Option.None) => {}
+                        _ => assert false,
+                    }
+                }
+                AttribAct.Record { slot } => {
+                    let .Some { value: ns } = want else { assert false; continue }
+                    let .Some { value: before } = attrib_run(s, slot) else { assert false; continue }
+                    let .Some { value: after } = attrib_run(ns, slot) else { assert false; continue }
+                    let ctx = RunContext {
+                        run: RunId { raw: 1u64 },
+                        workspace: attr_ws_id(before.workspace),
+                        project: attr_project_id(before.captured),
+                        repo: attr_repo_id(),
+                        stage: "builder",
+                    }
+                    let l: UsageLedger = UsageLedger.new()
+                    match before.row {
+                        Option.Some { value: old } => {
+                            let key = UsageKey { run: ctx.run, attempt: 0u64, model: "m0" }
+                            l.rows.insert(key, UsageRow {
+                                run: ctx.run, attempt: 0u64,
+                                workspace: ctx.workspace, project: attr_project_id(old),
+                                repo: ctx.repo, stage: "builder", model: "m0",
+                                input_tokens: 1u64, cached_tokens: 0u64, output_tokens: 0u64,
+                                cost_micro_usd: 2u64, billing: BillingKind.Api,
+                                price_version: "v1", estimated: false, recorded_at: 0u64,
+                            })
+                            l.attributed.insert(AttemptKey { run: ctx.run, attempt: 0u64 })
+                            l.charged_micro_usd = 2u64
+                        }
+                        Option.None => {}
+                    }
+                    let out: WriteOutcome = l.record(ctx, 0u64, "m0", usage_report(ReportKind.Standard), model_price(0u8), 0u64)
+                    let .Some { value: row } = l.row(ctx.run, 0u64, "m0") else { assert false; continue }
+                    match after.row {
+                        Option.Some { value: want_project } => {
+                            assert row.project.raw.to_u8() == want_project
+                            if before.row.is_some() { assert out.kind == WriteKind.Duplicate } else { assert out.kind == WriteKind.Recorded }
+                        }
+                        Option.None => assert false,
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn attrib_walk_body(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    let m = AttribModel { bug: 0u8 }
+    let s: AttribState = attrib_init()
+    for _i: u64 in 0u64..32u64 {
+        let acts: Vec<AttribAct> = []
+        verify.Model.actions(m, s, mut acts)
+        if acts.len() == 0u64 { break }
+        let idx: u64 = t.pick(acts.len())
+        let .Some { value: a } = acts.get_cloned(idx) else {
+            return verify.Check.fail("attribution", verify.FailureKind.Custom("action-get"), "missing action")
+        }
+        let next: Option<AttribState> = verify.Model.step(m, s, a)
+        observe_attrib(mut rt, s, a, next)
+        let rows: Vec<RepoAssignment> = attr_rows(s)
+        match a {
+            AttribAct.Assign { workspace, project } => {
+                let got = assign_repo(rows, attr_projects(), attr_ws_id(workspace), attr_repo_id(), attr_project_id(project))
+                match (next, got) {
+                    (Option.Some { value: ns }, Result.Ok { value: new_rows }) => {
+                        if !attr_rows_match(new_rows, ns) {
+                            return verify.Check.fail("attribution", verify.FailureKind.Custom("assign-drift"), "assignment differs")
+                        }
+                    }
+                    (Option.None, Result.Err { error: _ }) => {}
+                    _ => return verify.Check.fail("attribution", verify.FailureKind.Custom("accept-drift"), "acceptance differs"),
+                }
+            }
+            AttribAct.Start { slot, workspace } => {
+                let got: Option<RunContext> = attr_start_impl(rows, slot, workspace)
+                match (next, got) {
+                    (Option.Some { value: ns }, Option.Some { value: ctx }) => {
+                        if !attr_run_matches(ctx, slot, ns) {
+                            return verify.Check.fail("attribution", verify.FailureKind.Custom("start-drift"), "start differs")
+                        }
+                    }
+                    (Option.None, Option.None) => {}
+                    _ => return verify.Check.fail("attribution", verify.FailureKind.Custom("accept-drift"), "acceptance differs"),
+                }
+            }
+            AttribAct.Record { .. } => {}
+        }
+        match next {
+            Option.Some { value: ns } => {
+                if !attrib_clean(ns) {
+                    return verify.Check.fail("attribution", verify.FailureKind.Custom("invariant"), "model invariant broken")
+                }
+                s = ns
+            }
+            Option.None => {}
+        }
+    }
+    verify.Check.Pass
+}
+
+priv fn attrib_clean(s: AttribState) -> bool {
+    if s.n0 > 1u8 || s.n1 > 1u8 { return false }
+    if s.ever0 && s.w0.is_none() { return false }
+    if s.ever1 && s.w1.is_none() { return false }
+    for slot: u8 in 0u8..2u8 {
+        match attrib_run(s, slot) {
+            Option.Some { value: run } => {
+                let .Some { value: expected } = run.expected else { return false }
+                if run.captured != expected || project_ws(run.captured) != run.workspace { return false }
+                match run.row {
+                    Option.Some { value: row } => if row != run.captured { return false },
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+    }
+    true
+}
+
+test "INV-USAGE-2 anti-vacuity: randomized attribution walk matches the implementation" {
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    for name in ["moved_project", "same_repo_both_workspaces", "run_started", "row_recorded", "record_after_move"] {
+        reach.expect(.Reachable, name)
+    }
+    let proof = verify.simulate_with(
+        "attribution_walk",
+        verify.CampaignOptions { seed: 37u64, trials: 512u64, shrink_replays: 64u64 },
+        mut reach,
+        attrib_walk_body,
+    )
+    proof.assert_ok()
+    reach.assert_all()
+}
+
+priv fn attrib_property(mut t: std.Tape, mutate_history: bool) -> bool {
+    let p0: ProjectId = ProjectId { raw: 0u64 }
+    let p1: ProjectId = ProjectId { raw: 1u64 }
+    let p2: ProjectId = ProjectId { raw: 2u64 }
+    let ws0: WorkspaceId = WorkspaceId { raw: 0u64 }
+    let ws1: WorkspaceId = WorkspaceId { raw: 1u64 }
+    let repo: RepoId = RepoId { raw: 7u64 }
+    let projects: Vec<Project> = attr_projects()
+    let initial: ProjectId = if t.pick(2u64) == 0u64 { p0 } else { p1 }
+    let moved: ProjectId = if initial == p0 { p1 } else { p0 }
+    let rows: Vec<RepoAssignment> = []
+    let .Ok { value: assigned } = assign_repo(rows, projects, ws0, repo, initial) else { return false }
+    let .Ok { value: assigned_w1 } = assign_repo(assigned, projects, ws1, repo, p2) else { return false }
+    if project_for(assigned_w1, ws0, repo) != (Option.Some { value: initial }) { return false }
+    if project_for(assigned_w1, ws1, repo) != (Option.Some { value: p2 }) { return false }
+    if assign_repo(assigned_w1, projects, ws0, repo, p2) is .Ok { return false }
+    let run = RunId { raw: t.pick(100u64) + 1u64 }
+    let .Ok { value: old_ctx } = start_run(assigned_w1, ws0, repo, run, "builder") else { return false }
+    let l: UsageLedger = UsageLedger.new()
+    let _ = l.record(old_ctx, 0u64, "m0", usage_report(ReportKind.Standard), model_price(0u8), 100u64)
+    let .Ok { value: moved_rows } = assign_repo(assigned_w1, projects, ws0, repo, moved) else { return false }
+    if project_for(moved_rows, ws0, repo) != (Option.Some { value: moved }) { return false }
+    if project_for(moved_rows, ws1, repo) != (Option.Some { value: p2 }) { return false }
+    if moved_rows.len() != 2u64 { return false }
+    let .Ok { value: new_ctx } = start_run(moved_rows, ws0, repo, run, "builder") else { return false }
+    if new_ctx.project != moved { return false }
+    let .Some { value: row } = l.row(run, 0u64, "m0") else { return false }
+    let want_old: ProjectId = if mutate_history { moved } else { initial }
+    row.project == want_old
+}
+
+priv const ATTR_REGRESS: str = "bt1_24_usage_attribution_mutant_2506178125361289750_z2";
+
+test "INV-USAGE-2 property: repo stays in one project and moves preserve historical rows" {
+    verify.property(name: "usage_attribution_prop", seed: 51u64, trials: 512u64, shrink_replays: 128u64, regress: [ATTR_REGRESS.clone()]) { mut t =>
+        attrib_property(mut t, false)
+    }
+    let replayed = verify.check(replay: ATTR_REGRESS.clone()) { mut t => attrib_property(mut t, true) }
+    assert replayed is verify.Proof.Violated { .. }
+}
+
+priv fn attr_impl_check() -> bool {
+    let p0: ProjectId = ProjectId { raw: 0u64 }
+    let p1: ProjectId = ProjectId { raw: 1u64 }
+    let p2: ProjectId = ProjectId { raw: 2u64 }
+    let ws0: WorkspaceId = WorkspaceId { raw: 0u64 }
+    let ws1: WorkspaceId = WorkspaceId { raw: 1u64 }
+    let repo: RepoId = RepoId { raw: 7u64 }
+    let projects: Vec<Project> = attr_projects()
+    let rows: Vec<RepoAssignment> = []
+    if start_run(rows, ws0, repo, RunId { raw: 1u64 }, "builder") is .Ok { return false }
+    let .Ok { value: r1 } = assign_repo(rows, projects, ws0, repo, p0) else { return false }
+    if r1.len() != 1u64 { return false }
+    let .Ok { value: r2 } = assign_repo(r1, projects, ws0, repo, p0) else { return false }
+    if r2.len() != 1u64 { return false }
+    let .Ok { value: r3 } = assign_repo(r2, projects, ws1, repo, p2) else { return false }
+    if r3.len() != 2u64 { return false }
+    if project_for(r3, ws0, repo) != (Option.Some { value: p0 }) { return false }
+    if project_for(r3, ws1, repo) != (Option.Some { value: p2 }) { return false }
+    if assign_repo(r3, projects, ws0, repo, p2) is .Ok { return false }
+    if assign_repo(r3, projects, ws0, repo, ProjectId { raw: 99u64 }) is .Ok { return false }
+    let .Ok { value: old_ctx } = start_run(r3, ws0, repo, RunId { raw: 1u64 }, "builder") else { return false }
+    if old_ctx.project != p0 { return false }
+    let .Ok { value: r4 } = assign_repo(r3, projects, ws0, repo, p1) else { return false }
+    if r4.len() != 2u64 { return false }
+    if project_for(r4, ws0, repo) != (Option.Some { value: p1 }) { return false }
+    if project_for(r4, ws1, repo) != (Option.Some { value: p2 }) { return false }
+    let .Ok { value: new_ctx } = start_run(r4, ws0, repo, RunId { raw: 2u64 }, "builder") else { return false }
+    if new_ctx.project != p1 { return false }
+    if old_ctx.project != p0 { return false }
+    let l: UsageLedger = UsageLedger.new()
+    let _ = l.record(old_ctx, 0u64, "m0", usage_report(ReportKind.Standard), model_price(0u8), 1u64)
+    let _ = l.record(new_ctx, 0u64, "m0", usage_report(ReportKind.Standard), model_price(0u8), 2u64)
+    match l.row(RunId { raw: 1u64 }, 0u64, "m0") {
+        Option.Some { value: row } => if row.project != p0 { return false },
+        Option.None => return false,
+    }
+    match l.row(RunId { raw: 2u64 }, 0u64, "m0") {
+        Option.Some { value: row } => if row.project != p1 { return false },
+        Option.None => return false,
+    }
+    let dup_rows: Vec<RepoAssignment> = [
+        RepoAssignment { workspace: ws0, repo: repo, project: p0 },
+        RepoAssignment { workspace: ws0, repo: repo, project: p1 },
+    ]
+    project_for(dup_rows, ws0, repo).is_none()
+}
+
+test "INV-USAGE-2 implementation: one repo per workspace, moves preserve history and reject bad projects" {
+    assert attr_impl_check()
+}
+
