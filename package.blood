@@ -12,5 +12,11 @@ Package {
         Dep { name: "ui.tokens", source: .Blood },
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "crypto", source: .Blood },
+        Dep { name: "tls", source: .Blood, caps: [.Fs] },
+    ]
+    grants: [
+        Grant { via: ["pg", "tls.io"], source: .Blood, caps: [.Fs, .Net] },
     ]
 }
