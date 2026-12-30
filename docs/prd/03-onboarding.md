@@ -2,8 +2,8 @@
 id: PRD-03
 status: active
 summary: Onboarding flow from GitHub install to first successful run, including environment profile detection.
-requirements: [PRD-1, PRD-2, PRD-16, PRD-31]
-depends_on: [TRD-05, TRD-08]
+requirements: [PRD-1, PRD-2, PRD-16, PRD-31, PRD-36]
+depends_on: [TRD-04, TRD-05, TRD-08]
 ---
 
 # PRD: Onboarding
@@ -13,16 +13,17 @@ Target: under 15 minutes from install to first successful run for a repo the use
 ## Steps
 
 1. **Install the Weft Factory GitHub App roles.** Choose repositories and the board repository if plans live apart from code. Hosted onboarding should present the role apps as one guided install; self-host can create them through GitHub's App Manifest flow. See `trd/08-identity-and-security.md`.
-2. **Assign a project.** Group selected repositories into a new or existing project, or accept the default project. A repository belongs to one project at a time.
-3. **Seed the factory.** The app creates labels with `scripts/labels.sh` and opens a pull request adding `merge.py`, `factory-check.sh` and the factory check.
-4. **Connect a server.** One install command on a VPS, or the worker beside a Weft Marketplace OpenCode server. The worker connects outbound, so no inbound port opens. The command is signed and checksum-verified.
-5. **Choose providers and subscriptions.** Check off API/gateway keys, local CLI subscriptions on the user's server, or both.
-6. **Review automatic routing.** Weft Factory generates assignments for every model-calling stage and utility. The user can override any stage or reset it to automatic.
-7. **Confirm the environment profile.** Weft Factory detects `prepare`, `start`, `healthcheck`, services and environment needs from the repo (devcontainer, lockfiles, package scripts, Playwright/Cargo config) and shows them for confirmation or edit. “Test environment” runs setup and healthcheck in a sandbox with no model. See `trd/05-environment-profiles.md`.
-8. **Confirm commands.** Detected `GATES`, `STACK_UP`, `WALK` and other repo commands are shown for confirmation.
-9. **Connect PostHog (optional).** Per repository: US, EU or self-hosted host, Project ID, API key stored on the worker, generated webhook URL and secret.
-10. **Turn stages on.** Default order from `docs/setup.md`: Reviewer and QA tester, then Fixer and Merger, then Issue checker, Builder and Coordinator, then Planner, the rest last.
-11. **Watch the first runs.** `stop-all` on any open issue stops new work, as today.
+2. **Optional: add dedicated Review and QA tokens.** If you want separate GitHub identities to drive reviews and QA comments instead of (or alongside) the role apps, add an optional `REVIEW_TOKEN` and an optional `QA_TOKEN` on the worker. Each may be set independently; any missing token uses the matching role app identity. Enter values only through the worker CLI or the worker secret store — the onboarding UI offers the step and shows configured/not-configured status, but never asks for or posts token values to the control plane. Use dedicated GitHub accounts (not the owner/merger account), keep the two tokens distinct, and grant only the permissions needed to read the repository and post reviews/comments. The owner/main account or merge app remains the only identity that merges. This step can be skipped and added later in settings (`trd/08-identity-and-security.md`).
+3. **Assign a project.** Group selected repositories into a new or existing project, or accept the default project. A repository belongs to one project at a time.
+4. **Seed the factory.** The app creates labels with `scripts/labels.sh` and opens a pull request adding `merge.py`, `factory-check.sh` and the factory check.
+5. **Connect a server.** One install command on a VPS, or the worker beside a Weft Marketplace OpenCode server. The worker connects outbound, so no inbound port opens. The command is signed and checksum-verified.
+6. **Choose providers and subscriptions.** Check off API/gateway keys, local CLI subscriptions on the user's server, or both.
+7. **Review automatic routing.** Weft Factory generates assignments for every model-calling stage and utility. The user can override any stage or reset it to automatic.
+8. **Confirm the environment profile.** Weft Factory detects `prepare`, `start`, `healthcheck`, services and environment needs from the repo (devcontainer, lockfiles, package scripts, Playwright/Cargo config) and shows them for confirmation or edit. “Test environment” runs setup and healthcheck in a sandbox with no model. See `trd/05-environment-profiles.md`.
+9. **Confirm commands.** Detected `GATES`, `STACK_UP`, `WALK` and other repo commands are shown for confirmation.
+10. **Connect PostHog (optional).** Per repository: US, EU or self-hosted host, Project ID, API key stored on the worker, generated webhook URL and secret.
+11. **Turn stages on.** Default order from `docs/setup.md`: Reviewer and QA tester, then Fixer and Merger, then Issue checker, Builder and Coordinator, then Planner, the rest last.
+12. **Watch the first runs.** `stop-all` on any open issue stops new work, as today.
 
 ## Environment detection rules
 
@@ -36,3 +37,4 @@ Target: under 15 minutes from install to first successful run for a repo the use
 - A new user can reach a first successful ops run with only steps 1–4, 6 and 10 required.
 - Every optional step can be skipped and added later from settings.
 - The UI never asks the user to paste a secret into the control plane; secrets are entered on the worker or in the worker CLI.
+- Optional `REVIEW_TOKEN` and `QA_TOKEN` can each be added later on the worker; configured/not-configured status is shown without revealing values, missing/invalid tokens fall back only to the matching role app or fail closed, and neither token can act as the merger.

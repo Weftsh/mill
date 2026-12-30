@@ -1,8 +1,8 @@
 ---
 id: TRD-08
 status: active
-summary: GitHub App roles, token/scoping rules, gate-file approval, secrets, sandbox rules and consumer subscription security.
-requirements: [PRD-11, PRD-12, PRD-18, PRD-34]
+summary: GitHub App roles, optional review/QA tokens, token/scoping rules, gate-file approval, secrets, sandbox rules and consumer subscription security.
+requirements: [PRD-11, PRD-12, PRD-18, PRD-34, PRD-36]
 depends_on: [ADR-0002, ADR-0008, TRD-04, ADR-0007]
 ---
 
@@ -21,8 +21,19 @@ Hosted uses five Weft-published role apps; self-host operators register their ow
 | `weft-factory-ops` | Deploy watcher, Releaser, Release watcher, Questions, Scoreboard | As each stage needs; releases write only for Releaser |
 
 - App private keys live in KMS/envelope-encrypted storage, never on workers. Installation tokens last one hour, are minted per job and role, bound to the leased repo/role/TTL, and travel only over the worker's authenticated connection. A worker cannot request tokens for another repo, role or tenant (`INV-SEC-3`).
-- The factory check counts verdicts from the QA and Review apps instead of one shared account.
+- The factory check counts verdicts from the QA and Review apps — or from the configured `QA_TOKEN` / `REVIEW_TOKEN` account identities when those optional tokens are set — instead of one shared account.
 - Branch rules on `main` require CI and the factory check; setup guides the owner through enabling them.
+
+## Optional Review and QA tokens
+
+Onboarding offers an optional worker-side step to add dedicated GitHub tokens for the accounts that drive reviews and QA comments. Either token may be omitted; when omitted, that role uses the matching GitHub App identity (`weft-factory-review` or `weft-factory-qa`).
+
+- `REVIEW_TOKEN` is used only by Reviewer/Gardener comment and review activities; `QA_TOKEN` is used only by the QA tester. They are separate optional values: setting only one affects only that role. Values must be distinct from each other and must not be the owner/main or merge account token (`PRD-36`).
+- Entry and storage: values are entered on the worker via the worker CLI/setup and live only in the worker secret store under the names `REVIEW_TOKEN` and `QA_TOKEN`. The control plane stores only whether each is configured and secret-reference names/metadata (`review_token_ref`, `qa_token_ref`), never values. The onboarding UI shows configured/not-configured status and offers the step, but never accepts or posts the token value to the control plane. Tokens never appear in git, config committed to a repo, job payloads, prompts, sandbox base images, logs, transcripts, tests or analytics.
+- Use dedicated GitHub accounts with least privilege (read repository contents/metadata and write pull-request reviews/comments; no admin or merge permission). Branch protection and the merger role keep merge authority with the owner/`weft-factory-merge` identity. If the tokens are from accounts that can merge, the control plane still refuses to use them for merging; the factory check attributes review/QA verdicts to those accounts.
+- Per-stage use: the worker credential broker releases `REVIEW_TOKEN` only to a Review/Gardener job and `QA_TOKEN` only to a QA job, as per-job credentials copied into that job's sandbox only for the stage and destroyed with the sandbox (`TRD-04`); builder, fixer, merger and other stages can never receive them. Before release, the broker validates that the two values differ and are not the configured owner/merge credential when that is available; it fails closed with an owner alert on an invalid/expired token and never falls back to the owner, builder or workspace token.
+- Rotation/removal: rotate or revoke tokens in the worker secret store/settings; removing one returns that role to its role app identity. Values are redacted from logs/errors by the existing scrubber.
+- Contract/acceptance tests: configured/not-configured status without value exposure; distinct-token validation; only matching stage receives the token; no control-plane DB/API/log/payload contains token values; invalid/expired fails closed; verdict attribution by configured identity (`INV-SEC-5`).
 
 ## Gate files need human approval
 

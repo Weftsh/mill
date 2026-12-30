@@ -1,8 +1,8 @@
 ---
 id: INV-SECURITY
 status: active
-summary: Sandbox, secret, token, consumer-subscription and gate-file-approval invariants.
-requirements: [PRD-11, PRD-12, PRD-18, PRD-30, PRD-34]
+summary: Sandbox, secret, token, optional review/QA token, consumer-subscription and gate-file-approval invariants.
+requirements: [PRD-11, PRD-12, PRD-18, PRD-30, PRD-34, PRD-36]
 depends_on: [ADR-0002, ADR-0008, TRD-04, TRD-08]
 ---
 
@@ -21,3 +21,4 @@ depends_on: [ADR-0002, ADR-0008, TRD-04, TRD-08]
 - Protected paths listed in `trd/08-identity-and-security.md`. The protected-path list and approval parser are Blood with property tests.
 - Scrubbers are defense in depth; the model checks that secrets are never placed in persisted fields, not that arbitrary user scripts cannot print what they are given.
 - A plain HTTP 403 for missing permission is a credential-health failure, not a quota cooldown (see `INV-ROUTE-3`).
+| INV-SEC-5 | Optional `REVIEW_TOKEN`/`QA_TOKEN` values stay only in the worker secret store: control plane stores configured status/secret refs, never values; broker releases each only to its matching review/QA stage for the leased job and destroys it with the sandbox; values are distinct, not owner/merge, never in logs/payloads/prompts/git, and invalid/expired configured tokens fail closed without owner fallback. | T | worker secret/config scan + role-scoped injection contract tests | planned |

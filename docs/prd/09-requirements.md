@@ -47,3 +47,4 @@ depends_on: [TRACEABILITY]
 | PRD-35 | Write all first-party logic in pinned Blood; catalogue invariants, model-check critical ones to `.Proved`, mutation-test the models, and keep non-Blood SDK bridges stateless. |
 
 See [`docs/TRACEABILITY.md`](../TRACEABILITY.md) for design and invariant links.
+| PRD-36 | Let owners optionally configure dedicated GitHub `REVIEW_TOKEN` and `QA_TOKEN` for the Reviewer and QA tester to post comments and reviews under separate accounts; values stay in the worker secret store, tokens are distinct from each other and the owner/merger, absent tokens use role app identities, and the owner/merge identity remains the only merger. |
