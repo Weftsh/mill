@@ -1,0 +1,1607 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.env
+
+// Verification for INV-ENV-1..4: exhaustive finite-state models with ReachTracker
+// anti-vacuity, mutation checks, implementation transition equivalence and seeded properties.
+
+// ===========================================================================
+// INV-ENV-1: environment lifecycle
+
+@derive(Copy)
+struct LifecycleModel {
+    pub bug: u8,
+}
+
+@derive(Copy, Eq, Hash)
+struct LifeState {
+    pub phase: Phase,
+    pub cleaned: bool,
+    pub prepared: bool,
+    pub started: bool,
+    pub healthy: bool,
+    pub failed_once: bool,
+    pub model_called: bool,
+}
+
+@derive(Copy, Eq, Hash)
+enum LifeAct {
+    Advance { action: LifecycleAction },
+    ModelCall,
+}
+
+impl verify.Named<LifeAct> for LifecycleModel {
+    fn action_name(_m: Self, a: LifeAct) -> str {
+        match a {
+            LifeAct.Advance { action } => match action {
+                LifecycleAction.PrepareOk => "prepare ok",
+                LifecycleAction.PrepareFail => "prepare fail",
+                LifecycleAction.StartOk => "start ok",
+                LifecycleAction.StartFail => "start fail",
+                LifecycleAction.HealthcheckOk => "healthcheck ok",
+                LifecycleAction.HealthcheckFail => "healthcheck fail",
+                LifecycleAction.Cancel => "cancel",
+                LifecycleAction.Cleanup => "cleanup",
+            },
+            LifeAct.ModelCall => "model call",
+        }
+    }
+}
+
+/// `bug == 1`: prepare success enters running directly, skipping start and healthcheck.
+/// `bug == 2`: healthcheck failure enters running.
+/// `bug == 3`: prepare failure stays in preparing (retry loop).
+/// `bug == 4`: a failed environment admits a model call.
+/// `bug == 5`: cleanup is allowed before a terminal phase.
+/// `bug == 6`: start failure pretends the services stage succeeded.
+priv fn life_step(m: LifecycleModel, s: LifeState, a: LifeAct) -> Option<LifeState> {
+    match a {
+        LifeAct.ModelCall => {
+            let allowed: bool = (s.phase == Phase.Running && !s.cleaned)
+                || (m.bug == 4u8 && s.failed_once)
+            if !allowed { return Option.None }
+            Option.Some { value: LifeState {
+                phase: s.phase,
+                cleaned: s.cleaned,
+                prepared: s.prepared,
+                started: s.started,
+                healthy: s.healthy,
+                failed_once: s.failed_once,
+                model_called: true,
+            } }
+        }
+        LifeAct.Advance { action } => {
+            if s.cleaned { return Option.None }
+            match action {
+                LifecycleAction.PrepareOk => {
+                    if s.phase != Phase.Preparing { return Option.None }
+                    let next: Phase = if m.bug == 1u8 { Phase.Running } else { Phase.Starting }
+                    Option.Some { value: LifeState {
+                        phase: next,
+                        cleaned: false,
+                        prepared: true,
+                        started: s.started,
+                        healthy: s.healthy,
+                        failed_once: s.failed_once,
+                        model_called: s.model_called,
+                    } }
+                }
+                LifecycleAction.PrepareFail => {
+                    if s.phase != Phase.Preparing { return Option.None }
+                    let next: Phase = if m.bug == 3u8 { Phase.Preparing } else { Phase.EnvironmentFailed }
+                    Option.Some { value: LifeState {
+                        phase: next,
+                        cleaned: false,
+                        prepared: s.prepared,
+                        started: s.started,
+                        healthy: s.healthy,
+                        failed_once: true,
+                        model_called: s.model_called,
+                    } }
+                }
+                LifecycleAction.StartOk => {
+                    if s.phase != Phase.Starting { return Option.None }
+                    Option.Some { value: LifeState {
+                        phase: Phase.Checking,
+                        cleaned: false,
+                        prepared: s.prepared,
+                        started: true,
+                        healthy: s.healthy,
+                        failed_once: s.failed_once,
+                        model_called: s.model_called,
+                    } }
+                }
+                LifecycleAction.StartFail => {
+                    if s.phase != Phase.Starting { return Option.None }
+                    let next: Phase = if m.bug == 6u8 { Phase.Checking } else { Phase.EnvironmentFailed }
+                    Option.Some { value: LifeState {
+                        phase: next,
+                        cleaned: false,
+                        prepared: s.prepared,
+                        started: s.started,
+                        healthy: s.healthy,
+                        failed_once: true,
+                        model_called: s.model_called,
+                    } }
+                }
+                LifecycleAction.HealthcheckOk => {
+                    if s.phase != Phase.Checking { return Option.None }
+                    Option.Some { value: LifeState {
+                        phase: Phase.Running,
+                        cleaned: false,
+                        prepared: s.prepared,
+                        started: s.started,
+                        healthy: true,
+                        failed_once: s.failed_once,
+                        model_called: s.model_called,
+                    } }
+                }
+                LifecycleAction.HealthcheckFail => {
+                    if s.phase != Phase.Checking { return Option.None }
+                    let next: Phase = if m.bug == 2u8 { Phase.Running } else { Phase.EnvironmentFailed }
+                    Option.Some { value: LifeState {
+                        phase: next,
+                        cleaned: false,
+                        prepared: s.prepared,
+                        started: s.started,
+                        healthy: s.healthy,
+                        failed_once: true,
+                        model_called: s.model_called,
+                    } }
+                }
+                LifecycleAction.Cancel => {
+                    if s.phase == Phase.Preparing || s.phase == Phase.Starting || s.phase == Phase.Checking {
+                        Option.Some { value: LifeState {
+                            phase: Phase.Cancelled,
+                            cleaned: false,
+                            prepared: s.prepared,
+                            started: s.started,
+                            healthy: s.healthy,
+                            failed_once: s.failed_once,
+                            model_called: s.model_called,
+                        } }
+                    } else {
+                        Option.None
+                    }
+                }
+                LifecycleAction.Cleanup => {
+                    if m.bug == 5u8 || s.phase == Phase.Running
+                        || s.phase == Phase.EnvironmentFailed || s.phase == Phase.Cancelled {
+                        Option.Some { value: LifeState {
+                            phase: s.phase,
+                            cleaned: true,
+                            prepared: s.prepared,
+                            started: s.started,
+                            healthy: s.healthy,
+                            failed_once: s.failed_once,
+                            model_called: s.model_called,
+                        } }
+                    } else {
+                        Option.None
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl verify.Model<LifeState, LifeAct> for LifecycleModel {
+    fn init(_m: Self, mut out: Vec<LifeState>) {
+        out.push(LifeState {
+            phase: Phase.Preparing,
+            cleaned: false,
+            prepared: false,
+            started: false,
+            healthy: false,
+            failed_once: false,
+            model_called: false,
+        })
+    }
+
+    fn actions(_m: Self, _s: LifeState, mut out: Vec<LifeAct>) {
+        out.push(LifeAct.Advance { action: LifecycleAction.PrepareOk })
+        out.push(LifeAct.Advance { action: LifecycleAction.PrepareFail })
+        out.push(LifeAct.Advance { action: LifecycleAction.StartOk })
+        out.push(LifeAct.Advance { action: LifecycleAction.StartFail })
+        out.push(LifeAct.Advance { action: LifecycleAction.HealthcheckOk })
+        out.push(LifeAct.Advance { action: LifecycleAction.HealthcheckFail })
+        out.push(LifeAct.Advance { action: LifecycleAction.Cancel })
+        out.push(LifeAct.Advance { action: LifecycleAction.Cleanup })
+        out.push(LifeAct.ModelCall)
+    }
+
+    fn step(m: Self, s: LifeState, a: LifeAct) -> Option<LifeState> {
+        life_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: LifeState, mut broken: Vec<verify.FailureId>) {
+        if s.phase == Phase.Running && !(s.prepared && s.started && s.healthy) {
+            broken.push(verify.FailureId.invariant("INV-ENV-1", verify.FailureKind.Custom("running-before-ready")))
+        }
+        if s.failed_once && s.phase != Phase.EnvironmentFailed {
+            broken.push(verify.FailureId.invariant("INV-ENV-1", verify.FailureKind.Custom("failure-not-terminal")))
+        }
+        if s.failed_once && s.model_called {
+            broken.push(verify.FailureId.invariant("INV-ENV-1", verify.FailureKind.Custom("model-call-after-failure")))
+        }
+        if s.cleaned && s.phase != Phase.Running && s.phase != Phase.EnvironmentFailed && s.phase != Phase.Cancelled {
+            broken.push(verify.FailureId.invariant("INV-ENV-1", verify.FailureKind.Custom("cleanup-before-terminal")))
+        }
+        if s.model_called && !(s.prepared && s.started && s.healthy) {
+            broken.push(verify.FailureId.invariant("INV-ENV-1", verify.FailureKind.Custom("running-before-ready")))
+        }
+    }
+}
+
+priv fn life_witnesses(a: LifeAct, next: Option<LifeState>) -> Vec<str> {
+    let out: Vec<str> = []
+    match next {
+        Option.Some { value: ns } => match a {
+            LifeAct.Advance { action } => match action {
+                LifecycleAction.PrepareFail => if ns.phase == Phase.EnvironmentFailed { out.push("failed_prepare") },
+                LifecycleAction.StartFail => if ns.phase == Phase.EnvironmentFailed { out.push("failed_start") },
+                LifecycleAction.HealthcheckFail => if ns.phase == Phase.EnvironmentFailed { out.push("failed_healthcheck") },
+                LifecycleAction.HealthcheckOk => if ns.phase == Phase.Running && !ns.cleaned { out.push("running") },
+                LifecycleAction.Cancel => if ns.phase == Phase.Cancelled { out.push("cancelled") },
+                LifecycleAction.Cleanup => {
+                    if ns.cleaned && ns.phase == Phase.Running { out.push("cleaned_running") }
+                    if ns.cleaned && ns.phase == Phase.EnvironmentFailed { out.push("cleaned_failed") }
+                    if ns.cleaned && ns.phase == Phase.Cancelled { out.push("cleaned_cancelled") }
+                }
+                _ => {}
+            },
+            LifeAct.ModelCall => if ns.model_called && ns.phase == Phase.Running && !ns.cleaned {
+                out.push("model_called_running")
+            },
+        },
+        Option.None => {}
+    }
+    out
+}
+
+priv fn life_verdict(bug: u8, name: str) -> verify.Proof<LifeAct> {
+    verify.spec<LifecycleModel, LifeState, LifeAct>(LifecycleModel { bug: bug })
+        .try_explore(.{ name: name.clone() }).verdict
+}
+
+priv fn life_caught(mutant: str, bug: u8, kind: str) -> verify.BreakVerdict {
+    verify.breaks(mutant, life_verdict(bug, mutant), op: .Some("INV-ENV-1"), kind: .Some(verify.FailureKind.Custom(kind.clone())))
+}
+
+test "INV-ENV-1: exhaustive environment lifecycle model is proved and reaches failure and cleanup" {
+    let m = LifecycleModel { bug: 0u8 }
+    let sp = verify.spec<LifecycleModel, LifeState, LifeAct>(m)
+    let found = sp.try_explore(.{ name: "env_lifecycle" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let space = found.space
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    for name in [
+        "running", "failed_prepare", "failed_start", "failed_healthcheck",
+        "cleaned_running", "cleaned_failed", "cancelled", "cleaned_cancelled",
+        "model_called_running",
+    ] {
+        rt.expect(.Reachable, name)
+    }
+    for idx: u64 in 0u64..space.states_len() {
+        let .Some { value: s } = space.get_cloned(idx) else { continue }
+        assert !(s.phase == Phase.Running && !(s.prepared && s.started && s.healthy))
+        assert !(s.failed_once && s.phase != Phase.EnvironmentFailed)
+        assert !(s.failed_once && s.model_called)
+        assert !(s.cleaned && s.phase != Phase.Running && s.phase != Phase.EnvironmentFailed && s.phase != Phase.Cancelled)
+        assert !(s.model_called && !(s.prepared && s.started && s.healthy))
+        let acts: Vec<LifeAct> = []
+        verify.Model.actions(m, s, mut acts)
+        for i: u64 in 0u64..acts.len() {
+            let .Some { value: a } = acts.get_cloned(i) else { continue }
+            let next: Option<LifeState> = verify.Model.step(m, s, a)
+            for name in life_witnesses(a, next) { rt.reachable(name) }
+        }
+    }
+    rt.assert_all()
+}
+
+test "INV-ENV-1 mutations: every lifecycle failure path has a caught mutant" {
+    verify.assert_all_break([
+        life_caught("skip-start-healthcheck", 1u8, "running-before-ready"),
+        life_caught("healthcheck-failure-runs", 2u8, "running-before-ready"),
+        life_caught("prepare-failure-retries", 3u8, "failure-not-terminal"),
+        life_caught("failed-state-model-call", 4u8, "model-call-after-failure"),
+        life_caught("cleanup-before-terminal", 5u8, "cleanup-before-terminal"),
+        life_caught("start-failure-pretends-ready", 6u8, "failure-not-terminal"),
+    ])
+}
+
+test "INV-ENV-1: model transitions match the lifecycle implementation" {
+    let m = LifecycleModel { bug: 0u8 }
+    let sp = verify.spec<LifecycleModel, LifeState, LifeAct>(m)
+    let found = sp.try_explore(.{ name: "env_lifecycle_equiv" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let space = found.space
+    for idx: u64 in 0u64..space.states_len() {
+        let .Some { value: s } = space.get_cloned(idx) else { continue }
+        let life = Lifecycle { phase: s.phase, cleaned: s.cleaned }
+        assert environment_ready(life) == (s.phase == Phase.Running && !s.cleaned)
+        assert environment_failed(life) == (s.phase == Phase.EnvironmentFailed)
+        let acts: Vec<LifeAct> = []
+        verify.Model.actions(m, s, mut acts)
+        for i: u64 in 0u64..acts.len() {
+            let .Some { value: a } = acts.get_cloned(i) else { continue }
+            match a {
+                LifeAct.Advance { action } => {
+                    let got = advance(life, action)
+                    let want = life_step(m, s, a)
+                    match want {
+                        Option.Some { value: w } => {
+                            let .Some { value: g } = got else { assert false; continue }
+                            assert g.phase == w.phase && g.cleaned == w.cleaned
+                        }
+                        Option.None => assert got.is_none(),
+                    }
+                }
+                LifeAct.ModelCall => {
+                    assert model_call_allowed(life) == life_step(m, s, a).is_some()
+                }
+            }
+        }
+    }
+}
+
+test "INV-ENV-1 property: no failure permits retry or a model call" {
+    verify.property(name: "env_lifecycle_failure_terminal", seed: 71u64, trials: 256u64, shrink_replays: 64u64) { mut t =>
+        let life = new_lifecycle()
+        let failed: bool = false
+        let actions: Vec<LifecycleAction> = [
+            LifecycleAction.PrepareOk, LifecycleAction.PrepareFail,
+            LifecycleAction.StartOk, LifecycleAction.StartFail,
+            LifecycleAction.HealthcheckOk, LifecycleAction.HealthcheckFail,
+            LifecycleAction.Cancel, LifecycleAction.Cleanup,
+        ]
+        for _i: u64 in 0u64..12u64 {
+            let .Some { value: a } = actions.get_cloned(t.pick(actions.len())) else { return true }
+            if failed {
+                if a == LifecycleAction.Cleanup {
+                    if life.cleaned { return false }
+                    let .Some { value: next } = advance(life, a) else { return false }
+                    assert next.phase == Phase.EnvironmentFailed && next.cleaned
+                    return !model_call_allowed(next) && !environment_ready(next)
+                } else {
+                    assert advance(life, a).is_none()
+                }
+            } else {
+                match advance(life, a) {
+                    Option.Some { value: next } => {
+                        if next.phase == Phase.EnvironmentFailed { failed = true }
+                        if model_call_allowed(next) {
+                            assert next.phase == Phase.Running && !next.cleaned
+                        }
+                        life = next
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+        if failed {
+            !model_call_allowed(life) && !environment_ready(life)
+        } else {
+            !model_call_allowed(life) || (life.phase == Phase.Running && !life.cleaned)
+        }
+    }
+    let preparing = new_lifecycle()
+    let in_start = advance(preparing, LifecycleAction.PrepareOk) ?? preparing
+    let in_check = advance(in_start, LifecycleAction.StartOk) ?? in_start
+    for setup in [preparing, in_start, in_check] {
+        let cancelled = advance(setup, LifecycleAction.Cancel) ?? setup
+        assert cancelled.phase == Phase.Cancelled && !cancelled.cleaned
+        assert !model_call_allowed(cancelled) && !environment_ready(cancelled)
+        let cleaned = advance(cancelled, LifecycleAction.Cleanup) ?? cancelled
+        assert cleaned.phase == Phase.Cancelled && cleaned.cleaned
+        assert !model_call_allowed(cleaned) && !environment_ready(cleaned)
+    }
+}
+
+// ===========================================================================
+// INV-ENV-2: explicit resolved profile and secret injection plan
+
+@derive(Copy)
+struct ResolveModel {
+    pub bug: u8,
+}
+
+@derive(Copy, Eq, Hash)
+struct ResolveState {
+    pub mode: u8, // 0 empty, 1 literal, 2 secret reference
+    pub available: bool,
+    pub in_plan: bool,
+    pub resolved: bool,
+    pub explicit: bool,
+    pub ready: bool,
+    pub failed: bool,
+    pub secret_present: bool,
+    pub leased: bool,
+    pub running: bool,
+}
+
+@derive(Copy, Eq, Hash)
+enum ResolveAct {
+    Resolve,
+    Lease,
+    Run,
+}
+
+impl verify.Named<ResolveAct> for ResolveModel {
+    fn action_name(_m: Self, a: ResolveAct) -> str {
+        match a {
+            ResolveAct.Resolve => "resolve",
+            ResolveAct.Lease => "lease",
+            ResolveAct.Run => "run",
+        }
+    }
+}
+
+/// `bug == 1`: a missing secret resolves successfully (fail open).
+/// `bug == 2`: secret references ignore the injection plan.
+/// `bug == 3`: a failed resolution can still be leased.
+/// `bug == 4`: a job can run without a resolved/ready profile.
+/// `bug == 5`: resolution does not return an explicit profile.
+priv fn resolve_step(m: ResolveModel, s: ResolveState, a: ResolveAct) -> Option<ResolveState> {
+    match a {
+        ResolveAct.Resolve => {
+            if s.resolved || s.leased || s.running { return Option.None }
+            let explicit: bool = m.bug != 5u8
+            if s.mode == 2u8 {
+                let avail_ok: bool = s.available || m.bug == 1u8
+                let plan_ok: bool = s.in_plan || m.bug == 2u8
+                let ok: bool = avail_ok && plan_ok
+                Option.Some { value: ResolveState {
+                    mode: s.mode,
+                    available: s.available,
+                    in_plan: s.in_plan,
+                    resolved: true,
+                    explicit: explicit,
+                    ready: ok,
+                    failed: !ok,
+                    secret_present: ok,
+                    leased: false,
+                    running: false,
+                } }
+            } else {
+                Option.Some { value: ResolveState {
+                    mode: s.mode,
+                    available: s.available,
+                    in_plan: s.in_plan,
+                    resolved: true,
+                    explicit: explicit,
+                    ready: true,
+                    failed: false,
+                    secret_present: false,
+                    leased: false,
+                    running: false,
+                } }
+            }
+        }
+        ResolveAct.Lease => {
+            if s.leased || s.running { return Option.None }
+            let ok: bool = if m.bug == 3u8 {
+                s.resolved
+            } else {
+                s.resolved && s.ready && !s.failed
+            }
+            if !ok { return Option.None }
+            Option.Some { value: ResolveState {
+                mode: s.mode,
+                available: s.available,
+                in_plan: s.in_plan,
+                resolved: s.resolved,
+                explicit: s.explicit,
+                ready: s.ready,
+                failed: s.failed,
+                secret_present: s.secret_present,
+                leased: true,
+                running: false,
+            } }
+        }
+        ResolveAct.Run => {
+            if s.running { return Option.None }
+            let ok: bool = if m.bug == 4u8 {
+                true
+            } else {
+                s.leased && s.resolved && s.ready && !s.failed
+            }
+            if !ok { return Option.None }
+            Option.Some { value: ResolveState {
+                mode: s.mode,
+                available: s.available,
+                in_plan: s.in_plan,
+                resolved: s.resolved,
+                explicit: s.explicit,
+                ready: s.ready,
+                failed: s.failed,
+                secret_present: s.secret_present,
+                leased: s.leased,
+                running: true,
+            } }
+        }
+    }
+}
+
+impl verify.Model<ResolveState, ResolveAct> for ResolveModel {
+    fn init(_m: Self, mut out: Vec<ResolveState>) {
+        for mode: u8 in 0u8..3u8 {
+            for available in [false, true] {
+                for in_plan in [false, true] {
+                    out.push(ResolveState {
+                        mode: mode,
+                        available: available,
+                        in_plan: in_plan,
+                        resolved: false,
+                        explicit: false,
+                        ready: false,
+                        failed: false,
+                        secret_present: false,
+                        leased: false,
+                        running: false,
+                    })
+                }
+            }
+        }
+    }
+
+    fn actions(_m: Self, _s: ResolveState, mut out: Vec<ResolveAct>) {
+        out.push(ResolveAct.Resolve)
+        out.push(ResolveAct.Lease)
+        out.push(ResolveAct.Run)
+    }
+
+    fn step(m: Self, s: ResolveState, a: ResolveAct) -> Option<ResolveState> {
+        resolve_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: ResolveState, mut broken: Vec<verify.FailureId>) {
+        if s.failed && (s.leased || s.running) {
+            broken.push(verify.FailureId.invariant("INV-ENV-2", verify.FailureKind.Custom("failed-not-closed-before-lease")))
+        }
+        if s.running && (!s.resolved || !s.ready) {
+            broken.push(verify.FailureId.invariant("INV-ENV-2", verify.FailureKind.Custom("run-without-ready-profile")))
+        }
+        if s.resolved && !s.explicit {
+            broken.push(verify.FailureId.invariant("INV-ENV-2", verify.FailureKind.Custom("implicit-profile")))
+        }
+        if s.mode == 2u8 && !s.available && (s.ready || s.secret_present) {
+            broken.push(verify.FailureId.invariant("INV-ENV-2", verify.FailureKind.Custom("missing-secret-not-failed")))
+        }
+        if s.secret_present && !s.in_plan {
+            broken.push(verify.FailureId.invariant("INV-ENV-2", verify.FailureKind.Custom("secret-outside-injection-plan")))
+        }
+    }
+}
+
+priv fn resolve_verdict(bug: u8, name: str) -> verify.Proof<ResolveAct> {
+    verify.spec<ResolveModel, ResolveState, ResolveAct>(ResolveModel { bug: bug })
+        .try_explore(.{ name: name.clone() }).verdict
+}
+
+priv fn resolve_caught(mutant: str, bug: u8, kind: str) -> verify.BreakVerdict {
+    verify.breaks(mutant, resolve_verdict(bug, mutant), op: .Some("INV-ENV-2"), kind: .Some(verify.FailureKind.Custom(kind.clone())))
+}
+
+priv fn profile_for_mode(mode: u8) -> Profile {
+    let p = empty_profile()
+    if mode == 1u8 { p.env.push(literal_entry("A", "literal-value")) }
+    if mode == 2u8 { p.env.push(secret_entry("A", "S")) }
+    p
+}
+
+priv fn name_list(present: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if present { out.push("S") }
+    out
+}
+
+priv fn resolution_matches(want: ResolveState, got: ResolutionState) -> bool {
+    want.resolved == got.resolved
+        && want.explicit == got.explicit
+        && want.ready == got.ready
+        && want.failed == got.failed
+        && want.secret_present == got.secret_present
+        && want.leased == got.leased
+        && want.running == got.running
+}
+
+priv fn option_resolution_matches(want: Option<ResolveState>, got: Option<ResolutionState>) -> bool {
+    match want {
+        Option.Some { value: w } => match got {
+            Option.Some { value: g } => resolution_matches(w, g),
+            Option.None => false,
+        },
+        Option.None => got.is_none(),
+    }
+}
+
+test "INV-ENV-2: exhaustive resolved-profile model is proved and reaches all outcomes" {
+    let m = ResolveModel { bug: 0u8 }
+    let sp = verify.spec<ResolveModel, ResolveState, ResolveAct>(m)
+    let found = sp.try_explore(.{ name: "env_resolve" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let space = found.space
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    for name in [
+        "empty_profile_ready", "literal_running", "secret_resolved_running",
+        "missing_secret_failed", "not_in_plan_failed",
+    ] {
+        rt.expect(.Reachable, name)
+    }
+    for idx: u64 in 0u64..space.states_len() {
+        let .Some { value: s } = space.get_cloned(idx) else { continue }
+        assert !(s.failed && (s.leased || s.running))
+        assert !(s.running && (!s.resolved || !s.ready))
+        assert !(s.resolved && !s.explicit)
+        assert !(s.mode == 2u8 && !s.available && (s.ready || s.secret_present))
+        assert !(s.secret_present && !s.in_plan)
+        if s.mode == 0u8 && s.ready && s.running { rt.reachable("empty_profile_ready") }
+        if s.mode == 1u8 && s.running { rt.reachable("literal_running") }
+        if s.mode == 2u8 && s.ready && s.running { rt.reachable("secret_resolved_running") }
+        if s.mode == 2u8 && s.failed && !s.available { rt.reachable("missing_secret_failed") }
+        if s.mode == 2u8 && s.failed && s.available && !s.in_plan { rt.reachable("not_in_plan_failed") }
+    }
+    rt.assert_all()
+}
+
+test "INV-ENV-2 mutations: every resolver/injection invariant has a caught mutant" {
+    verify.assert_all_break([
+        resolve_caught("missing-secret-fail-open", 1u8, "missing-secret-not-failed"),
+        resolve_caught("secret-ignores-injection-plan", 2u8, "secret-outside-injection-plan"),
+        resolve_caught("failed-profile-leased", 3u8, "failed-not-closed-before-lease"),
+        resolve_caught("run-without-profile", 4u8, "run-without-ready-profile"),
+        resolve_caught("implicit-profile", 5u8, "implicit-profile"),
+    ])
+}
+
+test "INV-ENV-2: model resolution/lease/run transitions match implementation for every input" {
+    let m = ResolveModel { bug: 0u8 }
+    let initial = ResolveState {
+        mode: 0u8,
+        available: false,
+        in_plan: false,
+        resolved: false,
+        explicit: false,
+        ready: false,
+        failed: false,
+        secret_present: false,
+        leased: false,
+        running: false,
+    }
+    assert resolution_matches(initial, initial_resolution_state())
+    for mode: u8 in 0u8..3u8 {
+        for available in [false, true] {
+            for in_plan in [false, true] {
+                let s = ResolveState {
+                    mode: mode,
+                    available: available,
+                    in_plan: in_plan,
+                    resolved: false,
+                    explicit: false,
+                    ready: false,
+                    failed: false,
+                    secret_present: false,
+                    leased: false,
+                    running: false,
+                }
+                let got = resolve_step(m, s, ResolveAct.Resolve)
+                let .Some { value: ns } = got else { assert false; continue }
+                let got_state = resolve_state(profile_for_mode(mode), name_list(available), name_list(in_plan))
+                assert resolution_matches(ns, got_state)
+                let res = resolve_for_job(profile_for_mode(mode), name_list(available), name_list(in_plan))
+                match res {
+                    Resolution.Ready { profile: rp } => {
+                        assert ns.ready && !ns.failed
+                        if mode == 2u8 {
+                            assert ns.secret_present
+                            assert rp.secrets.len() == 1u64 && rp.secrets[0u64] == "S"
+                        } else {
+                            assert !ns.secret_present && rp.secrets.len() == 0u64
+                        }
+                    }
+                    Resolution.Failed { reason } => {
+                        assert !ns.ready && ns.failed && ns.resolved
+                        if mode == 2u8 && !available {
+                            let .MissingSecret = reason else { assert false }
+                        } else {
+                            let .SecretNotInInjectionPlan = reason else { assert false }
+                        }
+                    }
+                }
+                let want_lease = resolve_step(m, ns, ResolveAct.Lease)
+                let got_lease = lease_resolution(got_state)
+                assert option_resolution_matches(want_lease, got_lease)
+                match got_lease {
+                    Option.Some { value: leased_impl } => {
+                        let .Some { value: leased_model } = want_lease else { assert false; continue }
+                        let want_run = resolve_step(m, leased_model, ResolveAct.Run)
+                        let got_run = run_resolution(leased_impl)
+                        assert option_resolution_matches(want_run, got_run)
+                    }
+                    Option.None => {
+                        let want_run = resolve_step(m, ns, ResolveAct.Run)
+                        let got_run = run_resolution(got_state)
+                        assert option_resolution_matches(want_run, got_run)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "INV-ENV-2 property: explicit env merge is last-wins without implicit expansion" {
+    verify.property(name: "env_resolve_layers", seed: 72u64, trials: 256u64, shrink_replays: 64u64) { mut t =>
+        let keys: Vec<str> = ["A", "B", "C"]
+        let values: Vec<str> = ["v0", "v1", "v2"]
+        let names: Vec<str> = ["S0", "S1"]
+        let layers: Vec<Vec<EnvEntry>> = []
+        let layer_count: u64 = t.uint_span(1u64, 5u64)
+        for _l: u64 in 0u64..layer_count {
+            let layer: Vec<EnvEntry> = []
+            let n: u64 = t.uint_span(0u64, 4u64)
+            for _e: u64 in 0u64..n {
+                let k = keys.get_cloned(t.pick(keys.len())) ?? ""
+                let e: EnvEntry = if t.uint_span(0u64, 2u64) == 0u64 {
+                    let .Some { value: v } = values.get_cloned(t.pick(values.len())) else { return false }
+                    literal_entry(k, v)
+                } else {
+                    let .Some { value: sn } = names.get_cloned(t.pick(names.len())) else { return false }
+                    secret_entry(k, sn)
+                }
+                layer.push(e)
+            }
+            layers.push(layer)
+        }
+        let got = resolve_env(layers)
+        assert got.len() <= 3u64
+        for i: u64 in 0u64..got.len() {
+            for j: u64 in (i + 1u64)..got.len() {
+                assert got[i].key != got[j].key
+            }
+            let last: Option<EnvEntry> = Option.None
+            for l: u64 in 0u64..layers.len() {
+                for j: u64 in 0u64..layers[l].len() {
+                    if layers[l][j].key == got[i].key {
+                        last = Option.Some { value: clone_entry(layers[l][j]) }
+                    }
+                }
+            }
+            let .Some { value: want } = last else { return false }
+            assert got[i] == want
+        }
+        true
+    }
+}
+
+test "INV-ENV-2 property: secret references stay masked and injected values are redacted" {
+    verify.property(name: "env_secret_redaction", seed: 73u64, trials: 256u64, shrink_replays: 64u64) { mut t =>
+        let values: Vec<str> = ["tok-alpha", "tok-beta", "s3cr3t", "p@ss|word"]
+        let .Some { value: secret_value } = values.get_cloned(t.pick(values.len())) else { return false }
+        let p = empty_profile()
+        p.env.push(literal_entry("MODE", "test"))
+        p.env.push(secret_entry("DATABASE_URL", "DATABASE_URL"))
+        let rendered = render_masked(p.env)
+        assert rendered.len() == 2u64 && rendered[1u64] == "DATABASE_URL=***"
+        for i: u64 in 0u64..rendered.len() {
+            assert !rendered[i].contains(secret_value)
+        }
+        let masked = mask_env(p.env)
+        match masked[1u64].value {
+            EnvValue.Literal { value } => assert value == "***",
+            EnvValue.Secret { name: _ } => assert false,
+        }
+        let available: Vec<str> = ["DATABASE_URL"]
+        let plan: Vec<str> = ["DATABASE_URL"]
+        let res = resolve_for_job(p, available, plan)
+        let .Ready { profile: resolved } = res else { return false }
+        let secret_values: Vec<SecretValue> = [SecretValue { name: "DATABASE_URL", value: secret_value.clone() }]
+        let injected = inject_resolved(resolved, secret_values)
+        let .Some { value: entries } = injected else { return false }
+        let redacted = redact_resolved(entries)
+        let out_lines: Vec<str> = []
+        for i: u64 in 0u64..redacted.len() {
+            if redacted[i].key == "DATABASE_URL" {
+                assert redacted[i].value == "***"
+                assert redacted[i].secret
+            } else {
+                assert redacted[i].value == "test" && !redacted[i].secret
+            }
+            out_lines.push("${redacted[i].key}=${redacted[i].value}")
+        }
+        let other_value = "rotated-secret-value"
+        let other: Vec<ResolvedEntry> = [
+            ResolvedEntry { key: "MODE", value: "test", secret: false },
+            ResolvedEntry { key: "DATABASE_URL", value: other_value.clone(), secret: true },
+        ]
+        let diff = masked_diff(entries, other)
+        for i: u64 in 0u64..diff.len() {
+            assert !diff[i].contains(secret_value)
+            assert !diff[i].contains(other_value)
+            assert diff[i].contains("***")
+        }
+        for i: u64 in 0u64..out_lines.len() {
+            assert !out_lines[i].contains(secret_value)
+        }
+        true
+    }
+}
+
+test "INV-ENV-2: missing or out-of-plan secrets fail closed and only planned secrets inject" {
+    let p = empty_profile()
+    p.env.push(literal_entry("NODE_ENV", "test"))
+    p.env.push(secret_entry("DATABASE_URL", "DATABASE_URL"))
+    let empty: Vec<str> = []
+    let missing = resolve_for_job(p, empty, empty)
+    match missing {
+        Resolution.Failed { reason } => match reason {
+            ResolveFailure.MissingSecret { name } => assert name == "DATABASE_URL",
+            ResolveFailure.SecretNotInInjectionPlan { name: _ } => assert false,
+        },
+        Resolution.Ready { profile: _ } => assert false,
+    }
+    let plan: Vec<str> = ["DATABASE_URL"]
+    let out_of_plan = resolve_for_job(p, plan, empty)
+    match out_of_plan {
+        Resolution.Failed { reason } => match reason {
+            ResolveFailure.SecretNotInInjectionPlan { name } => assert name == "DATABASE_URL",
+            ResolveFailure.MissingSecret { name: _ } => assert false,
+        },
+        Resolution.Ready { profile: _ } => assert false,
+    }
+    let res = resolve_for_job(p, plan, plan)
+    match res {
+        Resolution.Ready { profile: resolved } => {
+            assert resolved.secrets.len() == 1u64 && resolved.secrets[0u64] == "DATABASE_URL"
+            let values: Vec<SecretValue> = [SecretValue { name: "OTHER", value: "not-injected" }]
+            assert inject_resolved(resolved, values).is_none()
+        }
+        Resolution.Failed { reason: _ } => assert false,
+    }
+    let unplanned_entries: Vec<EnvEntry> = [secret_entry("DATABASE_URL", "DATABASE_URL")]
+    let unplanned = ResolvedProfile { env: unplanned_entries, secrets: empty }
+    let planned_values: Vec<SecretValue> = [SecretValue { name: "DATABASE_URL", value: "must-not-inject" }]
+    assert inject_resolved(unplanned, planned_values).is_none()
+}
+
+// ===========================================================================
+// INV-ENV-3: PR-head profile trust gate
+
+@derive(Copy)
+struct TrustModel {
+    pub bug: u8,
+}
+
+@derive(Copy, Eq, Hash)
+struct TrustState {
+    pub fork: bool,
+    pub changes: bool,
+    pub head: u8,
+    pub approval: u8, // 0 none, 1 human, 2 bot
+    pub approval_sha: u8, // 2 means no approval SHA
+    /// Authoritative history ghost: SHA of the last human review on the current
+    /// fork/environment context (2 = none). Only a human Approve sets it; Withdraw and every
+    /// head or fork/environment-context change clear it. Mutant branches never assign it.
+    pub human_reviewed_sha: u8,
+}
+
+@derive(Copy, Eq, Hash)
+enum TrustAct {
+    Push { sha: u8, fork: bool, changes: bool },
+    Approve { sha: u8, human: bool },
+    Withdraw,
+}
+
+impl verify.Named<TrustAct> for TrustModel {
+    fn action_name(_m: Self, a: TrustAct) -> str {
+        match a {
+            TrustAct.Push { sha, fork, changes } => "push ${sha} fork=${fork} env=${changes}",
+            TrustAct.Approve { sha, human } => "approve ${sha} human=${human}",
+            TrustAct.Withdraw => "withdraw",
+        }
+    }
+}
+
+priv fn sha_of(code: u8) -> str {
+    if code == 0u8 { "aaaaaaaa" } else { "bbbbbbbb" }
+}
+
+priv fn approval_code(kind: ApprovalKind) -> u8 {
+    match kind {
+        ApprovalKind.None => 0u8,
+        ApprovalKind.Human => 1u8,
+        ApprovalKind.Bot => 2u8,
+    }
+}
+
+priv fn approval_kind(code: u8) -> ApprovalKind {
+    if code == 1u8 {
+        ApprovalKind.Human
+    } else if code == 2u8 {
+        ApprovalKind.Bot
+    } else {
+        ApprovalKind.None
+    }
+}
+
+/// `bug == 1`: unapproved PR head resolves repo secrets.
+/// `bug == 2`: unapproved PR head writes the shared prepare cache.
+/// `bug == 3`: unapproved PR head mutates default-branch state.
+/// `bug == 4`: unapproved PR head profile is effective.
+/// `bug == 5`: bot review counts as human approval.
+/// `bug == 6`: approval from another SHA counts.
+/// `bug == 7`: a fork PR gets repo secrets.
+/// `bug == 8`: approval carries over to a new head/context.
+/// `bug == 9`: a fork PR writes the shared prepare cache.
+/// `bug == 10`: a fork PR mutates default-branch state.
+/// `bug == 11`: a fork PR head profile is effective.
+priv fn model_trust_policy(m: TrustModel, s: TrustState) -> TrustPolicy {
+    let human_ok: bool = s.approval == 1u8 || (s.approval == 2u8 && m.bug == 5u8)
+    let sha_ok: bool = s.approval_sha == s.head || m.bug == 6u8
+    let approved: bool = s.approval != 0u8 && human_ok && sha_ok
+    let trusted_head: bool = if s.fork {
+        m.bug == 11u8
+    } else if s.changes {
+        approved || m.bug == 4u8
+    } else {
+        true
+    }
+    let effective: ProfileSource = if trusted_head { ProfileSource.PrHead } else { ProfileSource.DefaultBranch }
+    let head_repo_secrets: bool = if s.fork {
+        m.bug == 7u8
+    } else if s.changes && !approved {
+        m.bug == 1u8
+    } else {
+        true
+    }
+    let head_cache_write: bool = if s.fork {
+        m.bug == 9u8
+    } else if s.changes && !approved {
+        m.bug == 2u8
+    } else {
+        true
+    }
+    let head_default_write: bool = if s.fork {
+        m.bug == 10u8
+    } else if s.changes && !approved {
+        m.bug == 3u8
+    } else {
+        false
+    }
+    TrustPolicy {
+        effective: effective,
+        head_repo_secrets: head_repo_secrets,
+        head_cache_write: head_cache_write,
+        head_default_write: head_default_write,
+    }
+}
+
+priv fn trust_step(m: TrustModel, s: TrustState, a: TrustAct) -> Option<TrustState> {
+    match a {
+        TrustAct.Push { sha, fork, changes } => {
+            let same_sha: bool = sha == s.head
+            if same_sha && fork == s.fork && changes == s.changes {
+                return Option.Some { value: s }
+            }
+            let keep_approval: bool = m.bug == 8u8 && s.approval != 0u8
+            // History is cleared for every head or fork/environment-context change, independent
+            // of the bug branch that may carry the mutable approval fields.
+            Option.Some { value: TrustState {
+                fork: fork,
+                changes: changes,
+                head: sha,
+                approval: if keep_approval { s.approval } else { 0u8 },
+                approval_sha: if keep_approval { sha } else { 2u8 },
+                human_reviewed_sha: 2u8,
+            } }
+        }
+        TrustAct.Approve { sha, human } => {
+            Option.Some { value: TrustState {
+                fork: s.fork,
+                changes: s.changes,
+                head: s.head,
+                approval: if human { 1u8 } else { 2u8 },
+                approval_sha: sha,
+                human_reviewed_sha: if human { sha } else { s.human_reviewed_sha },
+            } }
+        }
+        TrustAct.Withdraw => {
+            Option.Some { value: TrustState {
+                fork: s.fork,
+                changes: s.changes,
+                head: s.head,
+                approval: 0u8,
+                approval_sha: 2u8,
+                human_reviewed_sha: 2u8,
+            } }
+        }
+    }
+}
+
+impl verify.Model<TrustState, TrustAct> for TrustModel {
+    fn init(_m: Self, mut out: Vec<TrustState>) {
+        out.push(TrustState {
+            fork: false,
+            changes: false,
+            head: 1u8,
+            approval: 0u8,
+            approval_sha: 2u8,
+            human_reviewed_sha: 2u8,
+        })
+    }
+
+    fn actions(_m: Self, s: TrustState, mut out: Vec<TrustAct>) {
+        for sha: u8 in 0u8..2u8 {
+            for fork in [false, true] {
+                for changes in [false, true] {
+                    out.push(TrustAct.Push { sha: sha, fork: fork, changes: changes })
+                }
+            }
+            for human in [false, true] {
+                out.push(TrustAct.Approve { sha: sha, human: human })
+            }
+        }
+        out.push(TrustAct.Withdraw)
+    }
+
+    fn step(m: Self, s: TrustState, a: TrustAct) -> Option<TrustState> {
+        trust_step(m, s, a)
+    }
+
+    fn check(m: Self, s: TrustState, mut broken: Vec<verify.FailureId>) {
+        let p = model_trust_policy(m, s)
+        let authorized_real: bool = s.human_reviewed_sha == s.head
+            && s.approval == 1u8
+            && s.approval_sha == s.head
+        if !s.fork && s.changes && !authorized_real {
+            if p.effective == ProfileSource.PrHead {
+                if s.approval == 2u8 {
+                    broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("bot-approval-accepted")))
+                } else if s.approval == 1u8 && s.approval_sha != s.head {
+                    broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("stale-approval-accepted")))
+                } else if s.approval == 1u8 && s.approval_sha == s.head && s.human_reviewed_sha != s.head {
+                    broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("approval-carried-over-push")))
+                } else {
+                    broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("unapproved-head-effective")))
+                }
+            } else {
+                if p.head_repo_secrets {
+                    broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("unapproved-secrets")))
+                }
+                if p.head_cache_write {
+                    broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("unapproved-cache-write")))
+                }
+                if p.head_default_write {
+                    broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("unapproved-default-write")))
+                }
+            }
+        }
+        if s.fork {
+            if p.head_repo_secrets {
+                broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("fork-repo-secrets")))
+            }
+            if p.head_cache_write {
+                broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("fork-cache-write")))
+            }
+            if p.head_default_write {
+                broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("fork-default-write")))
+            }
+            if p.effective == ProfileSource.PrHead {
+                broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("fork-head-effective")))
+            }
+        }
+    }
+}
+
+priv fn trust_verdict(bug: u8, name: str) -> verify.Proof<TrustAct> {
+    verify.spec<TrustModel, TrustState, TrustAct>(TrustModel { bug: bug })
+        .try_explore(.{ name: name.clone() }).verdict
+}
+
+priv fn trust_caught(mutant: str, bug: u8, kind: str) -> verify.BreakVerdict {
+    verify.breaks(mutant, trust_verdict(bug, mutant), op: .Some("INV-ENV-3"), kind: .Some(verify.FailureKind.Custom(kind.clone())))
+}
+
+priv fn concrete_trust(s: TrustState) -> TrustHead {
+    TrustHead {
+        fork: s.fork,
+        changes_environment: s.changes,
+        head_sha: sha_of(s.head),
+        approval: approval_kind(s.approval),
+        approval_sha: if s.approval == 0u8 { "" } else { sha_of(s.approval_sha) },
+    }
+}
+
+priv fn trust_matches(head: TrustHead, want: TrustState) -> bool {
+    let sha_ok: bool = if approval_code(head.approval) == 0u8 {
+        head.approval_sha.is_empty()
+    } else {
+        head.approval_sha == sha_of(want.approval_sha)
+    }
+    head.fork == want.fork
+        && head.changes_environment == want.changes
+        && head.head_sha == sha_of(want.head)
+        && approval_code(head.approval) == want.approval
+        && sha_ok
+}
+
+test "INV-ENV-3: exhaustive PR-head trust model is proved and approval applies only to current head" {
+    let m = TrustModel { bug: 0u8 }
+    let sp = verify.spec<TrustModel, TrustState, TrustAct>(m)
+    let found = sp.try_explore(.{ name: "env_trust" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let space = found.space
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    for name in [
+        "unapproved_changed_default", "approved_head_effective", "fork_refused",
+        "bot_refused", "stale_refused", "push_dismissed_approval", "withdrawn",
+        "no_change_head",
+    ] {
+        rt.expect(.Reachable, name)
+    }
+    for idx: u64 in 0u64..space.states_len() {
+        let .Some { value: s } = space.get_cloned(idx) else { continue }
+        let p = model_trust_policy(m, s)
+        let approved_real: bool = s.approval == 1u8 && s.approval_sha == s.head
+        if !s.fork && s.changes && !approved_real {
+            assert !p.head_repo_secrets && !p.head_cache_write && !p.head_default_write
+            assert p.effective == ProfileSource.DefaultBranch
+        }
+        if s.fork { assert !p.head_repo_secrets }
+        if s.changes && !s.fork && !approved_real && p.effective == ProfileSource.DefaultBranch {
+            rt.reachable("unapproved_changed_default")
+        }
+        if s.changes && !s.fork && approved_real && p.effective == ProfileSource.PrHead {
+            rt.reachable("approved_head_effective")
+        }
+        if s.fork && !p.head_repo_secrets { rt.reachable("fork_refused") }
+        if s.approval == 2u8 && !s.fork && p.effective == ProfileSource.DefaultBranch {
+            rt.reachable("bot_refused")
+        }
+        if s.approval == 1u8 && s.approval_sha != s.head && !s.fork && p.effective == ProfileSource.DefaultBranch {
+            rt.reachable("stale_refused")
+        }
+        if !s.changes && !s.fork && p.effective == ProfileSource.PrHead {
+            rt.reachable("no_change_head")
+        }
+        let acts: Vec<TrustAct> = []
+        verify.Model.actions(m, s, mut acts)
+        for i: u64 in 0u64..acts.len() {
+            let .Some { value: a } = acts.get_cloned(i) else { continue }
+            let next = trust_step(m, s, a)
+            match a {
+                TrustAct.Push { sha: _, fork: _, changes: _ } => match next {
+                    Option.Some { value: ns } => {
+                        if s.approval != 0u8 && ns.approval == 0u8 { rt.reachable("push_dismissed_approval") }
+                    }
+                    Option.None => {}
+                },
+                TrustAct.Withdraw => if s.approval != 0u8 { rt.reachable("withdrawn") },
+                TrustAct.Approve { sha: _, human: _ } => {}
+            }
+        }
+    }
+    rt.assert_all()
+}
+
+test "INV-ENV-3 mutations: every trust boundary has a caught mutant" {
+    verify.assert_all_break([
+        trust_caught("unapproved-head-secrets", 1u8, "unapproved-secrets"),
+        trust_caught("unapproved-head-cache-write", 2u8, "unapproved-cache-write"),
+        trust_caught("unapproved-head-default-write", 3u8, "unapproved-default-write"),
+        trust_caught("unapproved-head-effective", 4u8, "unapproved-head-effective"),
+        trust_caught("bot-approval-counts", 5u8, "bot-approval-accepted"),
+        trust_caught("stale-approval-counts", 6u8, "stale-approval-accepted"),
+        trust_caught("fork-gets-secrets", 7u8, "fork-repo-secrets"),
+        trust_caught("approval-carried-over-push", 8u8, "approval-carried-over-push"),
+        trust_caught("fork-writes-shared-cache", 9u8, "fork-cache-write"),
+        trust_caught("fork-mutates-default-state", 10u8, "fork-default-write"),
+        trust_caught("fork-head-effective", 11u8, "fork-head-effective"),
+    ])
+}
+
+test "INV-ENV-3: model trust policy matches implementation and transitions" {
+    let m = TrustModel { bug: 0u8 }
+    let sp = verify.spec<TrustModel, TrustState, TrustAct>(m)
+    let found = sp.try_explore(.{ name: "env_trust_equiv" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let space = found.space
+    for idx: u64 in 0u64..space.states_len() {
+        let .Some { value: s } = space.get_cloned(idx) else { continue }
+        let head = concrete_trust(s)
+        assert trust_policy(head) == model_trust_policy(m, s)
+        let acts: Vec<TrustAct> = []
+        verify.Model.actions(m, s, mut acts)
+        for i: u64 in 0u64..acts.len() {
+            let .Some { value: a } = acts.get_cloned(i) else { continue }
+            match a {
+                TrustAct.Push { sha, fork, changes } => {
+                    let got = push_trust(head, sha_of(sha), fork, changes)
+                    let .Some { value: want } = trust_step(m, s, a) else { assert false; continue }
+                    assert trust_matches(got, want)
+                }
+                TrustAct.Approve { sha, human } => {
+                    let got = review_trust(head, human, sha_of(sha))
+                    let .Some { value: want } = trust_step(m, s, a) else { assert false; continue }
+                    assert trust_matches(got, want)
+                }
+                TrustAct.Withdraw => {
+                    let got = withdraw_trust(head)
+                    let .Some { value: want } = trust_step(m, s, a) else { assert false; continue }
+                    assert trust_matches(got, want)
+                }
+            }
+        }
+    }
+}
+
+test "INV-ENV-3: unapproved PR-head changes fall back to default and forks never get secrets" {
+    let base = new_trust_head(false, true, "head-1")
+    let unapproved = trust_policy(base)
+    assert unapproved.effective == ProfileSource.DefaultBranch
+    assert !unapproved.head_repo_secrets && !unapproved.head_cache_write && !unapproved.head_default_write
+
+    let bot = review_trust(base, false, "head-1")
+    assert trust_policy(bot).effective == ProfileSource.DefaultBranch
+    let stale = review_trust(base, true, "head-0")
+    assert trust_policy(stale).effective == ProfileSource.DefaultBranch
+
+    let approved = review_trust(base, true, "head-1")
+    let ok = trust_policy(approved)
+    assert ok.effective == ProfileSource.PrHead
+    assert ok.head_repo_secrets && ok.head_cache_write && !ok.head_default_write
+
+    let pushed = push_trust(approved, "head-2", false, true)
+    assert !approval_on_current_head(pushed)
+    assert trust_policy(pushed).effective == ProfileSource.DefaultBranch
+    let back = push_trust(pushed, "head-1", false, true)
+    assert trust_policy(back).effective == ProfileSource.DefaultBranch
+
+    let fork = review_trust(new_trust_head(true, true, "head-1"), true, "head-1")
+    let fork_policy = trust_policy(fork)
+    assert fork_policy.effective == ProfileSource.DefaultBranch
+    assert !fork_policy.head_repo_secrets && !fork_policy.head_cache_write && !fork_policy.head_default_write
+}
+
+test "INV-ENV-3: same-SHA push changing fork or environment flags is not trusted" {
+    let approved = review_trust(new_trust_head(false, true, "head-1"), true, "head-1")
+    assert trust_policy(approved).effective == ProfileSource.PrHead
+    let same = push_trust(approved, "head-1", false, true)
+    assert approval_on_current_head(same) && trust_policy(same).effective == ProfileSource.PrHead
+
+    let unapproved = new_trust_head(false, true, "head-u")
+    let same_unapproved = push_trust(unapproved, "head-u", false, true)
+    assert same_unapproved.approval == ApprovalKind.None && !approval_on_current_head(same_unapproved)
+    assert trust_policy(same_unapproved).effective == ProfileSource.DefaultBranch
+
+    let forked = push_trust(approved, "head-1", true, true)
+    assert forked.fork && forked.changes_environment && forked.head_sha == "head-1"
+    assert forked.approval == ApprovalKind.None && !approval_on_current_head(forked)
+    let fp = trust_policy(forked)
+    assert fp.effective == ProfileSource.DefaultBranch
+    assert !fp.head_repo_secrets && !fp.head_cache_write && !fp.head_default_write
+
+    let clean = review_trust(new_trust_head(false, false, "head-2"), true, "head-2")
+    let changed = push_trust(clean, "head-2", false, true)
+    assert changed.changes_environment && changed.head_sha == "head-2"
+    assert changed.approval == ApprovalKind.None && !approval_on_current_head(changed)
+    let cp = trust_policy(changed)
+    assert cp.effective == ProfileSource.DefaultBranch
+    assert !cp.head_repo_secrets && !cp.head_cache_write && !cp.head_default_write
+}
+
+// ===========================================================================
+// INV-ENV-4: prepare cache key, seeding and tenant isolation
+
+@derive(Copy)
+struct CacheModel {
+    pub bug: u8,
+}
+
+@derive(Copy, Eq, Hash)
+struct CacheState {
+    pub has_entry: bool,
+    pub source: u8, // 0 prepare, 1 job output
+    pub mask: u64, // bit i: dimension i differs from the request
+}
+
+@derive(Copy, Eq, Hash)
+enum CacheAct {
+    Seed { from_job: bool, mask: u64 },
+}
+
+impl verify.Named<CacheAct> for CacheModel {
+    fn action_name(_m: Self, a: CacheAct) -> str {
+        match a {
+            CacheAct.Seed { from_job, mask } => "seed job=${from_job} mask=${mask}",
+        }
+    }
+}
+
+/// `bug == 1..7`: hit ignores repo, tenant/workspace, profile hash, lockfile hash, base hash,
+/// architecture or worker image digest (in that order).
+/// `bug == 8`: job output seeds the shared cache.
+priv fn cache_ignores(m: CacheModel) -> u64 {
+    if m.bug >= 1u8 && m.bug <= 7u8 { 1u64 << (m.bug - 1u8).to_u64() } else { 0u64 }
+}
+
+priv fn model_cache_hit(m: CacheModel, s: CacheState) -> bool {
+    if !s.has_entry || s.source != 0u8 { return false }
+    let relevant: u64 = s.mask & (127u64 - cache_ignores(m))
+    relevant == 0u64
+}
+
+priv fn cache_step(m: CacheModel, s: CacheState, a: CacheAct) -> Option<CacheState> {
+    match a {
+        CacheAct.Seed { from_job, mask } => {
+            if s.has_entry { return Option.None }
+            if from_job && m.bug != 8u8 { return Option.None }
+            Option.Some { value: CacheState {
+                has_entry: true,
+                source: if from_job { 1u8 } else { 0u8 },
+                mask: mask,
+            } }
+        }
+    }
+}
+
+impl verify.Model<CacheState, CacheAct> for CacheModel {
+    fn init(_m: Self, mut out: Vec<CacheState>) {
+        out.push(CacheState { has_entry: false, source: 0u8, mask: 0u64 })
+    }
+
+    fn actions(m: Self, s: CacheState, mut out: Vec<CacheAct>) {
+        if s.has_entry { return }
+        for from_job in [false, true] {
+            if from_job && m.bug != 8u8 { continue }
+            for mask: u64 in 0u64..128u64 {
+                out.push(CacheAct.Seed { from_job: from_job, mask: mask })
+            }
+        }
+    }
+
+    fn step(m: Self, s: CacheState, a: CacheAct) -> Option<CacheState> {
+        cache_step(m, s, a)
+    }
+
+    fn check(m: Self, s: CacheState, mut broken: Vec<verify.FailureId>) {
+        if s.has_entry && s.source != 0u8 {
+            broken.push(verify.FailureId.invariant("INV-ENV-4", verify.FailureKind.Custom("job-output-seeded")))
+        }
+        if model_cache_hit(m, s) {
+            if (s.mask & 1u64) != 0u64 {
+                broken.push(verify.FailureId.invariant("INV-ENV-4", verify.FailureKind.Custom("repo-mismatch-hit")))
+            }
+            if (s.mask & 2u64) != 0u64 {
+                broken.push(verify.FailureId.invariant("INV-ENV-4", verify.FailureKind.Custom("tenant-mismatch-hit")))
+            }
+            if (s.mask & 4u64) != 0u64 {
+                broken.push(verify.FailureId.invariant("INV-ENV-4", verify.FailureKind.Custom("profile-mismatch-hit")))
+            }
+            if (s.mask & 8u64) != 0u64 {
+                broken.push(verify.FailureId.invariant("INV-ENV-4", verify.FailureKind.Custom("lockfile-mismatch-hit")))
+            }
+            if (s.mask & 16u64) != 0u64 {
+                broken.push(verify.FailureId.invariant("INV-ENV-4", verify.FailureKind.Custom("base-mismatch-hit")))
+            }
+            if (s.mask & 32u64) != 0u64 {
+                broken.push(verify.FailureId.invariant("INV-ENV-4", verify.FailureKind.Custom("arch-mismatch-hit")))
+            }
+            if (s.mask & 64u64) != 0u64 {
+                broken.push(verify.FailureId.invariant("INV-ENV-4", verify.FailureKind.Custom("image-mismatch-hit")))
+            }
+        }
+    }
+}
+
+priv fn cache_verdict(bug: u8, name: str) -> verify.Proof<CacheAct> {
+    verify.spec<CacheModel, CacheState, CacheAct>(CacheModel { bug: bug })
+        .try_explore(.{ name: name.clone() }).verdict
+}
+
+priv fn cache_caught(mutant: str, bug: u8, kind: str) -> verify.BreakVerdict {
+    verify.breaks(mutant, cache_verdict(bug, mutant), op: .Some("INV-ENV-4"), kind: .Some(verify.FailureKind.Custom(kind.clone())))
+}
+
+test "INV-ENV-4: exhaustive prepare-cache model is proved for every mismatch and seed source" {
+    let m = CacheModel { bug: 0u8 }
+    let sp = verify.spec<CacheModel, CacheState, CacheAct>(m)
+    let found = sp.try_explore(.{ name: "env_cache" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let space = found.space
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    for name in [
+        "cache_seeded_prepare", "cache_miss_repo", "cache_miss_tenant", "cache_miss_profile",
+        "cache_miss_lockfile", "cache_miss_base", "cache_miss_arch", "cache_miss_image",
+        "job_output_seed_refused",
+    ] {
+        rt.expect(.Reachable, name)
+    }
+    for idx: u64 in 0u64..space.states_len() {
+        let .Some { value: s } = space.get_cloned(idx) else { continue }
+        if s.has_entry {
+            assert s.source == 0u8
+            if s.mask == 0u64 { rt.reachable("cache_seeded_prepare") }
+            if (s.mask & 1u64) != 0u64 { rt.reachable("cache_miss_repo") }
+            if (s.mask & 2u64) != 0u64 { rt.reachable("cache_miss_tenant") }
+            if (s.mask & 4u64) != 0u64 { rt.reachable("cache_miss_profile") }
+            if (s.mask & 8u64) != 0u64 { rt.reachable("cache_miss_lockfile") }
+            if (s.mask & 16u64) != 0u64 { rt.reachable("cache_miss_base") }
+            if (s.mask & 32u64) != 0u64 { rt.reachable("cache_miss_arch") }
+            if (s.mask & 64u64) != 0u64 { rt.reachable("cache_miss_image") }
+            assert !model_cache_hit(m, s) || s.mask == 0u64
+        } else {
+            // The model's `actions` includes only seeds this machine permits; check job-output refusal.
+            if cache_step(m, s, CacheAct.Seed { from_job: true, mask: 0u64 }).is_none() {
+                rt.reachable("job_output_seed_refused")
+            }
+        }
+    }
+    rt.assert_all()
+}
+
+test "INV-ENV-4 mutations: every cache dimension and the job-output seed rule has a caught mutant" {
+    verify.assert_all_break([
+        cache_caught("ignore-repo", 1u8, "repo-mismatch-hit"),
+        cache_caught("ignore-tenant", 2u8, "tenant-mismatch-hit"),
+        cache_caught("ignore-profile-hash", 3u8, "profile-mismatch-hit"),
+        cache_caught("ignore-lockfile-hash", 4u8, "lockfile-mismatch-hit"),
+        cache_caught("ignore-base-hash", 5u8, "base-mismatch-hit"),
+        cache_caught("ignore-arch", 6u8, "arch-mismatch-hit"),
+        cache_caught("ignore-image-digest", 7u8, "image-mismatch-hit"),
+        cache_caught("job-output-seeds-cache", 8u8, "job-output-seeded"),
+    ])
+}
+
+priv fn base_cache_inputs() -> CacheInputs {
+    cache_inputs("Weftsh/mill", "tenant-a", "profile-a", "lock-a", "base-a", "x86_64", "sha256:img-a")
+}
+
+priv fn mismatched_cache_inputs(mask: u64) -> CacheInputs {
+    cache_inputs(
+        if (mask & 1u64) != 0u64 { "Weftsh/other" } else { "Weftsh/mill" },
+        if (mask & 2u64) != 0u64 { "tenant-b" } else { "tenant-a" },
+        if (mask & 4u64) != 0u64 { "profile-b" } else { "profile-a" },
+        if (mask & 8u64) != 0u64 { "lock-b" } else { "lock-a" },
+        if (mask & 16u64) != 0u64 { "base-b" } else { "base-a" },
+        if (mask & 32u64) != 0u64 { "arm64" } else { "x86_64" },
+        if (mask & 64u64) != 0u64 { "sha256:img-b" } else { "sha256:img-a" },
+    )
+}
+
+test "INV-ENV-4: cache model matches cache_hit and seed_cache for every reachable state" {
+    let m = CacheModel { bug: 0u8 }
+    let sp = verify.spec<CacheModel, CacheState, CacheAct>(m)
+    let found = sp.try_explore(.{ name: "env_cache_equiv" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let space = found.space
+    let want = base_cache_inputs()
+    for idx: u64 in 0u64..space.states_len() {
+        let .Some { value: s } = space.get_cloned(idx) else { continue }
+        if s.has_entry {
+            let entry = CacheEntry {
+                inputs: mismatched_cache_inputs(s.mask),
+                source: if s.source == 0u8 { CacheSource.Prepare } else { CacheSource.JobOutput },
+            }
+            assert cache_hit(want, entry) == model_cache_hit(m, s)
+        } else {
+            let acts: Vec<CacheAct> = []
+            verify.Model.actions(m, s, mut acts)
+            for i: u64 in 0u64..acts.len() {
+                let .Some { value: a } = acts.get_cloned(i) else { continue }
+                match a {
+                    CacheAct.Seed { from_job, mask } => {
+                        let got = seed_cache(
+                            mismatched_cache_inputs(mask),
+                            if from_job { CacheSource.JobOutput } else { CacheSource.Prepare },
+                        )
+                        let want_step = cache_step(m, s, a)
+                        assert got.is_some() == want_step.is_some()
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn same_cache_fields(a: CacheInputs, b: CacheInputs) -> bool {
+    a.repo == b.repo
+        && a.tenant == b.tenant
+        && a.profile_hash == b.profile_hash
+        && a.lockfile_hash == b.lockfile_hash
+        && a.base_hash == b.base_hash
+        && a.arch == b.arch
+        && a.image_digest == b.image_digest
+}
+
+priv fn clone_cache(a: CacheInputs) -> CacheInputs {
+    cache_inputs(a.repo, a.tenant, a.profile_hash, a.lockfile_hash, a.base_hash, a.arch, a.image_digest)
+}
+
+priv fn pick_part(mut t: std.Tape, parts: Vec<str>) -> str {
+    let .Some { value } = parts.get_cloned(t.pick(parts.len())) else { return "" }
+    value
+}
+
+priv fn random_cache_inputs(mut t: std.Tape) -> CacheInputs {
+    let parts: Vec<str> = ["", "a", "b", "a|b", "2:ab", "Weftsh/mill", "tenant"]
+    cache_inputs(
+        pick_part(mut t, parts),
+        pick_part(mut t, parts),
+        pick_part(mut t, parts),
+        pick_part(mut t, parts),
+        pick_part(mut t, parts),
+        pick_part(mut t, parts),
+        pick_part(mut t, parts),
+    )
+}
+
+test "INV-ENV-4 property: cache key is exact in all seven dimensions and job output never hits" {
+    verify.property(name: "env_cache_key_exact", seed: 74u64, trials: 384u64, shrink_replays: 64u64) { mut t =>
+        let base = random_cache_inputs(mut t)
+        let copy = clone_cache(base)
+        assert cache_key(base) == cache_key(copy)
+        let seed_ok = seed_cache(base, CacheSource.Prepare)
+        let .Some { value: entry } = seed_ok else { return false }
+        assert cache_hit(base, entry)
+        assert seed_cache(base, CacheSource.JobOutput).is_none()
+
+        let dim: u64 = t.uint_span(0u64, 6u64)
+        let changed = clone_cache(base)
+        if dim == 0u64 { changed.repo = "${changed.repo}x" }
+        if dim == 1u64 { changed.tenant = "${changed.tenant}x" }
+        if dim == 2u64 { changed.profile_hash = "${changed.profile_hash}x" }
+        if dim == 3u64 { changed.lockfile_hash = "${changed.lockfile_hash}x" }
+        if dim == 4u64 { changed.base_hash = "${changed.base_hash}x" }
+        if dim == 5u64 { changed.arch = "${changed.arch}x" }
+        if dim == 6u64 { changed.image_digest = "${changed.image_digest}x" }
+        assert !same_cache_fields(base, changed)
+        assert cache_key(base) != cache_key(changed)
+        let mut_entry = CacheEntry { inputs: changed, source: CacheSource.Prepare }
+        assert !cache_hit(base, mut_entry)
+
+        let entry2 = CacheEntry { inputs: clone_cache(base), source: CacheSource.Prepare }
+        assert cache_hit(base, entry2)
+        let job_entry = CacheEntry { inputs: clone_cache(base), source: CacheSource.JobOutput }
+        assert !cache_hit(base, job_entry)
+
+        let other = random_cache_inputs(mut t)
+        let same = same_cache_fields(base, other)
+        assert (cache_key(base) == cache_key(other)) == same
+        let other_entry = CacheEntry { inputs: other, source: CacheSource.Prepare }
+        assert cache_hit(base, other_entry) == same
+        true
+    }
+}
+
+test "INV-ENV-4: cache key length prefixes avoid delimiter collisions and tenant isolation holds" {
+    let a = cache_inputs("a|b", "c", "p", "l", "b", "arch", "img")
+    let b = cache_inputs("a", "b|c", "p", "l", "b", "arch", "img")
+    assert cache_key(a) != cache_key(b)
+    let ta = cache_inputs("repo", "tenant-a", "p", "l", "b", "arch", "img")
+    let tb = cache_inputs("repo", "tenant-b", "p", "l", "b", "arch", "img")
+    let entry = CacheEntry { inputs: tb.clone(), source: CacheSource.Prepare }
+    assert !cache_hit(ta, entry)
+    assert cache_key(ta) != cache_key(tb)
+}
+
+test "INV-ENV-2: lease/run match the model in every explored state" {
+    let m = ResolveModel { bug: 0u8 }
+    let found = verify.spec<ResolveModel, ResolveState, ResolveAct>(m).try_explore(.{ name: "env_resolve_all" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let space = found.space
+    for idx: u64 in 0u64..space.states_len() {
+        let .Some { value: s } = space.get_cloned(idx) else { continue }
+        let st = ResolutionState {
+            resolved: s.resolved,
+            explicit: s.explicit,
+            ready: s.ready,
+            failed: s.failed,
+            secret_present: s.secret_present,
+            leased: s.leased,
+            running: s.running,
+        }
+        assert option_resolution_matches(resolve_step(m, s, ResolveAct.Lease), lease_resolution(st))
+        assert option_resolution_matches(resolve_step(m, s, ResolveAct.Run), run_resolution(st))
+    }
+}
