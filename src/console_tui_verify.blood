@@ -135,6 +135,80 @@ priv fn estimated_spend_plan() -> mill.budget.Project {
     settled.project
 }
 
+priv fn long_estimated_plan() -> mill.budget.Project {
+    let base = mill.budget.new_project(
+        mill.budget.new_period(Option.Some { value: 1000000000u64 }, Option.Some { value: 2000000000u64 }),
+        mill.budget.new_period(Option.Some { value: 5000000000u64 }, Option.Some { value: 9000000000u64 }),
+        10u64,
+    )
+    let backstop = mill.budget.Backstop.ProviderCap { cap_ref: "test" }
+    let caps = mill.budget.JobCaps {
+        max_tokens: Option.Some { value: 1000u64 },
+        max_time_secs: Option.Some { value: 60u64 },
+    }
+    let .Some { value: reserved } = mill.budget.reserve(base, backstop, caps, 12500000u64) else {
+        assert false
+        return base
+    }
+    let .Some { value: settled } = mill.budget.settle_estimated(reserved.project, reserved.reservation) else {
+        assert false
+        return base
+    }
+    settled.project
+}
+
+priv fn long_names_dashboard() -> mill.console.Dashboard {
+    let projects: Vec<mill.console.ProjectRow> = [
+        mill.console.ProjectRow {
+            id: 1u64,
+            name: "customer-billing-service-enterprise-platform-01",
+            repo_count: 1u64,
+        },
+    ].to_vec()
+    let jobs: Vec<mill.console.JobRow> = [
+        mill.console.JobRow {
+            id: 10482184200u64,
+            project_id: 1u64,
+            repo: "Weftsh/payments-api-with-long-enterprise-name",
+            item_number: 21u64,
+            stage: mill.routing.Stage.FeedbackClassification,
+            state: mill.jobs.JobState.EnvironmentFailed,
+            model: "anthropic/claude-sonnet-5-6-enterprise",
+            provider: Option.Some { value: mill.routing.Provider.OpenCodeGo },
+            tokens: 123456u64,
+            cost_micro_usd: 184200u64,
+            cost_estimated: true,
+            duration_secs: 3600u64,
+            failovers: 2u64,
+        },
+        mill.console.JobRow {
+            id: 10482184201u64,
+            project_id: 1u64,
+            repo: "Weftsh/payments-api-with-long-enterprise-name",
+            item_number: 22u64,
+            stage: mill.routing.Stage.FeedbackClassification,
+            state: mill.jobs.JobState.EnvironmentFailed,
+            model: "anthropic/claude-sonnet-5-6-enterprise",
+            provider: Option.Some { value: mill.routing.Provider.OpenCodeGo },
+            tokens: 123456u64,
+            cost_micro_usd: 12500000u64,
+            cost_estimated: true,
+            duration_secs: 3600u64,
+            failovers: 2u64,
+        },
+    ].to_vec()
+    let budgets: Vec<mill.console.BudgetRow> = [
+        mill.console.BudgetRow { project_id: 1u64, plan: long_estimated_plan() },
+    ].to_vec()
+    mill.console.Dashboard {
+        projects: projects,
+        jobs: jobs,
+        servers: [],
+        budgets: budgets,
+        failover_count: 2u64,
+    }
+}
+
 priv fn responsive_dashboard() -> mill.console.Dashboard {
     let long_name: str = "enterprise-payments-platform-long-name-01"
     let projects: Vec<mill.console.ProjectRow> = [
@@ -531,7 +605,7 @@ test "tui journey: monthly soft pause blocks dispatch and resume button reopens 
     let budget0_id: tui.Id = budgets_id("budgets-scroll").child("budgets-content").child("budget-0")
     assert click_node_at(mut select_app, mut select_state, budget0_id, 1u16, 0u16)
     assert select_state.selected_budget == (Option.Some { value: 1u64 })
-    assert select_app.contains("> Project: Weft")
+    assert select_app.contains("> Weft") || select_app.contains("> Project: Weft")
     assert on(mut select_state, key_r) == tui.Action.Redraw
     assert mill.budget.can_dispatch(select_state.console.dashboard.budgets[0u64].plan)
     assert !mill.budget.can_dispatch(select_state.console.dashboard.budgets[1u64].plan)
@@ -741,9 +815,52 @@ test "tui responsive: 80 and 100 columns keep estimated labels, budget amounts a
     assert tui.lint_layout(chip_app.rt.view.decl, chip_app.rt.laid).len() == 0u64
 
     // Layout lint covers all three screens across narrow to wide viewports.
-    let lint_widths: Vec<u16> = [80u16, 100u16, 120u16, 140u16].to_vec()
+    let lint_widths: Vec<u16> = [80u16, 100u16, 120u16, 130u16, 140u16, 160u16].to_vec()
     for width in lint_widths {
         assert lint_all_screens(width, 32u16)
+    }
+}
+
+test "tui responsive: long names keep full estimate markers, amounts and job id separation at 80-160 columns" {
+    let widths: Vec<u16> = [80u16, 100u16, 130u16, 140u16, 160u16].to_vec()
+    for width in widths {
+        let state = new_state(mill.console.new_model(long_names_dashboard()), empty_tokens())
+        let app: tui.TestApp<TuiMsg> = tui.TestApp.new<TuiMsg>(width, 44u16)
+        let _ = draw_app(mut app, state)
+        // 80-column collision case: the long job id, cost and state/stage names stay separated.
+        assert app.contains("#10482184200 | 184200 uUSD (est)")
+        assert !app.contains("#10482184200184200")
+        assert app.contains("#10482184201 | 12500000 uUSD (est)")
+        assert app.contains("State: Environment failed | Stage: Feedback classification")
+        assert app.contains("Duration: 3600s | Failover: 2")
+        assert app.contains("Tokens: 123456")
+        assert app.contains("Project: customer-billing-service-enterprise-platform-01")
+        assert app.contains("Run: Weftsh/payments-api-with-long-enterprise-name#21")
+        assert app.contains("Model: anthropic/claude-sonnet-5-6-enterprise")
+        assert app.contains("Provider: OpenCode Go")
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
+
+        // Budget estimates remain fully marked with long project names at every width.
+        assert click_node(mut app, mut state, root_id("nav").child("tab-budgets"))
+        assert state.screen == ScreenKind.Budgets
+        assert app.contains("customer-billing-service-enterprise-platform-01")
+        assert app.contains("12500000 uUSD (est)")
+        assert app.contains("2000000000") && app.contains("9000000000")
+        assert !app.contains("(es\u{2026}")
+        assert !app.contains("uUSD\u{2026}")
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
+    }
+
+    // A normal short job uses the wide table only while its measured row fits; at 130+ the full
+    // marker is still intact (wide at 130 for short names, compact for longer ones).
+    let short_widths: Vec<u16> = [130u16, 140u16, 160u16].to_vec()
+    for width in short_widths {
+        let state = new_state(mill.console.new_model(journey_dashboard()), empty_tokens())
+        let app: tui.TestApp<TuiMsg> = tui.TestApp.new<TuiMsg>(width, 32u16)
+        let _ = draw_app(mut app, state)
+        assert app.contains("4200 uUSD (est)")
+        assert app.contains("Failed") && app.contains("Running")
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
     }
 }
 

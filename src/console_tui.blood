@@ -236,6 +236,36 @@ priv fn draw_filters(state: AppState, mut v: tui.View<TuiMsg>) {
     }
 }
 
+priv fn cells_width(cells: Vec<mill.console.Cell>) -> u64 {
+    let total: u64 = 0u64
+    let n: u64 = cells.len()
+    for i in 0u64..n {
+        if i > 0u64 { total = total + 3u64 }
+        total = total + std.text.str_width(cells[i].text)
+    }
+    total
+}
+
+priv fn jobs_required_width(section: mill.console.Section) -> u64 {
+    let needed: u64 = cells_width(section.header)
+    let n: u64 = section.rows.len()
+    for i in 0u64..n {
+        let row_width: u64 = 2u64 + cells_width(section.rows[i].cells)
+        if row_width > needed { needed = row_width }
+    }
+    needed + 4u64
+}
+
+priv fn budgets_required_width(section: mill.console.Section) -> u64 {
+    let needed: u64 = cells_width(section.header) + 9u64
+    let n: u64 = section.rows.len()
+    for i in 0u64..n {
+        let row_width: u64 = 2u64 + cells_width(section.rows[i].cells) + 3u64 + 16u64
+        if row_width > needed { needed = row_width }
+    }
+    needed + 4u64
+}
+
 priv fn draw_wide_jobs(section: mill.console.Section, mut v: tui.View<TuiMsg>) {
     let th = v.theme()
     v.row_keyed("jobs-header", width: .Fill, height: .fixed(1)) { v =>
@@ -277,16 +307,29 @@ priv fn draw_compact_jobs(section: mill.console.Section, mut v: tui.View<TuiMsg>
                 Option.Some { value: action } => v.on_click(TuiMsg.Console(action)),
                 Option.None => {},
             }
-            // Priority line keeps cost/estimated marker near the start so narrow columns never cut it.
-            v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+            // Fixed short lines with explicit separators cannot collapse under narrow widths:
+            // job id, cost/estimated marker, state/stage, durations and external names stay distinct.
+            v.row(width: .Fill, height: .fixed(1)) { v =>
                 v.text(if row.selected { "> " } else { "  " })
                 draw_cell(mut v, row.cells[0u64])
+                v.text(" | ", foreground: th.faint.foreground)
                 draw_cell(mut v, row.cells[8u64])
+            }
+            v.row(width: .Fill, height: .fixed(1)) { v =>
+                v.text("  State: ", foreground: th.quiet.foreground)
                 draw_cell(mut v, row.cells[3u64])
+                v.text(" | Stage: ", foreground: th.quiet.foreground)
                 draw_cell(mut v, row.cells[4u64])
+            }
+            v.row(width: .Fill, height: .fixed(1)) { v =>
+                v.text("  Duration: ", foreground: th.quiet.foreground)
                 draw_cell(mut v, row.cells[9u64])
-                v.text("f", foreground: th.faint.foreground)
+                v.text(" | Failover: ", foreground: th.quiet.foreground)
                 draw_cell(mut v, row.cells[10u64])
+            }
+            v.row(width: .Fill, height: .fixed(1)) { v =>
+                v.text("  Tokens: ", foreground: th.quiet.foreground)
+                draw_cell(mut v, row.cells[7u64])
             }
             v.row(width: .Fill, height: .fixed(1)) { v =>
                 v.text("  Project: ", foreground: th.quiet.foreground)
@@ -303,8 +346,6 @@ priv fn draw_compact_jobs(section: mill.console.Section, mut v: tui.View<TuiMsg>
             v.row(width: .Fill, height: .fixed(1)) { v =>
                 v.text("  Provider: ", foreground: th.quiet.foreground)
                 draw_cell(mut v, row.cells[6u64])
-                v.text("  Tokens: ", foreground: th.quiet.foreground)
-                draw_cell(mut v, row.cells[7u64])
             }
         }
     }
@@ -314,7 +355,9 @@ priv fn draw_jobs_section(state: AppState, mut v: tui.View<TuiMsg>) {
     let view = mill.console.screen(state.console)
     let section = view.sections[1u64]
     let th = v.theme()
-    let compact: bool = v.width() < 130u16
+    let cols: u64 = v.width().to_u64()
+    let available: u64 = if cols > 4u64 { cols - 4u64 } else { 1u64 }
+    let compact: bool = jobs_required_width(section) > available
     v.col_keyed("jobs-section", width: .Fill, height: .Hug, gap: 0) { v =>
         v.text(section.title.text, foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
         if section.rows.len() == 0u64 {
@@ -374,7 +417,9 @@ priv fn draw_budgets_screen(state: AppState, mut v: tui.View<TuiMsg>) {
     let view = mill.console.screen(state.console)
     let section = view.sections[3u64]
     let th = v.theme()
-    let compact: bool = v.width() < 130u16
+    let cols: u64 = v.width().to_u64()
+    let available: u64 = if cols > 4u64 { cols - 4u64 } else { 1u64 }
+    let compact: bool = budgets_required_width(section) > available
     v.col_keyed("budgets", width: .Fill, height: .Fill, gap: 1) { v =>
         v.col_keyed("budgets-hint", width: .Fill, height: .Hug, padding: .x(1)) { v =>
             v.text("Budgets: (est) = estimated. Select a paused budget, then r resumes it.",
