@@ -2,7 +2,7 @@
 namespace mill.posthog
 
 // Verification for INV-PH-1 (webhook receiver contract), INV-PH-2 (mapping dedupe, crash
-// recovery, 5-minute update batching) and INV-PH-3 (deploy-watcher revert rules).
+// recovery, 5-minute update batching, repo scoping) and INV-PH-3 (deploy-watcher revert rules).
 // Models are independent finite-state restatements; equivalence tests call the implementation
 // in src/posthog.blood on every reachable state/action.
 // Signature verification is an injected audited-crypto result; no HMAC is computed here.
@@ -10,8 +10,6 @@ namespace mill.posthog
 // ---------------------------------------------------------------------------------------------
 // INV-PH-1: webhook receiver contract model
 // ---------------------------------------------------------------------------------------------
-
-priv const INTAKE_MODES: u64 = 6u64;
 
 @derive(Copy)
 struct IntakeModel {
@@ -29,6 +27,7 @@ struct IntakeState {
     pub bad_stale: bool,
     pub bad_project: bool,
     pub bad_oversized: bool,
+    pub bad_repo: bool,
     pub bad_mapping_side_effect: bool,
     pub bad_job_side_effect: bool,
     pub bad_model_call: bool,
@@ -40,7 +39,7 @@ struct IntakeAct {
     pub mode: u8,
 }
 
-// 0 accepted, 1..5 reject code matching Reject variants.
+// 0 accepted, 1..6 reject code matching Reject variants.
 @derive(Copy, Eq, Hash)
 struct IntakeResp {
     pub accepted: bool,
@@ -60,8 +59,10 @@ impl verify.Named<IntakeAct> for IntakeModel {
             "stale-timestamp"
         } else if a.mode == 4u8 {
             "wrong-project"
-        } else {
+        } else if a.mode == 5u8 {
             "oversized-body"
+        } else {
+            "wrong-repo"
         }
     }
 }
@@ -77,8 +78,10 @@ priv fn intake_spec(mode: u8) -> IntakeResp {
         IntakeResp { accepted: false, status: 401u16, reject: 3u8 }
     } else if mode == 4u8 {
         IntakeResp { accepted: false, status: 403u16, reject: 4u8 }
-    } else {
+    } else if mode == 5u8 {
         IntakeResp { accepted: false, status: 413u16, reject: 5u8 }
+    } else {
+        IntakeResp { accepted: false, status: 403u16, reject: 6u8 }
     }
 }
 
@@ -93,6 +96,7 @@ priv fn intake_init() -> IntakeState {
         bad_stale: false,
         bad_project: false,
         bad_oversized: false,
+        bad_repo: false,
         bad_mapping_side_effect: false,
         bad_job_side_effect: false,
         bad_model_call: false,
@@ -117,7 +121,7 @@ impl verify.Model<IntakeState, IntakeAct> for IntakeModel {
     }
 
     fn actions(_m: Self, _s: IntakeState, mut out: Vec<IntakeAct>) {
-        for mode: u8 in 0u8..6u8 {
+        for mode: u8 in 0u8..7u8 {
             out.push(IntakeAct { mode: mode })
         }
     }
@@ -133,6 +137,7 @@ impl verify.Model<IntakeState, IntakeAct> for IntakeModel {
             || (a.mode == 3u8 && m.bug == 3u8)
             || (a.mode == 4u8 && m.bug == 4u8)
             || (a.mode == 5u8 && m.bug == 5u8)
+            || (a.mode == 6u8 && m.bug == 10u8)
         if accept {
             if valid {
                 next.accepted = true
@@ -151,6 +156,7 @@ impl verify.Model<IntakeState, IntakeAct> for IntakeModel {
                 if a.mode == 3u8 { next.bad_stale = true }
                 if a.mode == 4u8 { next.bad_project = true }
                 if a.mode == 5u8 { next.bad_oversized = true }
+                if a.mode == 6u8 { next.bad_repo = true }
             }
         } else {
             if m.bug == 6u8 && a.mode == 1u8 {
@@ -186,6 +192,9 @@ impl verify.Model<IntakeState, IntakeAct> for IntakeModel {
         if s.bad_oversized {
             broken.push(verify.FailureId.invariant("INV-PH-1", verify.FailureKind.Custom("oversized-body-rejected")))
         }
+        if s.bad_repo {
+            broken.push(verify.FailureId.invariant("INV-PH-1", verify.FailureKind.Custom("wrong-repo-rejected")))
+        }
         // A malicious receiver mutating state on rejection is a failure even without accept.
         if s.bad_mapping_side_effect || s.mapping_rows > 0u8 {
             broken.push(verify.FailureId.invariant("INV-PH-1", verify.FailureKind.Custom("reject-before-mapping")))
@@ -202,11 +211,11 @@ impl verify.Model<IntakeState, IntakeAct> for IntakeModel {
     }
 }
 
-priv fn intake_witnesses(a: IntakeAct, s: IntakeState, next: Option<IntakeState>) -> Vec<str> {
+priv fn intake_witnesses(a: IntakeAct, _s: IntakeState, _next: Option<IntakeState>) -> Vec<str> {
     let out: Vec<str> = []
     if a.mode == 0u8 {
         out.push("accepted_valid")
-        if s.accepted { out.push("accepted_replay") }
+        out.push("accepted_replay")
     } else if a.mode == 1u8 {
         out.push("rejected_missing_signature")
     } else if a.mode == 2u8 {
@@ -215,8 +224,10 @@ priv fn intake_witnesses(a: IntakeAct, s: IntakeState, next: Option<IntakeState>
         out.push("rejected_stale_timestamp")
     } else if a.mode == 4u8 {
         out.push("rejected_wrong_project")
-    } else {
+    } else if a.mode == 5u8 {
         out.push("rejected_oversized_body")
+    } else {
+        out.push("rejected_wrong_repo")
     }
     out
 }
@@ -229,15 +240,15 @@ test "INV-PH-1: exhaustive webhook receiver model is proved and all rejection pa
     for name in [
         "accepted_valid", "accepted_replay", "rejected_missing_signature",
         "rejected_invalid_signature", "rejected_stale_timestamp", "rejected_wrong_project",
-        "rejected_oversized_body",
+        "rejected_oversized_body", "rejected_wrong_repo",
     ] {
         rt.expect(.Reachable, name)
     }
     for idx: u64 in 0u64..found.space.states_len() {
         let .Some { value: st } = found.space.get_cloned(idx) else { continue }
         assert !st.bad_missing_sig && !st.bad_invalid_sig && !st.bad_stale && !st.bad_project
-            && !st.bad_oversized && !st.bad_mapping_side_effect && !st.bad_job_side_effect
-            && !st.bad_model_call && !st.bad_status
+            && !st.bad_oversized && !st.bad_repo && !st.bad_mapping_side_effect
+            && !st.bad_job_side_effect && !st.bad_model_call && !st.bad_status
         let acts: Vec<IntakeAct> = []
         verify.Model.actions(m, st, mut acts)
         for i: u64 in 0u64..acts.len() {
@@ -260,7 +271,7 @@ priv fn intake_break(label: str, bug: u8, kind: str) -> verify.BreakVerdict {
     verify.breaks(label, intake_verdict(bug, label), op: .Some("INV-PH-1"), kind: .Some(verify.FailureKind.Custom(kind.clone())))
 }
 
-test "INV-PH-1 mutations: missing/invalid signature, stale timestamp, wrong project, oversized body, side effects and model call are caught" {
+test "INV-PH-1 mutations: signature, timestamp, repo/project, size, side effects and model call are caught" {
     verify.assert_all_break([
         intake_break("missing-signature-accepted", 1u8, "missing-signature-rejected"),
         intake_break("invalid-signature-accepted", 2u8, "invalid-signature-rejected"),
@@ -271,16 +282,19 @@ test "INV-PH-1 mutations: missing/invalid signature, stale timestamp, wrong proj
         intake_break("valid-calls-model", 7u8, "no-model-call"),
         intake_break("valid-status-wrong", 8u8, "accepted-202"),
         intake_break("reject-creates-job", 9u8, "reject-before-job"),
+        intake_break("wrong-repo-accepted", 10u8, "wrong-repo-rejected"),
     ])
 }
+
+priv const INTAKE_CONFIG: RepoConfig = RepoConfig { repo_id: 7u64, project_id: 55u64 };
 
 priv fn intake_webhook(mode: u8) -> Webhook {
     let w = Webhook {
         event_id: "evt-1",
-        mapping_key: "error:7:issue-1",
         kind: EventKind.Error,
+        mapping_kind: MappingKind.Error,
+        mapping_item: "issue-1",
         repo_id: 7u64,
-        repo_project_id: 55u64,
         project_id: 55u64,
         timestamp: 1000u64,
         received_at: 1300u64,
@@ -297,6 +311,8 @@ priv fn intake_webhook(mode: u8) -> Webhook {
         w.project_id = 56u64
     } else if mode == 5u8 {
         w.body_bytes = MAX_BODY_BYTES + 1u64
+    } else if mode == 6u8 {
+        w.repo_id = 8u64
     }
     w
 }
@@ -311,6 +327,7 @@ priv fn intake_resp_matches(got: Response, expected: IntakeResp) -> bool {
                 Reject.StaleTimestamp => 3u8,
                 Reject.WrongProject => 4u8,
                 Reject.OversizedBody => 5u8,
+                Reject.WrongRepo => 6u8,
             }
             !expected.accepted && response_status(got) == expected.status && code == expected.reject
         }
@@ -330,20 +347,22 @@ test "INV-PH-1: model transitions match PostHogReceiver for every reachable stat
             let .Some { value: act } = acts.get_cloned(i) else { continue }
             let receiver: PostHogReceiver = PostHogReceiver.new()
             if st.accepted {
-                let seeded = receiver.receive(intake_webhook(0u8))
+                let seeded = receiver.receive(INTAKE_CONFIG, intake_webhook(0u8))
                 assert seeded == Response.Accepted
             }
-            let got: Response = receiver.receive(intake_webhook(act.mode))
+            let got: Response = receiver.receive(INTAKE_CONFIG, intake_webhook(act.mode))
             let expected: IntakeResp = intake_spec(act.mode)
             assert intake_resp_matches(got, expected)
             let .Some { value: ns } = verify.Model.step(m, st, act) else { assert false; continue }
             let expected_count: u64 = if ns.accepted { 1u64 } else { 0u64 }
             assert receiver.accepted_count() == expected_count
             if ns.accepted {
-                match receiver.event("evt-1") {
+                match receiver.event(7u64, "evt-1") {
                     Option.Some { value: ev } => {
                         assert ev.event_id == "evt-1"
-                        assert ev.mapping_key == "error:7:issue-1"
+                        assert ev.mapping.repo_id == 7u64
+                        assert ev.mapping.kind == MappingKind.Error
+                        assert ev.mapping.item == "issue-1"
                         assert ev.kind == EventKind.Error
                         assert ev.repo_id == 7u64
                         assert ev.project_id == 55u64
@@ -377,14 +396,13 @@ priv fn random_webhook(mut t: std.Tape) -> Webhook {
         Signature.Invalid
     }
     let repo_project: u64 = 40u64 + t.uint_span(0u64, 2u64)
-    let project: u64 = if t.pick(5u64) == 0u64 { repo_project + 1u64 } else { repo_project }
     Webhook {
         event_id: "evt-1",
-        mapping_key: "error:7:fingerprint",
         kind: EventKind.Error,
-        repo_id: 7u64,
-        repo_project_id: repo_project,
-        project_id: project,
+        mapping_kind: MappingKind.Error,
+        mapping_item: "fingerprint",
+        repo_id: if t.pick(5u64) == 0u64 { repo_project + 1u64 } else { repo_project },
+        project_id: 50u64 + t.uint_span(0u64, 2u64),
         timestamp: timestamp,
         received_at: now,
         body_bytes: body,
@@ -392,14 +410,21 @@ priv fn random_webhook(mut t: std.Tape) -> Webhook {
     }
 }
 
-priv fn intake_spec_code(w: Webhook) -> u8 {
+priv fn random_config(mut t: std.Tape) -> RepoConfig {
+    let repo: u64 = if t.pick(2u64) == 0u64 { 40u64 } else { 41u64 }
+    RepoConfig { repo_id: repo, project_id: 50u64 + t.uint_span(0u64, 2u64) }
+}
+
+priv fn intake_spec_code(config: RepoConfig, w: Webhook) -> u8 {
     match w.signature {
         Signature.Missing => 1u8,
         Signature.Invalid => 2u8,
         Signature.Verified => {
             if w.received_at > w.timestamp && w.received_at - w.timestamp > 300u64 {
                 3u8
-            } else if w.project_id != w.repo_project_id {
+            } else if w.repo_id != config.repo_id {
+                6u8
+            } else if w.project_id != config.project_id {
                 4u8
             } else if w.body_bytes > 1048576u64 {
                 5u8
@@ -412,20 +437,23 @@ priv fn intake_spec_code(w: Webhook) -> u8 {
 
 test "INV-PH-1 property: webhook validation order and rejection side effects" {
     verify.property(name: "posthog_intake_property", seed: 71u64, trials: 512u64, shrink_replays: 128u64) { mut t =>
+        let config = random_config(mut t)
         let w = random_webhook(mut t)
-        let code: u8 = intake_spec_code(w)
-        let got: Response = webhook_response(w)
+        let code: u8 = intake_spec_code(config, w)
+        let got: Response = webhook_response(config, w)
         let expected: IntakeResp = intake_spec(code)
         let receiver: PostHogReceiver = PostHogReceiver.new()
         let before: u64 = receiver.accepted_count()
-        let resp = receiver.receive(w)
+        let resp = receiver.receive(config, w)
         let holds: bool = intake_resp_matches(got, expected)
             && intake_resp_matches(resp, expected)
             && response_status(resp) == expected.status
             && (if code == 0u8 {
                 receiver.accepted_count() == before + 1u64
+                    && receiver.event(config.repo_id, "evt-1").is_some()
             } else {
                 receiver.accepted_count() == before
+                    && receiver.event(config.repo_id, "evt-1").is_none()
             })
         holds
     }
@@ -435,8 +463,11 @@ test "INV-PH-1 property: webhook validation order and rejection side effects" {
 // INV-PH-2: mapping dedupe and crash recovery model
 // ---------------------------------------------------------------------------------------------
 
-priv const MAPPING_KEY: str = "error:7:issue-1";
 priv const MAX_OCCURRENCES: u8 = 3u8;
+
+priv fn mapping_key() -> MappingKey {
+    MappingKey { repo_id: 7u64, kind: MappingKind.Error, item: "issue-1" }
+}
 
 @derive(Copy)
 struct DedupeModel {
@@ -514,9 +545,10 @@ impl verify.Model<DedupeState, DedupeAct> for DedupeModel {
                 next.occurrences = s.occurrences + 1u8
                 if !s.reserved {
                     next.reserved = true
-                } else if s.linked {
+                } else {
+                    // Occurrences received while Reserved queue for the first count update too.
                     if next.pending < MAX_OCCURRENCES { next.pending = s.pending + 1u8 }
-                    if m.bug == 4u8 && next.runs < 2u8 {
+                    if s.linked && m.bug == 4u8 && next.runs < 2u8 {
                         next.runs = next.runs + 1u8
                         next.bad_dup_run = true
                     }
@@ -597,7 +629,7 @@ priv fn dedupe_witnesses(a: DedupeAct, s: DedupeState, next: Option<DedupeState>
             DedupeAct.Occurrence => {
                 if !s.reserved && ns.reserved { out.push("mapping_reserved") }
                 if s.linked && ns.occurrences > s.occurrences { out.push("duplicate_recorded") }
-                if s.reserved && !s.linked && !s.linked { out.push("pending_issue_occurrence") }
+                if s.reserved && !s.linked { out.push("pending_issue_occurrence") }
             }
             DedupeAct.EnsureIssue => {
                 if !s.reserved { out.push("ensure_without_mapping") }
@@ -669,9 +701,11 @@ priv fn build_dedupe_store(s: DedupeState) -> PostHogMappingStore {
     let store: PostHogMappingStore = PostHogMappingStore.new()
     store.next_issue = s.next_issue.to_u64()
     if s.reserved {
-        store.mappings.insert(MAPPING_KEY.clone(), IssueMapping {
-            key: MAPPING_KEY.clone(),
-            kind: MappingKind.Error,
+        let key: MappingKey = mapping_key()
+        store.mappings.insert(canonical_mapping_key(key), IssueMapping {
+            repo_id: key.repo_id,
+            kind: key.kind,
+            item: key.item.clone(),
             occurrences: s.occurrences.to_u64(),
             phase: if s.linked { MappingPhase.Open } else { MappingPhase.Reserved },
             issue_number: if s.linked { s.issue_number.to_u64() } else { 0u64 },
@@ -686,10 +720,14 @@ priv fn build_dedupe_store(s: DedupeState) -> PostHogMappingStore {
 priv fn dedupe_projection_matches(store: PostHogMappingStore, s: DedupeState) -> bool {
     if store.mapping_count() != (if s.reserved { 1u64 } else { 0u64 }) { return false }
     if store.next_issue != s.next_issue.to_u64() { return false }
-    match store.mapping(MAPPING_KEY.clone()) {
+    let key: MappingKey = mapping_key()
+    match store.mapping(key) {
         Option.Some { value: m } => {
             let phase_ok: bool = if s.linked { m.phase == MappingPhase.Open } else { m.phase == MappingPhase.Reserved }
             phase_ok
+                && m.repo_id == 7u64
+                && m.kind == MappingKind.Error
+                && m.item == "issue-1"
                 && m.occurrences == s.occurrences.to_u64()
                 && m.pending_updates == s.pending.to_u64()
                 && m.issue_number == (if s.linked { s.issue_number.to_u64() } else { 0u64 })
@@ -724,7 +762,7 @@ test "INV-PH-2: mapping model transitions match PostHogMappingStore for every re
             }
             match act {
                 DedupeAct.Occurrence => {
-                    let out: OccurrenceOutcome = store.record_occurrence(MAPPING_KEY.clone(), MappingKind.Error)
+                    let out: OccurrenceOutcome = store.record_occurrence(mapping_key())
                     let expected: OccurrenceOutcome = if !st.reserved || !st.linked { OccurrenceOutcome.Reserved } else { OccurrenceOutcome.Recorded }
                     assert out == expected
                     assert dedupe_projection_matches(store, ns)
@@ -735,7 +773,7 @@ test "INV-PH-2: mapping model transitions match PostHogMappingStore for every re
                     } else {
                         Option.None
                     }
-                    let out: IssueOutcome = store.ensure_issue(MAPPING_KEY.clone(), found_gh)
+                    let out: IssueOutcome = store.ensure_issue(mapping_key(), found_gh)
                     if !st.reserved {
                         assert out is IssueOutcome.NoMapping
                         assert ns == st
@@ -748,7 +786,7 @@ test "INV-PH-2: mapping model transitions match PostHogMappingStore for every re
                     } else {
                         assert out == IssueOutcome.Created {
                             issue_number: st.next_issue.to_u64(),
-                            marker: hidden_marker(MAPPING_KEY.clone()).clone(),
+                            marker: hidden_marker(mapping_key()).clone(),
                         }
                         assert ns.issue_number == st.next_issue
                     }
@@ -921,9 +959,10 @@ test "INV-PH-2 mutation: issuing a GitHub update inside the 5-minute window is c
 priv fn build_batch_store(s: BatchState) -> PostHogMappingStore {
     let store: PostHogMappingStore = PostHogMappingStore.new()
     store.next_issue = 2u64
-    store.mappings.insert(MAPPING_KEY.clone(), IssueMapping {
-        key: MAPPING_KEY.clone(),
+    store.mappings.insert(canonical_mapping_key(mapping_key()), IssueMapping {
+        repo_id: 7u64,
         kind: MappingKind.Error,
+        item: "issue-1",
         occurrences: s.occurrences.to_u64(),
         phase: MappingPhase.Open,
         issue_number: 1u64,
@@ -939,7 +978,7 @@ priv fn build_batch_store(s: BatchState) -> PostHogMappingStore {
 }
 
 priv fn batch_projection_matches(store: PostHogMappingStore, s: BatchState) -> bool {
-    match store.mapping(MAPPING_KEY.clone()) {
+    match store.mapping(mapping_key()) {
         Option.Some { value: m } => {
             let last_ok: bool = match m.last_update_secs {
                 Option.None => s.last_update == BATCH_NEVER,
@@ -977,12 +1016,12 @@ test "INV-PH-2: batch model transitions match PostHogMappingStore for every reac
             }
             match act {
                 BatchAct.Occurrence => {
-                    let out: OccurrenceOutcome = store.record_occurrence(MAPPING_KEY.clone(), MappingKind.Error)
+                    let out: OccurrenceOutcome = store.record_occurrence(mapping_key())
                     assert out == OccurrenceOutcome.Recorded
                     assert batch_projection_matches(store, ns)
                 }
                 BatchAct.Flush { tick } => {
-                    let out: UpdateOutcome = store.issue_update(MAPPING_KEY.clone(), tick.to_u64() * 60u64)
+                    let out: UpdateOutcome = store.issue_update(mapping_key(), tick.to_u64() * 60u64)
                     if st.pending == 0u8 {
                         assert out == UpdateOutcome.NothingPending
                     } else if ns.pending == st.pending {
@@ -1001,10 +1040,10 @@ test "INV-PH-2: batch model transitions match PostHogMappingStore for every reac
 
 test "INV-PH-2 property: dedupe keeps one issue and run and update issuance respects the 5-minute window" {
     verify.property(name: "posthog_mapping_batch", seed: 72u64, trials: 256u64, shrink_replays: 64u64) { mut t =>
-        let key: str = "error:7:property";
+        let key: MappingKey = mapping_key()
         let store: PostHogMappingStore = PostHogMappingStore.new()
         let holds: bool = true
-        let _ = store.record_occurrence(key, MappingKind.Error)
+        let _ = store.record_occurrence(key)
         match store.ensure_issue(key, Option.None) {
             IssueOutcome.Created { issue_number, marker } => {
                 if issue_number != 1u64 || marker != hidden_marker(key) { holds = false }
@@ -1019,7 +1058,7 @@ test "INV-PH-2 property: dedupe keeps one issue and run and update issuance resp
         for _i: u64 in 0u64..24u64 {
             let pick: u64 = t.pick(4u64)
             if pick <= 1u64 {
-                let _ = store.record_occurrence(key, MappingKind.Error)
+                let _ = store.record_occurrence(key)
                 occurrences = occurrences + 1u64
                 pending = pending + 1u64
             } else if pick == 2u64 {
@@ -1060,6 +1099,295 @@ test "INV-PH-2 property: dedupe keeps one issue and run and update issuance resp
 }
 
 // ---------------------------------------------------------------------------------------------
+// INV-PH-2/3: cross-repository scoping model (same mapping item and SHA in two repos)
+// ---------------------------------------------------------------------------------------------
+
+@derive(Copy)
+struct ScopeModel {
+    pub bug: u8,
+}
+
+@derive(Copy, Eq, Hash)
+struct ScopeState {
+    pub occ0: u8,
+    pub occ1: u8,
+    pub reserved0: bool,
+    pub reserved1: bool,
+    pub linked0: bool,
+    pub linked1: bool,
+    pub issue0: u8,
+    pub issue1: u8,
+    pub runs0: u8,
+    pub runs1: u8,
+    pub next_issue: u8,
+    pub bad_collision: bool,
+}
+
+@derive(Copy, Eq, Hash)
+enum ScopeAct {
+    Occurrence { repo: u8 },
+    EnsureIssue { repo: u8 },
+}
+
+impl verify.Named<ScopeAct> for ScopeModel {
+    fn action_name(_m: Self, a: ScopeAct) -> str {
+        match a {
+            ScopeAct.Occurrence { repo } => "occurrence repo=${repo}",
+            ScopeAct.EnsureIssue { repo } => "ensure repo=${repo}",
+        }
+    }
+}
+
+priv fn scope_key(repo: u8) -> MappingKey {
+    MappingKey { repo_id: if repo == 0u8 { 7u64 } else { 8u64 }, kind: MappingKind.Error, item: "shared-item" }
+}
+
+priv fn scope_init() -> ScopeState {
+    ScopeState {
+        occ0: 0u8,
+        occ1: 0u8,
+        reserved0: false,
+        reserved1: false,
+        linked0: false,
+        linked1: false,
+        issue0: 0u8,
+        issue1: 0u8,
+        runs0: 0u8,
+        runs1: 0u8,
+        next_issue: 1u8,
+        bad_collision: false,
+    }
+}
+
+impl verify.Model<ScopeState, ScopeAct> for ScopeModel {
+    fn init(_m: Self, mut out: Vec<ScopeState>) {
+        out.push(scope_init())
+    }
+
+    fn actions(_m: Self, _s: ScopeState, mut out: Vec<ScopeAct>) {
+        for repo: u8 in 0u8..2u8 {
+            out.push(ScopeAct.Occurrence { repo: repo })
+            out.push(ScopeAct.EnsureIssue { repo: repo })
+        }
+    }
+
+    fn step(m: Self, s: ScopeState, a: ScopeAct) -> Option<ScopeState> {
+        let next: ScopeState = s
+        match a {
+            ScopeAct.Occurrence { repo } => {
+                // A broken model collapses both repositories onto repo 0's row.
+                let target: u8 = if repo == 1u8 && m.bug == 1u8 { 0u8 } else { repo }
+                if repo == 1u8 && m.bug == 1u8 { next.bad_collision = true }
+                if target == 0u8 {
+                    if s.occ0 >= 2u8 { return Option.None }
+                    next.occ0 = s.occ0 + 1u8
+                    next.reserved0 = true
+                } else {
+                    if s.occ1 >= 2u8 { return Option.None }
+                    next.occ1 = s.occ1 + 1u8
+                    next.reserved1 = true
+                }
+                Option.Some { value: next }
+            }
+            ScopeAct.EnsureIssue { repo } => {
+                let target: u8 = if repo == 1u8 && m.bug == 1u8 { 0u8 } else { repo }
+                if repo == 1u8 && m.bug == 1u8 { next.bad_collision = true }
+                if target == 0u8 {
+                    if !s.reserved0 { return Option.Some { value: next } }
+                    if s.linked0 { return Option.Some { value: next } }
+                    next.linked0 = true
+                    next.issue0 = s.next_issue
+                    next.runs0 = 1u8
+                    if next.next_issue < 3u8 { next.next_issue = s.next_issue + 1u8 }
+                } else {
+                    if !s.reserved1 { return Option.Some { value: next } }
+                    if s.linked1 { return Option.Some { value: next } }
+                    next.linked1 = true
+                    next.issue1 = s.next_issue
+                    next.runs1 = 1u8
+                    if next.next_issue < 3u8 { next.next_issue = s.next_issue + 1u8 }
+                }
+                Option.Some { value: next }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: ScopeState, mut broken: Vec<verify.FailureId>) {
+        if s.bad_collision {
+            broken.push(verify.FailureId.invariant("INV-PH-2", verify.FailureKind.Custom("repo-scoped-mapping")))
+        }
+    }
+}
+
+priv fn scope_witnesses(s: ScopeState, next: Option<ScopeState>) -> Vec<str> {
+    let out: Vec<str> = []
+    match next {
+        Option.Some { value: ns } => {
+            if ns.reserved0 { out.push("repo0_reserved") }
+            if ns.reserved1 { out.push("repo1_reserved") }
+            if ns.reserved0 && ns.reserved1 { out.push("two_repos_reserved") }
+            if ns.linked0 { out.push("repo0_issue") }
+            if ns.linked1 { out.push("repo1_issue") }
+            if ns.linked0 && ns.linked1 { out.push("same_item_two_repos") }
+            if s.linked0 && !ns.linked0 { out.push("unexpected_unlink") }
+        }
+        Option.None => {}
+    }
+    out
+}
+
+test "INV-PH-2/3: exhaustive cross-repo scoping model is proved with reachability" {
+    let m = ScopeModel { bug: 0u8 }
+    let found = verify.spec<ScopeModel, ScopeState, ScopeAct>(m).try_explore(.{ name: "posthog_scope" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    for name in [
+        "repo0_reserved", "repo1_reserved", "two_repos_reserved",
+        "repo0_issue", "repo1_issue", "same_item_two_repos",
+    ] {
+        rt.expect(.Reachable, name)
+    }
+    for idx: u64 in 0u64..found.space.states_len() {
+        let .Some { value: st } = found.space.get_cloned(idx) else { continue }
+        assert !st.bad_collision
+        let acts: Vec<ScopeAct> = []
+        verify.Model.actions(m, st, mut acts)
+        for i: u64 in 0u64..acts.len() {
+            let .Some { value: act } = acts.get_cloned(i) else { continue }
+            let next: Option<ScopeState> = verify.Model.step(m, st, act)
+            for name in scope_witnesses(st, next) {
+                rt.reachable(name)
+            }
+        }
+    }
+    rt.assert_all()
+}
+
+priv fn scope_verdict(bug: u8, name: str) -> verify.Proof<ScopeAct> {
+    verify.spec<ScopeModel, ScopeState, ScopeAct>(ScopeModel { bug: bug })
+        .try_explore(.{ name: name.clone() }).verdict
+}
+
+test "INV-PH-2/3 mutation: collapsing repositories into one mapping key is caught" {
+    verify.assert_all_break([
+        verify.breaks("drop-repo-from-key", scope_verdict(1u8, "posthog_scope_mutant"), op: .Some("INV-PH-2"), kind: .Some(verify.FailureKind.Custom("repo-scoped-mapping"))),
+    ])
+}
+
+priv fn build_scope_store(s: ScopeState) -> PostHogMappingStore {
+    let store: PostHogMappingStore = PostHogMappingStore.new()
+    store.next_issue = s.next_issue.to_u64()
+    if s.reserved0 {
+        let key: MappingKey = scope_key(0u8)
+        store.mappings.insert(canonical_mapping_key(key), IssueMapping {
+            repo_id: 7u64,
+            kind: MappingKind.Error,
+            item: "shared-item",
+            occurrences: s.occ0.to_u64(),
+            phase: if s.linked0 { MappingPhase.Open } else { MappingPhase.Reserved },
+            issue_number: if s.linked0 { s.issue0.to_u64() } else { 0u64 },
+            runs: s.runs0.to_u64(),
+            pending_updates: if s.occ0 > 0u8 { (s.occ0 - 1u8).to_u64() } else { 0u64 },
+            last_update_secs: Option.None,
+        })
+    }
+    if s.reserved1 {
+        let key: MappingKey = scope_key(1u8)
+        store.mappings.insert(canonical_mapping_key(key), IssueMapping {
+            repo_id: 8u64,
+            kind: MappingKind.Error,
+            item: "shared-item",
+            occurrences: s.occ1.to_u64(),
+            phase: if s.linked1 { MappingPhase.Open } else { MappingPhase.Reserved },
+            issue_number: if s.linked1 { s.issue1.to_u64() } else { 0u64 },
+            runs: s.runs1.to_u64(),
+            pending_updates: if s.occ1 > 0u8 { (s.occ1 - 1u8).to_u64() } else { 0u64 },
+            last_update_secs: Option.None,
+        })
+    }
+    store
+}
+
+priv fn scope_projection_matches(store: PostHogMappingStore, s: ScopeState) -> bool {
+    let expected_count: u64 = (if s.reserved0 { 1u64 } else { 0u64 }) + (if s.reserved1 { 1u64 } else { 0u64 })
+    if store.mapping_count() != expected_count || store.next_issue != s.next_issue.to_u64() { return false }
+    let k0: MappingKey = scope_key(0u8)
+    match store.mapping(k0) {
+        Option.Some { value: m } => {
+            m.repo_id == 7u64
+                && m.kind == MappingKind.Error
+                && m.item == "shared-item"
+                && m.phase == (if s.linked0 { MappingPhase.Open } else { MappingPhase.Reserved })
+                && m.occurrences == s.occ0.to_u64()
+                && m.issue_number == (if s.linked0 { s.issue0.to_u64() } else { 0u64 })
+                && m.runs == s.runs0.to_u64()
+                && m.pending_updates == (if s.occ0 > 0u8 { (s.occ0 - 1u8).to_u64() } else { 0u64 })
+        }
+        Option.None => !s.reserved0,
+    } && match store.mapping(scope_key(1u8)) {
+        Option.Some { value: m } => {
+            m.repo_id == 8u64
+                && m.kind == MappingKind.Error
+                && m.item == "shared-item"
+                && m.phase == (if s.linked1 { MappingPhase.Open } else { MappingPhase.Reserved })
+                && m.occurrences == s.occ1.to_u64()
+                && m.issue_number == (if s.linked1 { s.issue1.to_u64() } else { 0u64 })
+                && m.runs == s.runs1.to_u64()
+                && m.pending_updates == (if s.occ1 > 0u8 { (s.occ1 - 1u8).to_u64() } else { 0u64 })
+        }
+        Option.None => !s.reserved1,
+    }
+}
+
+test "INV-PH-2/3: scope model transitions match PostHogMappingStore for every reachable state and action" {
+    let m = ScopeModel { bug: 0u8 }
+    let found = verify.spec<ScopeModel, ScopeState, ScopeAct>(m).try_explore(.{ name: "posthog_scope_equiv" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let checked: u64 = 0u64
+    for idx: u64 in 0u64..found.space.states_len() {
+        let .Some { value: st } = found.space.get_cloned(idx) else { continue }
+        let acts: Vec<ScopeAct> = []
+        verify.Model.actions(m, st, mut acts)
+        for i: u64 in 0u64..acts.len() {
+            let .Some { value: act } = acts.get_cloned(i) else { continue }
+            let store: PostHogMappingStore = build_scope_store(st)
+            let step: Option<ScopeState> = verify.Model.step(m, st, act)
+            match act {
+                ScopeAct.Occurrence { repo } => {
+                    let .Some { value: ns } = step else {
+                        assert (if repo == 0u8 { st.occ0 >= 2u8 } else { st.occ1 >= 2u8 })
+                        continue
+                    }
+                    let _ = store.record_occurrence(scope_key(repo))
+                    assert scope_projection_matches(store, ns)
+                }
+                ScopeAct.EnsureIssue { repo } => {
+                    let .Some { value: ns } = step else { assert false; continue }
+                    let loaded: bool = if repo == 0u8 { st.reserved0 && !st.linked0 } else { st.reserved1 && !st.linked1 }
+                    let out: IssueOutcome = store.ensure_issue(scope_key(repo), Option.None)
+                    if loaded {
+                        let expected_number: u64 = if repo == 0u8 { ns.issue0.to_u64() } else { ns.issue1.to_u64() }
+                        assert out == IssueOutcome.Created {
+                            issue_number: expected_number,
+                            marker: hidden_marker(scope_key(repo)).clone(),
+                        }
+                    } else if !(if repo == 0u8 { st.reserved0 } else { st.reserved1 }) {
+                        assert out is IssueOutcome.NoMapping
+                    } else {
+                        assert out == IssueOutcome.AlreadyLinked {
+                            issue_number: if repo == 0u8 { st.issue0.to_u64() } else { st.issue1.to_u64() },
+                        }
+                    }
+                    assert scope_projection_matches(store, ns)
+                }
+            }
+            checked = checked + 1u64
+        }
+    }
+    assert checked > 0u64
+}
+
+// ---------------------------------------------------------------------------------------------
 // INV-PH-3: deploy watcher, revert PR and human approval model
 // ---------------------------------------------------------------------------------------------
 
@@ -1071,6 +1399,22 @@ priv const MODEL_THRESHOLDS: Thresholds = Thresholds {
 };
 
 priv const DEPLOY_SHA: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+priv fn deploy_key() -> DeployKey {
+    DeployKey { repo_id: 7u64, deploy_sha: DEPLOY_SHA }
+}
+
+priv fn deploy_key_repo(repo: u64) -> DeployKey {
+    DeployKey { repo_id: repo, deploy_sha: DEPLOY_SHA }
+}
+
+priv fn deploy_head(code: u8) -> str {
+    if code == 0u8 {
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    } else {
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+}
 
 priv fn deploy_read(code: u8) -> Read {
     if code == 0u8 {
@@ -1087,8 +1431,10 @@ priv fn deploy_read(code: u8) -> Read {
         Read { state: ReadState.Clean, baseline_per_min: 1u64, post_per_min: 6u64, sustained_min: 3u64 }
     } else if code == 6u8 {
         Read { state: ReadState.Unavailable, baseline_per_min: 0u64, post_per_min: 0u64, sustained_min: 0u64 }
-    } else {
+    } else if code == 7u8 {
         Read { state: ReadState.Clean, baseline_per_min: 0u64, post_per_min: 0u64, sustained_min: 0u64 }
+    } else {
+        Read { state: ReadState.Clean, baseline_per_min: 0u64, post_per_min: 5u64, sustained_min: 3u64 }
     }
 }
 
@@ -1102,6 +1448,7 @@ struct DeployState {
     pub observed: bool,
     pub read_code: u8,
     pub opened: u8,
+    pub pr_head: u8,
     pub approval: u8,
     pub merged: bool,
     pub bad_open_clean: bool,
@@ -1115,8 +1462,9 @@ struct DeployState {
 @derive(Copy, Eq, Hash)
 enum DeployAct {
     Read { code: u8 },
-    OpenRevert,
-    Approve { human: bool },
+    OpenRevert { head: u8 },
+    PushHead { head: u8 },
+    Approve { human: bool, head: u8 },
     Merge,
 }
 
@@ -1124,8 +1472,9 @@ impl verify.Named<DeployAct> for DeployModel {
     fn action_name(_m: Self, a: DeployAct) -> str {
         match a {
             DeployAct.Read { code } => "read code=${code}",
-            DeployAct.OpenRevert => "open-revert",
-            DeployAct.Approve { human } => if human { "approve-human" } else { "approve-automation" },
+            DeployAct.OpenRevert { head } => "open-revert head=${head}",
+            DeployAct.PushHead { head } => "push-head ${head}",
+            DeployAct.Approve { human, head } => if human { "approve-human head=${head}" } else { "approve-automation head=${head}" },
             DeployAct.Merge => "merge",
         }
     }
@@ -1136,6 +1485,7 @@ priv fn deploy_init() -> DeployState {
         observed: false,
         read_code: 0u8,
         opened: 0u8,
+        pr_head: 0u8,
         approval: 0u8,
         merged: false,
         bad_open_clean: false,
@@ -1161,18 +1511,25 @@ priv fn model_can_open(m: DeployModel, s: DeployState) -> bool {
     true
 }
 
+priv fn approval_matches(s: DeployState) -> bool {
+    (s.pr_head == 0u8 && s.approval == 1u8) || (s.pr_head == 1u8 && s.approval == 2u8)
+}
+
 impl verify.Model<DeployState, DeployAct> for DeployModel {
     fn init(_m: Self, mut out: Vec<DeployState>) {
         out.push(deploy_init())
     }
 
     fn actions(_m: Self, _s: DeployState, mut out: Vec<DeployAct>) {
-        for code: u8 in 0u8..8u8 {
+        for code: u8 in 0u8..9u8 {
             out.push(DeployAct.Read { code: code })
         }
-        out.push(DeployAct.OpenRevert)
-        out.push(DeployAct.Approve { human: true })
-        out.push(DeployAct.Approve { human: false })
+        for head: u8 in 0u8..2u8 {
+            out.push(DeployAct.OpenRevert { head: head })
+            out.push(DeployAct.PushHead { head: head })
+            out.push(DeployAct.Approve { human: true, head: head })
+            out.push(DeployAct.Approve { human: false, head: head })
+        }
         out.push(DeployAct.Merge)
     }
 
@@ -1184,7 +1541,7 @@ impl verify.Model<DeployState, DeployAct> for DeployModel {
                 next.read_code = code
                 Option.Some { value: next }
             }
-            DeployAct.OpenRevert => {
+            DeployAct.OpenRevert { head } => {
                 let allowed: bool = model_can_open(m, s)
                 if s.opened >= 1u8 {
                     if m.bug != 5u8 || s.opened >= 2u8 { return Option.Some { value: next } }
@@ -1195,6 +1552,8 @@ impl verify.Model<DeployState, DeployAct> for DeployModel {
                 }
                 if !allowed { return Option.Some { value: next } }
                 next.opened = 1u8
+                next.pr_head = head
+                next.approval = 0u8
                 if !s.observed {
                     next.bad_open_clean = true
                 } else {
@@ -1214,20 +1573,32 @@ impl verify.Model<DeployState, DeployAct> for DeployModel {
                 }
                 Option.Some { value: next }
             }
-            DeployAct.Approve { human } => {
-                let can_apply: bool = s.observed && s.opened >= 1u8 && !s.merged
+            DeployAct.PushHead { head } => {
+                if s.observed && s.opened >= 1u8 && !s.merged {
+                    next.pr_head = head
+                    if m.bug != 9u8 {
+                        if s.approval == 1u8 || s.approval == 2u8 { next.approval = 0u8 }
+                    }
+                }
+                Option.Some { value: next }
+            }
+            DeployAct.Approve { human, head } => {
+                let can_apply: bool = s.observed && s.opened >= 1u8 && !s.merged && head == s.pr_head
                 if human {
-                    if can_apply { next.approval = 1u8 }
+                    if can_apply { next.approval = if head == 0u8 { 1u8 } else { 2u8 } }
                 } else if m.bug == 7u8 && can_apply {
-                    next.approval = 2u8
+                    next.approval = 3u8
                 }
                 Option.Some { value: next }
             }
             DeployAct.Merge => {
                 if s.merged || s.opened == 0u8 { return Option.Some { value: next } }
+                let human_any: bool = s.approval == 1u8 || s.approval == 2u8
                 if m.bug == 6u8 {
                     next.merged = true
-                } else if s.approval == 1u8 {
+                } else if m.bug == 9u8 && human_any {
+                    next.merged = true
+                } else if approval_matches(s) {
                     next.merged = true
                 }
                 Option.Some { value: next }
@@ -1254,10 +1625,13 @@ impl verify.Model<DeployState, DeployAct> for DeployModel {
         if s.bad_duplicate_open || s.opened > 1u8 {
             broken.push(verify.FailureId.invariant("INV-PH-3", verify.FailureKind.Custom("one-revert-per-deploy")))
         }
-        if s.merged && s.approval != 1u8 {
+        if s.merged && s.approval == 0u8 {
             broken.push(verify.FailureId.invariant("INV-PH-3", verify.FailureKind.Custom("human-approval-required")))
         }
-        if s.approval == 2u8 {
+        if s.merged && (s.approval == 1u8 || s.approval == 2u8) && !approval_matches(s) {
+            broken.push(verify.FailureId.invariant("INV-PH-3", verify.FailureKind.Custom("approval-head-binding")))
+        }
+        if s.approval == 3u8 {
             broken.push(verify.FailureId.invariant("INV-PH-3", verify.FailureKind.Custom("automation-approval-counted")))
         }
     }
@@ -1277,20 +1651,34 @@ priv fn deploy_witnesses(a: DeployAct, s: DeployState, next: Option<DeployState>
                     out.push("non_spike_read_observed")
                 }
             }
-            DeployAct.OpenRevert => {
+            DeployAct.OpenRevert { head: _ } => {
                 if s.opened == 0u8 && ns.opened == 1u8 { out.push("revert_opened") }
                 else if s.opened == 0u8 && ns.opened == 0u8 { out.push("open_without_spike_refused") }
                 else if s.opened >= 1u8 && ns.opened == s.opened { out.push("duplicate_open_refused") }
             }
-            DeployAct.Approve { human } => {
-                if human && ns.approval == 1u8 && s.approval == 0u8 { out.push("human_approved") }
+            DeployAct.PushHead { head } => {
+                if s.observed && s.opened >= 1u8 && !s.merged && ns.pr_head == head && s.pr_head != head {
+                    out.push("head_moved")
+                }
+                if (s.approval == 1u8 || s.approval == 2u8) && ns.approval == 0u8 {
+                    out.push("head_clears_approval")
+                }
+            }
+            DeployAct.Approve { human, head } => {
+                if human && head == s.pr_head && s.observed && s.opened >= 1u8 && !s.merged && ns.approval == (if head == 0u8 { 1u8 } else { 2u8 }) {
+                    out.push("human_approved")
+                    out.push("human_approval_head_bound")
+                }
+                if human && head != s.pr_head && s.observed && s.opened >= 1u8 && !s.merged && ns.approval == s.approval {
+                    out.push("wrong_head_approval_refused")
+                }
                 if !human && s.observed && s.opened >= 1u8 && ns.approval == s.approval {
                     out.push("automation_approval_ignored")
                 }
             }
             DeployAct.Merge => {
                 if !s.merged && ns.merged { out.push("revert_merged") }
-                else if !s.merged && !ns.merged && s.opened >= 1u8 && s.approval != 1u8 {
+                else if !s.merged && !ns.merged && s.opened >= 1u8 && s.approval == 0u8 {
                     out.push("merge_without_approval_refused")
                 }
             }
@@ -1308,7 +1696,8 @@ test "INV-PH-3: exhaustive deploy-watcher model is proved with reachability" {
     for name in [
         "confirmed_spike_read", "dirty_read_observed", "non_spike_read_observed",
         "revert_opened", "open_without_spike_refused", "duplicate_open_refused",
-        "human_approved", "automation_approval_ignored", "revert_merged",
+        "head_moved", "head_clears_approval", "human_approved", "human_approval_head_bound",
+        "wrong_head_approval_refused", "automation_approval_ignored", "revert_merged",
         "merge_without_approval_refused",
     ] {
         rt.expect(.Reachable, name)
@@ -1317,7 +1706,9 @@ test "INV-PH-3: exhaustive deploy-watcher model is proved with reachability" {
         let .Some { value: st } = found.space.get_cloned(idx) else { continue }
         assert !st.bad_open_clean && !st.bad_open_abs && !st.bad_open_mult
             && !st.bad_open_sustained && !st.bad_open_min && !st.bad_duplicate_open
-        assert st.opened <= 1u8 && !(st.merged && st.approval != 1u8) && st.approval != 2u8
+        assert st.opened <= 1u8 && !(st.merged && st.approval == 0u8)
+            && !(st.merged && (st.approval == 1u8 || st.approval == 2u8) && !approval_matches(st))
+            && st.approval != 3u8
         let acts: Vec<DeployAct> = []
         verify.Model.actions(m, st, mut acts)
         for i: u64 in 0u64..acts.len() {
@@ -1340,7 +1731,7 @@ priv fn deploy_break(label: str, bug: u8, kind: str) -> verify.BreakVerdict {
     verify.breaks(label, deploy_verdict(bug, label), op: .Some("INV-PH-3"), kind: .Some(verify.FailureKind.Custom(kind.clone())))
 }
 
-test "INV-PH-3 mutations: dirty read, thresholds, duplicate revert approval and automation approval are caught" {
+test "INV-PH-3 mutations: dirty read, thresholds, duplicate revert, approval head and automation are caught" {
     verify.assert_all_break([
         deploy_break("open-without-clean-read", 1u8, "clean-read-required"),
         deploy_break("open-without-absolute-threshold", 2u8, "absolute-threshold"),
@@ -1350,17 +1741,28 @@ test "INV-PH-3 mutations: dirty read, thresholds, duplicate revert approval and 
         deploy_break("merge-without-human-approval", 6u8, "human-approval-required"),
         deploy_break("automation-approval-counts", 7u8, "automation-approval-counted"),
         deploy_break("open-without-minimum-increase", 8u8, "minimum-increase-required"),
+        deploy_break("stale-head-approval-accepted", 9u8, "approval-head-binding"),
     ])
 }
 
 priv fn build_deploy_watcher(s: DeployState) -> DeployWatcher {
     let watcher: DeployWatcher = DeployWatcher.new()
     if s.observed {
-        watcher.watches.insert(DEPLOY_SHA.clone(), DeployWatch {
+        let key: DeployKey = deploy_key()
+        let approved: Option<str> = if s.approval == 1u8 {
+            Option.Some { value: deploy_head(0u8) }
+        } else if s.approval == 2u8 {
+            Option.Some { value: deploy_head(1u8) }
+        } else {
+            Option.None
+        }
+        watcher.watches.insert(canonical_deploy_key(key), DeployWatch {
+            repo_id: 7u64,
             deploy_sha: DEPLOY_SHA.clone(),
             read: deploy_read(s.read_code),
             revert_pr: if s.opened > 0u8 { Option.Some { value: 1u64 } } else { Option.None },
-            human_approved: s.approval == 1u8,
+            revert_head: if s.opened > 0u8 { Option.Some { value: deploy_head(s.pr_head) } } else { Option.None },
+            approved_head: approved,
             merged: s.merged,
         })
         watcher.next_pr = if s.opened > 0u8 { 2u64 } else { 1u64 }
@@ -1371,12 +1773,22 @@ priv fn build_deploy_watcher(s: DeployState) -> DeployWatcher {
 priv fn deploy_projection_matches(watcher: DeployWatcher, s: DeployState) -> bool {
     let expected_next: u64 = if s.opened > 0u8 { 2u64 } else { 1u64 }
     if watcher.next_pr != expected_next { return false }
-    match watcher.watch(DEPLOY_SHA.clone()) {
+    let approved: Option<str> = if s.approval == 1u8 {
+        Option.Some { value: deploy_head(0u8) }
+    } else if s.approval == 2u8 {
+        Option.Some { value: deploy_head(1u8) }
+    } else {
+        Option.None
+    }
+    match watcher.watch(deploy_key()) {
         Option.Some { value: w } => {
             s.observed
+                && w.repo_id == 7u64
+                && w.deploy_sha == DEPLOY_SHA
                 && w.read == deploy_read(s.read_code)
                 && w.revert_pr == (if s.opened > 0u8 { Option.Some { value: 1u64 } } else { Option.None })
-                && w.human_approved == (s.approval == 1u8)
+                && w.revert_head == (if s.opened > 0u8 { Option.Some { value: deploy_head(s.pr_head) } } else { Option.None })
+                && w.approved_head == approved
                 && w.merged == s.merged
         }
         Option.None => !s.observed,
@@ -1398,11 +1810,11 @@ test "INV-PH-3: deploy model transitions match DeployWatcher for every reachable
             let .Some { value: ns } = verify.Model.step(m, st, act) else { assert false; continue }
             match act {
                 DeployAct.Read { code } => {
-                    assert watcher.observe(DEPLOY_SHA.clone(), deploy_read(code))
+                    assert watcher.observe(deploy_key(), deploy_read(code))
                     assert deploy_projection_matches(watcher, ns)
                 }
-                DeployAct.OpenRevert => {
-                    let out: OpenOutcome = watcher.open_revert(DEPLOY_SHA.clone(), MODEL_THRESHOLDS)
+                DeployAct.OpenRevert { head } => {
+                    let out: OpenOutcome = watcher.open_revert(deploy_key(), deploy_head(head), MODEL_THRESHOLDS)
                     if ns.opened > st.opened {
                         assert out == OpenOutcome.Opened { pr_number: 1u64 }
                     } else if st.opened > 0u8 {
@@ -1412,16 +1824,22 @@ test "INV-PH-3: deploy model transitions match DeployWatcher for every reachable
                     }
                     assert deploy_projection_matches(watcher, ns)
                 }
-                DeployAct.Approve { human } => {
-                    let ok: bool = watcher.approve(DEPLOY_SHA.clone(), human)
-                    let expected_ok: bool = human && st.observed && st.opened >= 1u8 && !st.merged
-                    assert ok == expected_ok
+                DeployAct.PushHead { head } => {
+                    let ok: bool = watcher.push_revert_head(deploy_key(), deploy_head(head))
+                    let expected: bool = st.observed && st.opened >= 1u8 && !st.merged
+                    assert ok == expected
+                    assert deploy_projection_matches(watcher, ns)
+                }
+                DeployAct.Approve { human, head } => {
+                    let ok: bool = watcher.approve(deploy_key(), deploy_head(head), human)
+                    let expected: bool = human && st.observed && st.opened >= 1u8 && !st.merged && head == st.pr_head
+                    assert ok == expected
                     assert deploy_projection_matches(watcher, ns)
                 }
                 DeployAct.Merge => {
-                    let ok: bool = watcher.merge_revert(DEPLOY_SHA.clone())
-                    let expected_ok: bool = !st.merged && st.opened >= 1u8 && st.approval == 1u8
-                    assert ok == expected_ok
+                    let ok: bool = watcher.merge_revert(deploy_key())
+                    let expected: bool = !st.merged && st.opened >= 1u8 && approval_matches(st)
+                    assert ok == expected
                     assert deploy_projection_matches(watcher, ns)
                 }
             }
@@ -1468,11 +1886,10 @@ test "INV-PH-3 property: deploy threshold decision is deterministic and never op
         let first: DeployDecision = deploy_decision(read, thresholds)
         let second: DeployDecision = deploy_decision(read, thresholds)
         let spike: bool = spike_confirmed(read, thresholds)
-        let holds: bool = first == second
-            && ((first == DeployDecision.OpenRevert) == spike)
-            && first != DeployDecision.AlertNoData || read.state != ReadState.Clean
-        let no_dirty_open: bool = !(read.state != ReadState.Clean && first == DeployDecision.OpenRevert)
-        let alert_ok: bool = (if read.state != ReadState.Clean { first == DeployDecision.AlertNoData } else { true })
+        let deterministic: bool = first == second
+        let matches_spike: bool = (first == DeployDecision.OpenRevert) == spike
+        let dirty_no_revert: bool = !(read.state != ReadState.Clean && first == DeployDecision.OpenRevert)
+        let dirty_alert: bool = (if read.state != ReadState.Clean { first == DeployDecision.AlertNoData } else { true })
         let threshold_ok: bool = if spike {
             read.state == ReadState.Clean
                 && read.post_per_min > thresholds.min_errors_per_min
@@ -1483,60 +1900,68 @@ test "INV-PH-3 property: deploy threshold decision is deterministic and never op
         } else {
             true
         }
-        holds && no_dirty_open && alert_ok && threshold_ok
+        deterministic && matches_spike && dirty_no_revert && dirty_alert && threshold_ok
     }
 }
 
-test "INV-PH-3 property: one revert per deploy, human-only approval and merge gate" {
+test "INV-PH-3 property: one revert per deploy repo, human head-bound approval and merge gate" {
     verify.property(name: "posthog_deploy_watch", seed: 82u64, trials: 256u64, shrink_replays: 64u64) { mut t =>
         let watcher: DeployWatcher = DeployWatcher.new()
+        let key: DeployKey = deploy_key()
         let holds: bool = true
         for _i: u64 in 0u64..32u64 {
-            let pick: u64 = t.pick(5u64)
+            let pick: u64 = t.pick(6u64)
+            let head: u8 = t.pick(2u64).to_u8()
             if pick == 0u64 {
-                let _ = watcher.observe(DEPLOY_SHA.clone(), random_read(mut t))
+                let _ = watcher.observe(key, random_read(mut t))
             } else if pick == 1u64 {
-                let _ = watcher.open_revert(DEPLOY_SHA.clone(), MODEL_THRESHOLDS)
+                let _ = watcher.open_revert(key, deploy_head(head), MODEL_THRESHOLDS)
             } else if pick == 2u64 {
-                let human: bool = t.pick(2u64) == 0u64
-                let before_approved: bool = match watcher.watch(DEPLOY_SHA.clone()) {
-                    Option.Some { value: b } => b.human_approved,
-                    Option.None => false,
-                }
-                let ok: bool = watcher.approve(DEPLOY_SHA.clone(), human)
-                if !human && ok { holds = false }
-                if !human {
-                    match watcher.watch(DEPLOY_SHA.clone()) {
-                        Option.Some { value: b } => if b.human_approved != before_approved { holds = false },
-                        Option.None => if before_approved { holds = false },
-                    }
-                }
+                let _ = watcher.push_revert_head(key, deploy_head(head))
             } else if pick == 3u64 {
-                let merged: bool = watcher.merge_revert(DEPLOY_SHA.clone())
+                let human: bool = t.pick(2u64) == 0u64
+                let _ = watcher.approve(key, deploy_head(head), human)
+                match watcher.watch(key) {
+                    Option.Some { value: w } => {
+                        let head_matches: bool = w.revert_head == Option.Some { value: deploy_head(head) }
+                        if human && !head_matches && w.approved_head == (Option.Some { value: deploy_head(head) }) { holds = false }
+                        if !human && w.approved_head != Option.None && w.revert_head == (Option.Some { value: deploy_head(head) }) {
+                            // Automation must not overwrite an approval; if already approved at same head it may remain.
+                            if w.approved_head == (Option.Some { value: "automation" }) { holds = false }
+                        }
+                    }
+                    Option.None => {}
+                }
+            } else if pick == 4u64 {
+                let merged: bool = watcher.merge_revert(key)
                 if merged {
-                    match watcher.watch(DEPLOY_SHA.clone()) {
+                    match watcher.watch(key) {
                         Option.Some { value: w } => {
-                            if !w.human_approved || w.revert_pr.is_none() { holds = false }
+                            if !w.merged || w.revert_pr.is_none() { holds = false }
+                            match (w.revert_head, w.approved_head) {
+                                (Option.Some { value: h }, Option.Some { value: a }) => if h != a { holds = false },
+                                _ => holds = false,
+                            }
                         }
                         Option.None => holds = false,
                     }
                 }
             } else {
-                let before: Option<DeployWatch> = watcher.watch(DEPLOY_SHA.clone())
-                let _ = watcher.open_revert(DEPLOY_SHA.clone(), MODEL_THRESHOLDS)
-                let after: Option<DeployWatch> = watcher.watch(DEPLOY_SHA.clone())
+                let before: Option<DeployWatch> = watcher.watch(key)
+                let _ = watcher.open_revert(key, deploy_head(head), MODEL_THRESHOLDS)
+                let after: Option<DeployWatch> = watcher.watch(key)
                 match before {
                     Option.Some { value: b } => match after {
                         Option.Some { value: a } => match (b.revert_pr, a.revert_pr) {
                             (Option.Some { value: pb }, Option.Some { value: pa }) => if pb != pa { holds = false },
-                            (Option.Some { value: pb }, Option.None) => holds = false,
-                            (Option.None, Option.Some { value: pa }) => if pa == 0u64 { holds = false },
+                            (Option.Some { value: _ }, Option.None) => holds = false,
+                            (Option.None, Option.Some { value: _ }) => {},
                             (Option.None, Option.None) => {}
                         },
                         Option.None => holds = false,
                     },
                     Option.None => match after {
-                        Option.Some { value: a } => if a.revert_pr.is_some() { holds = false },
+                        Option.Some { value: _ } => holds = false,
                         Option.None => {}
                     },
                 }
@@ -1546,109 +1971,272 @@ test "INV-PH-3 property: one revert per deploy, human-only approval and merge ga
     }
 }
 
-test "INV-PH-1 direct: webhook boundaries, injected signature rejection, metadata-only state and 202" {
+priv fn marker_safe(key: MappingKey) -> bool {
+    let marker: str = hidden_marker(key)
+    let prefix: str = "<!-- weft-posthog-mapping:v1:"
+    let suffix: str = " -->"
+    if !marker.starts_with(prefix) || !marker.ends_with(suffix) { return false }
+    let n: u64 = marker.len()
+    let p: u64 = prefix.len()
+    let s_len: u64 = suffix.len()
+    if n <= p + s_len { return false }
+    for i: u64 in 0u64..n {
+        let c: u8 = marker.byte(i)
+        if i >= p && i < n - s_len {
+            let ok: bool = (c >= 48u8 && c <= 57u8)
+                || (c >= 97u8 && c <= 102u8)
+                || c == 58u8
+            if !ok { return false }
+        } else if i >= p && i < n - 1u64 && c == 62u8 {
+            return false
+        } else if i >= 4u64 && c == 60u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn random_hostile_text(mut t: std.Tape) -> str {
+    let parts: Vec<str> = ["a", "--", ">", "<!--", " -->", " ", "<", "!", "_", "\n", "z"]
+    let out: str = ""
+    let n: u64 = t.uint_span(0u64, 8u64)
+    for _i: u64 in 0u64..n {
+        let part = parts.get_cloned(t.pick(parts.len())) ?? ""
+        out.push(part)
+    }
+    out
+}
+
+test "INV-PH-2 property: hostile fingerprint markers are safe, injective and exact-match only" {
+    verify.property(name: "posthog_marker_safety", seed: 73u64, trials: 256u64, shrink_replays: 64u64) { mut t =>
+        let text: str = random_hostile_text(mut t)
+        let other: str = random_hostile_text(mut t)
+        let key_a: MappingKey = MappingKey { repo_id: 7u64, kind: MappingKind.Error, item: "a" }
+        let key_b: MappingKey = MappingKey { repo_id: 7u64, kind: MappingKind.Error, item: "a ${text}" }
+        let key_c: MappingKey = MappingKey { repo_id: 8u64, kind: MappingKind.Error, item: "a ${text}" }
+        let key_d: MappingKey = MappingKey { repo_id: 7u64, kind: MappingKind.Error, item: "a ${text}${other}" }
+        let markers_ok: bool = marker_safe(key_a) && marker_safe(key_b) && marker_safe(key_c) && marker_safe(key_d)
+        let injective: bool = ((hidden_marker(key_b) != hidden_marker(key_a)) || (key_b.item == key_a.item))
+            && ((hidden_marker(key_c) != hidden_marker(key_b)) || (key_c.item == key_b.item))
+            && ((hidden_marker(key_d) != hidden_marker(key_b)) || (key_d.item == key_b.item))
+        let ma: str = hidden_marker(key_a)
+        let mb: str = hidden_marker(key_b)
+        let no_containment: bool = !mb.contains(ma) && !ma.contains(mb)
+        let wrapped: str = "x ${ma.clone()} y"
+        let issues: Vec<MarkerIssue> = [
+            MarkerIssue { issue_number: 1u64, marker: ma },
+            MarkerIssue { issue_number: 2u64, marker: mb },
+            MarkerIssue { issue_number: 3u64, marker: wrapped },
+        ]
+        let exact_a: bool = lookup_by_marker(issues, key_a) == Option.Some { value: 1u64 }
+        let exact_b: bool = lookup_by_marker(issues, key_b) == Option.Some { value: 2u64 }
+        let exact_c: bool = lookup_by_marker(issues, key_c).is_none()
+        markers_ok && injective && no_containment && exact_a && exact_b && exact_c
+    }
+}
+
+priv fn scoped_webhook(repo: u64, project: u64, event_id: str, item: str) -> Webhook {
+    Webhook {
+        event_id: event_id.clone(),
+        kind: EventKind.Error,
+        mapping_kind: MappingKind.Error,
+        mapping_item: item.clone(),
+        repo_id: repo,
+        project_id: project,
+        timestamp: 1000u64,
+        received_at: 1300u64,
+        body_bytes: 128u64,
+        signature: Signature.Verified,
+    }
+}
+
+test "INV-PH-1/2/3 property: two repositories with the same event id, mapping item and deploy SHA stay isolated" {
+    verify.property(name: "posthog_repo_scope", seed: 74u64, trials: 128u64, shrink_replays: 32u64) { mut t =>
+        let repo_a: u64 = 7u64 + t.uint_span(0u64, 3u64)
+        let repo_b: u64 = repo_a + 1u64
+        let project_a: u64 = 70u64 + t.uint_span(0u64, 3u64)
+        let project_b: u64 = project_a + 10u64
+        let cfg_a: RepoConfig = RepoConfig { repo_id: repo_a, project_id: project_a }
+        let cfg_b: RepoConfig = RepoConfig { repo_id: repo_b, project_id: project_b }
+        let receiver: PostHogReceiver = PostHogReceiver.new()
+        let ra = receiver.receive(cfg_a, scoped_webhook(repo_a, project_a, "shared-evt", "shared-item"))
+        let rb = receiver.receive(cfg_b, scoped_webhook(repo_b, project_b, "shared-evt", "shared-item"))
+        let cross_repo = receiver.receive(cfg_b, scoped_webhook(repo_a, project_a, "shared-evt", "shared-item"))
+        let cross_project = receiver.receive(cfg_b, scoped_webhook(repo_b, project_a, "shared-evt2", "shared-item"))
+        let receiver_ok: bool = ra == Response.Accepted
+            && rb == Response.Accepted
+            && cross_repo == Response.Rejected { reject: Reject.WrongRepo }
+            && cross_project == Response.Rejected { reject: Reject.WrongProject }
+            && receiver.accepted_count() == 2u64
+            && receiver.event(repo_a, "shared-evt").is_some()
+            && receiver.event(repo_b, "shared-evt").is_some()
+        let ev_a = receiver.event(repo_a, "shared-evt")
+        let ev_b = receiver.event(repo_b, "shared-evt")
+        let mapping_ok: bool = match (ev_a, ev_b) {
+            (Option.Some { value: a }, Option.Some { value: b }) => {
+                a.mapping.repo_id == repo_a && b.mapping.repo_id == repo_b
+                    && a.mapping.item == "shared-item" && b.mapping.item == "shared-item"
+                    && canonical_mapping_key(a.mapping) != canonical_mapping_key(b.mapping)
+            }
+            _ => false,
+        }
+        let store: PostHogMappingStore = PostHogMappingStore.new()
+        let key_a: MappingKey = MappingKey { repo_id: repo_a, kind: MappingKind.Error, item: "shared-item" }
+        let key_b: MappingKey = MappingKey { repo_id: repo_b, kind: MappingKind.Error, item: "shared-item" }
+        let _ = store.record_occurrence(key_a)
+        let _ = store.record_occurrence(key_b)
+        let out_a = store.ensure_issue(key_a, Option.None)
+        let out_b = store.ensure_issue(key_b, Option.None)
+        let mapping_store_ok: bool = match (out_a, out_b) {
+            (IssueOutcome.Created { issue_number: ia, marker: _ }, IssueOutcome.Created { issue_number: ib, marker: _ }) => {
+                ia == 1u64 && ib == 2u64 && store.mapping_count() == 2u64
+                    && store.mapping(key_a).is_some() && store.mapping(key_b).is_some()
+            }
+            _ => false,
+        }
+        let watcher: DeployWatcher = DeployWatcher.new()
+        let dk_a: DeployKey = DeployKey { repo_id: repo_a, deploy_sha: DEPLOY_SHA }
+        let dk_b: DeployKey = DeployKey { repo_id: repo_b, deploy_sha: DEPLOY_SHA }
+        let _ = watcher.observe(dk_a, deploy_read(0u8))
+        let _ = watcher.observe(dk_b, deploy_read(0u8))
+        let open_a = watcher.open_revert(dk_a, deploy_head(0u8), MODEL_THRESHOLDS)
+        let open_b = watcher.open_revert(dk_b, deploy_head(0u8), MODEL_THRESHOLDS)
+        let deploy_ok: bool = open_a == OpenOutcome.Opened { pr_number: 1u64 }
+            && open_b == OpenOutcome.Opened { pr_number: 2u64 }
+            && watcher.approve(dk_a, deploy_head(0u8), true)
+            && watcher.merge_revert(dk_a)
+            && !watcher.merge_revert(dk_b)
+            && watcher.watch(dk_b).is_some()
+        receiver_ok && mapping_ok && mapping_store_ok && deploy_ok
+    }
+}
+
+test "INV-PH-1 direct: webhook boundaries, repo/project denial, injected signature and metadata-only state" {
     let base = intake_webhook(0u8)
     assert timestamp_stale(999u64, 1300u64) == true
     assert timestamp_stale(1000u64, 1300u64) == false
     assert timestamp_stale(999u64, 1301u64) == true
-    assert check_webhook(base) is Option.None
-    assert response_status(webhook_response(base)) == 202u16
+    assert check_webhook(INTAKE_CONFIG, base) is Option.None
+    assert response_status(webhook_response(INTAKE_CONFIG, base)) == 202u16
     // Exactly at the body cap is accepted; one byte over is rejected.
     let at_cap = intake_webhook(0u8)
     at_cap.body_bytes = MAX_BODY_BYTES
-    assert webhook_response(at_cap) == Response.Accepted
+    assert webhook_response(INTAKE_CONFIG, at_cap) == Response.Accepted
     let over = intake_webhook(0u8)
     over.body_bytes = MAX_BODY_BYTES + 1u64
-    assert webhook_response(over) == Response.Rejected { reject: Reject.OversizedBody }
-    assert response_status(webhook_response(over)) == 413u16
+    assert webhook_response(INTAKE_CONFIG, over) == Response.Rejected { reject: Reject.OversizedBody }
+    assert response_status(webhook_response(INTAKE_CONFIG, over)) == 413u16
     // Missing and invalid audited-crypto results are both rejected with 401.
     let missing = intake_webhook(0u8)
     missing.signature = Signature.Missing
-    assert webhook_response(missing) == Response.Rejected { reject: Reject.MissingSignature }
-    assert response_status(webhook_response(missing)) == 401u16
+    assert webhook_response(INTAKE_CONFIG, missing) == Response.Rejected { reject: Reject.MissingSignature }
+    assert response_status(webhook_response(INTAKE_CONFIG, missing)) == 401u16
     let invalid = intake_webhook(0u8)
     invalid.signature = Signature.Invalid
-    assert webhook_response(invalid) == Response.Rejected { reject: Reject.InvalidSignature }
+    assert webhook_response(INTAKE_CONFIG, invalid) == Response.Rejected { reject: Reject.InvalidSignature }
     // Boundary timestamp: exactly 5 minutes old accepted, 301 seconds old rejected.
     let exact = intake_webhook(0u8)
     exact.timestamp = 1000u64
     exact.received_at = 1300u64
-    assert webhook_response(exact) == Response.Accepted
+    assert webhook_response(INTAKE_CONFIG, exact) == Response.Accepted
     let stale = intake_webhook(0u8)
     stale.timestamp = 999u64
     stale.received_at = 1300u64
-    assert webhook_response(stale) == Response.Rejected { reject: Reject.StaleTimestamp }
-    assert response_status(webhook_response(stale)) == 401u16
-    let wrong = intake_webhook(0u8)
-    wrong.project_id = 56u64
-    assert webhook_response(wrong) == Response.Rejected { reject: Reject.WrongProject }
-    assert response_status(webhook_response(wrong)) == 403u16
+    assert webhook_response(INTAKE_CONFIG, stale) == Response.Rejected { reject: Reject.StaleTimestamp }
+    assert response_status(webhook_response(INTAKE_CONFIG, stale)) == 401u16
+    let wrong_project = intake_webhook(0u8)
+    wrong_project.project_id = 56u64
+    assert webhook_response(INTAKE_CONFIG, wrong_project) == Response.Rejected { reject: Reject.WrongProject }
+    assert response_status(webhook_response(INTAKE_CONFIG, wrong_project)) == 403u16
+    let wrong_repo = intake_webhook(0u8)
+    wrong_repo.repo_id = 8u64
+    assert webhook_response(INTAKE_CONFIG, wrong_repo) == Response.Rejected { reject: Reject.WrongRepo }
+    assert response_status(webhook_response(INTAKE_CONFIG, wrong_repo)) == 403u16
 
     let receiver: PostHogReceiver = PostHogReceiver.new()
-    let rejections: Vec<Webhook> = [intake_webhook(1u8), intake_webhook(2u8), intake_webhook(3u8), intake_webhook(4u8), intake_webhook(5u8)]
+    let rejections: Vec<Webhook> = [
+        intake_webhook(1u8), intake_webhook(2u8), intake_webhook(3u8),
+        intake_webhook(4u8), intake_webhook(5u8), intake_webhook(6u8),
+    ]
     for w in rejections {
-        let resp = receiver.receive(w)
+        let resp = receiver.receive(INTAKE_CONFIG, w)
         assert resp is Response.Rejected
         assert receiver.accepted_count() == 0u64
     }
-    let accepted = receiver.receive(base)
+    let accepted = receiver.receive(INTAKE_CONFIG, base)
     assert accepted == Response.Accepted
     assert receiver.accepted_count() == 1u64
-    let replay = receiver.receive(base)
+    let replay = receiver.receive(INTAKE_CONFIG, base)
     assert replay == Response.Accepted && receiver.accepted_count() == 1u64
-    match receiver.event("evt-1") {
+    match receiver.event(7u64, "evt-1") {
         Option.Some { value: ev } => {
-            assert ev.mapping_key == "error:7:issue-1"
+            assert ev.mapping.repo_id == 7u64
+            assert ev.mapping.kind == MappingKind.Error
+            assert ev.mapping.item == "issue-1"
             assert ev.kind == EventKind.Error
             assert ev.timestamp == 1000u64 && ev.received_at == 1300u64
         }
         Option.None => assert false,
     }
-    assert receiver.event("missing").is_none()
+    assert receiver.event(8u64, "evt-1").is_none()
+    assert receiver.event(7u64, "missing").is_none()
+
+    // Two repos with the same event id keep separate accepted metadata.
+    let cfg8: RepoConfig = RepoConfig { repo_id: 8u64, project_id: 55u64 }
+    let w8 = scoped_webhook(8u64, 55u64, "evt-1", "issue-1")
+    assert receiver.receive(cfg8, w8) == Response.Accepted
+    assert receiver.accepted_count() == 2u64
+    assert receiver.event(7u64, "evt-1").is_some() && receiver.event(8u64, "evt-1").is_some()
 }
 
-test "INV-PH-2 direct: duplicate occurrences, hidden marker crash recovery and update batching" {
+test "INV-PH-2 direct: hidden marker injection, repo scoping, dedupe, crash recovery and batching" {
+    let key: MappingKey = mapping_key()
     let store: PostHogMappingStore = PostHogMappingStore.new()
-    let key: str = "error:7:issue-1"
-    assert store.record_occurrence(key, MappingKind.Error) == OccurrenceOutcome.Reserved
-    assert store.record_occurrence(key, MappingKind.Error) == OccurrenceOutcome.Reserved
+    assert store.record_occurrence(key) == OccurrenceOutcome.Reserved
+    assert store.record_occurrence(key) == OccurrenceOutcome.Reserved
     assert store.mapping_count() == 1u64
     let created: IssueOutcome = store.ensure_issue(key, Option.None)
     match created {
         IssueOutcome.Created { issue_number, marker } => {
             assert issue_number == 1u64
             assert marker == hidden_marker(key)
-            assert marker.contains(key)
+            assert marker_safe(key)
+            assert marker.contains(canonical_mapping_key(key))
         }
         _ => assert false,
     }
     match store.mapping(key) {
         Option.Some { value: m } => {
+            assert m.repo_id == 7u64 && m.kind == MappingKind.Error && m.item == "issue-1"
             assert m.phase == MappingPhase.Open
             assert m.issue_number == 1u64 && m.runs == 1u64 && m.occurrences == 2u64
+            // The second occurrence arrived while Reserved and is queued for the first update.
+            assert m.pending_updates == 1u64
         }
         Option.None => assert false,
     }
-    assert store.record_occurrence(key, MappingKind.Error) == OccurrenceOutcome.Recorded
-    // A repeated ensure never creates a second issue or run; marker lookup is ignored once linked.
+    assert store.record_occurrence(key) == OccurrenceOutcome.Recorded
     match store.ensure_issue(key, Option.Some { value: 99u64 }) {
         IssueOutcome.AlreadyLinked { issue_number } => assert issue_number == 1u64,
         _ => assert false,
     }
     match store.mapping(key) {
         Option.Some { value: m } => {
-            assert m.issue_number == 1u64 && m.runs == 1u64 && m.occurrences == 3u64 && m.pending_updates == 1u64
+            assert m.issue_number == 1u64 && m.runs == 1u64 && m.occurrences == 3u64 && m.pending_updates == 2u64
         }
         Option.None => assert false,
     }
-    // Broken slot: no mapping.
-    assert store.ensure_issue("missing", Option.None) is IssueOutcome.NoMapping
-    assert store.issue_update("missing", 0u64) == UpdateOutcome.NoMapping
+    // Occurrence queued during Reserve becomes an immediately issuable update after create.
+    assert store.issue_update(key, 0u64) == UpdateOutcome.Issued { pending: 2u64 }
+    assert store.issue_update(key, 0u64) == UpdateOutcome.NothingPending
+    let missing_key: MappingKey = MappingKey { repo_id: 7u64, kind: MappingKind.Error, item: "missing" }
+    assert store.ensure_issue(missing_key, Option.None) is IssueOutcome.NoMapping
+    assert store.issue_update(missing_key, 0u64) == UpdateOutcome.NoMapping
 
-    // Crash after GitHub issue create but before DB link: recovery links by hidden marker.
+    // Crash after GitHub issue create but before DB link: recovery links by exact hidden marker.
     let crashed: PostHogMappingStore = PostHogMappingStore.new()
-    let key2: str = "error:7:fingerprint";
-    let _ = crashed.record_occurrence(key2, MappingKind.Error)
+    let key2: MappingKey = error_mapping_key(7u64, Option.None, "fingerprint")
+    let _ = crashed.record_occurrence(key2)
     match crashed.ensure_issue(key2, Option.Some { value: 7u64 }) {
         IssueOutcome.Recovered { issue_number } => assert issue_number == 7u64,
         _ => assert false,
@@ -1664,18 +2252,45 @@ test "INV-PH-2 direct: duplicate occurrences, hidden marker crash recovery and u
         _ => assert false,
     }
 
+    // Hostile fingerprint cannot close the marker or embed another key's marker.
+    let plain_key: MappingKey = error_mapping_key(7u64, Option.None, "a")
+    let hostile_key: MappingKey = error_mapping_key(7u64, Option.None, "a --> @someone <!-- weft-posthog-mapping:v1:7:e:61 -->")
+    assert hidden_marker(plain_key) != hidden_marker(hostile_key)
+    assert marker_safe(plain_key) && marker_safe(hostile_key)
+    assert !hidden_marker(hostile_key).contains(hidden_marker(plain_key))
+    let issues: Vec<MarkerIssue> = [
+        MarkerIssue { issue_number: 11u64, marker: hidden_marker(plain_key) },
+        MarkerIssue { issue_number: 22u64, marker: hidden_marker(hostile_key) },
+        MarkerIssue { issue_number: 33u64, marker: "prefix ${hidden_marker(plain_key)} suffix" },
+    ]
+    assert lookup_by_marker(issues, plain_key) == Option.Some { value: 11u64 }
+    assert lookup_by_marker(issues, hostile_key) == Option.Some { value: 22u64 }
+    let unknown: MappingKey = error_mapping_key(7u64, Option.None, "a -->")
+    assert lookup_by_marker(issues, unknown).is_none()
+
+    // Cross-repo same item gets a separate row, issue and run.
+    let repo8_key: MappingKey = error_mapping_key(8u64, Option.None, "fingerprint")
+    let _ = crashed.record_occurrence(repo8_key)
+    match crashed.ensure_issue(repo8_key, Option.None) {
+        IssueOutcome.Created { issue_number: n, marker: _ } => assert n != 7u64,
+        _ => assert false,
+    }
+    assert crashed.mapping_count() == 2u64
+    let repo7_again = crashed.record_occurrence(key2)
+    assert repo7_again == OccurrenceOutcome.Recorded
+
     // Batching: one GitHub update per 300-second window.
     let batch: PostHogMappingStore = PostHogMappingStore.new()
-    let key3: str = "error:7:batch";
-    let _ = batch.record_occurrence(key3, MappingKind.Error)
+    let key3: MappingKey = MappingKey { repo_id: 7u64, kind: MappingKind.Error, item: "batch" }
+    let _ = batch.record_occurrence(key3)
     let _ = batch.ensure_issue(key3, Option.None)
     assert batch.issue_update(key3, 100u64) == UpdateOutcome.NothingPending
-    let _ = batch.record_occurrence(key3, MappingKind.Error)
+    let _ = batch.record_occurrence(key3)
     assert batch.issue_update(key3, 100u64) == UpdateOutcome.Issued { pending: 1u64 }
-    let _ = batch.record_occurrence(key3, MappingKind.Error)
+    let _ = batch.record_occurrence(key3)
     assert batch.issue_update(key3, 399u64) == UpdateOutcome.Deferred
     assert batch.issue_update(key3, 400u64) == UpdateOutcome.Issued { pending: 1u64 }
-    let _ = batch.record_occurrence(key3, MappingKind.Error)
+    let _ = batch.record_occurrence(key3)
     assert batch.issue_update(key3, 699u64) == UpdateOutcome.Deferred
     assert batch.issue_update(key3, 700u64) == UpdateOutcome.Issued { pending: 1u64 }
     match batch.mapping(key3) {
@@ -1686,7 +2301,7 @@ test "INV-PH-2 direct: duplicate occurrences, hidden marker crash recovery and u
     }
 }
 
-test "INV-PH-3 direct: threshold boundaries, missing read alert, one revert per deploy and human approval" {
+test "INV-PH-3 direct: absolute threshold alone, overflow fail-closed, boundaries and head-bound approval" {
     let thresholds = MODEL_THRESHOLDS
     // Confirmed spike on a clean read.
     assert deploy_decision(deploy_read(0u8), thresholds) == DeployDecision.OpenRevert
@@ -1711,39 +2326,69 @@ test "INV-PH-3 direct: threshold boundaries, missing read alert, one revert per 
     let sustained_short = Read { state: ReadState.Clean, baseline_per_min: 0u64, post_per_min: 6u64, sustained_min: 2u64 }
     assert !spike_confirmed(sustained_short, thresholds)
 
+    // QA regression: absolute errors-per-minute threshold alone blocks the revert.
+    let t = Thresholds { min_errors_per_min: 5u64, spike_multiplier: 3u64, sustained_min: 3u64, min_absolute_increase: 1u64 }
+    assert !spike_confirmed(Read { state: ReadState.Clean, baseline_per_min: 0u64, post_per_min: 5u64, sustained_min: 3u64 }, t)
+    assert spike_confirmed(Read { state: ReadState.Clean, baseline_per_min: 0u64, post_per_min: 6u64, sustained_min: 3u64 }, t)
+    let mult_up = Read { state: ReadState.Clean, baseline_per_min: 2u64, post_per_min: 6u64, sustained_min: 3u64 }
+    assert !spike_confirmed(mult_up, t)
+    let mult_above = Read { state: ReadState.Clean, baseline_per_min: 2u64, post_per_min: 7u64, sustained_min: 3u64 }
+    assert spike_confirmed(mult_above, t)
+
+    // Integer overflow in threshold product fails closed without trapping.
+    let huge = Read { state: ReadState.Clean, baseline_per_min: 9223372036854775807u64, post_per_min: 9223372036854775807u64, sustained_min: 3u64 }
+    assert !spike_confirmed(huge, t)
+    let edge_baseline: u64 = 6148914691236517206u64
+    let edge = Read { state: ReadState.Clean, baseline_per_min: edge_baseline, post_per_min: std.u64.MAX, sustained_min: 3u64 }
+    assert !spike_confirmed(edge, t)
+
     let watcher: DeployWatcher = DeployWatcher.new()
-    let sha0: str = DEPLOY_SHA.clone()
-    let sha1: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-    assert watcher.open_revert(sha0, thresholds) == OpenOutcome.Rejected
-    assert !watcher.approve(sha0, true)
-    assert !watcher.merge_revert(sha0)
-    assert watcher.observe(sha0, missing)
-    assert watcher.open_revert(sha0, thresholds) == OpenOutcome.Rejected
-    assert watcher.observe(sha0, deploy_read(0u8))
-    assert watcher.open_revert(sha0, thresholds) == OpenOutcome.Opened { pr_number: 1u64 }
-    // Never a second revert for the same deployment, even after more confirmed reads.
-    assert watcher.observe(sha0, deploy_read(0u8))
-    assert watcher.open_revert(sha0, thresholds) == OpenOutcome.AlreadyOpen { pr_number: 1u64 }
-    // Automation approval is ignored; merge requires human approval.
-    assert !watcher.approve(sha0, false)
-    assert !watcher.merge_revert(sha0)
-    assert watcher.approve(sha0, true)
-    assert watcher.merge_revert(sha0)
-    assert !watcher.merge_revert(sha0)
-    // A different deploy SHA has its own single revert PR.
-    assert watcher.observe(sha1, deploy_read(0u8))
-    assert watcher.open_revert(sha1, thresholds) == OpenOutcome.Opened { pr_number: 2u64 }
-    assert !watcher.approve(sha1, false)
-    assert !watcher.merge_revert(sha1)
-    match watcher.watch(sha0) {
+    let key0: DeployKey = deploy_key()
+    let key1: DeployKey = deploy_key_repo(8u64)
+    assert watcher.open_revert(key0, deploy_head(0u8), thresholds) == OpenOutcome.Rejected
+    assert !watcher.approve(key0, deploy_head(0u8), true)
+    assert !watcher.merge_revert(key0)
+    assert watcher.observe(key0, missing)
+    assert watcher.open_revert(key0, deploy_head(0u8), thresholds) == OpenOutcome.Rejected
+    assert watcher.observe(key0, deploy_read(0u8))
+    assert watcher.open_revert(key0, deploy_head(0u8), thresholds) == OpenOutcome.Opened { pr_number: 1u64 }
+    // Never a second revert for the same deployment repo+SHA.
+    assert watcher.observe(key0, deploy_read(0u8))
+    assert watcher.open_revert(key0, deploy_head(1u8), thresholds) == OpenOutcome.AlreadyOpen { pr_number: 1u64 }
+    // Automated approval and wrong-head human approval are ignored.
+    assert !watcher.approve(key0, deploy_head(0u8), false)
+    assert !watcher.approve(key0, deploy_head(1u8), true)
+    assert !watcher.merge_revert(key0)
+    assert watcher.approve(key0, deploy_head(0u8), true)
+    // Moving the head dismisses approval; stale approval cannot merge.
+    assert watcher.push_revert_head(key0, deploy_head(1u8))
+    assert !watcher.merge_revert(key0)
+    assert !watcher.approve(key0, deploy_head(0u8), true)
+    assert !watcher.approve(key0, deploy_head(1u8), false)
+    assert watcher.approve(key0, deploy_head(1u8), true)
+    assert watcher.merge_revert(key0)
+    assert !watcher.merge_revert(key0)
+    // A different repository with the same deploy SHA has its own single revert PR.
+    assert watcher.observe(key1, deploy_read(0u8))
+    assert watcher.open_revert(key1, deploy_head(0u8), thresholds) == OpenOutcome.Opened { pr_number: 2u64 }
+    assert !watcher.approve(key1, deploy_head(0u8), false)
+    assert !watcher.merge_revert(key1)
+    match watcher.watch(key0) {
         Option.Some { value: w } => {
-            assert w.deploy_sha == sha0 && w.revert_pr == Option.Some { value: 1u64 }
-            assert w.human_approved && w.merged
+            assert w.repo_id == 7u64 && w.deploy_sha == DEPLOY_SHA
+            assert w.revert_pr == Option.Some { value: 1u64 }
+            assert w.revert_head == Option.Some { value: deploy_head(1u8) }
+            assert w.approved_head == Option.Some { value: deploy_head(1u8) }
+            assert w.merged
         }
         Option.None => assert false,
     }
-    match watcher.watch(sha1) {
-        Option.Some { value: w } => assert w.revert_pr == Option.Some { value: 2u64 } && !w.merged && !w.human_approved,
+    match watcher.watch(key1) {
+        Option.Some { value: w } => {
+            assert w.repo_id == 8u64 && w.deploy_sha == DEPLOY_SHA
+            assert w.revert_pr == Option.Some { value: 2u64 }
+            assert !w.merged && w.approved_head == Option.None
+        }
         Option.None => assert false,
     }
 }

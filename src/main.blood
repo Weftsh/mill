@@ -130,45 +130,62 @@ priv fn posthog_smoke() -> bool {
     if mill.posthog.timestamp_stale(1000u64, 1300u64) {
         return false
     }
+    let config = mill.posthog.RepoConfig { repo_id: 7u64, project_id: 55u64 }
     let webhook = mill.posthog.Webhook {
         event_id: "smoke-event",
-        mapping_key: "error:7:smoke",
         kind: mill.posthog.EventKind.Error,
+        mapping_kind: mill.posthog.MappingKind.Error,
+        mapping_item: "smoke-item",
         repo_id: 7u64,
-        repo_project_id: 55u64,
         project_id: 55u64,
         timestamp: 1000u64,
         received_at: 1300u64,
         body_bytes: 128u64,
         signature: mill.posthog.Signature.Verified,
     }
-    if mill.posthog.check_webhook(webhook).is_some() {
+    if mill.posthog.check_webhook(config, webhook).is_some() {
         return false
     }
-    let response = mill.posthog.webhook_response(webhook)
+    let response = mill.posthog.webhook_response(config, webhook)
     if mill.posthog.response_status(response) != 202u16 {
         return false
     }
     let receiver: mill.posthog.PostHogReceiver = mill.posthog.PostHogReceiver.new()
-    let accepted = receiver.receive(webhook)
+    let accepted = receiver.receive(config, webhook)
     if accepted != mill.posthog.Response.Accepted
         || receiver.accepted_count() != 1u64
-        || receiver.event("smoke-event").is_none() {
+        || receiver.event(7u64, "smoke-event").is_none() {
+        return false
+    }
+    let key = mill.posthog.error_mapping_key(7u64, Option.None, "smoke-fingerprint")
+    let feedback_key = mill.posthog.feedback_mapping_key(7u64, "smoke-feedback")
+    let deploy_map_key = mill.posthog.deploy_mapping_key(7u64, "smoke-sha")
+    let marker = mill.posthog.hidden_marker(key)
+    if !marker.contains(mill.posthog.canonical_mapping_key(key))
+        || feedback_key.item != "smoke-feedback"
+        || deploy_map_key.item != "smoke-sha" {
+        return false
+    }
+    let issues: Vec<mill.posthog.MarkerIssue> = [
+        mill.posthog.MarkerIssue { issue_number: 1u64, marker: marker.clone() },
+    ]
+    if mill.posthog.lookup_by_marker(issues, key) != (Option.Some { value: 1u64 }) {
         return false
     }
     let store: mill.posthog.PostHogMappingStore = mill.posthog.PostHogMappingStore.new()
-    let _ = store.record_occurrence("error:7:smoke", mill.posthog.MappingKind.Error)
-    let _ = store.record_occurrence("error:7:smoke", mill.posthog.MappingKind.Error)
-    let issue = store.ensure_issue("error:7:smoke", Option.None)
+    let _ = store.record_occurrence(key)
+    let _ = store.record_occurrence(key)
+    let issue = store.ensure_issue(key, Option.None)
     let issue_ok: bool = match issue {
-        mill.posthog.IssueOutcome.Created { issue_number, marker: _ } => issue_number == 1u64,
+        mill.posthog.IssueOutcome.Created { issue_number, marker: created } => {
+            issue_number == 1u64 && created == marker
+        }
         _ => false,
     }
-    if !issue_ok || store.mapping_count() != 1u64 || store.mapping("error:7:smoke").is_none() {
+    if !issue_ok || store.mapping_count() != 1u64 || store.mapping(key).is_none() {
         return false
     }
-    let _ = store.record_occurrence("error:7:smoke", mill.posthog.MappingKind.Error)
-    if store.issue_update("error:7:smoke", 100u64) != (mill.posthog.UpdateOutcome.Issued { pending: 1u64 }) {
+    if store.issue_update(key, 100u64) != (mill.posthog.UpdateOutcome.Issued { pending: 1u64 }) {
         return false
     }
     let thresholds = mill.posthog.Thresholds {
@@ -188,20 +205,25 @@ priv fn posthog_smoke() -> bool {
         return false
     }
     let watcher: mill.posthog.DeployWatcher = mill.posthog.DeployWatcher.new()
-    if !watcher.observe("smoke-sha", read) {
+    let deploy_key = mill.posthog.DeployKey { repo_id: 7u64, deploy_sha: "smoke-sha" }
+    if !watcher.observe(deploy_key, read) {
         return false
     }
-    if watcher.watch("smoke-sha").is_none() {
+    if watcher.watch(deploy_key).is_none() {
         return false
     }
-    let opened: bool = match watcher.open_revert("smoke-sha", thresholds) {
+    let opened: bool = match watcher.open_revert(deploy_key, "smoke-head-a", thresholds) {
         mill.posthog.OpenOutcome.Opened { pr_number } => pr_number == 1u64,
         _ => false,
     }
-    if !opened || watcher.approve("smoke-sha", false) || watcher.merge_revert("smoke-sha") {
+    if !opened
+        || !watcher.push_revert_head(deploy_key, "smoke-head-b")
+        || watcher.approve(deploy_key, "smoke-head-a", true)
+        || watcher.approve(deploy_key, "smoke-head-b", false)
+        || watcher.merge_revert(deploy_key) {
         return false
     }
-    watcher.approve("smoke-sha", true) && watcher.merge_revert("smoke-sha")
+    watcher.approve(deploy_key, "smoke-head-b", true) && watcher.merge_revert(deploy_key)
 }
 
 /// Runs one profile, lifecycle, trust and cache path through the environment core.

@@ -4,11 +4,13 @@ namespace mill.posthog
 // PostHog webhook intake, deduplicated mapping state and deploy-watcher decision core
 // (docs/trd/10-posthog.md, docs/adr/0007-posthog-signing.md, INV-PH-1, INV-PH-2, INV-PH-3).
 //
-// Pure contract/state logic only. The HTTP server, Postgres store and GitHub/PostHog adapters are
-// not built yet. Signature verification is an injected result from the audited crypto.awslc
-// adapter: this module never computes HMAC, does not store secrets or raw payloads, and stores
-// only accepted delivery metadata. The control plane stores mapping metadata and deploy decisions;
-// creating GitHub issues/PRs and starting runs is downstream of these decisions.
+// Pure contract/state logic only. The HTTP server, request-rate limiter, header-secret fallback
+// mode, Postgres store, audited crypto.awslc HMAC adapter and GitHub/PostHog adapters are not
+// built yet.
+// Signature verification is an injected result from audited crypto.awslc: this module never
+// computes HMAC, does not store secrets or raw payloads, and stores only accepted delivery
+// metadata. Repository identities are part of typed keys so two repos cannot collide.
+// Mapping keys are rendered into HTML comments with a safe hex encoding, never raw text.
 
 // ---------------------------------------------------------------------------------------------
 // INV-PH-1: webhook receiver contract
@@ -36,10 +38,50 @@ pub enum EventKind {
 }
 
 @derive(Copy, Eq, Hash, Show)
+pub enum MappingKind {
+    Error,
+    Feedback,
+    Deploy,
+}
+
+/// Typed repository-scoped mapping key. The authenticated repository is part of the key; the
+/// mapping item (PostHog issue id/fingerprint/feedback id/deploy SHA) may contain untrusted text
+/// and is hex-encoded for the hidden marker.
+@derive(Eq, Show)
+pub struct MappingKey {
+    pub repo_id: u64,
+    pub kind: MappingKind,
+    pub item: str,
+}
+
+pub fn error_mapping_key(repo_id: u64, issue_id: Option<str>, fingerprint: str) -> MappingKey {
+    let item: str = match issue_id {
+        Option.Some { value: id } => if id.is_empty() { fingerprint.clone() } else { id.clone() },
+        Option.None => fingerprint.clone(),
+    };
+    MappingKey { repo_id: repo_id, kind: MappingKind.Error, item: item }
+}
+
+pub fn feedback_mapping_key(repo_id: u64, event_id: str) -> MappingKey {
+    MappingKey { repo_id: repo_id, kind: MappingKind.Feedback, item: event_id.clone() }
+}
+
+pub fn deploy_mapping_key(repo_id: u64, deploy_sha: str) -> MappingKey {
+    MappingKey { repo_id: repo_id, kind: MappingKind.Deploy, item: deploy_sha.clone() }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct RepoConfig {
+    pub repo_id: u64,
+    pub project_id: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
 pub enum Reject {
     MissingSignature,
     InvalidSignature,
     StaleTimestamp,
+    WrongRepo,
     WrongProject,
     OversizedBody,
 }
@@ -53,10 +95,10 @@ pub enum Response {
 @derive(Eq, Show)
 pub struct Webhook {
     pub event_id: str,
-    pub mapping_key: str,
     pub kind: EventKind,
+    pub mapping_kind: MappingKind,
+    pub mapping_item: str,
     pub repo_id: u64,
-    pub repo_project_id: u64,
     pub project_id: u64,
     pub timestamp: u64,
     pub received_at: u64,
@@ -67,12 +109,87 @@ pub struct Webhook {
 @derive(Eq, Show)
 pub struct AcceptedEvent {
     pub event_id: str,
-    pub mapping_key: str,
+    pub mapping: MappingKey,
     pub kind: EventKind,
     pub repo_id: u64,
     pub project_id: u64,
     pub timestamp: u64,
     pub received_at: u64,
+}
+
+priv fn hex_nibble(n: u64) -> str {
+    if n == 0u64 { "0" }
+    else if n == 1u64 { "1" }
+    else if n == 2u64 { "2" }
+    else if n == 3u64 { "3" }
+    else if n == 4u64 { "4" }
+    else if n == 5u64 { "5" }
+    else if n == 6u64 { "6" }
+    else if n == 7u64 { "7" }
+    else if n == 8u64 { "8" }
+    else if n == 9u64 { "9" }
+    else if n == 10u64 { "a" }
+    else if n == 11u64 { "b" }
+    else if n == 12u64 { "c" }
+    else if n == 13u64 { "d" }
+    else if n == 14u64 { "e" }
+    else { "f" }
+}
+
+priv fn hex_encode(text: str) -> str {
+    let out: str = ""
+    let n: u64 = text.len()
+    for i: u64 in 0u64..n {
+        let b: u64 = text.byte(i).to_u64()
+        out.push(hex_nibble(b / 16u64))
+        out.push(hex_nibble(b % 16u64))
+    }
+    out
+}
+
+priv fn kind_tag(kind: MappingKind) -> str {
+    match kind {
+        MappingKind.Error => "e",
+        MappingKind.Feedback => "f",
+        MappingKind.Deploy => "d",
+    }
+}
+
+/// Canonical repository-scoped key in a safe alphabet `[0-9a-z:]`; never contains raw untrusted
+/// text. Distinct MappingKeys produce distinct canonical strings.
+pub fn canonical_mapping_key(key: MappingKey) -> str {
+    let out: str = "${key.repo_id}:"
+    out.push(kind_tag(key.kind))
+    out.push(":")
+    out.push(hex_encode(key.item))
+    out
+}
+
+/// Exact hidden marker for a mapping. The key is hex-encoded into a fixed safe alphabet, so a
+/// hostile fingerprint cannot close the comment or embed another mapping's marker.
+pub fn hidden_marker(key: MappingKey) -> str {
+    let out: str = "<!-- weft-posthog-mapping:v1:"
+    out.push(canonical_mapping_key(key))
+    out.push(" -->")
+    out
+}
+
+@derive(Eq, Show)
+pub struct MarkerIssue {
+    pub issue_number: u64,
+    pub marker: str,
+}
+
+/// Exact marker lookup: only an issue whose marker string equals the generated marker for this
+/// typed repository-scoped key matches. No substring or prefix matching is permitted.
+pub fn lookup_by_marker(issues: Vec<MarkerIssue>, key: MappingKey) -> Option<u64> {
+    let want: str = hidden_marker(key)
+    for i: u64 in 0u64..issues.len() {
+        if issues[i].marker == want {
+            return Option.Some { value: issues[i].issue_number }
+        }
+    }
+    Option.None
 }
 
 /// A timestamp older than five minutes is stale. Exact five-minute age is accepted; future
@@ -81,9 +198,10 @@ pub fn timestamp_stale(timestamp: u64, received_at: u64) -> bool {
     received_at > timestamp && received_at - timestamp > TIMESTAMP_MAX_AGE_SECS
 }
 
-/// Validation order is fixed: signature, timestamp, project, body size. The signature result is
-/// injected by the audited crypto adapter so no hand-written HMAC exists in first-party code.
-pub fn check_webhook(w: Webhook) -> Option<Reject> {
+/// Validation order is fixed: signature, timestamp, repository identity, project identity, body
+/// size. The signature result is injected by the audited crypto adapter so no hand-written HMAC
+/// exists in first-party code. The authenticated repo/project config is authoritative.
+pub fn check_webhook(config: RepoConfig, w: Webhook) -> Option<Reject> {
     match w.signature {
         Signature.Missing => return Option.Some { value: Reject.MissingSignature },
         Signature.Invalid => return Option.Some { value: Reject.InvalidSignature },
@@ -92,7 +210,10 @@ pub fn check_webhook(w: Webhook) -> Option<Reject> {
     if timestamp_stale(w.timestamp, w.received_at) {
         return Option.Some { value: Reject.StaleTimestamp }
     }
-    if w.project_id != w.repo_project_id {
+    if w.repo_id != config.repo_id {
+        return Option.Some { value: Reject.WrongRepo }
+    }
+    if w.project_id != config.project_id {
         return Option.Some { value: Reject.WrongProject }
     }
     if w.body_bytes > MAX_BODY_BYTES {
@@ -101,8 +222,8 @@ pub fn check_webhook(w: Webhook) -> Option<Reject> {
     Option.None
 }
 
-pub fn webhook_response(w: Webhook) -> Response {
-    match check_webhook(w) {
+pub fn webhook_response(config: RepoConfig, w: Webhook) -> Response {
+    match check_webhook(config, w) {
         Option.Some { value: reject } => Response.Rejected { reject: reject },
         Option.None => Response.Accepted,
     }
@@ -113,15 +234,21 @@ pub fn response_status(response: Response) -> u16 {
         Response.Accepted => 202u16,
         Response.Rejected { reject } => match reject {
             Reject.MissingSignature | Reject.InvalidSignature | Reject.StaleTimestamp => 401u16,
-            Reject.WrongProject => 403u16,
+            Reject.WrongRepo | Reject.WrongProject => 403u16,
             Reject.OversizedBody => 413u16,
         },
     }
 }
 
-/// Stores accepted event metadata only. Raw payload bytes, signature headers and secrets are not
-/// retained. Rejected deliveries do not mutate the receiver and valid deliveries return 202
-/// without any model call or job/mapping side effect here.
+priv fn scoped_event_key(repo_id: u64, event_id: str) -> str {
+    let out: str = "${repo_id}:"
+    out.push(hex_encode(event_id))
+    out
+}
+
+/// Stores accepted event metadata only, scoped by repository + event ID. Raw payload bytes,
+/// signature headers and secrets are not retained. Rejected deliveries do not mutate the
+/// receiver and valid deliveries return 202 without any model call or job/mapping side effect.
 pub struct PostHogReceiver {
     priv accepted: std.Map<str, AcceptedEvent>,
 }
@@ -134,20 +261,25 @@ pub fn PostHogReceiver.accepted_count(receiver: PostHogReceiver) -> u64 {
     receiver.accepted.len()
 }
 
-pub fn PostHogReceiver.event(receiver: PostHogReceiver, event_id: str) -> Option<AcceptedEvent> {
-    receiver.accepted.lookup(event_id)
+pub fn PostHogReceiver.event(receiver: PostHogReceiver, repo_id: u64, event_id: str) -> Option<AcceptedEvent> {
+    receiver.accepted.lookup(scoped_event_key(repo_id, event_id))
 }
 
-pub fn PostHogReceiver.receive(mut receiver: PostHogReceiver, w: Webhook) -> Response {
-    match check_webhook(w) {
+pub fn PostHogReceiver.receive(mut receiver: PostHogReceiver, config: RepoConfig, w: Webhook) -> Response {
+    match check_webhook(config, w) {
         Option.Some { value: reject } => Response.Rejected { reject: reject },
         Option.None => {
-            receiver.accepted.insert(w.event_id.clone(), AcceptedEvent {
+            let mapping: MappingKey = MappingKey {
+                repo_id: config.repo_id,
+                kind: w.mapping_kind,
+                item: w.mapping_item.clone(),
+            };
+            receiver.accepted.insert(scoped_event_key(config.repo_id, w.event_id), AcceptedEvent {
                 event_id: w.event_id.clone(),
-                mapping_key: w.mapping_key.clone(),
+                mapping: mapping,
                 kind: w.kind,
-                repo_id: w.repo_id,
-                project_id: w.project_id,
+                repo_id: config.repo_id,
+                project_id: config.project_id,
                 timestamp: w.timestamp,
                 received_at: w.received_at,
             })
@@ -162,13 +294,6 @@ pub fn PostHogReceiver.receive(mut receiver: PostHogReceiver, w: Webhook) -> Res
 
 /// GitHub occurrence-count updates for one issue are batched to at most one every 5 minutes.
 pub const BATCH_WINDOW_SECS: u64 = 300u64;
-
-@derive(Copy, Eq, Hash, Show)
-pub enum MappingKind {
-    Error,
-    Feedback,
-    Deploy,
-}
 
 @derive(Copy, Eq, Hash, Show)
 pub enum MappingPhase {
@@ -200,8 +325,9 @@ pub enum IssueOutcome {
 
 @derive(Eq, Show)
 pub struct IssueMapping {
-    pub key: str,
+    pub repo_id: u64,
     pub kind: MappingKind,
+    pub item: str,
     pub occurrences: u64,
     pub phase: MappingPhase,
     pub issue_number: u64,
@@ -210,15 +336,10 @@ pub struct IssueMapping {
     pub last_update_secs: Option<u64>,
 }
 
-/// Hidden marker stored in a created GitHub issue so a crash between the DB reserve and the
-/// GitHub create/link can find the existing issue instead of opening a second one.
-pub fn hidden_marker(key: str) -> str {
-    "<!-- weft-posthog-mapping:${key} -->"
-}
-
-/// In-memory, metadata-only model of the PostHog mapping table operations. The DB transaction
-/// must reserve the row before GitHub side effects; `ensure_issue` accepts the result of the
-/// GitHub marker lookup (`Some(issue_number)` when a previous create left a marked issue).
+/// In-memory, metadata-only model of the Postgres mapping table operations. Every key is a
+/// typed repo-scoped MappingKey; the DB transaction must reserve the row before GitHub side
+/// effects, and `ensure_issue` accepts the exact marker lookup result (`Some(issue_number)` when
+/// a previous create left a marked issue).
 pub struct PostHogMappingStore {
     priv mappings: std.Map<str, IssueMapping>,
     priv next_issue: u64,
@@ -231,28 +352,29 @@ pub fn PostHogMappingStore.new() -> PostHogMappingStore {
     }
 }
 
-pub fn PostHogMappingStore.mapping(store: PostHogMappingStore, key: str) -> Option<IssueMapping> {
-    store.mappings.lookup(key)
+pub fn PostHogMappingStore.mapping(store: PostHogMappingStore, key: MappingKey) -> Option<IssueMapping> {
+    store.mappings.lookup(canonical_mapping_key(key))
 }
 
 pub fn PostHogMappingStore.mapping_count(store: PostHogMappingStore) -> u64 {
     store.mappings.len()
 }
 
-pub fn PostHogMappingStore.record_occurrence(mut store: PostHogMappingStore, key: str, kind: MappingKind) -> OccurrenceOutcome {
-    match store.mappings.lookup(key.clone()) {
+pub fn PostHogMappingStore.record_occurrence(mut store: PostHogMappingStore, key: MappingKey) -> OccurrenceOutcome {
+    let encoded: str = canonical_mapping_key(key)
+    match store.mappings.lookup(encoded.clone()) {
         Option.Some { value: existing } => {
-            store.mappings.insert(key.clone(), IssueMapping {
-                key: existing.key.clone(),
+            store.mappings.insert(encoded, IssueMapping {
+                repo_id: existing.repo_id,
                 kind: existing.kind,
+                item: existing.item.clone(),
                 occurrences: existing.occurrences + 1u64,
                 phase: existing.phase,
                 issue_number: existing.issue_number,
                 runs: existing.runs,
-                pending_updates: match existing.phase {
-                    MappingPhase.Open => existing.pending_updates + 1u64,
-                    MappingPhase.Reserved => existing.pending_updates,
-                },
+                // Occurrences received while Reserved are queued too, so the first issue/recovery
+                // update can synchronize the count without waiting for another occurrence.
+                pending_updates: existing.pending_updates + 1u64,
                 last_update_secs: existing.last_update_secs,
             })
             match existing.phase {
@@ -261,9 +383,10 @@ pub fn PostHogMappingStore.record_occurrence(mut store: PostHogMappingStore, key
             }
         }
         Option.None => {
-            store.mappings.insert(key.clone(), IssueMapping {
-                key: key.clone(),
-                kind: kind,
+            store.mappings.insert(encoded, IssueMapping {
+                repo_id: key.repo_id,
+                kind: key.kind,
+                item: key.item.clone(),
                 occurrences: 1u64,
                 phase: MappingPhase.Reserved,
                 issue_number: 0u64,
@@ -276,10 +399,11 @@ pub fn PostHogMappingStore.record_occurrence(mut store: PostHogMappingStore, key
     }
 }
 
-/// Links an existing issue found by its hidden marker or creates exactly one issue (with the
-/// marker returned to the caller) and starts its first run. Repeats are no-ops.
-pub fn PostHogMappingStore.ensure_issue(mut store: PostHogMappingStore, key: str, marker_found: Option<u64>) -> IssueOutcome {
-    let .Some { value: existing } = store.mappings.lookup(key.clone()) else {
+/// Links an existing issue found by its exact hidden marker or creates exactly one issue (with
+/// the safe marker returned to the caller) and starts its first run. Repeats are no-ops.
+pub fn PostHogMappingStore.ensure_issue(mut store: PostHogMappingStore, key: MappingKey, marker_found: Option<u64>) -> IssueOutcome {
+    let encoded: str = canonical_mapping_key(key)
+    let .Some { value: existing } = store.mappings.lookup(encoded.clone()) else {
         return IssueOutcome.NoMapping
     }
     match existing.phase {
@@ -288,9 +412,10 @@ pub fn PostHogMappingStore.ensure_issue(mut store: PostHogMappingStore, key: str
     }
     match marker_found {
         Option.Some { value: number } => {
-            store.mappings.insert(key.clone(), IssueMapping {
-                key: existing.key.clone(),
+            store.mappings.insert(encoded, IssueMapping {
+                repo_id: existing.repo_id,
                 kind: existing.kind,
+                item: existing.item.clone(),
                 occurrences: existing.occurrences,
                 phase: MappingPhase.Open,
                 issue_number: number,
@@ -304,9 +429,10 @@ pub fn PostHogMappingStore.ensure_issue(mut store: PostHogMappingStore, key: str
             let number: u64 = store.next_issue
             store.next_issue = number + 1u64
             let marker: str = hidden_marker(key)
-            store.mappings.insert(key.clone(), IssueMapping {
-                key: existing.key.clone(),
+            store.mappings.insert(encoded, IssueMapping {
+                repo_id: existing.repo_id,
                 kind: existing.kind,
+                item: existing.item.clone(),
                 occurrences: existing.occurrences,
                 phase: MappingPhase.Open,
                 issue_number: number,
@@ -322,8 +448,9 @@ pub fn PostHogMappingStore.ensure_issue(mut store: PostHogMappingStore, key: str
 /// Returns whether one batched occurrence-count update may be issued now. A successful issue
 /// clears the pending count and records the update time, so one issue is updated at most once
 /// per five-minute window.
-pub fn PostHogMappingStore.issue_update(mut store: PostHogMappingStore, key: str, now_secs: u64) -> UpdateOutcome {
-    let .Some { value: existing } = store.mappings.lookup(key.clone()) else {
+pub fn PostHogMappingStore.issue_update(mut store: PostHogMappingStore, key: MappingKey, now_secs: u64) -> UpdateOutcome {
+    let encoded: str = canonical_mapping_key(key)
+    let .Some { value: existing } = store.mappings.lookup(encoded.clone()) else {
         return UpdateOutcome.NoMapping
     }
     if existing.phase != MappingPhase.Open || existing.pending_updates == 0u64 {
@@ -335,9 +462,10 @@ pub fn PostHogMappingStore.issue_update(mut store: PostHogMappingStore, key: str
     }
     if !due { return UpdateOutcome.Deferred }
     let pending: u64 = existing.pending_updates
-    store.mappings.insert(key.clone(), IssueMapping {
-        key: existing.key.clone(),
+    store.mappings.insert(encoded, IssueMapping {
+        repo_id: existing.repo_id,
         kind: existing.kind,
+        item: existing.item.clone(),
         occurrences: existing.occurrences,
         phase: existing.phase,
         issue_number: existing.issue_number,
@@ -389,22 +517,46 @@ pub enum OpenOutcome {
     Rejected,
 }
 
+/// Repository-scoped deploy identity: `(repo_id, deploy_sha)` per TRD-10.
+@derive(Eq, Show)
+pub struct DeployKey {
+    pub repo_id: u64,
+    pub deploy_sha: str,
+}
+
+priv fn canonical_deploy_key(key: DeployKey) -> str {
+    let out: str = "${key.repo_id}:"
+    out.push(hex_encode(key.deploy_sha))
+    out
+}
+
 @derive(Eq, Show)
 pub struct DeployWatch {
+    pub repo_id: u64,
     pub deploy_sha: str,
     pub read: Read,
     pub revert_pr: Option<u64>,
-    pub human_approved: bool,
+    pub revert_head: Option<str>,
+    pub approved_head: Option<str>,
     pub merged: bool,
+}
+
+priv fn exceeds_multiple(post: u64, baseline: u64, multiplier: u64) -> bool {
+    if multiplier == 0u64 { return post > 0u64 }
+    if baseline > std.u64.MAX / multiplier { return false }
+    post > baseline * multiplier
 }
 
 /// Clean read required; post-deploy rate must be strictly above the absolute minimum, strictly
 /// above the configured multiple of the baseline, sustained for the configured minutes, and
-/// above the baseline by at least the minimum absolute increase.
+/// above the baseline by at least the minimum absolute increase. Overflowing threshold products
+/// fail closed (no revert).
 pub fn spike_confirmed(read: Read, thresholds: Thresholds) -> bool {
     if read.state != ReadState.Clean { return false }
     if read.post_per_min <= thresholds.min_errors_per_min { return false }
-    if read.post_per_min <= read.baseline_per_min * thresholds.spike_multiplier { return false }
+    if !exceeds_multiple(read.post_per_min, read.baseline_per_min, thresholds.spike_multiplier) {
+        return false
+    }
     if read.sustained_min < thresholds.sustained_min { return false }
     if read.post_per_min < read.baseline_per_min { return false }
     if read.post_per_min - read.baseline_per_min < thresholds.min_absolute_increase { return false }
@@ -421,8 +573,9 @@ pub fn deploy_decision(read: Read, thresholds: Thresholds) -> DeployDecision {
     }
 }
 
-/// Metadata-only deploy watcher state. A confirmed spike opens at most one revert PR per deploy
-/// SHA; merging requires explicit human approval in v1.
+/// Metadata-only deploy watcher state, scoped per `(repo_id, deploy_sha)`. A confirmed spike
+/// opens at most one revert PR per deploy SHA; human approval is bound to the revert PR's
+/// current head commit and cleared when the head moves.
 pub struct DeployWatcher {
     priv watches: std.Map<str, DeployWatch>,
     priv next_pr: u64,
@@ -435,27 +588,32 @@ pub fn DeployWatcher.new() -> DeployWatcher {
     }
 }
 
-pub fn DeployWatcher.watch(watcher: DeployWatcher, deploy_sha: str) -> Option<DeployWatch> {
-    watcher.watches.lookup(deploy_sha)
+pub fn DeployWatcher.watch(watcher: DeployWatcher, key: DeployKey) -> Option<DeployWatch> {
+    watcher.watches.lookup(canonical_deploy_key(key))
 }
 
-pub fn DeployWatcher.observe(mut watcher: DeployWatcher, deploy_sha: str, read: Read) -> bool {
-    match watcher.watches.lookup(deploy_sha.clone()) {
+pub fn DeployWatcher.observe(mut watcher: DeployWatcher, key: DeployKey, read: Read) -> bool {
+    let encoded: str = canonical_deploy_key(key)
+    match watcher.watches.lookup(encoded.clone()) {
         Option.Some { value: existing } => {
-            watcher.watches.insert(deploy_sha.clone(), DeployWatch {
+            watcher.watches.insert(encoded, DeployWatch {
+                repo_id: existing.repo_id,
                 deploy_sha: existing.deploy_sha.clone(),
                 read: read,
                 revert_pr: existing.revert_pr,
-                human_approved: existing.human_approved,
+                revert_head: existing.revert_head,
+                approved_head: existing.approved_head,
                 merged: existing.merged,
             })
         }
         Option.None => {
-            watcher.watches.insert(deploy_sha.clone(), DeployWatch {
-                deploy_sha: deploy_sha.clone(),
+            watcher.watches.insert(encoded, DeployWatch {
+                repo_id: key.repo_id,
+                deploy_sha: key.deploy_sha.clone(),
                 read: read,
                 revert_pr: Option.None,
-                human_approved: false,
+                revert_head: Option.None,
+                approved_head: Option.None,
                 merged: false,
             })
         }
@@ -463,59 +621,102 @@ pub fn DeployWatcher.observe(mut watcher: DeployWatcher, deploy_sha: str, read: 
     true
 }
 
-pub fn DeployWatcher.open_revert(mut watcher: DeployWatcher, deploy_sha: str, thresholds: Thresholds) -> OpenOutcome {
-    let .Some { value: existing } = watcher.watches.lookup(deploy_sha.clone()) else {
+pub fn DeployWatcher.open_revert(mut watcher: DeployWatcher, key: DeployKey, head_sha: str, thresholds: Thresholds) -> OpenOutcome {
+    let encoded: str = canonical_deploy_key(key)
+    let .Some { value: existing } = watcher.watches.lookup(encoded.clone()) else {
         return OpenOutcome.Rejected
     }
     match existing.revert_pr {
         Option.Some { value: number } => return OpenOutcome.AlreadyOpen { pr_number: number },
         Option.None => {}
     }
+    if head_sha.is_empty() { return OpenOutcome.Rejected }
     if deploy_decision(existing.read, thresholds) != DeployDecision.OpenRevert {
         return OpenOutcome.Rejected
     }
     let number: u64 = watcher.next_pr
     watcher.next_pr = number + 1u64
-    watcher.watches.insert(deploy_sha.clone(), DeployWatch {
+    watcher.watches.insert(encoded, DeployWatch {
+        repo_id: existing.repo_id,
         deploy_sha: existing.deploy_sha.clone(),
         read: existing.read,
         revert_pr: Option.Some { value: number },
-        human_approved: false,
+        revert_head: Option.Some { value: head_sha.clone() },
+        approved_head: Option.None,
         merged: false,
     })
     OpenOutcome.Opened { pr_number: number }
 }
 
-/// Only an explicit human approval is recorded; automation approvals are ignored.
-pub fn DeployWatcher.approve(mut watcher: DeployWatcher, deploy_sha: str, human: bool) -> bool {
-    if !human { return false }
-    let .Some { value: existing } = watcher.watches.lookup(deploy_sha.clone()) else {
+/// Moves the revert PR head and dismisses any prior approval bound to the old head.
+pub fn DeployWatcher.push_revert_head(mut watcher: DeployWatcher, key: DeployKey, head_sha: str) -> bool {
+    if head_sha.is_empty() { return false }
+    let encoded: str = canonical_deploy_key(key)
+    let .Some { value: existing } = watcher.watches.lookup(encoded.clone()) else {
         return false
     }
     if existing.revert_pr.is_none() || existing.merged { return false }
-    watcher.watches.insert(deploy_sha.clone(), DeployWatch {
+    watcher.watches.insert(encoded, DeployWatch {
+        repo_id: existing.repo_id,
         deploy_sha: existing.deploy_sha.clone(),
         read: existing.read,
         revert_pr: existing.revert_pr,
-        human_approved: true,
+        revert_head: Option.Some { value: head_sha.clone() },
+        approved_head: Option.None,
         merged: existing.merged,
     })
     true
 }
 
-/// Merging a revert PR requires an open revert PR and recorded human approval.
-pub fn DeployWatcher.merge_revert(mut watcher: DeployWatcher, deploy_sha: str) -> bool {
-    let .Some { value: existing } = watcher.watches.lookup(deploy_sha.clone()) else {
+/// Only an explicit human approval of the current revert PR head commit is recorded;
+/// automation approvals and stale heads are ignored.
+pub fn DeployWatcher.approve(mut watcher: DeployWatcher, key: DeployKey, head_sha: str, human: bool) -> bool {
+    if !human || head_sha.is_empty() { return false }
+    let encoded: str = canonical_deploy_key(key)
+    let .Some { value: existing } = watcher.watches.lookup(encoded.clone()) else {
         return false
     }
-    if existing.revert_pr.is_none() || !existing.human_approved || existing.merged {
-        return false
+    if existing.revert_pr.is_none() || existing.merged { return false }
+    let current: str = match existing.revert_head {
+        Option.Some { value: head } => head,
+        Option.None => return false,
     }
-    watcher.watches.insert(deploy_sha.clone(), DeployWatch {
+    if current != head_sha { return false }
+    watcher.watches.insert(encoded, DeployWatch {
+        repo_id: existing.repo_id,
         deploy_sha: existing.deploy_sha.clone(),
         read: existing.read,
         revert_pr: existing.revert_pr,
-        human_approved: existing.human_approved,
+        revert_head: existing.revert_head,
+        approved_head: Option.Some { value: head_sha.clone() },
+        merged: existing.merged,
+    })
+    true
+}
+
+/// Merging a revert PR requires an open revert PR and human approval bound to its current head.
+pub fn DeployWatcher.merge_revert(mut watcher: DeployWatcher, key: DeployKey) -> bool {
+    let encoded: str = canonical_deploy_key(key)
+    let .Some { value: existing } = watcher.watches.lookup(encoded.clone()) else {
+        return false
+    }
+    if existing.revert_pr.is_none() || existing.merged { return false }
+    let head: str = match existing.revert_head {
+        Option.Some { value: value } => value.clone(),
+        Option.None => return false,
+    }
+    let approved: str = match existing.approved_head {
+        Option.Some { value: value } => value.clone(),
+        Option.None => return false,
+    }
+    if head.is_empty() || approved != head { return false }
+    watcher.watches.insert(encoded, DeployWatch {
+        repo_id: existing.repo_id,
+        deploy_sha: existing.deploy_sha.clone(),
+        read: existing.read,
+        revert_pr: existing.revert_pr,
+        revert_head: existing.revert_head,
+        approved_head: existing.approved_head,
         merged: true,
     })
     true
