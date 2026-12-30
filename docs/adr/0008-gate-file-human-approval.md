@@ -11,11 +11,11 @@ A Builder opens PRs. If a PR can change `.github/workflows`, `merge.py`, `factor
 
 ## Decision
 
-Merger refuses to merge a PR that changes any protected gate path without an approving review from a human collaborator with write access on the **current head**. Bot approvals (including Weft agents and owner automations) never count. New commits dismiss approval. Protected paths: `.github/workflows/**`, `.github/actions/**`, `.github/CODEOWNERS`, `tools/factory/**` (including `merge.py`, `factory-check.sh`, `render.py`), security/gate commands in `factory.json` (`GATES`, `STACK_UP`, `WALK` gates), label/workflow config, release manifest files and owner-marked paths. The rule is enforced in `merge.py`; a PR weakening the rule is itself a gate-file change. Environment profile files also follow ADR-0011 (no secrets to unapproved PR heads).
+Merger refuses to merge a PR that changes any protected gate path without an approving review from a human collaborator with write access on the **current head**. Bot approvals (including Weft agents, configured optional `REVIEW_TOKEN`/`QA_TOKEN` automation identities and owner automations) never count; the adapter marks those configured identity IDs as non-human (`is_bot`). New commits dismiss approval. Protected paths: `.github/workflows/**`, `.github/actions/**`, `.github/CODEOWNERS`, `tools/factory/**` (including `merge.py`, `factory-check.sh`, `render.py`), security/gate commands in `factory.json` (`GATES`, `STACK_UP`, `WALK` gates), label/workflow config, release manifest files and owner-marked paths. The rule is enforced in `merge.py`; a PR weakening the rule is itself a gate-file change. Environment profile files also follow ADR-0011 (no secrets to unapproved PR heads).
 
 ## Consequences
 
 - Humans must review gate changes; routine Builder PRs merge unchanged.
-- `merge.py` needs a machine-checkable list of protected paths and an approval parser that excludes bots and stale approvals.
+- `merge.py` needs a machine-checkable list of protected paths and an approval parser that excludes bots, configured review/QA automation identities and stale approvals.
 - Invariant `INV-GATE-1` is model-checked: no merge of protected-path change without a valid human approval on current head.
 - Branch rules requiring CI and the factory check plus CODEOWNERS are still recommended defense in depth.

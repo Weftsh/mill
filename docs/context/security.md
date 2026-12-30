@@ -21,7 +21,7 @@ depends_on: [TRD-08, TRD-10, INV-SECURITY]
 - Five distinct GitHub role apps; hosted uses Weft-published apps, self-host uses Manifest-created apps. Private keys in KMS/envelope-encrypted storage, never workers.
 - Token minting bound to leased job + repo + role + TTL. Worker cannot request arbitrary tokens.
 - Gate-file PRs need human approval on current head; bot approvals and stale approvals never count; enforced in `merge.py`.
-- No secret values in git, control plane, job payload, logs, prompts or tests. Worker secret store is the only holder. Optional `REVIEW_TOKEN`/`QA_TOKEN` are worker secrets released only to their matching review/QA stage; never posted to the control plane or exposed to builder/merger jobs (`PRD-36`, `INV-SEC-5`).
+- No secret values in git, control plane, job payload, logs, prompts or tests. Worker secret store is the only holder. Optional `REVIEW_TOKEN`/`QA_TOKEN` stay broker-side in the worker secret store and post matching review/QA comments via a scoped endpoint; raw tokens never enter sandboxes or control plane, and configured token identities never count as human gate approval (`PRD-36`, `INV-SEC-5`).
 - No consumer OAuth flows or token storage/proxying; acceptance scan must pass.
 - PostHog receiver: verify HMAC + timestamp with AWS-LC, reject old/wrong-project/oversized, `202` without model, no raw payload persistence. Confirm HMAC support; fallback to secret header + server-side fetch.
 - No hand-written crypto; use `crypto.awslc` / `tls.awslc` or external TLS termination.
