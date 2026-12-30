@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 namespace mill.slots
 
-/// Exhaustive model of slot capacity and leases.
+/// Exhaustive model of slot capacity, leases and server status.
 ///
-/// `bug == 0`: correct machine. `bug == 1`: a lease may exceed free slots (breaks INV-SLOT-1).
-/// `bug == 2`: dropping capacity kills running leases (breaks INV-SLOT-2).
+/// `bug == 0`: correct machine.
+/// `bug == 1`: a fresh lease may exceed free slots by one (breaks INV-SLOT-1).
+/// `bug == 2`: a capacity drop kills running leases (breaks INV-SLOT-2 conservation).
+/// `bug == 3`: a draining, paused, offline or removed server grants a lease (breaks INV-SLOT-2).
+/// `bug == 4`: finishing one lease releases every lease (breaks INV-SLOT-2 conservation).
+/// `bug == 5`: after a capacity drop, leases use the old peak capacity (breaks INV-SLOT-2).
 @derive(Copy)
 struct SlotModel {
     pub bug: u8,
@@ -16,6 +20,7 @@ enum SlotStatus {
     Draining,
     Paused,
     Offline,
+    Removed,
 }
 
 @derive(Copy, Eq, Hash)
@@ -23,8 +28,13 @@ struct SlotState {
     pub cap: u64,
     pub peak: u64,
     pub leased: u64,
-    pub killed: u64,
+    pub live: u64,
     pub status: SlotStatus,
+    pub saw_drop: bool,
+    pub overcap: bool,
+    pub drop_lease: bool,
+    pub inactive: bool,
+    pub finished_once: bool,
 }
 
 @derive(Copy, Eq, Hash)
@@ -46,9 +56,24 @@ impl verify.Named<SlotAct> for SlotModel {
                 SlotStatus.Draining => "status draining",
                 SlotStatus.Paused => "status paused",
                 SlotStatus.Offline => "status offline",
+                SlotStatus.Removed => "status removed",
             },
         }
     }
+}
+
+priv fn lease_limit(m: SlotModel, s: SlotState) -> u64 {
+    if m.bug == 1u8 && !s.saw_drop {
+        s.cap + 1u64
+    } else if m.bug == 5u8 && s.saw_drop {
+        s.peak
+    } else {
+        s.cap
+    }
+}
+
+priv fn lease_status_ok(m: SlotModel, s: SlotState) -> bool {
+    (s.status is SlotStatus.Online) || (m.bug == 3u8)
 }
 
 impl verify.Model<SlotState, SlotAct> for SlotModel {
@@ -58,33 +83,40 @@ impl verify.Model<SlotState, SlotAct> for SlotModel {
                 cap: cap,
                 peak: cap,
                 leased: 0u64,
-                killed: 0u64,
+                live: 0u64,
                 status: SlotStatus.Online,
+                saw_drop: false,
+                overcap: false,
+                drop_lease: false,
+                inactive: false,
+                finished_once: false,
             })
         }
     }
 
     fn actions(m: Self, s: SlotState, mut out: Vec<SlotAct>) {
-        for w: u64 in 1u64..=4u64 {
-            if s.status is SlotStatus.Online {
-                if s.leased + w <= s.cap {
-                    out.push(SlotAct.Lease { weight: w })
-                } else if m.bug == 1u8 && s.leased + w <= s.cap + 1u64 {
+        let limit: u64 = lease_limit(m, s)
+        let status_ok: bool = lease_status_ok(m, s)
+        if !(s.status == SlotStatus.Removed && m.bug != 3u8) {
+            for w: u64 in 1u64..=4u64 {
+                if status_ok && s.leased + w <= limit {
                     out.push(SlotAct.Lease { weight: w })
                 }
             }
-            if w <= s.leased {
-                out.push(SlotAct.Finish { weight: w })
-            }
-        }
-        for to: u64 in 0u64..=3u64 {
-            if to < s.cap {
-                out.push(SlotAct.Drop { to: to })
-            }
-        }
-        for st in [SlotStatus.Online, SlotStatus.Draining, SlotStatus.Paused, SlotStatus.Offline] {
-            if st != s.status {
-                out.push(SlotAct.SetStatus { status: st })
+            if !(s.status == SlotStatus.Removed) {
+                for w: u64 in 1u64..=s.leased {
+                    out.push(SlotAct.Finish { weight: w })
+                }
+                for to: u64 in 0u64..s.cap {
+                    out.push(SlotAct.Drop { to: to })
+                }
+                for st in [SlotStatus.Online, SlotStatus.Draining, SlotStatus.Paused, SlotStatus.Offline, SlotStatus.Removed] {
+                    if st != s.status {
+                        if !(st == SlotStatus.Removed && s.leased != 0u64) {
+                            out.push(SlotAct.SetStatus { status: st })
+                        }
+                    }
+                }
             }
         }
     }
@@ -92,127 +124,303 @@ impl verify.Model<SlotState, SlotAct> for SlotModel {
     fn step(m: Self, s: SlotState, a: SlotAct) -> Option<SlotState> {
         match (a) {
             SlotAct.Lease { weight } => {
-                let limit: u64 = if m.bug == 1u8 { s.cap + 1u64 } else { s.cap }
-                if s.status is SlotStatus.Online && weight > 0u64 && s.leased + weight <= limit {
-                    Option.Some { value: SlotState {
-                        cap: s.cap, peak: s.peak, leased: s.leased + weight, killed: s.killed, status: s.status,
-                    } }
-                } else {
-                    Option.None
+                let limit: u64 = lease_limit(m, s)
+                let status_ok: bool = lease_status_ok(m, s)
+                if weight == 0u64 || !status_ok || s.leased + weight > limit {
+                    return Option.None
                 }
-            },
+                let new_leased: u64 = s.leased + weight
+                let overcap: bool = s.overcap || (!s.saw_drop && new_leased > s.cap)
+                let drop_lease: bool = s.drop_lease || (s.saw_drop && new_leased > s.cap)
+                let inactive: bool = s.inactive || !(s.status is SlotStatus.Online)
+                Option.Some { value: SlotState {
+                    cap: s.cap,
+                    peak: s.peak,
+                    leased: new_leased,
+                    live: s.live + weight,
+                    status: s.status,
+                    saw_drop: s.saw_drop,
+                    overcap: overcap,
+                    drop_lease: drop_lease,
+                    inactive: inactive,
+                    finished_once: s.finished_once,
+                } }
+            }
             SlotAct.Finish { weight } => {
-                if weight > 0u64 && weight <= s.leased {
+                if s.status == SlotStatus.Removed || weight == 0u64 || weight > s.leased || weight > s.live {
+                    Option.None
+                } else if m.bug == 4u8 {
                     Option.Some { value: SlotState {
-                        cap: s.cap, peak: s.peak, leased: s.leased - weight, killed: s.killed, status: s.status,
+                        cap: s.cap,
+                        peak: s.peak,
+                        leased: 0u64,
+                        live: s.live - weight,
+                        status: s.status,
+                        saw_drop: s.saw_drop,
+                        overcap: s.overcap,
+                        drop_lease: s.drop_lease,
+                        inactive: s.inactive,
+                        finished_once: true,
                     } }
                 } else {
-                    Option.None
+                    Option.Some { value: SlotState {
+                        cap: s.cap,
+                        peak: s.peak,
+                        leased: s.leased - weight,
+                        live: s.live - weight,
+                        status: s.status,
+                        saw_drop: s.saw_drop,
+                        overcap: s.overcap,
+                        drop_lease: s.drop_lease,
+                        inactive: s.inactive,
+                        finished_once: true,
+                    } }
                 }
-            },
+            }
             SlotAct.Drop { to } => {
-                if to < s.cap {
-                    let killed: u64 = if m.bug == 2u8 { 1u64 } else { s.killed }
+                if s.status == SlotStatus.Removed || to >= s.cap {
+                    Option.None
+                } else {
                     let leased: u64 = if m.bug == 2u8 { 0u64 } else { s.leased }
                     Option.Some { value: SlotState {
-                        cap: to, peak: s.peak, leased: leased, killed: killed, status: s.status,
+                        cap: to,
+                        peak: s.peak,
+                        leased: leased,
+                        live: s.live,
+                        status: s.status,
+                        saw_drop: true,
+                        overcap: s.overcap,
+                        drop_lease: s.drop_lease,
+                        inactive: s.inactive,
+                        finished_once: s.finished_once,
                     } }
-                } else {
-                    Option.None
                 }
-            },
+            }
             SlotAct.SetStatus { status } => {
-                if status == s.status {
+                if s.status == SlotStatus.Removed || status == s.status {
+                    Option.None
+                } else if status == SlotStatus.Removed && s.leased != 0u64 {
                     Option.None
                 } else {
                     Option.Some { value: SlotState {
-                        cap: s.cap, peak: s.peak, leased: s.leased, killed: s.killed, status: status,
+                        cap: s.cap,
+                        peak: s.peak,
+                        leased: s.leased,
+                        live: s.live,
+                        status: status,
+                        saw_drop: s.saw_drop,
+                        overcap: s.overcap,
+                        drop_lease: s.drop_lease,
+                        inactive: s.inactive,
+                        finished_once: s.finished_once,
                     } }
                 }
-            },
+            }
         }
     }
 
     fn check(_m: Self, s: SlotState, mut broken: Vec<verify.FailureId>) {
-        if s.leased > s.peak || s.cap > s.peak || s.peak > 4u64 {
-            broken.push(verify.FailureId.invariant("INV-SLOT-1", verify.FailureKind.Custom("leased<=peak")))
+        if s.leased > s.peak || s.overcap {
+            broken.push(verify.FailureId.invariant("INV-SLOT-1", verify.FailureKind.Custom("lease-within-free")))
         }
-        if s.killed != 0u64 {
-            broken.push(verify.FailureId.invariant("INV-SLOT-2", verify.FailureKind.Custom("drop-never-kills")))
+        if s.drop_lease {
+            broken.push(verify.FailureId.invariant("INV-SLOT-2", verify.FailureKind.Custom("drop-stops-leases")))
+        }
+        if s.inactive || (s.status == SlotStatus.Removed && s.leased != 0u64) {
+            broken.push(verify.FailureId.invariant("INV-SLOT-2", verify.FailureKind.Custom("inactive-never-leases")))
+        }
+        if s.leased != s.live {
+            broken.push(verify.FailureId.invariant("INV-SLOT-2", verify.FailureKind.Custom("lease-conservation")))
         }
     }
 }
 
-test "INV-SLOT-1 and INV-SLOT-2: exhaustive slot/lease model is proved deadlock-free" {
+test "INV-SLOT-1 and INV-SLOT-2: exhaustive slot model is proved with reachable witness states" {
     let sp = verify.spec<SlotModel, SlotState, SlotAct>(SlotModel { bug: 0u8 })
-    let found = sp.try_explore(.{ name: "slots", deadlock: true })
+    let found = sp.try_explore(.{ name: "slots" })
     let assert verify.Proof.Proved { .. } = found.verdict
+    let space = found.space
+    let saw_lease = false
+    let saw_finish = false
+    let saw_over_drop = false
+    let saw_inactive = false
+    let saw_removed = false
+    for idx: u64 in 0u64..space.states_len() {
+        match space.get_cloned(idx) {
+            Option.Some { value: st } => {
+                if st.live > 0u64 { saw_lease = true }
+                if st.finished_once { saw_finish = true }
+                if st.saw_drop && st.leased > st.cap { saw_over_drop = true }
+                if !(st.status is SlotStatus.Online) && st.leased > 0u64 { saw_inactive = true }
+                if st.status == SlotStatus.Removed { saw_removed = true }
+            }
+            Option.None => {}
+        }
+    }
+    assert saw_lease && saw_finish && saw_over_drop && saw_inactive && saw_removed
 }
 
-test "INV-SLOT-1 mutation: lease past free slots is caught" {
+test "INV-SLOT-1 mutation: lease beyond free slots is caught" {
     let mutant = verify.spec<SlotModel, SlotState, SlotAct>(SlotModel { bug: 1u8 })
         .try_explore(.{ name: "slots_overflow" }).verdict
     verify.assert_all_break([
-        verify.breaks("lease-beyond-capacity", mutant, op: .Some("INV-SLOT-1"), kind: .Some(verify.FailureKind.Custom("leased<=peak"))),
+        verify.breaks("lease-beyond-free", mutant, op: .Some("INV-SLOT-1"), kind: .Some(verify.FailureKind.Custom("lease-within-free"))),
     ])
 }
 
-test "INV-SLOT-2 mutation: drop killing running leases is caught" {
+test "INV-SLOT-2 mutation: capacity drop killing running leases is caught" {
     let mutant = verify.spec<SlotModel, SlotState, SlotAct>(SlotModel { bug: 2u8 })
-        .try_explore(.{ name: "slots_kill" }).verdict
+        .try_explore(.{ name: "slots_drop_kill" }).verdict
     verify.assert_all_break([
-        verify.breaks("drop-kills", mutant, op: .Some("INV-SLOT-2"), kind: .Some(verify.FailureKind.Custom("drop-never-kills"))),
+        verify.breaks("drop-kills", mutant, op: .Some("INV-SLOT-2"), kind: .Some(verify.FailureKind.Custom("lease-conservation"))),
     ])
+}
+
+test "INV-SLOT-2 mutation: inactive server granting a lease is caught" {
+    let mutant = verify.spec<SlotModel, SlotState, SlotAct>(SlotModel { bug: 3u8 })
+        .try_explore(.{ name: "slots_inactive_lease" }).verdict
+    verify.assert_all_break([
+        verify.breaks("inactive-leases", mutant, op: .Some("INV-SLOT-2"), kind: .Some(verify.FailureKind.Custom("inactive-never-leases"))),
+    ])
+}
+
+test "INV-SLOT-2 mutation: finishing one lease releases all leases" {
+    let mutant = verify.spec<SlotModel, SlotState, SlotAct>(SlotModel { bug: 4u8 })
+        .try_explore(.{ name: "slots_release_all" }).verdict
+    verify.assert_all_break([
+        verify.breaks("release-all", mutant, op: .Some("INV-SLOT-2"), kind: .Some(verify.FailureKind.Custom("lease-conservation"))),
+    ])
+}
+
+test "INV-SLOT-2 mutation: leases after a capacity drop use the old peak" {
+    let mutant = verify.spec<SlotModel, SlotState, SlotAct>(SlotModel { bug: 5u8 })
+        .try_explore(.{ name: "slots_drop_leases" }).verdict
+    verify.assert_all_break([
+        verify.breaks("drop-leases", mutant, op: .Some("INV-SLOT-2"), kind: .Some(verify.FailureKind.Custom("drop-stops-leases"))),
+    ])
+}
+
+test "model lease and finish transitions match implementation lease and release" {
+    let m = SlotModel { bug: 0u8 }
+    for cap: u64 in 0u64..=4u64 {
+        for leased: u64 in 0u64..=4u64 {
+            let base = SlotState {
+                cap: cap,
+                peak: 4u64,
+                leased: leased,
+                live: leased,
+                status: SlotStatus.Online,
+                saw_drop: false,
+                overcap: false,
+                drop_lease: false,
+                inactive: false,
+                finished_once: false,
+            }
+            for w: u64 in 1u64..=4u64 {
+                match lease(cap, leased, w) {
+                    Option.Some { value: il } => match verify.Model.step(m, base, SlotAct.Lease { weight: w }) {
+                        Option.Some { value: ms } => assert il == ms.leased && ms.live == leased + w && ms.status == SlotStatus.Online,
+                        Option.None => assert false,
+                    },
+                    Option.None => match verify.Model.step(m, base, SlotAct.Lease { weight: w }) {
+                        Option.None => assert true,
+                        Option.Some { value: _ } => assert false,
+                    },
+                }
+                match release(leased, w) {
+                    Option.Some { value: ir } => match verify.Model.step(m, base, SlotAct.Finish { weight: w }) {
+                        Option.Some { value: mf } => assert ir == mf.leased && mf.live == leased - w && ir == leased - w,
+                        Option.None => assert false,
+                    },
+                    Option.None => match verify.Model.step(m, base, SlotAct.Finish { weight: w }) {
+                        Option.None => assert true,
+                        Option.Some { value: _ } => assert false,
+                    },
+                }
+            }
+        }
+    }
+    assert release(3u64, 1u64) == Option.Some { value: 2u64 }
+    assert release(3u64, 0u64) is Option.None
+    assert release(3u64, 4u64) is Option.None
 }
 
 priv fn slot_reach_body(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
-    let s = SlotState { cap: 2u64, peak: 2u64, leased: 0u64, killed: 0u64, status: SlotStatus.Online }
+    let m = SlotModel { bug: 0u8 }
+    let s = SlotState {
+        cap: 2u64,
+        peak: 2u64,
+        leased: 0u64,
+        live: 0u64,
+        status: SlotStatus.Online,
+        saw_drop: false,
+        overcap: false,
+        drop_lease: false,
+        inactive: false,
+        finished_once: false,
+    }
     for _i: u64 in 0u64..24u64 {
-        let choice: u64 = t.pick(4u64)
-        if choice == 0u64 {
-            let w: u64 = t.uint_span(1u64, 4u64)
-            if s.status is SlotStatus.Online && can_lease(s.cap, s.leased, w) {
-                let next = verify.Model.step(SlotModel { bug: 0u8 }, s, SlotAct.Lease { weight: w })
-                let .Some { value: leased } = next else { return verify.Check.fail("slots", verify.FailureKind.Custom("lease-step"), "lease refused when can_lease said yes") }
-                s = leased
-                rt.sometimes("lease_accepted", s.leased > 0u64)
-            } else if s.status is SlotStatus.Online && !can_lease(s.cap, s.leased, w) {
-                rt.reachable("lease_refused")
-            } else if !(s.status is SlotStatus.Online) {
-                rt.reachable("non_online_refused")
-            } else {
-                let _ = w
-                rt.reachable("lease_refused")
+        let acts: Vec<SlotAct> = []
+        verify.Model.actions(m, s, mut acts)
+        if acts.len() > 0u64 {
+            let idx: u64 = t.pick(acts.len())
+            let .Some { value: act } = acts.get_cloned(idx) else {
+                return verify.Check.fail("slots", verify.FailureKind.Custom("action-get"), "missing action")
             }
-        } else if choice == 1u64 && s.leased > 0u64 {
-            let w: u64 = t.uint_span(1u64, s.leased)
-            s.leased = s.leased - w
-            rt.sometimes("finish_accepted", true)
-        } else if choice == 2u64 && s.cap > 0u64 {
-            let to: u64 = t.uint_span(0u64, s.cap - 1u64)
-            s.cap = to
-            rt.sometimes("capacity_dropped", true)
-        } else {
-            let nxt: u64 = t.pick(4u64)
-            let st: SlotStatus = if nxt == 0u64 { SlotStatus.Draining } else if nxt == 1u64 { SlotStatus.Paused } else if nxt == 2u64 { SlotStatus.Offline } else { SlotStatus.Online }
-            s.status = st
-            let _ = rt.always("occupancy-never-above-peak", s.leased <= s.peak)
+            let next = verify.Model.step(m, s, act)
+            let .Some { value: ns } = next else {
+                return verify.Check.fail("slots", verify.FailureKind.Custom("step"), "enabled action refused")
+            }
+            match (act) {
+                SlotAct.Lease { weight } => {
+                    let got = lease(s.cap, s.leased, weight)
+                    let .Some { value: after } = got else {
+                        return verify.Check.fail("slots", verify.FailureKind.Custom("lease-drift"), "implementation refused a model lease")
+                    }
+                    if after != ns.leased {
+                        return verify.Check.fail("slots", verify.FailureKind.Custom("lease-drift"), "implementation/model lease disagree")
+                    }
+                    rt.sometimes("lease_accepted", true)
+                }
+                SlotAct.Finish { weight } => {
+                    let got = release(s.leased, weight)
+                    let .Some { value: after } = got else {
+                        return verify.Check.fail("slots", verify.FailureKind.Custom("release-drift"), "implementation refused a model finish")
+                    }
+                    if after != ns.leased {
+                        return verify.Check.fail("slots", verify.FailureKind.Custom("release-drift"), "implementation/model release disagree")
+                    }
+                    rt.sometimes("finish_accepted", true)
+                }
+                SlotAct.Drop { to } => {
+                    let _ = to
+                    if ns.leased != s.leased || ns.live != s.live {
+                        return verify.Check.fail("slots", verify.FailureKind.Custom("drop-kill"), "capacity drop changed running leases")
+                    }
+                    rt.sometimes("capacity_dropped", true)
+                }
+                SlotAct.SetStatus { status } => {
+                    if !(ns.status == status) {
+                        return verify.Check.fail("slots", verify.FailureKind.Custom("status-drift"), "status transition mismatch")
+                    }
+                }
+            }
+            s = ns
+            rt.sometimes("inactive_lease_held", !(s.status is SlotStatus.Online) && s.leased > 0u64)
         }
-        let _ = rt.always("occupancy-never-above-peak", s.leased <= s.peak)
-        if rt.failed() { return verify.Check.fail("slots", verify.FailureKind.Custom("reach"), "reach failure") }
     }
     verify.Check.Pass
 }
 
-test "INV-SLOT-1/2 anti-vacuity: randomized simulation reaches lease, finish, drop and refusal" {
+test "INV-SLOT-1/2 anti-vacuity: randomized model walk matches implementation and reaches key states" {
     let reach: verify.ReachTracker = verify.ReachTracker.new()
     reach.expect(.Sometimes, "lease_accepted")
     reach.expect(.Sometimes, "finish_accepted")
     reach.expect(.Sometimes, "capacity_dropped")
-    reach.expect(.Reachable, "lease_refused")
+    reach.expect(.Sometimes, "inactive_lease_held")
     let proof = verify.simulate_with(
         "slots_reach",
-        verify.CampaignOptions { seed: 11u64, trials: 64u64, shrink_replays: 64u64 },
+        verify.CampaignOptions { seed: 11u64, trials: 128u64, shrink_replays: 64u64 },
         mut reach,
         slot_reach_body,
     )
@@ -245,7 +453,7 @@ test "lease requires weight <= free_slots and never underflows" {
     assert release(2u64, 2u64) == Option.Some { value: 0u64 }
 }
 
-test "slot capacity and lease properties hold across sampled inputs" {
+test "slot capacity, lease and release properties hold across sampled inputs" {
     verify.property(name: "slot_monotone", seed: 41u64, trials: 256u64, shrink_replays: 64u64) { mut t =>
         let cores: u64 = t.uint_span(0u64, 64u64)
         let mem: u64 = t.uint_span(0u64, 256u64)
@@ -267,6 +475,14 @@ test "slot capacity and lease properties hold across sampled inputs" {
         match lease(slots, leased, weight) {
             Option.Some { value } => value == leased + weight && value <= slots && can_lease(slots, leased, weight),
             Option.None => !can_lease(slots, leased, weight),
+        }
+    }
+    verify.property(name: "release_exact", seed: 43u64, trials: 256u64, shrink_replays: 64u64) { mut t =>
+        let leased: u64 = t.uint_span(0u64, 64u64)
+        let weight: u64 = t.uint_span(0u64, 64u64)
+        match release(leased, weight) {
+            Option.Some { value } => weight >= 1u64 && weight <= leased && value == leased - weight,
+            Option.None => weight == 0u64 || weight > leased,
         }
     }
 }

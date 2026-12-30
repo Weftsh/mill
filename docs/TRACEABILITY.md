@@ -53,5 +53,5 @@ Detailed invariant → model/test mapping lives in each `docs/invariants/*.md` f
 
 | Invariant | Model / test | Command | Status |
 |---|---|---|---|
-| INV-SLOT-1 | `src/slots_verify.blood`: exhaustive `SlotModel` (`Proof.Proved`), mutant `bug=1`, `ReachTracker`, capacity/lease properties; implementation `src/slots.blood` | `./scripts/gates.sh` | core proved; local CLI concurrency pending |
-| INV-SLOT-2 | `src/slots_verify.blood`: exhaustive `SlotModel` (`Proof.Proved`), mutant `bug=2`, lease finish/drop/status transitions | `./scripts/gates.sh` | core proved; local CLI concurrency pending |
+| INV-SLOT-1 | `src/slots_verify.blood`: exhaustive `SlotModel` (`Proof.Proved`), mutants `bug=1`/`bug=5`, `ReachTracker` walk over implementation `lease`/`release`, exhaustive transition-equivalence test, capacity/lease properties; implementation `src/slots.blood` | `./scripts/gates.sh` | core model proved + implementation transition equivalence; local CLI concurrency pending |
+| INV-SLOT-2 | `src/slots_verify.blood`: exhaustive `SlotModel` (`Proof.Proved`), mutants `bug=2`/`bug=3`/`bug=4`/`bug=5`, exhaustive lease/finish/drop/status transition equivalence and randomized implementation walk, `ReachTracker` | `./scripts/gates.sh` | core model proved + implementation transition equivalence; local CLI concurrency pending |

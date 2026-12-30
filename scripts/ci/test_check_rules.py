@@ -14,6 +14,112 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import check_rules  # noqa: E402
 
 SPDX = "// SPDX-License-Identifier: FSL-1.1-ALv2\n"
+CHECKOUT_SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+INSTALLER_SHA = "29e42b571c5a519500dd65a94a285d20ade25f9a953f78c935f139309b526251"
+
+WORKFLOW = (
+    "# SPDX-License-Identifier: FSL-1.1-ALv2\n"
+    "name: CI\n"
+    "on:\n"
+    "  pull_request:\n"
+    "  push:\n"
+    "    branches: [main]\n"
+    "permissions:\n"
+    "  contents: read\n"
+    "jobs:\n"
+    "  blood:\n"
+    "    name: blood\n"
+    "    runs-on: ubuntu-latest\n"
+    "    steps:\n"
+    f"      - uses: actions/checkout@{CHECKOUT_SHA}\n"
+    "        with:\n"
+    "          persist-credentials: false\n"
+    "      - name: Install pinned Blood\n"
+    "        env:\n"
+    f"          BLOOD_INSTALLER_SHA256: {INSTALLER_SHA}\n"
+    "        run: |\n"
+    "          version=$(cat .blood-version)\n"
+    '          curl -fsSL https://blood-lang.org/install.sh -o "$installer"\n'
+    '          echo "$BLOOD_INSTALLER_SHA256  $installer" | sha256sum -c -\n'
+    '          sh "$installer" --version "$version"\n'
+    "      - run: ./scripts/gates-blood.sh\n"
+    "  rules:\n"
+    "    name: rules\n"
+    "    runs-on: ubuntu-latest\n"
+    "    steps:\n"
+    f"      - uses: actions/checkout@{CHECKOUT_SHA}\n"
+    "        with:\n"
+    "          persist-credentials: false\n"
+    "      - run: ./scripts/gates-rules.sh\n"
+)
+
+RULES_MD = "# Rules\n\n" + "\n".join(f"| R-{i:02d} | rule | checker |" for i in range(1, 15)) + "\n"
+
+MERGER = (
+    "---\n"
+    "description: Merges pull requests\n"
+    "mode: subagent\n"
+    "model: console-anthropic/claude-sonnet-5-6\n"
+    "permissions:\n"
+    "  - action: read\n"
+    '    resource: "*"\n'
+    "    effect: allow\n"
+    "  - action: shell\n"
+    '    resource: "*"\n'
+    "    effect: deny\n"
+    '  - action: shell\n'
+    '    resource: "python3 scripts/agents/merge_pr.py *"\n'
+    "    effect: allow\n"
+    "  - action: edit\n"
+    '    resource: "*"\n'
+    "    effect: deny\n"
+    "  - action: subagent\n"
+    '    resource: "*"\n'
+    "    effect: deny\n"
+    "---\n"
+)
+
+REVIEWER = (
+    "---\n"
+    "description: Reviews pull requests\n"
+    "mode: subagent\n"
+    "model: console-anthropic/claude-sonnet-5-6\n"
+    "permissions:\n"
+    "  - action: shell\n"
+    '    resource: "*"\n'
+    "    effect: allow\n"
+    "  - action: edit\n"
+    '    resource: "*"\n'
+    "    effect: deny\n"
+    "  - action: subagent\n"
+    '    resource: "*"\n'
+    "    effect: deny\n"
+    "---\n"
+)
+
+QA = (
+    "---\n"
+    "description: Tests pull requests\n"
+    "mode: subagent\n"
+    "model: console-anthropic/claude-sonnet-5-6\n"
+    "permissions:\n"
+    "  - action: shell\n"
+    '    resource: "*"\n'
+    "    effect: allow\n"
+    "  - action: edit\n"
+    '    resource: "*"\n'
+    "    effect: deny\n"
+    "  - action: edit\n"
+    '    resource: "scripts/testing/*"\n'
+    "    effect: allow\n"
+    "  - action: edit\n"
+    '    resource: "src/*_verify.blood"\n'
+    "    effect: allow\n"
+    "  - action: subagent\n"
+    '    resource: "*"\n'
+    "    effect: deny\n"
+    "---\n"
+)
 
 MINIMAL_FILES = {
     ".blood-version": "0.0.28\n",
@@ -22,7 +128,7 @@ MINIMAL_FILES = {
         "Never describe this repository as open source.\n"
     ),
     "LICENSE.md": "FSL-1.1-ALv2\n",
-    "RULES.md": "# Rules\n\nR-01 source-available, not open source.\n",
+    "RULES.md": RULES_MD,
     "package.blood": SPDX + 'Package {\n    name: "mill"\n}\n',
     "package.lock": 'Lock {\n  deps: [LockedDep { name: "verify" }]\n}\n',
     "src/main.blood": SPDX + "namespace mill\n",
@@ -33,31 +139,19 @@ MINIMAL_FILES = {
         + "    let sp = verify.spec<SlotModel, u8, u8>(SlotModel {})\n"
         + "    let assert verify.Proof.Proved { .. } = sp.try_explore(.{ name: \"x\" }).verdict\n"
         + "    let rt: verify.ReachTracker = verify.ReachTracker.new()\n"
+        + '    rt.expect(.Sometimes, "x")\n'
+        + "    rt.assert_all()\n"
         + "    verify.assert_all_break([verify.breaks(\"m\", .Proved { .. })])\n"
         + "}\n"
     ),
-    ".github/workflows/ci.yml": (
+    ".github/workflows/ci.yml": WORKFLOW,
+    "scripts/gates.sh": (
+        "#!/usr/bin/env bash\n"
         "# SPDX-License-Identifier: FSL-1.1-ALv2\n"
-        "name: CI\n"
-        "on:\n"
-        "  pull_request:\n"
-        "  push:\n"
-        "    branches: [main]\n"
-        "permissions:\n"
-        "  contents: read\n"
-        "jobs:\n"
-        "  blood:\n"
-        "    name: blood\n"
-        "    runs-on: ubuntu-latest\n"
-        "    steps:\n"
-        "      - run: |\n"
-        "          version=$(cat .blood-version)\n"
-        "          ./scripts/gates-blood.sh\n"
-        "  rules:\n"
-        "    name: rules\n"
-        "    runs-on: ubuntu-latest\n"
-        "    steps:\n"
-        "      - run: ./scripts/gates-rules.sh\n"
+        "set -euo pipefail\n"
+        'here="$(cd "$(dirname "$0")" && pwd)"\n'
+        '"$here/gates-blood.sh"\n'
+        '"$here/gates-rules.sh"\n'
     ),
     "scripts/gates-blood.sh": (
         "#!/usr/bin/env bash\n"
@@ -66,39 +160,37 @@ MINIMAL_FILES = {
         "blood check\n"
         "blood lint\n"
         "blood test --frozen\n"
+        'blood build -o "$tmp/mill"\n'
     ),
     "scripts/gates-rules.sh": (
         "#!/usr/bin/env bash\n"
         "# SPDX-License-Identifier: FSL-1.1-ALv2\n"
         "set -euo pipefail\n"
         "python3 scripts/ci/check_rules.py\n"
+        "python3 -m unittest discover -s scripts/ci -p 'test_*.py'\n"
+        "python3 -m unittest discover -s scripts/agents -p 'test_*.py'\n"
     ),
     "scripts/agents/merge_pr.py": (
         "# SPDX-License-Identifier: FSL-1.1-ALv2\n"
         'REQUIRED_CHECKS = ("blood", "rules")\n'
+        'BLOCKING_LABELS = ("needs-fix",)\n'
+        'RULES_IMPACT = "Rules impact:"\n'
+        'ASSOCIATION = "authorAssociation"\n'
+        'MALFORMED = "MALFORMED"\n'
     ),
-    "scripts/agents/test_merge_pr.py": "# SPDX-License-Identifier: FSL-1.1-ALv2\n",
-    ".opencode/agents/reviewer.md": (
-        "---\n"
-        "description: Reviews pull requests\n"
-        "mode: subagent\n"
-        "model: console-anthropic/claude-sonnet-5-6\n"
-        "---\n"
+    "scripts/agents/test_merge_pr.py": (
+        "# SPDX-License-Identifier: FSL-1.1-ALv2\n"
+        "def test_untrusted_reviewer_verdict_is_ignored(): pass\n"
+        "def test_block_quoting_pass_line_is_blocked(): pass\n"
+        "def test_qa_fail_quoting_pass_line_is_blocked(): pass\n"
+        "def test_malformed_newer_review_verdict_is_blocked(): pass\n"
+        "def test_malformed_newer_qa_verdict_is_blocked(): pass\n"
+        "def test_needs_fix_label_blocks_merge(): pass\n"
+        "def test_missing_rules_impact_blocks_merge(): pass\n"
     ),
-    ".opencode/agents/qa.md": (
-        "---\n"
-        "description: Tests pull requests\n"
-        "mode: subagent\n"
-        "model: console-anthropic/claude-sonnet-5-6\n"
-        "---\n"
-    ),
-    ".opencode/agents/merger.md": (
-        "---\n"
-        "description: Merges pull requests\n"
-        "mode: subagent\n"
-        "model: console-anthropic/claude-sonnet-5-6\n"
-        "---\n"
-    ),
+    ".opencode/agents/reviewer.md": REVIEWER,
+    ".opencode/agents/qa.md": QA,
+    ".opencode/agents/merger.md": MERGER,
     "docs/process/agent-workflow.md": "# Agent workflow\n",
     "docs/process/lessons.md": "# Lessons\n",
 }
@@ -125,6 +217,13 @@ def rule_ids(overrides: dict[str, str | None] | None = None) -> set[str]:
         return {v.rule for v in check_rules.run_checks(root)}
 
 
+def messages(overrides: dict[str, str | None] | None = None) -> list[str]:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        write_repo(root, overrides)
+        return [v.render() for v in check_rules.run_checks(root)]
+
+
 class CheckRulesTests(unittest.TestCase):
     def test_clean_fixture_passes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -137,6 +236,12 @@ class CheckRulesTests(unittest.TestCase):
         self.assertIn(
             "R-01",
             rule_ids({"README.md": "# Mill\n\nWeft Factory is open source under MIT.\n"}),
+        )
+
+    def test_r01_open_source_claim_without_mit_is_rejected(self) -> None:
+        self.assertIn(
+            "R-01",
+            rule_ids({"README.md": "# Mill\n\nThe mill is an open-source project.\n"}),
         )
 
     def test_r01_negated_source_available_wording_passes(self) -> None:
@@ -169,6 +274,14 @@ class CheckRulesTests(unittest.TestCase):
         fake_pem = "-----BEGIN " + "PRIVATE KEY-----\n"
         self.assertIn("R-03", rule_ids({"docs/process/lessons.md": fake_pem}))
 
+    def test_r03_stripe_like_key_is_rejected(self) -> None:
+        fake = "sk_" + "live_" + "A" * 24
+        self.assertIn("R-03", rule_ids({"docs/process/lessons.md": f"key {fake}\n"}))
+
+    def test_r03_generic_credential_assignment_is_rejected(self) -> None:
+        fake = "API_KEY = '" + "B" * 20 + "'"
+        self.assertIn("R-03", rule_ids({"docs/process/lessons.md": fake + "\n"}))
+
     def test_r04_bad_blood_version_is_rejected(self) -> None:
         self.assertIn("R-04", rule_ids({".blood-version": "latest\n"}))
 
@@ -177,6 +290,25 @@ class CheckRulesTests(unittest.TestCase):
 
     def test_r04_missing_verify_lock_is_rejected(self) -> None:
         self.assertIn("R-04", rule_ids({"package.lock": None}))
+
+    def test_r04_unpinned_installer_is_rejected(self) -> None:
+        bad = WORKFLOW.replace(
+            f"          BLOOD_INSTALLER_SHA256: {INSTALLER_SHA}\n", ""
+        )
+        self.assertIn("R-04", rule_ids({".github/workflows/ci.yml": bad}))
+
+    def test_r04_unverified_installer_is_rejected(self) -> None:
+        bad = WORKFLOW.replace('echo "$BLOOD_INSTALLER_SHA256  $installer" | sha256sum -c -\n', "")
+        self.assertIn("R-04", rule_ids({".github/workflows/ci.yml": bad}))
+
+    def test_r04_piped_installer_is_rejected(self) -> None:
+        bad = (
+            WORKFLOW.replace(
+                '          curl -fsSL https://blood-lang.org/install.sh -o "$installer"\n', ""
+            ).replace('          sh "$installer" --version "$version"\n', "")
+            + "      - run: curl -fsSL https://blood-lang.org/install.sh | sh\n"
+        )
+        self.assertIn("R-04", rule_ids({".github/workflows/ci.yml": bad}))
 
     def test_r05_sqlite_is_rejected(self) -> None:
         self.assertIn(
@@ -206,19 +338,80 @@ class CheckRulesTests(unittest.TestCase):
             ),
         )
 
+    def test_r06_commented_out_gate_command_is_rejected(self) -> None:
+        bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace(
+            "blood test --frozen", "# blood test --frozen"
+        )
+        self.assertIn("R-06", rule_ids({"scripts/gates-blood.sh": bad}))
+
+    def test_r06_early_exit_zero_is_rejected(self) -> None:
+        bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace(
+            "blood check\n", "blood check\nexit 0\n"
+        )
+        self.assertIn("R-06", rule_ids({"scripts/gates-blood.sh": bad}))
+
+    def test_r06_gates_sh_missing_rules_gate_is_rejected(self) -> None:
+        bad = MINIMAL_FILES["scripts/gates.sh"].replace('"$here/gates-rules.sh"\n', "")
+        self.assertIn("R-06", rule_ids({"scripts/gates.sh": bad}))
+
+    def test_r06_commented_out_workflow_gate_is_rejected(self) -> None:
+        bad = WORKFLOW.replace(
+            "      - run: ./scripts/gates-rules.sh\n",
+            "      - run: \"# ./scripts/gates-rules.sh\"\n",
+        )
+        self.assertIn("R-06", rule_ids({".github/workflows/ci.yml": bad}))
+
     def test_r06_weakened_workflow_is_rejected(self) -> None:
-        workflow = MINIMAL_FILES[".github/workflows/ci.yml"] + "    continue-on-error: true\n"
+        workflow = WORKFLOW + "    continue-on-error: true\n"
         self.assertIn("R-06", rule_ids({".github/workflows/ci.yml": workflow}))
 
     def test_r07_write_permissions_and_secrets_are_rejected(self) -> None:
-        write = MINIMAL_FILES[".github/workflows/ci.yml"].replace(
-            "contents: read", "contents: write"
-        )
+        write = WORKFLOW.replace("contents: read", "contents: write")
         self.assertIn("R-07", rule_ids({".github/workflows/ci.yml": write}))
-        with_secret = MINIMAL_FILES[".github/workflows/ci.yml"].replace(
+        with_secret = WORKFLOW.replace(
             "./scripts/gates-rules.sh", "./scripts/gates-rules.sh ${{ secrets.TOKEN }}"
         )
         self.assertIn("R-07", rule_ids({".github/workflows/ci.yml": with_secret}))
+        with_bracket_secret = WORKFLOW.replace(
+            "./scripts/gates-rules.sh", "./scripts/gates-rules.sh ${{ secrets['TOKEN'] }}"
+        )
+        self.assertIn("R-07", rule_ids({".github/workflows/ci.yml": with_bracket_secret}))
+
+    def test_r07_job_level_permissions_are_rejected(self) -> None:
+        bad = WORKFLOW.replace(
+            "    runs-on: ubuntu-latest\n",
+            "    runs-on: ubuntu-latest\n    permissions: write-all\n",
+            1,
+        )
+        self.assertIn("R-07", rule_ids({".github/workflows/ci.yml": bad}))
+
+    def test_r07_pull_request_target_is_rejected(self) -> None:
+        bad = WORKFLOW.replace("  pull_request:\n", "  pull_request_target:\n")
+        self.assertIn("R-07", rule_ids({".github/workflows/ci.yml": bad}))
+
+    def test_r07_second_workflow_with_write_is_rejected(self) -> None:
+        extra = (
+            "# SPDX-License-Identifier: FSL-1.1-ALv2\n"
+            "name: Extra\n"
+            "on: pull_request\n"
+            "permissions: write-all\n"
+            "jobs:\n"
+            "  x:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - run: echo hi\n"
+        )
+        self.assertIn("R-07", rule_ids({".github/workflows/extra.yml": extra}))
+
+    def test_r07_unpinned_checkout_is_rejected(self) -> None:
+        bad = WORKFLOW.replace(
+            f"actions/checkout@{CHECKOUT_SHA}", "actions/checkout@v4"
+        )
+        self.assertIn("R-07", rule_ids({".github/workflows/ci.yml": bad}))
+
+    def test_r07_missing_persist_credentials_false_is_rejected(self) -> None:
+        bad = WORKFLOW.replace("          persist-credentials: false\n", "")
+        self.assertIn("R-07", rule_ids({".github/workflows/ci.yml": bad}))
 
     def test_r08_missing_verify_file_is_rejected(self) -> None:
         self.assertIn("R-08", rule_ids({"src/slots_verify.blood": None}))
@@ -230,8 +423,32 @@ class CheckRulesTests(unittest.TestCase):
         )
         self.assertIn("R-09", rule_ids({"src/slots_verify.blood": text}))
 
+    def test_r09_missing_proof_proved_is_rejected(self) -> None:
+        text = MINIMAL_FILES["src/slots_verify.blood"].replace(
+            "verify.Proof.Proved", "verify.Proof.Sampled"
+        )
+        self.assertIn("R-09", rule_ids({"src/slots_verify.blood": text}))
+
+    def test_r09_commented_out_proof_assertion_is_rejected(self) -> None:
+        text = MINIMAL_FILES["src/slots_verify.blood"].replace(
+            "let assert verify.Proof.Proved { .. } = sp.try_explore(.{ name: \"x\" }).verdict",
+            "// let assert verify.Proof.Proved { .. } = sp.try_explore(.{ name: \"x\" }).verdict\n"
+            "    let _p = sp.try_explore(.{ name: \"x\" }).verdict",
+        )
+        self.assertIn("R-09", rule_ids({"src/slots_verify.blood": text}))
+
     def test_r09_missing_reach_tracker_is_rejected(self) -> None:
         text = MINIMAL_FILES["src/slots_verify.blood"].replace("ReachTracker", "Nothing")
+        self.assertIn("R-09", rule_ids({"src/slots_verify.blood": text}))
+
+    def test_r09_missing_reach_expectation_is_rejected(self) -> None:
+        text = MINIMAL_FILES["src/slots_verify.blood"].replace(
+            '    rt.expect(.Sometimes, "x")\n', ""
+        )
+        self.assertIn("R-09", rule_ids({"src/slots_verify.blood": text}))
+
+    def test_r09_missing_reach_assertion_is_rejected(self) -> None:
+        text = MINIMAL_FILES["src/slots_verify.blood"].replace("    rt.assert_all()\n", "")
         self.assertIn("R-09", rule_ids({"src/slots_verify.blood": text}))
 
     def test_r09_missing_mutation_is_rejected(self) -> None:
@@ -248,6 +465,58 @@ class CheckRulesTests(unittest.TestCase):
 
     def test_r10_missing_merge_guard_is_rejected(self) -> None:
         self.assertIn("R-10", rule_ids({"scripts/agents/merge_pr.py": None}))
+
+    def test_r10_merger_trailing_deny_overrides_allow(self) -> None:
+        swapped = MERGER.replace(
+            "  - action: shell\n"
+            '    resource: "*"\n'
+            "    effect: deny\n"
+            "  - action: shell\n"
+            '    resource: "python3 scripts/agents/merge_pr.py *"\n'
+            "    effect: allow\n",
+            "  - action: shell\n"
+            '    resource: "python3 scripts/agents/merge_pr.py *"\n'
+            "    effect: allow\n"
+            "  - action: shell\n"
+            '    resource: "*"\n'
+            "    effect: deny\n",
+        )
+        self.assertIn("R-10", rule_ids({".opencode/agents/merger.md": swapped}))
+
+    def test_r10_qa_cannot_edit_production_files(self) -> None:
+        bad = QA.replace(
+            "  - action: edit\n"
+            '    resource: "*"\n'
+            "    effect: deny\n",
+            "",
+        ).replace(
+            "---\n",
+            "  - action: edit\n"
+            '    resource: "*"\n'
+            "    effect: deny\n"
+            "---\n",
+            2,
+        )
+        self.assertIn("R-10", rule_ids({".opencode/agents/qa.md": bad}))
+
+    def test_r10_merge_guard_must_enforce_needs_fix_and_rules_impact(self) -> None:
+        guard = MINIMAL_FILES["scripts/agents/merge_pr.py"].replace(
+            'BLOCKING_LABELS = ("needs-fix",)\n', ""
+        )
+        self.assertIn("R-10", rule_ids({"scripts/agents/merge_pr.py": guard}))
+        guard2 = MINIMAL_FILES["scripts/agents/merge_pr.py"].replace(
+            'RULES_IMPACT = "Rules impact:"\n', ""
+        )
+        self.assertIn("R-10", rule_ids({"scripts/agents/merge_pr.py": guard2}))
+
+    def test_r10_merge_guard_needs_regression_tests(self) -> None:
+        bad = MINIMAL_FILES["scripts/agents/test_merge_pr.py"].replace(
+            "test_needs_fix_label_blocks_merge", "test_removed"
+        )
+        self.assertIn("R-10", rule_ids({"scripts/agents/test_merge_pr.py": bad}))
+
+    def test_r12_rules_doc_must_define_all_rule_ids(self) -> None:
+        self.assertIn("R-12", rule_ids({"RULES.md": "# Rules\n"}))
 
 
 if __name__ == "__main__":

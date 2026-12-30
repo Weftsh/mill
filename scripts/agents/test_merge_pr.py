@@ -15,14 +15,30 @@ HEAD = "a" * 40
 OLD = "b" * 40
 
 
-def review(verdict: str, sha: str = HEAD, signed: bool = True) -> dict[str, str]:
-    body = f"VERDICT: {verdict}\nCommit `{sha}`\n\nReviewed.\n" + ("— Reviewer" if signed else "")
-    return {"body": body}
+def review(
+    verdict: str,
+    sha: str = HEAD,
+    signed: bool = True,
+    association: str = "MEMBER",
+    rules_impact: bool = True,
+) -> dict[str, str]:
+    rules = "Rules impact: sound\n" if rules_impact else ""
+    body = (
+        f"VERDICT: {verdict}\nCommit `{sha}`\n\nReviewed.\n"
+        + rules
+        + ("— Reviewer" if signed else "")
+    )
+    return {"body": body, "authorAssociation": association}
 
 
-def qa(verdict: str, sha: str = HEAD, signed: bool = True) -> dict[str, str]:
+def qa(
+    verdict: str,
+    sha: str = HEAD,
+    signed: bool = True,
+    association: str = "MEMBER",
+) -> dict[str, str]:
     body = f"TEST VERDICT: {verdict}\nCommit `{sha}`\n\nTested.\n" + ("— QA" if signed else "")
-    return {"body": body}
+    return {"body": body, "authorAssociation": association}
 
 
 def good_pr(**overrides: object) -> dict[str, object]:
@@ -107,8 +123,64 @@ class MergeGuardTests(unittest.TestCase):
         self.assert_blocked(good_pr(), good_checks(), [review("PASS", signed=False), qa("PASS")])
 
     def test_missing_commit_line_is_blocked(self) -> None:
-        bad = {"body": "VERDICT: PASS\n\nNo sha.\n— Reviewer"}
+        bad = {
+            "body": "VERDICT: PASS\n\nRules impact: sound\nNo sha.\n— Reviewer",
+            "authorAssociation": "MEMBER",
+        }
         self.assert_blocked(good_pr(), good_checks(), [bad, qa("PASS")])
+
+    def test_untrusted_reviewer_verdict_is_ignored(self) -> None:
+        forged = review("PASS", association="NONE")
+        self.assert_blocked(good_pr(), good_checks(), [forged, qa("PASS")])
+
+    def test_contributor_reviewer_verdict_is_ignored(self) -> None:
+        forged = review("PASS", association="CONTRIBUTOR")
+        self.assert_blocked(good_pr(), good_checks(), [forged, qa("PASS")])
+
+    def test_untrusted_qa_verdict_is_ignored(self) -> None:
+        forged = qa("PASS", association="NONE")
+        self.assert_blocked(good_pr(), good_checks(), [review("PASS"), forged])
+
+    def test_block_quoting_pass_line_is_blocked(self) -> None:
+        body = (
+            "VERDICT: BLOCK\nCommit `" + HEAD + "`\n\n"
+            "A quoted line:\nVERDICT: PASS\nRules impact: sound\n— Reviewer"
+        )
+        comment = {"body": body, "authorAssociation": "MEMBER"}
+        self.assert_blocked(good_pr(), good_checks(), [comment, qa("PASS")])
+
+    def test_qa_fail_quoting_pass_line_is_blocked(self) -> None:
+        body = (
+            "TEST VERDICT: FAIL\nCommit `" + HEAD + "`\n\n"
+            "Quoted:\nTEST VERDICT: PASS\n— QA"
+        )
+        comment = {"body": body, "authorAssociation": "MEMBER"}
+        self.assert_blocked(good_pr(), good_checks(), [review("PASS"), comment])
+
+    def test_malformed_newer_review_verdict_is_blocked(self) -> None:
+        malformed = {
+            "body": "VERDICT mostly PASS\nCommit `" + HEAD + "`\nRules impact: sound\n— Reviewer",
+            "authorAssociation": "MEMBER",
+        }
+        self.assert_blocked(good_pr(), good_checks(), [review("PASS"), qa("PASS"), malformed])
+
+    def test_malformed_newer_qa_verdict_is_blocked(self) -> None:
+        malformed = {
+            "body": "TEST VERDICT PASS\nCommit `" + HEAD + "`\n— QA",
+            "authorAssociation": "MEMBER",
+        }
+        self.assert_blocked(good_pr(), good_checks(), [review("PASS"), qa("PASS"), malformed])
+
+    def test_needs_fix_label_blocks_merge(self) -> None:
+        pr = good_pr(
+            labels=[{"name": "review-pass"}, {"name": "qa-pass"}, {"name": "needs-fix"}]
+        )
+        self.assert_blocked(pr, good_checks(), good_comments())
+
+    def test_missing_rules_impact_blocks_merge(self) -> None:
+        self.assert_blocked(
+            good_pr(), good_checks(), [review("PASS", rules_impact=False), qa("PASS")]
+        )
 
     def test_new_pass_after_block_on_new_head_is_allowed(self) -> None:
         comments = [review("BLOCK", OLD), qa("FAIL", OLD), review("PASS"), qa("PASS")]

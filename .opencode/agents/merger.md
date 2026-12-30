@@ -13,11 +13,11 @@ permissions:
     resource: "*"
     effect: allow
   - action: shell
-    resource: "python3 scripts/agents/merge_pr.py *"
-    effect: allow
-  - action: shell
     resource: "*"
     effect: deny
+  - action: shell
+    resource: "python3 scripts/agents/merge_pr.py *"
+    effect: allow
   - action: edit
     resource: "*"
     effect: deny

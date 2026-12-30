@@ -14,11 +14,18 @@ jobs:
     name: blood
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install pinned Blood
+        env:
+          BLOOD_INSTALLER_SHA256: 29e42b571c5a519500dd65a94a285d20ade25f9a953f78c935f139309b526251
         run: |
           version="$(tr -d '[:space:]' < .blood-version)"
-          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$version"
+          installer="$RUNNER_TEMP/blood-install.sh"
+          curl -fsSL --proto '=https' --tlsv1.2 https://blood-lang.org/install.sh -o "$installer"
+          echo "$BLOOD_INSTALLER_SHA256  $installer" | sha256sum -c -
+          sh "$installer" --version "$version"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Blood gates
         run: ./scripts/gates-blood.sh
@@ -27,6 +34,8 @@ jobs:
     name: rules
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Rule and tooling checks
         run: ./scripts/gates-rules.sh

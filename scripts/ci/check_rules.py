@@ -9,6 +9,7 @@ Exit 0 when every check passes, 1 on any violation.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import os
 import re
 import sys
@@ -20,29 +21,43 @@ TEXT_SUFFIXES = {".blood", ".py", ".sh", ".yml", ".yaml"}
 SKIP_DIRS = {".git", ".blood", "node_modules", "__pycache__", ".venv"}
 SKIP_FILES = {".DS_Store"}
 ROOT_SPDX_FILES = ("package.blood",)
-RULES_DOCS = ("RULES.md",)
 REQUIRED_CHECK_NAMES = ("blood", "rules")
 
 # Assembled from pieces so this file does not match its own secret scan.
 SECRET_PATTERNS = [
     ("anthropic key", re.compile(r"sk-ant-" + r"[A-Za-z0-9_\-]{20,}")),
+    ("stripe secret key", re.compile(r"(?:sk|rk)_live_" + r"[0-9A-Za-z]{16,}")),
     ("aws access key", re.compile(r"AKIA" + r"[0-9A-Z]{16}")),
     ("github token", re.compile(r"gh[pousr]_" + r"[A-Za-z0-9]{20,}")),
     ("github fine-grained token", re.compile(r"github_pat_" + r"[A-Za-z0-9_]{20,}")),
+    ("gitlab token", re.compile(r"glpat-" + r"[A-Za-z0-9_\-]{20,}")),
+    ("google api key", re.compile(r"AIza" + r"[0-9A-Za-z_\-]{30,}")),
+    ("npm token", re.compile(r"npm_" + r"[0-9A-Za-z]{30,}")),
     ("slack token", re.compile(r"xox[baprs]-" + r"[A-Za-z0-9\-]{10,}")),
     ("private key", re.compile(r"-----BEGIN " + r"(?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
     ("postgres URI with password", re.compile(r"postgres(?:ql)?://" + r"[^/\s:@]+:[^/\s@]+@")),
     ("anthropic env assignment", re.compile(r"ANTHROPIC_API_KEY\s*=\s*" + r"'?[A-Za-z0-9_\-]{16,}")),
+    (
+        "generic credential assignment",
+        re.compile(
+            r"(?i)\b(?:api[_-]?key|secret[_-]?key|access[_-]?key|auth[_-]?token|password)"
+            + r"\s*[:=]\s*['\"]?[A-Za-z0-9_\-]{16,}"
+        ),
+    ),
+    (
+        "authorization bearer literal",
+        re.compile(r"(?i)authorization\s*:\s*bearer\s+" + r"[A-Za-z0-9._\-]{20,}"),
+    ),
 ]
 
+SUBJECT = r"\b(?:weft factory|weftsh/mill|this repository|this repo|the mill|mill)\b"
 OPEN_SOURCE_CLAIM = re.compile(
-    r"(?i)\b(?:weft factory|weftsh/mill|this repository|this repo|the mill)\b"
-    r"[^.\n]{0,60}\b(?:is|are|be|as)\b[^.\n]{0,25}\bopen[- ]source\b"
+    r"(?i)" + SUBJECT + r"[^.\n]{0,80}\bopen[- ]source\b"
 )
 MIT_CLAIM = re.compile(
-    r"(?i)\b(?:weft factory|weftsh/mill|this repository)\b[^.\n]{0,40}"
-    r"\b(?:is|are|licensed under)\s+(?:the\s+)?MIT\b"
+    r"(?i)" + SUBJECT + r"[^.\n]{0,80}\b(?:is|are|licensed under|under|as)\s+(?:the\s+)?MIT\b"
 )
+NEGATION = re.compile(r"(?i)\b(?:not|never|nor|no|without|instead of|rather than)\b")
 WEAKENING_TOKENS = (
     "continue-on-error",
     "|| true",
@@ -52,6 +67,22 @@ WEAKENING_TOKENS = (
     "@ignore",
     "#[ignore]",
 )
+GATE_ACTIVE_COMMANDS = {
+    "scripts/gates-blood.sh": (
+        "blood check",
+        "blood lint",
+        "blood test --frozen",
+    ),
+    "scripts/gates-rules.sh": (
+        "python3 scripts/ci/check_rules.py",
+        "python3 -m unittest discover -s scripts/ci -p 'test_*.py'",
+        "python3 -m unittest discover -s scripts/agents -p 'test_*.py'",
+    ),
+    "scripts/gates.sh": (
+        '"$here/gates-blood.sh"',
+        '"$here/gates-rules.sh"',
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -100,6 +131,16 @@ def first_lines(text: str, n: int = 3) -> str:
     return "\n".join(text.splitlines()[:n])
 
 
+def active_lines(text: str) -> list[tuple[int, str]]:
+    out: list[tuple[int, str]] = []
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        out.append((lineno, stripped))
+    return out
+
+
 def check_spdx(root: Path, files: list[tuple[str, str]]) -> list[Violation]:
     out: list[Violation] = []
     for rel, text in files:
@@ -116,6 +157,16 @@ def check_spdx(root: Path, files: list[tuple[str, str]]) -> list[Violation]:
     return out
 
 
+def _negated(line: str, match: re.Match[str]) -> bool:
+    if NEGATION.search(line[: match.end()]):
+        return True
+    prefix = line[: match.end()]
+    return bool(
+        re.search(r"(?i)\bsource-available\b", prefix)
+        and re.search(r"(?i)\b(?:imported|third[- ]party|dependencies|only for)\b", line)
+    )
+
+
 def check_labeling(root: Path, files: list[tuple[str, str]]) -> list[Violation]:
     out: list[Violation] = []
     for required in ("README.md", "LICENSE.md"):
@@ -127,15 +178,17 @@ def check_labeling(root: Path, files: list[tuple[str, str]]) -> list[Violation]:
             continue
         for lineno, line in enumerate(text.splitlines(), start=1):
             for match in OPEN_SOURCE_CLAIM.finditer(line):
-                snippet = match.group(0)
-                prefix = re.split(r"[.;\n]", line[: match.start()])[-1]
-                if re.search(r"(?i)\b(not|never|nor|no|without)\b", prefix + " " + snippet):
+                if _negated(line, match):
                     continue
                 out.append(
-                    Violation("R-01", rel, lineno, f"claims open source: {snippet!r}")
+                    Violation("R-01", rel, lineno, f"claims open source: {match.group(0)!r}")
                 )
             for match in MIT_CLAIM.finditer(line):
-                out.append(Violation("R-01", rel, lineno, f"claims MIT license: {match.group(0)!r}"))
+                if _negated(line, match):
+                    continue
+                out.append(
+                    Violation("R-01", rel, lineno, f"claims MIT license: {match.group(0)!r}")
+                )
     return out
 
 
@@ -160,9 +213,24 @@ def check_blood_pin(root: Path, files: list[tuple[str, str]]) -> list[Violation]
     lock = read_text(root, "package.lock")
     if lock is None or "verify" not in lock:
         out.append(Violation("R-04", "package.lock", 1, "must exist and lock the verify package"))
-    workflow = read_text(root, ".github/workflows/ci.yml") or ""
+    workflow_rel = ".github/workflows/ci.yml"
+    workflow = read_text(root, workflow_rel) or ""
     if ".blood-version" not in workflow:
-        out.append(Violation("R-04", ".github/workflows/ci.yml", 1, "must install the pinned Blood version from .blood-version"))
+        out.append(
+            Violation("R-04", workflow_rel, 1, "must install the pinned Blood version from .blood-version")
+        )
+    if not re.search(r"(?m)^\s*BLOOD_INSTALLER_SHA256:\s*[0-9a-f]{64}\s*$", workflow):
+        out.append(
+            Violation("R-04", workflow_rel, 1, "must pin the Blood installer with BLOOD_INSTALLER_SHA256")
+        )
+    if "sha256sum -c" not in workflow:
+        out.append(
+            Violation("R-04", workflow_rel, 1, "must verify the Blood installer checksum before running it")
+        )
+    if re.search(r"curl[^\n|]*\|\s*(?:sh|bash)", workflow):
+        out.append(
+            Violation("R-04", workflow_rel, 1, "must not pipe the Blood installer directly to a shell")
+        )
     for rel, _text in files:
         if rel.startswith("src/") and Path(rel).suffix != ".blood":
             out.append(Violation("R-04", rel, 1, "src/ may contain only .blood first-party logic"))
@@ -190,60 +258,108 @@ def check_gates(root: Path, files: list[tuple[str, str]]) -> list[Violation]:
     if workflow is None:
         out.append(Violation("R-06", workflow_rel, 1, "CI workflow is required"))
         return out
-    blood_rel = "scripts/gates-blood.sh"
-    rules_rel = "scripts/gates-rules.sh"
-    units = {
-        blood_rel: ("blood check", "blood lint", "blood test --frozen"),
-        rules_rel: ("scripts/ci/check_rules.py",),
-    }
-    for rel, commands in units.items():
+
+    for rel, commands in GATE_ACTIVE_COMMANDS.items():
         text = read_text(root, rel)
         if text is None:
             out.append(Violation("R-06", rel, 1, "gate script is required"))
             continue
+        lines = active_lines(text)
+        active = [line for _lineno, line in lines]
+        if "set -euo pipefail" not in active:
+            out.append(Violation("R-06", rel, 1, "gate script must enable `set -euo pipefail`"))
         for command in commands:
-            if command not in text:
-                out.append(Violation("R-06", rel, 1, f"gate script must run `{command}`"))
-        for lineno, line in enumerate(text.splitlines(), start=1):
+            if command not in active:
+                out.append(
+                    Violation("R-06", rel, 1, f"gate script must actively run `{command}`")
+                )
+        if rel == "scripts/gates-blood.sh" and not any(
+            line.startswith("blood build ") for line in active
+        ):
+            out.append(Violation("R-06", rel, 1, "gate script must actively run `blood build`"))
+        for lineno, line in lines:
+            if re.fullmatch(r"exit(?:\s+0)?", line):
+                out.append(Violation("R-06", rel, lineno, "gate script must not exit early"))
             for token in WEAKENING_TOKENS:
                 if token in line:
                     out.append(Violation("R-06", rel, lineno, f"weakening token `{token}`"))
-    if blood_rel not in workflow:
-        out.append(Violation("R-06", workflow_rel, 1, f"CI must run `{blood_rel}`"))
-    if rules_rel not in workflow:
-        out.append(Violation("R-06", workflow_rel, 1, f"CI must run `{rules_rel}`"))
-    if "pull_request" not in workflow:
-        out.append(Violation("R-06", workflow_rel, 1, "CI must run on pull_request"))
-    if "push:" not in workflow or "main" not in workflow:
+
+    workflow_active = [line for _lineno, line in active_lines(workflow)]
+    for rel in ("scripts/gates-blood.sh", "scripts/gates-rules.sh"):
+        pattern = re.compile(r"^(?:-\s*)?run:\s*\./" + re.escape(rel) + r"\s*$")
+        if not any(pattern.match(line) for line in workflow_active):
+            out.append(Violation("R-06", workflow_rel, 1, f"CI must actively run `./{rel}`"))
+    for token in ("pull_request", "push:"):
+        if not any(token in line for line in workflow_active):
+            out.append(Violation("R-06", workflow_rel, 1, f"CI must run on `{token}`"))
+    if not any(line.startswith("branches:") and "main" in line for line in workflow_active):
         out.append(Violation("R-06", workflow_rel, 1, "CI must run on push to main"))
     for name in REQUIRED_CHECK_NAMES:
         if not re.search(rf"(?m)^\s*name:\s*{re.escape(name)}\s*$", workflow):
             out.append(Violation("R-10", workflow_rel, 1, f"CI job `{name}` is a required merge check"))
-    for rel in (workflow_rel, blood_rel, rules_rel):
+    for rel in (workflow_rel, *GATE_ACTIVE_COMMANDS):
         text = read_text(root, rel)
         if text is None:
             continue
-        for lineno, line in enumerate(text.splitlines(), start=1):
+        for lineno, line in active_lines(text):
             for token in WEAKENING_TOKENS:
                 if token in line:
                     out.append(Violation("R-06", rel, lineno, f"weakening token `{token}`"))
     return out
 
 
-def check_ci_permissions(root: Path) -> list[Violation]:
+def check_ci_permissions(root: Path, files: list[tuple[str, str]]) -> list[Violation]:
     out: list[Violation] = []
-    rel = ".github/workflows/ci.yml"
-    text = read_text(root, rel)
-    if text is None:
-        return out
-    if not re.search(r"(?m)^\s*permissions:\s*$", text) or not re.search(
-        r"(?m)^\s*contents:\s*read\s*$", text
-    ):
-        out.append(Violation("R-07", rel, 1, "CI must declare top-level permissions with contents: read"))
-    if re.search(r"(?m)^\s*contents:\s*write\s*$", text):
-        out.append(Violation("R-07", rel, 1, "CI must not request contents: write"))
-    if re.search(r"\bsecrets\.", text):
-        out.append(Violation("R-07", rel, 1, "CI workflow must not reference secrets"))
+    workflows = [
+        (rel, text)
+        for rel, text in files
+        if rel.startswith(".github/workflows/") and rel.endswith((".yml", ".yaml"))
+    ]
+    for rel, text in workflows:
+        lines = text.splitlines()
+        if not any(line == "permissions:" for line in lines):
+            out.append(
+                Violation("R-07", rel, 1, "workflow must declare top-level `permissions:`")
+            )
+        if not re.search(r"(?m)^\s+contents:\s*read\s*$", text):
+            out.append(
+                Violation("R-07", rel, 1, "workflow must grant `contents: read`")
+            )
+        for lineno, line in enumerate(lines, start=1):
+            if re.match(r"^[ \t]+permissions\s*:", line):
+                out.append(
+                    Violation("R-07", rel, lineno, "job-level permissions are forbidden")
+                )
+            if re.search(r"\bwrite-all\b", line) or re.search(r":\s*write\b", line):
+                out.append(Violation("R-07", rel, lineno, "workflow must not request write"))
+            if "pull_request_target" in line:
+                out.append(
+                    Violation("R-07", rel, lineno, "pull_request_target is forbidden")
+                )
+            if re.search(r"\bsecrets\s*(?:\.|\[)", line):
+                out.append(
+                    Violation("R-07", rel, lineno, "workflow must not reference secrets")
+                )
+        checkouts = re.findall(
+            r"(?m)^\s*(?:-\s*)?uses:\s*(actions/checkout@\S+)", text
+        )
+        for target in checkouts:
+            if not re.fullmatch(r"actions/checkout@[0-9a-f]{40}", target):
+                out.append(
+                    Violation("R-07", rel, 1, f"`{target}` must be pinned to a 40-char commit SHA")
+                )
+        persist = len(
+            re.findall(r"(?m)^\s+persist-credentials:\s*false\s*$", text)
+        )
+        if len(checkouts) > persist:
+            out.append(
+                Violation(
+                    "R-07",
+                    rel,
+                    1,
+                    "every actions/checkout must set `persist-credentials: false`",
+                )
+            )
     return out
 
 
@@ -270,19 +386,70 @@ def check_proof_strength(files: list[tuple[str, str]]) -> list[Violation]:
     for rel, text in files:
         if not (rel.startswith("src/") and rel.endswith(".blood")) and not rel.startswith("scripts/testing/"):
             continue
+        code = re.sub(r"(?m)//.*$", "", text)
         lines = text.splitlines()
         for lineno, line in enumerate(lines, start=1):
-            if ".verdict.assert_ok(" in line:
+            if re.search(r"\.verdict\s*\.assert_ok\s*\(", line):
                 out.append(Violation("R-09", rel, lineno, "do not accept a verdict with assert_ok; assert Proof.Proved"))
-        if "verify.spec<" not in text:
+            if re.search(r"assert\s+verify\.Proof\.(?:Sampled|Bounded|Unknown)", line):
+                out.append(Violation("R-09", rel, lineno, "weak proof verdicts are not accepted as proofs"))
+        if "verify.spec<" not in code:
             continue
-        if not any(token in text for token in ("Proof.Proved", "assert_proved", "assert_all_break")):
-            out.append(Violation("R-09", rel, 1, "model test must assert Proof.Proved or mutation break"))
-        if "ReachTracker" not in text:
+        if not re.search(r"let\s+assert\s+verify\.Proof\.Proved\s*\{", code):
+            out.append(Violation("R-09", rel, 1, "model test must assert `let assert verify.Proof.Proved { .. }`"))
+        if "ReachTracker" not in code:
             out.append(Violation("R-09", rel, 1, "model test must include ReachTracker anti-vacuity"))
-        if not any(token in text for token in ("verify.breaks", "assert_all_break", "verify.break")):
+        for token in (".expect(", ".assert_all()"):
+            if token not in code:
+                out.append(Violation("R-09", rel, 1, f"ReachTracker must use `{token}`"))
+        if "verify.breaks" not in code:
             out.append(Violation("R-09", rel, 1, "model must include a verify.breaks mutation check"))
+        if "assert_all_break" not in code:
+            out.append(Violation("R-09", rel, 1, "model must assert mutation break results with assert_all_break"))
     return out
+
+
+def _front_matter_permissions(text: str) -> list[dict[str, str]]:
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return []
+    try:
+        end = next(i for i in range(1, len(lines)) if lines[i].strip() == "---")
+    except StopIteration:
+        return []
+    rules: list[dict[str, str]] = []
+    in_perms = False
+    cur: dict[str, str] = {}
+    for line in lines[1:end]:
+        if re.match(r"^permissions:\s*$", line):
+            in_perms = True
+            continue
+        if not in_perms:
+            continue
+        if re.match(r"^\S", line):
+            break
+        m = re.match(r"^\s*-\s*action:\s*(\S+)\s*$", line)
+        if m:
+            if cur:
+                rules.append(cur)
+            cur = {"action": m.group(1)}
+            continue
+        m = re.match(r"^\s*(resource|effect):\s*(.+?)\s*$", line)
+        if m and cur:
+            cur[m.group(1)] = m.group(2).strip().strip("\"'")
+    if cur:
+        rules.append(cur)
+    return [r for r in rules if {"action", "resource", "effect"} <= r.keys()]
+
+
+def _permission_decision(rules: list[dict[str, str]], action: str, resource: str) -> str:
+    decision = "unset"
+    for rule in rules:
+        if rule["action"] != action:
+            continue
+        if fnmatch.fnmatchcase(resource, rule["resource"]):
+            decision = rule["effect"]
+    return decision
 
 
 def check_agent_flow(root: Path) -> list[Violation]:
@@ -299,18 +466,75 @@ def check_agent_flow(root: Path) -> list[Violation]:
             out.append(Violation("R-10", rel, 1, "must be a subagent or all-mode agent"))
         if not re.search(r"(?m)^description:\s*\S", text):
             out.append(Violation("R-10", rel, 1, "must have a description"))
-        for heading in ("---",):
-            if not text.startswith(heading):
-                out.append(Violation("R-10", rel, 1, "must start with front matter"))
-    guard = read_text(root, "scripts/agents/merge_pr.py")
+        if not text.startswith("---"):
+            out.append(Violation("R-10", rel, 1, "must start with front matter"))
+        rules = _front_matter_permissions(text)
+        if name == "merger":
+            expectations = (
+                ("shell", "python3 scripts/agents/merge_pr.py 1", "allow"),
+                ("shell", "python3 scripts/agents/merge_pr.py 1 --merge", "allow"),
+                ("shell", "gh pr merge 1", "deny"),
+                ("edit", "src/main.blood", "deny"),
+                ("subagent", "x", "deny"),
+            )
+        elif name == "reviewer":
+            expectations = (
+                ("shell", "python3 scripts/agents/merge_pr.py 1", "allow"),
+                ("edit", "src/main.blood", "deny"),
+                ("subagent", "x", "deny"),
+            )
+        else:
+            expectations = (
+                ("shell", "gh pr comment 1 --body x", "allow"),
+                ("edit", "scripts/testing/check.py", "allow"),
+                ("edit", "src/slots_verify.blood", "allow"),
+                ("edit", "src/slots.blood", "deny"),
+                ("subagent", "x", "deny"),
+            )
+        for action, resource, want in expectations:
+            got = _permission_decision(rules, action, resource)
+            if got != want:
+                out.append(
+                    Violation(
+                        "R-10",
+                        rel,
+                        1,
+                        f"permission for {action} {resource!r} is {got}, expected {want} (last matching rule wins)",
+                    )
+                )
+    guard_rel = "scripts/agents/merge_pr.py"
+    guard = read_text(root, guard_rel)
     if guard is None:
-        out.append(Violation("R-10", "scripts/agents/merge_pr.py", 1, "merge guard is required"))
+        out.append(Violation("R-10", guard_rel, 1, "merge guard is required"))
     else:
         for check_name in REQUIRED_CHECK_NAMES:
             if f'"{check_name}"' not in guard:
-                out.append(Violation("R-10", "scripts/agents/merge_pr.py", 1, f"must require check `{check_name}`"))
-    if read_text(root, "scripts/agents/test_merge_pr.py") is None:
-        out.append(Violation("R-10", "scripts/agents/test_merge_pr.py", 1, "merge guard needs tests"))
+                out.append(Violation("R-10", guard_rel, 1, f"must require check `{check_name}`"))
+        for marker in ('"needs-fix"', "authorAssociation", "Rules impact:", "MALFORMED"):
+            if marker not in guard:
+                out.append(Violation("R-10", guard_rel, 1, f"must enforce `{marker}`"))
+    guard_tests_rel = "scripts/agents/test_merge_pr.py"
+    guard_tests = read_text(root, guard_tests_rel)
+    if guard_tests is None:
+        out.append(Violation("R-10", guard_tests_rel, 1, "merge guard needs tests"))
+    else:
+        for required_test in (
+            "test_untrusted_reviewer_verdict_is_ignored",
+            "test_block_quoting_pass_line_is_blocked",
+            "test_qa_fail_quoting_pass_line_is_blocked",
+            "test_malformed_newer_review_verdict_is_blocked",
+            "test_malformed_newer_qa_verdict_is_blocked",
+            "test_needs_fix_label_blocks_merge",
+            "test_missing_rules_impact_blocks_merge",
+        ):
+            if required_test not in guard_tests:
+                out.append(
+                    Violation("R-10", guard_tests_rel, 1, f"missing regression test `{required_test}`")
+                )
+    rules_md = read_text(root, "RULES.md") or ""
+    for number in range(1, 15):
+        if f"R-{number:02d}" not in rules_md:
+            out.append(Violation("R-12", "RULES.md", 1, f"RULES.md must define R-{number:02d}"))
     for rel in ("RULES.md", "docs/process/agent-workflow.md", "docs/process/lessons.md"):
         if read_text(root, rel) is None:
             out.append(Violation("R-12", rel, 1, "rules/workflow/lessons document is required"))
@@ -326,7 +550,7 @@ def run_checks(root: Path) -> list[Violation]:
     violations += check_blood_pin(root, files)
     violations += check_postgres_only(root, files)
     violations += check_gates(root, files)
-    violations += check_ci_permissions(root)
+    violations += check_ci_permissions(root, files)
     violations += check_module_tests(root, files)
     violations += check_proof_strength(files)
     violations += check_agent_flow(root)

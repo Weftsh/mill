@@ -13,10 +13,10 @@ summary: Current state of the Weft Factory plan and implementation.
 ## Implemented
 
 - Blood `0.0.28` pinned in `.blood-version`, `package.blood` and `package.lock` (with `pkg/verify`).
-- Slot capacity and lease core in `src/slots.blood`; verification in `src/slots_verify.blood`: exhaustive slot/lease model reaches `.Proved`, two mutants are caught by `verify.breaks` (`INV-SLOT-1`, `INV-SLOT-2`), `ReachTracker` anti-vacuity passes, and capacity/lease property tests run with fixed seeds. Local CLI concurrency accounting is still pending.
+- Slot capacity and lease core in `src/slots.blood`; verification in `src/slots_verify.blood`: exhaustive slot/lease/status model reaches `.Proved`, five mutants are caught by `verify.breaks` (`INV-SLOT-1` overflow/old-peak; `INV-SLOT-2` drop-kills, inactive-leases, release-all), exhaustive transition-equivalence tests tie the model to `lease`/`release`, a randomized walk over the model checks implementation drift with `ReachTracker`, and capacity/lease property tests run with fixed seeds. Local CLI concurrency accounting is still pending.
 - Required gates in `scripts/gates.sh` (Blood check/lint/test/build smoke plus rule checks) and CI jobs `blood` and `rules`.
-- Deterministic rules in `RULES.md` enforced by `scripts/ci/check_rules.py` with self-tests in `scripts/ci/test_check_rules.py`.
-- Review/QA/merge flow in `docs/process/agent-workflow.md`, Sonnet 5.6 configs in `.opencode/agents/`, and a deterministic merge guard in `scripts/agents/merge_pr.py` with tests. Lessons log: `docs/process/lessons.md`.
+- Deterministic rules in `RULES.md` enforced by `scripts/ci/check_rules.py` with 44+ self-tests in `scripts/ci/test_check_rules.py`, including bypass fixtures for commented/early-exit gates, workflow permissions, unpinned actions/installer, weak proofs, and agent permission ordering.
+- Review/QA/merge flow in `docs/process/agent-workflow.md`, Sonnet 5.6 configs in `.opencode/agents/`, and a deterministic merge guard in `scripts/agents/merge_pr.py` with 25 tests (trusted author association, first-line-only verdict parsing, malformed verdict blocking, `needs-fix` blocking, required `Rules impact:`, exact head SHA). Lessons log: `docs/process/lessons.md`.
 
 ## Agreed decisions
 
@@ -47,6 +47,5 @@ summary: Current state of the Weft Factory plan and implementation.
 - Add local CLI concurrency accounting to the slot model; start the job/lease lifecycle and dedupe models (`INV-JOB-*`, `INV-META-*`).
 - Prove budget reservation/reconcile and failover/cooldown guardrails (`INV-BUDGET-*`, `INV-ROUTE-*`).
 - Prototype the control-plane Postgres schema and service layer; confirm the SDK bridge and AWS-LC crypto path.
-- Configure GitHub branch protection / ruleset on `main` requiring the `blood` and `rules` checks once CI has run.
 - Confirm open questions 4–6.
 - Resolve the remaining PostHog webhook-signing capability question (ADR-0007).

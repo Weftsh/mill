@@ -6,9 +6,14 @@ A pull request may merge only when:
 - it is open, not a draft, targets `main`, and is mergeable;
 - every CI check passed and the required checks `blood` and `rules` are present;
 - labels `review-pass` and `qa-pass` are set;
-- the newest reviewer verdict and newest QA verdict on the PR are PASS comments
-  signed `— Reviewer` / `— QA` whose `Commit \\`<sha>\\`` line matches the current
-  head commit.
+- the `needs-fix` label is absent;
+- the newest reviewer verdict and newest QA verdict on the PR are trusted-author
+  comments signed `— Reviewer` / `— QA` whose first non-empty line is a parseable
+  PASS verdict and whose `Commit \\`<sha>\\`` line matches the current head commit;
+- the newest reviewer verdict includes a non-empty `Rules impact:` line.
+
+A signed comment whose first non-empty line is not a valid verdict is malformed and
+blocks the merge. Untrusted authors cannot approve a pull request.
 
 Usage:
   python3 scripts/agents/merge_pr.py <number>          # dry run
@@ -26,12 +31,15 @@ from typing import Any
 
 REQUIRED_CHECKS = ("blood", "rules")
 REQUIRED_LABELS = ("review-pass", "qa-pass")
-REVIEW_VERDICT = re.compile(r"(?m)^VERDICT:\s*(PASS|BLOCK)\s*$")
-QA_VERDICT = re.compile(r"(?m)^TEST VERDICT:\s*(PASS|FAIL)\s*$")
+TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+REVIEW_VERDICT = re.compile(r"^VERDICT:\s*(PASS|BLOCK)\s*$")
+QA_VERDICT = re.compile(r"^TEST VERDICT:\s*(PASS|FAIL)\s*$")
 COMMIT_LINE = re.compile(r"(?m)^Commit\s+`([0-9a-f]{40})`\s*$")
+RULES_IMPACT = re.compile(r"(?m)^Rules impact:\s*\S.*$")
 SIG_REVIEWER = "— Reviewer"
 SIG_QA = "— QA"
 PASS_BUCKET = "pass"
+BLOCKING_LABELS = ("needs-fix",)
 
 
 def _label_names(labels: Any) -> set[str]:
@@ -60,19 +68,29 @@ def _bucket(check: dict[str, Any]) -> str:
     }.get(state, state or "unknown")
 
 
+def _signed_by(body: str, signature: str) -> bool:
+    return any(line.strip() == signature for line in body.splitlines())
+
+
 def _latest_verdict(
     comments: list[Any], *, verdict_re: re.Pattern[str], signature: str
-) -> tuple[str, str | None] | None:
-    latest: tuple[str, str | None] | None = None
+) -> tuple[str, str | None, str] | None:
+    latest: tuple[str, str | None, str] | None = None
     for comment in comments:
-        body = comment.get("body", "") if isinstance(comment, dict) else str(comment)
-        if signature not in body:
+        if not isinstance(comment, dict):
             continue
-        verdicts = verdict_re.findall(body)
-        if not verdicts:
+        body = comment.get("body", "")
+        if not _signed_by(body, signature):
+            continue
+        association = comment.get("authorAssociation")
+        if association not in TRUSTED_ASSOCIATIONS:
             continue
         commit = COMMIT_LINE.search(body)
-        latest = (verdicts[-1], commit.group(1) if commit else None)
+        sha = commit.group(1) if commit else None
+        first = next((line.strip() for line in body.splitlines() if line.strip()), "")
+        parsed = verdict_re.match(first)
+        verdict = parsed.group(1) if parsed else "MALFORMED"
+        latest = (verdict, sha, body)
     return latest
 
 
@@ -95,6 +113,9 @@ def evaluate(pr: dict[str, Any], checks: list[dict[str, Any]], comments: list[An
     for label in REQUIRED_LABELS:
         if label not in names:
             reasons.append(f"missing required label `{label}`")
+    for label in BLOCKING_LABELS:
+        if label in names:
+            reasons.append(f"blocking label `{label}` is set")
 
     if not checks:
         reasons.append("no CI checks found")
@@ -111,22 +132,28 @@ def evaluate(pr: dict[str, Any], checks: list[dict[str, Any]], comments: list[An
 
     review = _latest_verdict(comments, verdict_re=REVIEW_VERDICT, signature=SIG_REVIEWER)
     if review is None:
-        reasons.append("missing reviewer verdict signed — Reviewer")
+        reasons.append("missing trusted reviewer verdict signed — Reviewer")
     else:
-        verdict, sha = review
-        if verdict != "PASS":
+        verdict, sha, body = review
+        if verdict == "MALFORMED":
+            reasons.append("newest reviewer verdict is malformed (first line is not VERDICT: PASS|BLOCK)")
+        elif verdict != "PASS":
             reasons.append(f"newest reviewer verdict is {verdict}, expected PASS")
         if sha is None:
             reasons.append("newest reviewer verdict has no valid Commit line")
         elif sha != head:
             reasons.append(f"newest reviewer verdict is for {sha}, current head is {head}")
+        if not RULES_IMPACT.search(body):
+            reasons.append("newest reviewer verdict has no `Rules impact:` line")
 
     qa = _latest_verdict(comments, verdict_re=QA_VERDICT, signature=SIG_QA)
     if qa is None:
-        reasons.append("missing QA verdict signed — QA")
+        reasons.append("missing trusted QA verdict signed — QA")
     else:
-        verdict, sha = qa
-        if verdict != "PASS":
+        verdict, sha, _body = qa
+        if verdict == "MALFORMED":
+            reasons.append("newest QA verdict is malformed (first line is not TEST VERDICT: PASS|FAIL)")
+        elif verdict != "PASS":
             reasons.append(f"newest QA verdict is {verdict}, expected PASS")
         if sha is None:
             reasons.append("newest QA verdict has no valid Commit line")
