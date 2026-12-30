@@ -10,30 +10,32 @@ namespace mill.store
 // and numeric lease epochs only, so this slice stores metadata only. JSONB validation for other
 // tables and budget reservation persistence remain pending.
 
-pub const SQL_ADVISORY_LOCK_DELIVERY: str ="SELECT pg_advisory_xact_lock(hashtext($1 || ':' || $2)::bigint)"
-pub const SQL_FIND_DELIVERY: str ="SELECT d.job_id, COALESCE(j.job_key, d.event_key, '') FROM delivery d LEFT JOIN job j ON j.workspace_id = d.workspace_id AND j.project_id = d.project_id AND j.repo_id = d.repository_id AND j.id = d.job_id WHERE d.workspace_id = $1 AND d.delivery_id = $2 FOR UPDATE OF d"
-pub const SQL_FIND_ACTIVE_JOB: str ="SELECT id FROM job WHERE workspace_id = $1 AND job_key = $2 AND state IN ('queued', 'leased', 'running') FOR UPDATE"
-pub const SQL_INSERT_JOB: str ="INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage, head_sha, schedule_slot, state, delivery_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'queued', $11) ON CONFLICT (workspace_id, job_key) WHERE state IN ('queued', 'leased', 'running') DO NOTHING RETURNING id"
-pub const SQL_INSERT_DELIVERY: str ="INSERT INTO delivery (delivery_id, workspace_id, project_id, repository_id, source, event_kind, event_key, status, job_id, processed_at) VALUES ($1, $2, $3, $4, 'github', $5, $6, 'processed', $7, now()) ON CONFLICT (workspace_id, delivery_id) DO NOTHING RETURNING delivery_id"
-pub const SQL_INSERT_OUTBOX: str ="INSERT INTO outbox (workspace_id, project_id, aggregate_type, aggregate_id, event_type, event_key, ordering_key, payload) VALUES ($1, $2, 'job', $3, $4, $5, $6, $7::jsonb) RETURNING id"
-pub const SQL_SELECT_JOB_FOR_LEASE: str ="SELECT job_key, state, requeue_count FROM job WHERE workspace_id = $1 AND project_id = $2 AND id = $3 FOR UPDATE"
-pub const SQL_NEXT_EPOCH: str ="SELECT COALESCE(MAX(l.attempt), 0) + 1 FROM lease l JOIN job j ON j.workspace_id = l.workspace_id AND j.project_id = l.project_id AND j.id = l.job_id WHERE j.workspace_id = $1 AND j.job_key = $2"
-pub const SQL_INSERT_LEASE: str ="INSERT INTO lease (workspace_id, project_id, job_id, attempt, server_id, worker_id, state, acquired_at, heartbeat_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, 'active', now(), now(), now() + make_interval(secs => $7::int)) RETURNING id"
-pub const SQL_MARK_LEASED: str ="UPDATE job SET state = 'leased', updated_at = now() WHERE workspace_id = $1 AND project_id = $2 AND id = $3 AND state = 'queued'"
-pub const SQL_SELECT_JOB_STATE: str ="SELECT state, requeue_count FROM job WHERE workspace_id = $1 AND project_id = $2 AND id = $3 FOR UPDATE"
-pub const SQL_FIND_ACTIVE_LEASE: str ="SELECT id FROM lease WHERE workspace_id = $1 AND project_id = $2 AND job_id = $3 AND attempt = $4 AND state = 'active' FOR UPDATE"
-pub const SQL_MARK_RUNNING: str ="UPDATE job SET state = 'running', started_at = COALESCE(started_at, now()), updated_at = now() WHERE workspace_id = $1 AND project_id = $2 AND id = $3 AND state = 'leased'"
-pub const SQL_RENEW_LEASE: str ="UPDATE lease SET heartbeat_at = now(), expires_at = now() + make_interval(secs => $5::int) WHERE workspace_id = $1 AND project_id = $2 AND job_id = $3 AND attempt = $4 AND state = 'active' AND expires_at > now() AND EXISTS (SELECT 1 FROM job j WHERE j.workspace_id = lease.workspace_id AND j.project_id = lease.project_id AND j.id = lease.job_id AND j.state IN ('leased', 'running'))"
-pub const SQL_RELEASE_LEASE: str ="UPDATE lease SET state = 'released', released_at = now() WHERE id = $1 AND workspace_id = $2 AND project_id = $3 AND job_id = $4 AND state = 'active'"
-pub const SQL_COMPLETE_JOB: str ="UPDATE job SET state = $4, finished_at = now(), updated_at = now() WHERE workspace_id = $1 AND project_id = $2 AND id = $3"
-pub const SQL_EXPIRE_LEASE: str ="UPDATE lease SET state = 'expired', expired_at = now() WHERE id = $1 AND workspace_id = $2 AND project_id = $3 AND job_id = $4 AND state = 'active'"
-pub const SQL_REQUEUE_JOB: str ="UPDATE job SET state = 'queued', requeue_count = 1, queued_at = now(), updated_at = now() WHERE workspace_id = $1 AND project_id = $2 AND id = $3 AND requeue_count = 0"
-pub const SQL_TIMEOUT_JOB: str ="UPDATE job SET state = 'timed_out', updated_at = now(), finished_at = now() WHERE workspace_id = $1 AND project_id = $2 AND id = $3"
-pub const SQL_DUE_LEASES: str ="SELECT job_id, attempt FROM lease WHERE workspace_id = $1 AND state = 'active' AND expires_at <= now() ORDER BY id LIMIT 100"
-pub const SQL_POLL_OUTBOX: str ="SELECT id, project_id, aggregate_type, aggregate_id, event_type, event_key, ordering_key, payload::text, attempts FROM outbox WHERE workspace_id = $1 AND dispatched_at IS NULL ORDER BY ordering_key NULLS FIRST, id ASC LIMIT $2"
-pub const SQL_CLAIM_OUTBOX: str ="WITH picked AS (SELECT id FROM outbox WHERE workspace_id = $1 AND dispatched_at IS NULL ORDER BY ordering_key NULLS FIRST, id ASC LIMIT $2 FOR UPDATE SKIP LOCKED) UPDATE outbox SET attempts = attempts + 1 WHERE workspace_id = $1 AND id IN (SELECT id FROM picked) RETURNING id, project_id, aggregate_type, aggregate_id, event_type, event_key, ordering_key, payload::text, attempts"
-pub const SQL_DISPATCH_OUTBOX: str ="UPDATE outbox SET dispatched_at = now() WHERE workspace_id = $1 AND id = $2 AND dispatched_at IS NULL"
+pub const SQL_ADVISORY_LOCK_DELIVERY: str = "SELECT pg_advisory_xact_lock(hashtext($1 || ':' || $2)::bigint)"
+pub const SQL_ADVISORY_LOCK_ORDERING: str = "SELECT pg_advisory_xact_lock(hashtext($1 || ':' || $2)::bigint)"
+pub const SQL_FIND_DELIVERY: str = "SELECT d.job_id, COALESCE(j.job_key, d.event_key, '') FROM delivery d LEFT JOIN job j ON j.workspace_id = d.workspace_id AND j.project_id = d.project_id AND j.repo_id = d.repository_id AND j.id = d.job_id WHERE d.workspace_id = $1 AND d.delivery_id = $2 FOR UPDATE OF d"
+pub const SQL_FIND_ACTIVE_JOB: str = "SELECT id, project_id, repo_id FROM job WHERE workspace_id = $1 AND job_key = $2 AND state IN ('queued', 'leased', 'running') FOR UPDATE"
+pub const SQL_INSERT_JOB: str = "INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage, head_sha, schedule_slot, state, delivery_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'queued', $11) ON CONFLICT (workspace_id, job_key) WHERE state IN ('queued', 'leased', 'running') DO NOTHING RETURNING id"
+pub const SQL_INSERT_DELIVERY: str = "INSERT INTO delivery (delivery_id, workspace_id, project_id, repository_id, source, event_kind, event_key, status, job_id, processed_at) VALUES ($1, $2, $3, $4, 'github', $5, $6, 'processed', $7, now()) ON CONFLICT (workspace_id, delivery_id) DO NOTHING RETURNING delivery_id"
+pub const SQL_INSERT_OUTBOX: str = "INSERT INTO outbox (workspace_id, project_id, aggregate_type, aggregate_id, event_type, event_key, ordering_key, payload) VALUES ($1, $2, 'job', $3, $4, $5, $6, $7::jsonb) RETURNING id"
+pub const SQL_SELECT_JOB_FOR_LEASE: str = "SELECT job_key, state, requeue_count FROM job WHERE workspace_id = $1 AND project_id = $2 AND id = $3 FOR UPDATE"
+pub const SQL_NEXT_EPOCH: str = "SELECT COALESCE(MAX(l.attempt), 0) + 1 FROM lease l JOIN job j ON j.workspace_id = l.workspace_id AND j.project_id = l.project_id AND j.id = l.job_id WHERE j.workspace_id = $1 AND j.job_key = $2"
+pub const SQL_INSERT_LEASE: str = "INSERT INTO lease (workspace_id, project_id, job_id, attempt, server_id, worker_id, state, acquired_at, heartbeat_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, 'active', now(), now(), now() + make_interval(secs => $7::int)) RETURNING id"
+pub const SQL_MARK_LEASED: str = "UPDATE job SET state = 'leased', updated_at = now() WHERE workspace_id = $1 AND project_id = $2 AND id = $3 AND state = 'queued'"
+pub const SQL_SELECT_JOB_STATE: str = "SELECT state, requeue_count FROM job WHERE workspace_id = $1 AND project_id = $2 AND id = $3 FOR UPDATE"
+pub const SQL_FIND_ACTIVE_LEASE: str = "SELECT id, (expires_at <= now()) FROM lease WHERE workspace_id = $1 AND project_id = $2 AND job_id = $3 AND attempt = $4 AND state = 'active' FOR UPDATE"
+pub const SQL_MARK_RUNNING: str = "UPDATE job SET state = 'running', started_at = COALESCE(started_at, now()), updated_at = now() WHERE workspace_id = $1 AND project_id = $2 AND id = $3 AND state = 'leased'"
+pub const SQL_RENEW_LEASE: str = "UPDATE lease SET heartbeat_at = now(), expires_at = now() + make_interval(secs => $5::int) WHERE workspace_id = $1 AND project_id = $2 AND job_id = $3 AND attempt = $4 AND state = 'active' AND expires_at > now() AND EXISTS (SELECT 1 FROM job j WHERE j.workspace_id = lease.workspace_id AND j.project_id = lease.project_id AND j.id = lease.job_id AND j.state IN ('leased', 'running'))"
+pub const SQL_RELEASE_LEASE: str = "UPDATE lease SET state = 'released', released_at = now() WHERE id = $1 AND workspace_id = $2 AND project_id = $3 AND job_id = $4 AND state = 'active'"
+pub const SQL_COMPLETE_JOB: str = "UPDATE job SET state = $4, finished_at = now(), updated_at = now() WHERE workspace_id = $1 AND project_id = $2 AND id = $3"
+pub const SQL_EXPIRE_LEASE: str = "UPDATE lease SET state = 'expired', expired_at = now() WHERE id = $1 AND workspace_id = $2 AND project_id = $3 AND job_id = $4 AND state = 'active'"
+pub const SQL_REQUEUE_JOB: str = "UPDATE job SET state = 'queued', requeue_count = 1, queued_at = now(), updated_at = now() WHERE workspace_id = $1 AND project_id = $2 AND id = $3 AND requeue_count = 0"
+pub const SQL_TIMEOUT_JOB: str = "UPDATE job SET state = 'timed_out', updated_at = now(), finished_at = now() WHERE workspace_id = $1 AND project_id = $2 AND id = $3"
+pub const SQL_DUE_LEASES: str = "SELECT job_id, attempt, project_id FROM lease WHERE workspace_id = $1 AND state = 'active' AND expires_at <= now() ORDER BY id LIMIT 100"
+pub const SQL_POLL_OUTBOX: str = "SELECT id, project_id, aggregate_type, aggregate_id, event_type, event_key, ordering_key, payload::text, attempts FROM outbox WHERE workspace_id = $1 AND dispatched_at IS NULL ORDER BY ordering_key NULLS FIRST, id ASC LIMIT $2"
+pub const SQL_CLAIM_OUTBOX: str = "WITH heads AS (SELECT DISTINCT ON (COALESCE(ordering_key, aggregate_type || ':' || aggregate_id)) id FROM outbox WHERE workspace_id = $1 AND dispatched_at IS NULL ORDER BY COALESCE(ordering_key, aggregate_type || ':' || aggregate_id) ASC, id ASC), picked AS (SELECT o.id FROM outbox o JOIN heads h ON h.id = o.id WHERE o.workspace_id = $1 ORDER BY o.id ASC LIMIT $2 FOR UPDATE OF o SKIP LOCKED), updated AS (UPDATE outbox o SET attempts = o.attempts + 1 FROM picked p WHERE o.id = p.id AND o.workspace_id = $1 RETURNING o.id, o.project_id, o.aggregate_type, o.aggregate_id, o.event_type, o.event_key, o.ordering_key, o.payload::text AS payload, o.attempts) SELECT id, project_id, aggregate_type, aggregate_id, event_type, event_key, ordering_key, payload, attempts FROM updated ORDER BY id ASC"
+pub const SQL_DISPATCH_OUTBOX: str = "UPDATE outbox SET dispatched_at = now() WHERE workspace_id = $1 AND id = $2 AND dispatched_at IS NULL"
 pub const SQL_JOB_ORDER: str = "SELECT repo_id, kind, number FROM job WHERE workspace_id = $1 AND project_id = $2 AND id = $3"
+pub const SQL_JOB_STATE_ONE: str = "SELECT state FROM job WHERE workspace_id = $1 AND project_id = $2 AND id = $3"
 
 pub const SQL_SET_SCHEMA: str ="SELECT set_config('search_path', $1, false)"
 pub const SQL_CURRENT_SCHEMA: str ="SELECT current_schema()"
@@ -218,6 +220,15 @@ pub fn ordering_key(repo_id: str, kind: mill.jobs.JobKind, number: Option<u64>) 
     }
 }
 
+/// Per-issue ordering group used by the outbox head check and insert serialization. Rows without
+/// an issue ordering key (schedules) are ordered per aggregate job.
+pub fn ordering_group(ordering: Option<str>, aggregate_type: str, aggregate_id: str) -> str {
+    match ordering {
+        Option.Some { value } => value.clone(),
+        Option.None => "${aggregate_type}:${aggregate_id}",
+    }
+}
+
 priv fn text_ok(value: str, max_len: u64) -> bool {
     let n: u64 = value.len()
     if n == 0u64 || n > max_len { return false }
@@ -373,6 +384,11 @@ priv fn text_or_empty(cell: Option<Vec<u8>>) -> str {
     }
 }
 
+priv fn bool_cell(cell: Option<Vec<u8>>) -> bool {
+    let text: str = text_or_empty(cell)
+    text == "t" || text == "true"
+}
+
 priv fn int_cell(cell: Option<Vec<u8>>) -> Option<i64> {
     match text_cell(cell) {
         Option.Some { value } => {
@@ -406,6 +422,13 @@ priv fn insert_outbox(
     ordering: Option<str>,
     payload: str,
 ) -> () needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    // The caller holds a transaction. Serializing by ordering group before the identity is
+    // allocated makes outbox.id monotonic in commit order within one issue/group.
+    let group: str = ordering_group(ordering.clone(), "job", aggregate_id.clone())
+    let _ = conn.query(SQL_ADVISORY_LOCK_ORDERING, [
+        pg.Param.text(workspace_id.clone()),
+        pg.Param.text(group),
+    ], 0u64, pg.PrepareMode.None)?
     let ordering_param: pg.Param = match ordering {
         Option.Some { value } => pg.Param.text(value),
         Option.None => pg.Param.null(),
@@ -440,13 +463,15 @@ priv fn find_delivery(mut conn: pg.Conn, workspace_id: str, delivery_id: str) ->
 priv fn record_delivery(
     mut conn: pg.Conn,
     req: TriggerRequest,
+    project_id: str,
+    repo_id: str,
     job_id: str,
 ) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let res: pg.QueryResult = conn.query(SQL_INSERT_DELIVERY, [
         pg.Param.text(req.delivery_id.clone()),
         pg.Param.text(req.workspace_id.clone()),
-        pg.Param.text(req.project_id.clone()),
-        pg.Param.text(req.repo_id.clone()),
+        pg.Param.text(project_id),
+        pg.Param.text(repo_id),
         pg.Param.text(event_kind(req.kind)),
         pg.Param.text(req.job_key.clone()),
         pg.Param.text(job_id),
@@ -486,7 +511,18 @@ pub fn accept_trigger_in_tx(mut conn: pg.Conn, req: TriggerRequest) -> AcceptRes
 
     if active.rows.len() > 0u64 {
         let existing_id: str = text_or_empty(active.rows[0u64][0u64].clone())
-        let inserted: bool = record_delivery(mut conn, req.clone(), existing_id.clone())?
+        let active_project: str = text_or_empty(active.rows[0u64][1u64].clone())
+        let active_repo: str = text_or_empty(active.rows[0u64][2u64].clone())
+        // A repo can move projects while an old job is still active. The delivery row linked to
+        // that historical job must use the job's captured project/repo so the composite job FK
+        // holds; the trigger exempts job-bound deliveries from the current-mapping check.
+        let inserted: bool = record_delivery(
+            mut conn,
+            req.clone(),
+            active_project,
+            active_repo,
+            existing_id.clone(),
+        )?
         if !inserted {
             match find_delivery(mut conn, req.workspace_id.clone(), req.delivery_id.clone())? {
                 Option.Some { value: recorded } => {
@@ -536,7 +572,15 @@ pub fn accept_trigger_in_tx(mut conn: pg.Conn, req: TriggerRequest) -> AcceptRes
             fail pg.Error.Protocol("job insert conflicted without an active job")
         }
         let existing_id: str = text_or_empty(raced.rows[0u64][0u64].clone())
-        let inserted: bool = record_delivery(mut conn, req.clone(), existing_id.clone())?
+        let raced_project: str = text_or_empty(raced.rows[0u64][1u64].clone())
+        let raced_repo: str = text_or_empty(raced.rows[0u64][2u64].clone())
+        let inserted: bool = record_delivery(
+            mut conn,
+            req.clone(),
+            raced_project,
+            raced_repo,
+            existing_id.clone(),
+        )?
         if !inserted {
             match find_delivery(mut conn, req.workspace_id.clone(), req.delivery_id.clone())? {
                 Option.Some { value: recorded } => {
@@ -549,7 +593,13 @@ pub fn accept_trigger_in_tx(mut conn: pg.Conn, req: TriggerRequest) -> AcceptRes
         return AcceptResult.Conflict { job_id: existing_id, job_key: req.job_key.clone() }
     }
 
-    let inserted: bool = record_delivery(mut conn, req.clone(), req.job_id.clone())?
+    let inserted: bool = record_delivery(
+        mut conn,
+        req.clone(),
+        req.project_id.clone(),
+        req.repo_id.clone(),
+        req.job_id.clone(),
+    )?
     if !inserted {
         match find_delivery(mut conn, req.workspace_id.clone(), req.delivery_id.clone())? {
             Option.Some { value: recorded } => {
@@ -757,6 +807,19 @@ pub fn renew_lease(mut conn: pg.Conn, req: RenewRequest) -> bool needs {
     std.sys.Net, std.sys.Poll, tls.Tls,
 } fails { pg.Error } {
     if !renew_request_ok(req.clone()) { return false }
+    conn.tx<bool>(|mut c: pg.Conn| -> bool {
+        renew_lease_in_tx(mut c, req.clone())?
+    })?
+}
+
+/// Atomically refreshes heartbeat_at/expires_at on a live lease inside the caller's transaction.
+/// The single UPDATE takes the lease row lock, checks the lease is still live, and serializes
+/// against the expiry sweep's row lock + due recheck.
+@inline
+pub fn renew_lease_in_tx(mut conn: pg.Conn, req: RenewRequest) -> bool needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !renew_request_ok(req.clone()) { return false }
     let updated: i64 = conn.exec(SQL_RENEW_LEASE, [
         pg.Param.text(req.workspace_id),
         pg.Param.text(req.project_id),
@@ -846,6 +909,13 @@ pub fn expire_lease(mut conn: pg.Conn, req: LeaseRef) -> ExpireOutcome needs {
 pub fn expire_lease_in_tx(mut conn: pg.Conn, req: LeaseRef) -> ExpireOutcome needs {
     std.sys.Net, std.sys.Poll, tls.Tls,
 } fails { pg.Error } {
+    expire_lease_core(mut conn, req, false)?
+}
+
+@inline
+priv fn expire_lease_core(mut conn: pg.Conn, req: LeaseRef, require_due: bool) -> ExpireOutcome needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
     if !lease_ref_ok(req.clone()) { return ExpireOutcome.Rejected }
     let jobs: pg.QueryResult = conn.query(SQL_SELECT_JOB_STATE, [
         pg.Param.text(req.workspace_id.clone()),
@@ -868,6 +938,8 @@ pub fn expire_lease_in_tx(mut conn: pg.Conn, req: LeaseRef) -> ExpireOutcome nee
         pg.Param.text("${req.epoch}"),
     ], 0u64, pg.PrepareMode.None)?
     if lease.rows.len() != 1u64 { return ExpireOutcome.Rejected }
+    let due: bool = bool_cell(lease.rows[0u64][1u64].clone())
+    if require_due && !due { return ExpireOutcome.Rejected }
     let .Some { value: lease_id } = int_cell(lease.rows[0u64][0u64].clone()) else {
         return ExpireOutcome.Rejected
     }
@@ -938,24 +1010,13 @@ pub fn expire_due_leases(mut conn: pg.Conn, workspace_id: str) -> u64 needs {
             let job_id: str = text_or_empty(row[0u64].clone())
             let .Some { value: attempt_i } = int_cell(row[1u64].clone()) else { continue }
             if attempt_i < 1i64 { continue }
-            let project_q: pg.QueryResult = c.query(
-                "SELECT project_id FROM lease WHERE workspace_id = $1 AND job_id = $2 AND attempt = $3 AND state = 'active'",
-                [
-                    pg.Param.text(workspace_id.clone()),
-                    pg.Param.text(job_id.clone()),
-                    pg.Param.text("${attempt_i}"),
-                ],
-                0u64,
-                pg.PrepareMode.None,
-            )?
-            if project_q.rows.len() != 1u64 { continue }
-            let project_id: str = text_or_empty(project_q.rows[0u64][0u64].clone())
-            let out = expire_lease_in_tx(mut c, LeaseRef {
+            let project_id: str = text_or_empty(row[2u64].clone())
+            let out = expire_lease_core(mut c, LeaseRef {
                 workspace_id: workspace_id.clone(),
                 project_id: project_id,
                 job_id: job_id,
                 epoch: attempt_i.to_u64(),
-            })?
+            }, true)?
             if out != ExpireOutcome.Rejected { applied = applied + 1u64 }
         }
         applied
@@ -974,6 +1035,17 @@ pub fn poll_outbox(mut conn: pg.Conn, workspace_id: str, limit: u64) -> Vec<Outb
 }
 
 pub fn claim_outbox(mut conn: pg.Conn, workspace_id: str, limit: u64) -> Vec<OutboxRow> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    claim_outbox_in_tx(mut conn, workspace_id, limit)?
+}
+
+/// Claims only the oldest undispatched event per ordering group (issue/job), ordered by outbox
+/// id. Wraps the update in a CTE and re-selects ordered rows so UPDATE RETURNING cannot reorder a
+/// batch. Must be called inside a transaction when the caller needs row locks held across the
+/// claim and dispatch decision.
+@inline
+pub fn claim_outbox_in_tx(mut conn: pg.Conn, workspace_id: str, limit: u64) -> Vec<OutboxRow> needs {
     std.sys.Net, std.sys.Poll, tls.Tls,
 } fails { pg.Error } {
     if !text_ok(workspace_id, 128u64) || limit == 0u64 || limit > 1000u64 { return [] }
@@ -1031,7 +1103,7 @@ pub fn job_state(mut conn: pg.Conn, workspace_id: str, project_id: str, job_id: 
         return Option.None
     }
     let res: pg.QueryResult = conn.query(
-        "SELECT state FROM job WHERE workspace_id = $1 AND project_id = $2 AND id = $3",
+        SQL_JOB_STATE_ONE,
         [
             pg.Param.text(workspace_id),
             pg.Param.text(project_id),

@@ -17,10 +17,12 @@ from __future__ import annotations
 import os
 import re
 import secrets
+import select
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -38,19 +40,32 @@ from postgres_schema import (  # noqa: E402 - reuse the redacting psql harness
 SEED_SQL = """
 INSERT INTO workspace (id, name) VALUES
     ('ws_a', 'Workspace A'),
-    ('ws_b', 'Workspace B');
+    ('ws_b', 'Workspace B'),
+    ('ws_c', 'Workspace C'),
+    ('ws_d', 'Workspace D');
 INSERT INTO project (id, workspace_id, name) VALUES
     ('proj_a', 'ws_a', 'Project A'),
-    ('proj_b', 'ws_b', 'Project B');
+    ('proj_a2', 'ws_a', 'Project A2'),
+    ('proj_b', 'ws_b', 'Project B'),
+    ('proj_c', 'ws_c', 'Project C'),
+    ('proj_d', 'ws_d', 'Project D');
 INSERT INTO repository (id, workspace_id, full_name) VALUES
     ('repo_a', 'ws_a', 'Weftsh/mill'),
-    ('repo_b', 'ws_b', 'Weftsh/mill');
+    ('repo_move', 'ws_a', 'Weftsh/move'),
+    ('repo_b', 'ws_b', 'Weftsh/mill'),
+    ('repo_c', 'ws_c', 'Weftsh/c'),
+    ('repo_d', 'ws_d', 'Weftsh/d');
 INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
     ('ws_a', 'proj_a', 'repo_a'),
-    ('ws_b', 'proj_b', 'repo_b');
+    ('ws_a', 'proj_a', 'repo_move'),
+    ('ws_b', 'proj_b', 'repo_b'),
+    ('ws_c', 'proj_c', 'repo_c'),
+    ('ws_d', 'proj_d', 'repo_d');
 INSERT INTO server (id, workspace_id, name) VALUES
     ('srv_a', 'ws_a', 'server-a'),
-    ('srv_b', 'ws_b', 'server-b');
+    ('srv_b', 'ws_b', 'server-b'),
+    ('srv_c', 'ws_c', 'server-c'),
+    ('srv_d', 'ws_d', 'server-d');
 """
 
 
@@ -93,6 +108,224 @@ def run_checked(
         detail = redact((proc.stderr or proc.stdout or "").strip())
         raise CheckFailure(f"{step} exited {proc.returncode}: {detail}")
     return proc
+
+
+
+def scenario_env(base_env: dict[str, str], scenario: str, extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = base_env.copy()
+    env["WEFT_STORE_SCENARIO"] = scenario
+    if extra:
+        env.update(extra)
+    return env
+
+
+def run_scenario(probe: Path, base_env: dict[str, str], scenario: str, psql: Psql, timeout: int = 60) -> str:
+    proc = subprocess.run(
+        [str(probe)],
+        cwd=str(ROOT),
+        env=scenario_env(base_env, scenario),
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+    )
+    output = psql.redact("\n".join(part for part in (proc.stdout, proc.stderr) if part).strip())
+    if proc.returncode != 0:
+        raise CheckFailure(f"scenario {scenario} exited {proc.returncode}: {output}")
+    return output
+
+
+def start_scenario(probe: Path, base_env: dict[str, str], scenario: str) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        [str(probe)],
+        cwd=str(ROOT),
+        env=scenario_env(base_env, scenario),
+        text=True,
+        bufsize=1,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+
+def read_marker(proc: subprocess.Popen[str], marker: str, timeout: int, psql: Psql) -> tuple[str, list[str]]:
+    lines: list[str] = []
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        assert proc.stderr is not None
+        ready, _, _ = select.select([proc.stderr], [], [], 0.2)
+        if ready:
+            line = proc.stderr.readline()
+            if line == "":
+                break
+            lines.append(line)
+            if marker in line:
+                return line.strip(), lines
+        elif proc.poll() is not None:
+            break
+    rest = proc.stderr.read() if proc.stderr is not None else ""
+    if rest:
+        lines.append(rest)
+    detail = psql.redact("".join(lines))
+    raise CheckFailure(f"scenario did not emit {marker} (rc={proc.poll()}): {detail}")
+
+
+def signal_proc(proc: subprocess.Popen[str]) -> None:
+    if proc.stdin is None or proc.stdin.closed:
+        return
+    try:
+        proc.stdin.write("\n")
+        proc.stdin.flush()
+        proc.stdin.close()
+    except BrokenPipeError:
+        pass
+
+
+def finish_scenario(
+    proc: subprocess.Popen[str],
+    prior_lines: list[str],
+    timeout: int,
+    psql: Psql,
+) -> tuple[int, str]:
+    try:
+        rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        raise CheckFailure("scenario process timed out") from None
+    rest_err = proc.stderr.read() if proc.stderr is not None else ""
+    rest_out = proc.stdout.read() if proc.stdout is not None else ""
+    output = psql.redact("".join(prior_lines) + rest_err + rest_out)
+    return rc, output
+
+
+def kill_proc(proc: subprocess.Popen[str] | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.kill()
+        proc.wait(timeout=5)
+    except Exception:  # noqa: BLE001 - cleanup best effort
+        pass
+
+
+def run_concurrency_checks(probe: Path, base_env: dict[str, str], psql: Psql) -> tuple[int, int]:
+    passed = 0
+    failed = 0
+
+    def record(ok: bool, name: str, detail: str = "") -> None:
+        nonlocal passed, failed
+        if ok:
+            passed += 1
+            suffix = f" ({detail})" if detail else ""
+            print(f"PASS {name}{suffix}")
+        else:
+            failed += 1
+            suffix = f": {detail}" if detail else ""
+            print(f"FAIL {name}{suffix}")
+
+    # Heartbeat/sweep race: renew commits a fresh heartbeat while the sweep waits on its row
+    # lock; the sweep must recheck expiry under the lock and leave the live lease alone.
+    renew_proc: subprocess.Popen[str] | None = None
+    sweep_proc: subprocess.Popen[str] | None = None
+    try:
+        setup = run_scenario(probe, base_env, "race_setup", psql)
+        match = re.search(r"RACE_SETUP epoch=(\d+)", setup)
+        if not match:
+            raise CheckFailure(f"race setup output missing epoch: {setup}")
+        epoch = match.group(1)
+        renew_env = scenario_env(base_env, "race_renew", {"WEFT_RACE_EPOCH": epoch})
+        renew_proc = subprocess.Popen(
+            [str(probe)],
+            cwd=str(ROOT),
+            env=renew_env,
+            text=True,
+            bufsize=1,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        ready_line, renew_lines = read_marker(renew_proc, "RACE_RENEW_READY", 15, psql)
+        if "ok=true" not in ready_line:
+            raise CheckFailure(f"race renew did not update the live lease: {ready_line}")
+        # The lease was acquired with a 2s TTL. Keep the renew transaction open until the old
+        # expiry has passed, then start the sweep so it observes the due candidate and blocks.
+        time.sleep(2.2)
+        sweep_proc = start_scenario(probe, base_env, "race_sweep")
+        _, sweep_lines = read_marker(sweep_proc, "RACE_SWEEP_STARTED", 15, psql)
+        time.sleep(0.5)
+        signal_proc(renew_proc)
+        rc_renew, out_renew = finish_scenario(renew_proc, renew_lines, 20, psql)
+        rc_sweep, out_sweep = finish_scenario(sweep_proc, sweep_lines, 20, psql)
+        sweep_match = re.search(r"RACE_SWEEP swept=(\d+) job=(\w+) active=(\d+)", out_sweep)
+        ok = (
+            rc_renew == 0
+            and rc_sweep == 0
+            and "RACE_RENEW_COMMITTED ok=true" in out_renew
+            and sweep_match is not None
+            and sweep_match.group(1) == "0"
+            and sweep_match.group(2) == "leased"
+            and sweep_match.group(3) == "1"
+        )
+        record(ok, "heartbeat/sweep race: fresh heartbeat is never expired", sweep_match.group(0) if sweep_match else psql.redact(out_sweep))
+    except Exception as exc:  # noqa: BLE001 - report each concurrency check
+        record(False, "heartbeat/sweep race: fresh heartbeat is never expired", psql.redact(str(exc)))
+    finally:
+        kill_proc(renew_proc)
+        kill_proc(sweep_proc)
+
+    try:
+        setup = run_scenario(probe, base_env, "stale_setup", psql)
+        if "STALE_SETUP epoch=" not in setup:
+            raise CheckFailure(f"stale setup output missing epoch: {setup}")
+        time.sleep(1.2)
+        out = run_scenario(probe, base_env, "stale_sweep", psql)
+        match = re.search(r"STALE_SWEEP first=(\d+) second=(\d+) job=(\w+) expired=(\d+)", out)
+        ok = match is not None and tuple(match.groups()) == ("1", "0", "queued", "1")
+        record(ok, "stale lease expires once, requeues, and a repeat sweep is a no-op", match.group(0) if match else out)
+    except Exception as exc:  # noqa: BLE001
+        record(False, "stale lease expires once, requeues, and a repeat sweep is a no-op", psql.redact(str(exc)))
+
+    # Two dispatchers: dispatcher A holds the first event of an issue in an open transaction;
+    # dispatcher B must skip that locked issue head, not claim the next event of the same issue.
+    hold_proc: subprocess.Popen[str] | None = None
+    try:
+        setup = run_scenario(probe, base_env, "claim_setup", psql)
+        if "CLAIM_SETUP ok" not in setup:
+            raise CheckFailure(f"claim setup failed: {setup}")
+        hold_proc = start_scenario(probe, base_env, "claim_hold")
+        ready_line, hold_lines = read_marker(hold_proc, "CLAIM_HOLD_READY", 15, psql)
+        hold_match = re.search(r"rows=(\d+) event=(\S+)", ready_line)
+        hold_ok = hold_match is not None and hold_match.group(1) == "1" and hold_match.group(2) == "job_claim_a:job.queued"
+        probe_out = run_scenario(probe, base_env, "claim_probe", psql)
+        probe_match = re.search(r"CLAIM_PROBE count=(\d+) events=(\S*)", probe_out)
+        probe_ok = probe_match is not None and probe_match.group(1) == "1" and probe_match.group(2) == "job_claim_b:job.queued"
+        signal_proc(hold_proc)
+        rc_hold, out_hold = finish_scenario(hold_proc, hold_lines, 20, psql)
+        commit_ok = rc_hold == 0 and "CLAIM_HOLD_COMMITTED ok=true" in out_hold
+        record(
+            hold_ok and probe_ok and commit_ok,
+            "two dispatchers: locked issue head prevents skipping to a later same-issue event",
+            probe_match.group(0) if probe_match else psql.redact(probe_out),
+        )
+    except Exception as exc:  # noqa: BLE001
+        record(False, "two dispatchers: locked issue head prevents skipping to a later same-issue event", psql.redact(str(exc)))
+    finally:
+        kill_proc(hold_proc)
+
+    try:
+        after = run_scenario(probe, base_env, "claim_after", psql)
+        match = re.search(r"CLAIM_AFTER count=(\d+) events=(\S*)", after)
+        events = match.group(2).split(",") if match else []
+        ok = (
+            match is not None
+            and "job_claim_a:job.queued" not in events
+            and "job_claim_a:job.leased" in events
+        )
+        record(ok, "claim after head dispatch advances FIFO to the next event", match.group(0) if match else after)
+    except Exception as exc:  # noqa: BLE001
+        record(False, "claim after head dispatch advances FIFO to the next event", psql.redact(str(exc)))
+
+    return passed, failed
 
 
 def main() -> int:
@@ -168,13 +401,17 @@ def main() -> int:
             fail_lines = len(re.findall(r"(?m)^FAIL ", output))
             if len(summary) != 1:
                 raise CheckFailure("integration driver did not print exactly one SUMMARY line")
-            passed, failed = (int(value) for value in summary[0])
-            if failed != 0 or fail_lines != 0 or pass_lines != passed or passed == 0:
+            driver_passed, driver_failed = (int(value) for value in summary[0])
+            if driver_failed != 0 or fail_lines != 0 or pass_lines != driver_passed or driver_passed == 0:
                 raise CheckFailure(
-                    f"integration driver checks failed: summary={passed}/{failed} "
+                    f"integration driver checks failed: summary={driver_passed}/{driver_failed} "
                     f"pass_lines={pass_lines} fail_lines={fail_lines}"
                 )
-            print(f"INTEGRATION: {passed} passed, 0 failed")
+            conc_passed, conc_failed = run_concurrency_checks(probe, probe_env, psql)
+            total_passed = driver_passed + conc_passed
+            print(f"INTEGRATION: {total_passed} passed, {conc_failed} failed")
+            if conc_failed != 0:
+                raise CheckFailure(f"concurrency checks failed: {conc_failed} failed")
         code = 0
     except Exception as exc:  # noqa: BLE001 - fail with a clear redacted message
         message = psql.redact(str(exc)) if psql else redact_secrets(str(exc), url_redaction_hints(url))

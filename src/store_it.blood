@@ -337,7 +337,7 @@ priv fn exercise(mut conn: pg.Conn, mut report: Report) -> () needs {
     let stale_after_timeout: bool = mill.store.complete_lease(mut conn, complete_req(ws_a, proj_a, "job_4", 4u64, mill.jobs.JobState.Succeeded))?
     check(mut report, grant4b_ok && exp2 == mill.store.ExpireOutcome.TimedOut && job4_after2 == Option.Some { value: mill.jobs.JobState.TimedOut } && !stale_after_timeout, "second expiry times out and frees active key")
 
-    // 7. Due-lease sweep path.
+    // 7. Due-lease sweep path and unswept expired lease semantics.
     let req5 = issue_trigger(ws_a, proj_a, repo_a, "d5", "job_5", key1.clone(), 1u64, "builder")
     let r5: mill.store.AcceptResult = mill.store.accept_trigger(mut conn, req5)?
     let r5_ok: bool = match r5 {
@@ -349,10 +349,27 @@ priv fn exercise(mut conn: pg.Conn, mut report: Report) -> () needs {
         Option.Some { value: grant } => grant.epoch == 5u64,
         Option.None => false,
     }
+    let req_unswept = issue_trigger(ws_a, proj_a, repo_a, "d_unswept", "job_unswept", "Weftsh/mill:issue:57:builder:unswept", 57u64, "builder")
+    let ru: mill.store.AcceptResult = mill.store.accept_trigger(mut conn, req_unswept)?
+    let ru_ok: bool = match ru {
+        mill.store.AcceptResult.Created { job_id, .. } => job_id == "job_unswept",
+        _ => false,
+    }
+    let acquired_u: Option<mill.store.LeaseGrant> = mill.store.acquire_lease(mut conn, lease_req(ws_a, proj_a, "job_unswept", srv_a, "worker-u", 1u64))?
+    let unswept_epoch: u64 = match acquired_u {
+        Option.Some { value: grant } => grant.epoch,
+        Option.None => 0u64,
+    }
     let _ = conn.query("SELECT pg_sleep(1.1)", [], 0u64, pg.PrepareMode.None)?
+    let unswept_renew: bool = mill.store.renew_lease(mut conn, renew_req(ws_a, proj_a, "job_unswept", unswept_epoch, 60u64))?
+    let unswept_start: bool = mill.store.start_lease(mut conn, lease_ref(ws_a, proj_a, "job_unswept", unswept_epoch))?
+    let unswept_complete: bool = mill.store.complete_lease(mut conn, complete_req(ws_a, proj_a, "job_unswept", unswept_epoch, mill.jobs.JobState.Succeeded))?
+    let unswept_state = mill.store.job_state(mut conn, ws_a, proj_a, "job_unswept")?
+    check(mut report, ru_ok && unswept_epoch >= 1u64 && !unswept_renew && unswept_start && unswept_complete && unswept_state == Option.Some { value: mill.jobs.JobState.Succeeded }, "expired unswept lease can still start/complete until expiry event; renew refuses")
     let swept: u64 = mill.store.expire_due_leases(mut conn, ws_a)?
+    let swept_second: u64 = mill.store.expire_due_leases(mut conn, ws_a)?
     let job5_after = mill.store.job_state(mut conn, ws_a, proj_a, "job_5")?
-    check(mut report, r5_ok && grant5_ok && swept == 1u64 && job5_after == Option.Some { value: mill.jobs.JobState.Queued }, "expire_due_leases sweeps due active lease and requeues")
+    check(mut report, r5_ok && grant5_ok && swept == 1u64 && swept_second == 0u64 && job5_after == Option.Some { value: mill.jobs.JobState.Queued }, "expire_due_leases sweeps due active lease once and requeues")
 
     // 8. Transaction rollback and commit of job+delivery+outbox.
     let req_rollback = issue_trigger(ws_a, proj_a, repo_a, "d_rollback", "job_rollback", "Weftsh/mill:issue:55:builder:rollback", 55u64, "builder")
@@ -472,20 +489,310 @@ priv fn exercise(mut conn: pg.Conn, mut report: Report) -> () needs {
         pg.Param.text(ws_a), pg.Param.text("job_invalid"),
     ])?
     check(mut report, invalid_ok && invalid_jobs == 0i64, "invalid delivery is rejected without mutating state")
+
+    // 12. Repo move: active old job conflict keeps historical project; terminal re-arm uses new project.
+    let key_move: str = "Weftsh/move:issue:1:builder:move"
+    let req_m1 = issue_trigger(ws_a, proj_a, "repo_move", "d_m1", "job_move1", key_move.clone(), 1u64, "builder")
+    let m1: mill.store.AcceptResult = mill.store.accept_trigger(mut conn, req_m1)?
+    let m1_ok: bool = match m1 {
+        mill.store.AcceptResult.Created { job_id, .. } => job_id == "job_move1",
+        _ => false,
+    }
+    let moved: i64 = conn.exec("UPDATE project_repo SET project_id = $3 WHERE workspace_id = $1 AND repo_id = $2", [
+        pg.Param.text(ws_a),
+        pg.Param.text("repo_move"),
+        pg.Param.text("proj_a2"),
+    ], 0u64, pg.PrepareMode.None)?
+    let req_m2 = issue_trigger(ws_a, "proj_a2", "repo_move", "d_m2", "job_move2_ignored", key_move.clone(), 1u64, "builder")
+    let m2: mill.store.AcceptResult = mill.store.accept_trigger(mut conn, req_m2)?
+    let m2_conflict: bool = match m2 {
+        mill.store.AcceptResult.Conflict { job_id, job_key } => job_id == "job_move1" && job_key == key_move,
+        _ => false,
+    }
+    let d_m2_scope: str = scalar_text(mut conn, "SELECT project_id || ':' || repository_id || ':' || job_id FROM delivery WHERE workspace_id = $1 AND delivery_id = $2", [
+        pg.Param.text(ws_a), pg.Param.text("d_m2"),
+    ])?
+    let job_move1_project: str = scalar_text(mut conn, "SELECT project_id FROM job WHERE workspace_id = $1 AND id = $2", [
+        pg.Param.text(ws_a), pg.Param.text("job_move1"),
+    ])?
+    let move_jobs_active = count_where(mut conn, "job", "workspace_id = $1 AND job_key = $2", [
+        pg.Param.text(ws_a), pg.Param.text(key_move.clone()),
+    ])?
+    let m2_replay: mill.store.AcceptResult = mill.store.accept_trigger(mut conn, issue_trigger(ws_a, "proj_a2", "repo_move", "d_m2", "job_move2_replay", key_move.clone(), 1u64, "builder"))?
+    let m2_replay_ok: bool = match m2_replay {
+        mill.store.AcceptResult.Existing { job_id, job_key } => job_id == "job_move1" && job_key == key_move,
+        _ => false,
+    }
+    check(mut report, m1_ok && moved == 1i64 && m2_conflict && d_m2_scope == "proj_a:repo_move:job_move1" && job_move1_project == "proj_a" && move_jobs_active == 1i64 && m2_replay_ok, "repo move keeps active conflict on historical job scope and records delivery")
+
+    let move_grant: Option<mill.store.LeaseGrant> = mill.store.acquire_lease(mut conn, lease_req(ws_a, proj_a, "job_move1", srv_a, "worker-m1", 90u64))?
+    let move_epoch: u64 = match move_grant {
+        Option.Some { value: grant } => grant.epoch,
+        Option.None => 0u64,
+    }
+    let move_complete: bool = mill.store.complete_lease(mut conn, complete_req(ws_a, proj_a, "job_move1", move_epoch, mill.jobs.JobState.Failed))?
+    let req_m3 = issue_trigger(ws_a, "proj_a2", "repo_move", "d_m3", "job_move3", key_move.clone(), 1u64, "builder")
+    let m3: mill.store.AcceptResult = mill.store.accept_trigger(mut conn, req_m3)?
+    let m3_ok: bool = match m3 {
+        mill.store.AcceptResult.Created { job_id, .. } => job_id == "job_move3",
+        _ => false,
+    }
+    let job_move3_project: str = scalar_text(mut conn, "SELECT project_id FROM job WHERE workspace_id = $1 AND id = $2", [
+        pg.Param.text(ws_a), pg.Param.text("job_move3"),
+    ])?
+    let job_move1_still: str = scalar_text(mut conn, "SELECT project_id FROM job WHERE workspace_id = $1 AND id = $2", [
+        pg.Param.text(ws_a), pg.Param.text("job_move1"),
+    ])?
+    let move_jobs_total = count_where(mut conn, "job", "workspace_id = $1 AND job_key = $2", [
+        pg.Param.text(ws_a), pg.Param.text(key_move.clone()),
+    ])?
+    let move3_outbox = count_where(mut conn, "outbox", "workspace_id = $1 AND aggregate_id = $2 AND event_type = 'job.queued'", [
+        pg.Param.text(ws_a), pg.Param.text("job_move3"),
+    ])?
+    check(mut report, move_epoch >= 1u64 && move_complete && m3_ok && job_move3_project == "proj_a2" && job_move1_still == "proj_a" && move_jobs_total == 2i64 && move3_outbox == 1i64, "repo move terminal re-arm creates job in new project while history stays old")
+
+    // 13. Interleaved issues: claim_outbox batch order, per-issue FIFO and no starvation.
+    let ws_c: str = "ws_c"
+    let proj_c: str = "proj_c"
+    let repo_c: str = "repo_c"
+    let srv_c: str = "srv_c"
+    let ca: mill.store.AcceptResult = mill.store.accept_trigger(mut conn, issue_trigger(ws_c, proj_c, repo_c, "d_ca", "job_ia", "Weftsh/mill:issue:10:builder:a", 10u64, "builder"))?
+    let cb: mill.store.AcceptResult = mill.store.accept_trigger(mut conn, issue_trigger(ws_c, proj_c, repo_c, "d_cb", "job_ib", "Weftsh/mill:issue:11:builder:b", 11u64, "builder"))?
+    let c_setup: bool = match (ca, cb) {
+        (mill.store.AcceptResult.Created { job_id: ja, .. }, mill.store.AcceptResult.Created { job_id: jb, .. }) => ja == "job_ia" && jb == "job_ib",
+        _ => false,
+    }
+    let ga_opt: Option<mill.store.LeaseGrant> = mill.store.acquire_lease(mut conn, lease_req(ws_c, proj_c, "job_ia", srv_c, "worker-a", 90u64))?
+    let gb_opt: Option<mill.store.LeaseGrant> = mill.store.acquire_lease(mut conn, lease_req(ws_c, proj_c, "job_ib", srv_c, "worker-b", 90u64))?
+    let ga: u64 = match ga_opt { Option.Some { value: g } => g.epoch, Option.None => 0u64 }
+    let gb: u64 = match gb_opt { Option.Some { value: g } => g.epoch, Option.None => 0u64 }
+    let c_flow_ok: bool = c_setup && ga >= 1u64 && gb >= 1u64
+        && mill.store.start_lease(mut conn, lease_ref(ws_c, proj_c, "job_ia", ga))?
+        && mill.store.start_lease(mut conn, lease_ref(ws_c, proj_c, "job_ib", gb))?
+        && mill.store.complete_lease(mut conn, complete_req(ws_c, proj_c, "job_ia", ga, mill.jobs.JobState.Succeeded))?
+        && mill.store.complete_lease(mut conn, complete_req(ws_c, proj_c, "job_ib", gb, mill.jobs.JobState.Succeeded))?
+    let c1: Vec<mill.store.OutboxRow> = mill.store.claim_outbox(mut conn, ws_c, 1u64)?
+    let c1_ok: bool = c1.len() == 1u64
+        && c1[0u64].aggregate_id == "job_ia"
+        && c1[0u64].event_type == "job.queued"
+        && c1[0u64].ordering_key == Option.Some { value: "repo_c:issue:10" }
+    let seen_a: Vec<str> = []
+    let seen_b: Vec<str> = []
+    if c1.len() == 1u64 {
+        seen_a.push(c1[0u64].event_type.clone())
+        let _ = mill.store.mark_outbox_dispatched(mut conn, ws_c, c1[0u64].id)?
+    }
+    let c2: Vec<mill.store.OutboxRow> = mill.store.claim_outbox(mut conn, ws_c, 10u64)?
+    let c2_ok: bool = c2.len() == 2u64
+        && c2[0u64].id < c2[1u64].id
+        && c2[0u64].aggregate_id == "job_ib"
+        && c2[0u64].event_type == "job.queued"
+        && c2[1u64].aggregate_id == "job_ia"
+        && c2[1u64].event_type == "job.leased"
+    for row in c2 {
+        if row.aggregate_id == "job_ia" {
+            seen_a.push(row.event_type.clone())
+        } else if row.aggregate_id == "job_ib" {
+            seen_b.push(row.event_type.clone())
+        }
+        let _ = mill.store.mark_outbox_dispatched(mut conn, ws_c, row.id)?
+    }
+    check(mut report, c_flow_ok && c1_ok && c2_ok, "claim_outbox returns ordered per-issue heads and batch order")
+    let draining: bool = true
+    while draining {
+        let batch: Vec<mill.store.OutboxRow> = mill.store.claim_outbox(mut conn, ws_c, 1u64)?
+        if batch.len() == 0u64 {
+            draining = false
+        } else {
+            let row = batch[0u64]
+            if row.aggregate_id == "job_ia" {
+                seen_a.push(row.event_type.clone())
+            } else if row.aggregate_id == "job_ib" {
+                seen_b.push(row.event_type.clone())
+            }
+            let _ = mill.store.mark_outbox_dispatched(mut conn, ws_c, row.id)?
+        }
+    }
+    let seq_ok: bool = seen_a.len() == 4u64 && seen_b.len() == 4u64
+        && seen_a[0u64] == "job.queued"
+        && seen_a[1u64] == "job.leased"
+        && seen_a[2u64] == "job.running"
+        && seen_a[3u64] == "job.succeeded"
+        && seen_b[0u64] == "job.queued"
+        && seen_b[1u64] == "job.leased"
+        && seen_b[2u64] == "job.running"
+        && seen_b[3u64] == "job.succeeded"
+    check(mut report, seq_ok, "claim_outbox drains interleaved issues FIFO without starvation")
 }
 
-priv fn run(url: str, schema: str) -> u8 needs {
+priv fn wait_stdin() -> bool needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    let res: Result<u64, std.sys.IoError> = try std.sys.Stdio.read_in(mut buf)
+    match res {
+        Result.Ok { .. } => true,
+        Result.Err { .. } => false,
+    }
+}
+
+priv fn labels_of(rows: Vec<mill.store.OutboxRow>) -> str {
+    let out: str = ""
+    for row in rows {
+        if !out.is_empty() { out.push(",") }
+        out.push("${row.aggregate_id}:${row.event_type}")
+    }
+    out
+}
+
+priv fn run_scenario(mut conn: pg.Conn, scenario: str) -> u8 needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    let ws_c: str = "ws_c"
+    let proj_c: str = "proj_c"
+    let repo_c: str = "repo_c"
+    let srv_c: str = "srv_c"
+    let ws_d: str = "ws_d"
+    let proj_d: str = "proj_d"
+    let repo_d: str = "repo_d"
+    let srv_d: str = "srv_d"
+
+    if scenario == "race_setup" {
+        let r: mill.store.AcceptResult = mill.store.accept_trigger(mut conn, issue_trigger(ws_d, proj_d, repo_d, "d_race", "job_race", "Weftsh/mill:issue:201:builder:race", 201u64, "builder"))?
+        let created: bool = match r { mill.store.AcceptResult.Created { job_id, .. } => job_id == "job_race", _ => false }
+        let g: Option<mill.store.LeaseGrant> = mill.store.acquire_lease(mut conn, lease_req(ws_d, proj_d, "job_race", srv_d, "worker-race", 2u64))?
+        match g {
+            Option.Some { value: grant } if created => {
+                std.sys.Stdio.eprintln("RACE_SETUP epoch=${grant.epoch}")
+                0u8
+            }
+            _ => {
+                std.sys.Stdio.eprintln("RACE_SETUP failed")
+                1u8
+            }
+        }
+    } else if scenario == "race_renew" {
+        let epoch: u64 = match std.sys.Env.var("WEFT_RACE_EPOCH") {
+            Option.Some { value: text } => {
+                let parsed: u64 = try { std.num.parse_u64(text)? } catch {
+                    std.Malformed { .. } => 1u64,
+                    std.Overflow { .. } => 1u64,
+                }
+                parsed
+            }
+            Option.None => 1u64,
+        }
+        let ok: bool = conn.tx<bool>(|mut c: pg.Conn| -> bool {
+            let renewed: bool = mill.store.renew_lease_in_tx(mut c, renew_req(ws_d, proj_d, "job_race", epoch, 90u64))?
+            std.sys.Stdio.eprintln("RACE_RENEW_READY ok=${renewed}")
+            let _ = wait_stdin()
+            renewed
+        })?
+        std.sys.Stdio.eprintln("RACE_RENEW_COMMITTED ok=${ok}")
+        if ok { 0u8 } else { 1u8 }
+    } else if scenario == "race_sweep" {
+        std.sys.Stdio.eprintln("RACE_SWEEP_STARTED")
+        let swept: u64 = mill.store.expire_due_leases(mut conn, ws_d)?
+        let job_state = mill.store.job_state(mut conn, ws_d, proj_d, "job_race")?
+        let state_text: str = match job_state {
+            Option.Some { value: state } => mill.store.state_name(state),
+            Option.None => "missing",
+        }
+        let active = count_where(mut conn, "lease", "workspace_id = $1 AND job_id = $2 AND state = 'active'", [
+            pg.Param.text(ws_d), pg.Param.text("job_race"),
+        ])?
+        std.sys.Stdio.eprintln("RACE_SWEEP swept=${swept} job=${state_text} active=${active}")
+        0u8
+    } else if scenario == "stale_setup" {
+        let r: mill.store.AcceptResult = mill.store.accept_trigger(mut conn, issue_trigger(ws_d, proj_d, repo_d, "d_stale", "job_stale", "Weftsh/mill:issue:202:builder:stale", 202u64, "builder"))?
+        let created: bool = match r { mill.store.AcceptResult.Created { job_id, .. } => job_id == "job_stale", _ => false }
+        let g: Option<mill.store.LeaseGrant> = mill.store.acquire_lease(mut conn, lease_req(ws_d, proj_d, "job_stale", srv_d, "worker-stale", 1u64))?
+        match g {
+            Option.Some { value: grant } if created => {
+                std.sys.Stdio.eprintln("STALE_SETUP epoch=${grant.epoch}")
+                0u8
+            }
+            _ => {
+                std.sys.Stdio.eprintln("STALE_SETUP failed")
+                1u8
+            }
+        }
+    } else if scenario == "stale_sweep" {
+        let first: u64 = mill.store.expire_due_leases(mut conn, ws_d)?
+        let second: u64 = mill.store.expire_due_leases(mut conn, ws_d)?
+        let job_state = mill.store.job_state(mut conn, ws_d, proj_d, "job_stale")?
+        let state_text: str = match job_state {
+            Option.Some { value: state } => mill.store.state_name(state),
+            Option.None => "missing",
+        }
+        let expired = count_where(mut conn, "lease", "workspace_id = $1 AND job_id = $2 AND state = 'expired'", [
+            pg.Param.text(ws_d), pg.Param.text("job_stale"),
+        ])?
+        std.sys.Stdio.eprintln("STALE_SWEEP first=${first} second=${second} job=${state_text} expired=${expired}")
+        0u8
+    } else if scenario == "claim_setup" {
+        let ra: mill.store.AcceptResult = mill.store.accept_trigger(mut conn, issue_trigger(ws_c, proj_c, repo_c, "d_claim_a", "job_claim_a", "Weftsh/mill:issue:210:builder:claim", 210u64, "builder"))?
+        let rb: mill.store.AcceptResult = mill.store.accept_trigger(mut conn, issue_trigger(ws_c, proj_c, repo_c, "d_claim_b", "job_claim_b", "Weftsh/mill:issue:211:builder:claim", 211u64, "builder"))?
+        let ok_a: bool = match ra { mill.store.AcceptResult.Created { job_id, .. } => job_id == "job_claim_a", _ => false }
+        let ok_b: bool = match rb { mill.store.AcceptResult.Created { job_id, .. } => job_id == "job_claim_b", _ => false }
+        let g: Option<mill.store.LeaseGrant> = mill.store.acquire_lease(mut conn, lease_req(ws_c, proj_c, "job_claim_a", srv_c, "worker-claim-a", 90u64))?
+        let held: bool = g.is_some()
+        if ok_a && ok_b && held {
+            std.sys.Stdio.eprintln("CLAIM_SETUP ok")
+            0u8
+        } else {
+            std.sys.Stdio.eprintln("CLAIM_SETUP failed")
+            1u8
+        }
+    } else if scenario == "claim_hold" {
+        let committed: bool = conn.tx<bool>(|mut c: pg.Conn| -> bool {
+            let rows: Vec<mill.store.OutboxRow> = mill.store.claim_outbox_in_tx(mut c, ws_c, 1u64)?
+            let count: u64 = rows.len()
+            let label: str = if count == 1u64 {
+                "${rows[0u64].aggregate_id}:${rows[0u64].event_type}"
+            } else {
+                "none"
+            }
+            let row_id: i64 = if count == 1u64 { rows[0u64].id } else { 0i64 }
+            std.sys.Stdio.eprintln("CLAIM_HOLD_READY rows=${count} event=${label}")
+            let _ = wait_stdin()
+            if row_id > 0i64 {
+                let _ = mill.store.mark_outbox_dispatched(mut c, ws_c, row_id)?
+            }
+            true
+        })?
+        std.sys.Stdio.eprintln("CLAIM_HOLD_COMMITTED ok=${committed}")
+        if committed { 0u8 } else { 1u8 }
+    } else if scenario == "claim_probe" {
+        let rows: Vec<mill.store.OutboxRow> = mill.store.claim_outbox(mut conn, ws_c, 10u64)?
+        let count: u64 = rows.len()
+        std.sys.Stdio.eprintln("CLAIM_PROBE count=${count} events=${labels_of(rows)}")
+        0u8
+    } else if scenario == "claim_after" {
+        let rows: Vec<mill.store.OutboxRow> = mill.store.claim_outbox(mut conn, ws_c, 10u64)?
+        let count: u64 = rows.len()
+        std.sys.Stdio.eprintln("CLAIM_AFTER count=${count} events=${labels_of(rows)}")
+        0u8
+    } else {
+        std.sys.Stdio.eprintln("store_it: unknown scenario")
+        1u8
+    }
+}
+
+priv fn run(url: str, schema: str, scenario: str) -> u8 needs {
     std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock,
-    std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+    std.sys.Random, std.sys.TlsRoots, std.sys.Env, crypto.Crypto, tls.Tls,
 } {
     try {
         let conn: pg.Conn = mill.store.connect(url)?
         defer conn.close()
         mill.store.use_schema(mut conn, schema)?
-        let report = Report { passed: 0u64, failed: 0u64 }
-        exercise(mut conn, mut report)?
-        std.sys.Stdio.eprintln("SUMMARY: ${report.passed} passed, ${report.failed} failed")
-        if report.failed == 0u64 { 0u8 } else { 1u8 }
+        if scenario == "full" {
+            let report = Report { passed: 0u64, failed: 0u64 }
+            exercise(mut conn, mut report)?
+            std.sys.Stdio.eprintln("SUMMARY: ${report.passed} passed, ${report.failed} failed")
+            if report.failed == 0u64 { 0u8 } else { 1u8 }
+        } else {
+            run_scenario(mut conn, scenario)?
+        }
     } catch {
         e => {
             std.sys.Stdio.eprintln("store_it: database operation failed: ${e}")
@@ -500,10 +807,11 @@ pub fn main() -> u8 needs {
 } {
     let url: Option<str> = std.sys.Env.var("WEFT_TEST_DATABASE_URL")
     let schema: Option<str> = std.sys.Env.var("WEFT_TEST_SCHEMA")
+    let scenario: str = std.sys.Env.var("WEFT_STORE_SCENARIO") ?? "full"
     match (url, schema) {
         (Option.Some { value: db_url }, Option.Some { value: schema_name }) => {
             provide { crypto.Unaudited, tls.Disabled } {
-                run(db_url, schema_name)
+                run(db_url, schema_name, scenario)
             }
         }
         (Option.None, _) => {

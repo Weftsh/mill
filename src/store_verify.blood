@@ -228,6 +228,23 @@ test "outbox payloads and ordering keys are typed metadata only" {
         == Option.Some { value: "repo_a:pr:9" }
     assert ordering_key("repo_a", mill.jobs.JobKind.Schedule, Option.None).is_none()
     assert ordering_key("repo_a", mill.jobs.JobKind.Issue, Option.None).is_none()
+    assert ordering_group(Option.Some { value: "repo_a:issue:1" }, "job", "job_1") == "repo_a:issue:1"
+    assert ordering_group(Option.None, "job", "job_1") == "job:job_1"
+}
+
+test "outbox claim and expiry plans preserve ordering, locking and due rechecks" {
+    assert SQL_CLAIM_OUTBOX.contains("DISTINCT ON (COALESCE(ordering_key, aggregate_type || ':' || aggregate_id))")
+    assert SQL_CLAIM_OUTBOX.contains("FOR UPDATE OF o SKIP LOCKED")
+    assert SQL_CLAIM_OUTBOX.contains("updated AS (UPDATE outbox")
+    assert SQL_CLAIM_OUTBOX.contains("FROM updated ORDER BY id ASC")
+    assert SQL_CLAIM_OUTBOX.contains("WHERE o.workspace_id = $1")
+    assert SQL_ADVISORY_LOCK_ORDERING.contains("pg_advisory_xact_lock")
+    assert SQL_FIND_ACTIVE_LEASE.contains("(expires_at <= now())")
+    assert SQL_FIND_ACTIVE_LEASE.contains("FOR UPDATE")
+    assert SQL_DUE_LEASES.contains("project_id")
+    assert SQL_DUE_LEASES.contains("expires_at <= now()")
+    assert SQL_JOB_STATE_ONE.contains("workspace_id = $1")
+    assert SQL_FIND_ACTIVE_JOB.contains("project_id, repo_id")
 }
 
 test "schema identifier validation rejects injection" {
@@ -268,6 +285,7 @@ test "every tenant SQL statement is parameterized and workspace scoped" {
         SQL_CLAIM_OUTBOX,
         SQL_DISPATCH_OUTBOX,
         SQL_JOB_ORDER,
+        SQL_JOB_STATE_ONE,
     ].to_vec()
     for sql in queries {
         assert sql.contains("workspace_id")
@@ -277,12 +295,15 @@ test "every tenant SQL statement is parameterized and workspace scoped" {
     assert SQL_ADVISORY_LOCK_DELIVERY.contains("$1")
         && SQL_ADVISORY_LOCK_DELIVERY.contains("$2")
         && SQL_ADVISORY_LOCK_DELIVERY.contains("pg_advisory_xact_lock")
+    assert SQL_ADVISORY_LOCK_ORDERING.contains("$1")
+        && SQL_ADVISORY_LOCK_ORDERING.contains("$2")
+        && SQL_ADVISORY_LOCK_ORDERING.contains("pg_advisory_xact_lock")
     assert SQL_INSERT_JOB.contains("ON CONFLICT (workspace_id, job_key)")
     assert SQL_FIND_ACTIVE_JOB.contains("state IN ('queued', 'leased', 'running')")
     assert SQL_RENEW_LEASE.contains("expires_at > now()")
     assert SQL_REQUEUE_JOB.contains("requeue_count = 0")
     assert SQL_TIMEOUT_JOB.contains("state = 'timed_out'")
-    assert SQL_CLAIM_OUTBOX.contains("FOR UPDATE SKIP LOCKED")
+    assert SQL_CLAIM_OUTBOX.contains("FOR UPDATE OF o SKIP LOCKED")
     assert SQL_DISPATCH_OUTBOX.contains("dispatched_at IS NULL")
     assert !SQL_SET_SCHEMA.contains("search_path =") && SQL_SET_SCHEMA.contains("$1")
     assert SQL_CURRENT_SCHEMA == "SELECT current_schema()"
