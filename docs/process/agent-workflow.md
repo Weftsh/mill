@@ -72,8 +72,10 @@ In a session where custom agent IDs are not selectable, launch `general` subagen
    present; `needs-fix` is absent; the newest reviewer and QA comments are signed `— Reviewer` /
    `— QA` by an `OWNER`, `MEMBER` or `COLLABORATOR`, start on their first non-empty line with an
    exact verdict, parse as PASS, and carry the current head SHA; and the reviewer comment has a
-   non-empty `Rules impact:` line on that line. Markdown-decorated verdict lines such as
-   `**VERDICT: BLOCK**` also count as verdict-shaped and block. A malformed newest verdict blocks, later quoted PASS lines are
+   non-empty `Rules impact:` line on that line. Any first line that contains a verdict token — including
+   `**VERDICT: BLOCK**`, `- VERDICT: BLOCK`, `- [x] VERDICT: BLOCK`, `1. VERDICT: BLOCK`,
+   `Final VERDICT: BLOCK`, `<b>VERDICT: BLOCK</b>`, emoji prefixes or lowercase
+   `verdict: block` — counts as verdict-shaped and fails closed. A malformed newest verdict blocks, later quoted PASS lines are
    ignored, and untrusted authors cannot approve. Verdict-shaped comments fail closed even when
    unsigned, signed with a changed signature, or from an untrusted author; they block instead of
    falling back to an older PASS. QA pushing new commits clears the guarantee because the SHA
