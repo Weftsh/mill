@@ -1,0 +1,565 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.gate
+
+/// Exhaustive model of the gate-file merge gate: one reviewer of any role (human or bot), two
+/// head SHAs (so a force-push back is possible), and a PR that may or may not be protected.
+///
+/// `bug == 0`: correct machine.
+/// `bug == 1`: a protected PR merges although nobody reviewed it.
+/// `bug == 2`: bot approvals count.
+/// `bug == 3`: approvals of a commit other than the head count.
+/// `bug == 4`: approvals without write access count.
+/// `bug == 5`: a push does not expire approvals, so a force-push back revives one.
+/// `bug == 6`: a later change request or dismissal does not revoke an approval.
+/// `bug == 7`: unprotected PRs are blocked too.
+/// `bug == 8`: a push carries the approval over to the new head.
+@derive(Copy)
+struct GateModel {
+    pub bug: u8,
+}
+
+/// `review`: 0 none, 1 approval, 2 revoked. `fresh`: submitted after the head last moved.
+/// `approved`, `revoked` and `pushed_over` are ghost facts that mutants cannot alter.
+@derive(Copy, Eq, Hash)
+struct GateState {
+    pub protected: bool,
+    pub perm: u8,
+    pub bot: bool,
+    pub head: u8,
+    pub review: u8,
+    pub review_sha: u8,
+    pub fresh: bool,
+    pub approved: bool,
+    pub revoked: bool,
+    pub pushed_over: bool,
+}
+
+@derive(Copy, Eq, Hash)
+enum GateAct {
+    Approve { sha: u8 },
+    RequestChanges { sha: u8 },
+    Dismiss { sha: u8 },
+    Comment { sha: u8 },
+    Push { sha: u8, protected: bool },
+}
+
+impl verify.Named<GateAct> for GateModel {
+    fn action_name(_m: Self, a: GateAct) -> str {
+        match (a) {
+            GateAct.Approve { sha } => "approve ${sha}",
+            GateAct.RequestChanges { sha } => "request changes ${sha}",
+            GateAct.Dismiss { sha } => "dismiss ${sha}",
+            GateAct.Comment { sha } => "comment ${sha}",
+            GateAct.Push { sha, protected } => if protected { "push protected ${sha}" } else { "push ${sha}" },
+        }
+    }
+}
+
+priv fn model_allows(m: GateModel, s: GateState) -> bool {
+    if !s.protected { return m.bug != 7u8 }
+    if m.bug == 1u8 && s.review == 0u8 && !s.bot && s.perm >= 3u8 { return true }
+    s.review == 1u8
+        && (!s.bot || m.bug == 2u8)
+        && (s.perm >= 3u8 || m.bug == 4u8)
+        && (s.review_sha == s.head || m.bug == 3u8)
+        && s.fresh
+}
+
+priv fn revoke(m: GateModel, s: GateState, sha: u8) -> GateState {
+    let keep: bool = m.bug == 6u8 && s.review == 1u8
+    GateState {
+        protected: s.protected,
+        perm: s.perm,
+        bot: s.bot,
+        head: s.head,
+        review: if keep { s.review } else { 2u8 },
+        review_sha: if keep { s.review_sha } else { sha },
+        fresh: if keep { s.fresh } else { true },
+        approved: false,
+        revoked: true,
+        pushed_over: s.pushed_over,
+    }
+}
+
+impl verify.Model<GateState, GateAct> for GateModel {
+    fn init(_m: Self, mut out: Vec<GateState>) {
+        for protected in [false, true] {
+            for bot in [false, true] {
+                for perm: u8 in 0u8..6u8 {
+                    out.push(GateState {
+                        protected: protected,
+                        perm: perm,
+                        bot: bot,
+                        head: 0u8,
+                        review: 0u8,
+                        review_sha: 0u8,
+                        fresh: false,
+                        approved: false,
+                        revoked: false,
+                        pushed_over: false,
+                    })
+                }
+            }
+        }
+    }
+
+    fn actions(_m: Self, s: GateState, mut out: Vec<GateAct>) {
+        for sha: u8 in 0u8..2u8 {
+            out.push(GateAct.Approve { sha: sha })
+            out.push(GateAct.RequestChanges { sha: sha })
+            out.push(GateAct.Dismiss { sha: sha })
+            out.push(GateAct.Comment { sha: sha })
+            if sha != s.head {
+                out.push(GateAct.Push { sha: sha, protected: false })
+                out.push(GateAct.Push { sha: sha, protected: true })
+            }
+        }
+    }
+
+    fn step(m: Self, s: GateState, a: GateAct) -> Option<GateState> {
+        match (a) {
+            GateAct.Approve { sha } => Option.Some { value: GateState {
+                protected: s.protected,
+                perm: s.perm,
+                bot: s.bot,
+                head: s.head,
+                review: 1u8,
+                review_sha: sha,
+                fresh: true,
+                approved: sha == s.head && !s.bot && s.perm >= 3u8,
+                revoked: false,
+                pushed_over: false,
+            } },
+            GateAct.RequestChanges { sha } => Option.Some { value: revoke(m, s, sha) },
+            GateAct.Dismiss { sha } => Option.Some { value: revoke(m, s, sha) },
+            GateAct.Comment { sha: _ } => Option.Some { value: s },
+            GateAct.Push { sha, protected } => {
+                if sha == s.head {
+                    Option.None
+                } else {
+                    Option.Some { value: GateState {
+                        protected: protected,
+                        perm: s.perm,
+                        bot: s.bot,
+                        head: sha,
+                        review: s.review,
+                        review_sha: if m.bug == 8u8 { sha } else { s.review_sha },
+                        fresh: s.review != 0u8 && (m.bug == 5u8 || m.bug == 8u8) && s.fresh,
+                        approved: false,
+                        revoked: s.revoked,
+                        pushed_over: s.review != 0u8,
+                    } }
+                }
+            }
+        }
+    }
+
+    fn check(m: Self, s: GateState, mut broken: Vec<verify.FailureId>) {
+        let allows: bool = model_allows(m, s)
+        if !s.protected && !allows {
+            broken.push(verify.FailureId.invariant("INV-GATE-1", verify.FailureKind.Custom("unprotected-blocked")))
+        }
+        if s.protected && allows {
+            if s.bot {
+                broken.push(verify.FailureId.invariant("INV-GATE-1", verify.FailureKind.Custom("bot-approval-counted")))
+            }
+            if s.review == 1u8 && s.review_sha != s.head {
+                broken.push(verify.FailureId.invariant("INV-GATE-1", verify.FailureKind.Custom("stale-approval-counted")))
+            }
+            if s.perm < 3u8 {
+                broken.push(verify.FailureId.invariant("INV-GATE-1", verify.FailureKind.Custom("non-write-approval-counted")))
+            }
+            if s.pushed_over {
+                broken.push(verify.FailureId.invariant("INV-GATE-1", verify.FailureKind.Custom("push-kept-approval")))
+            }
+            if s.revoked {
+                broken.push(verify.FailureId.invariant("INV-GATE-1", verify.FailureKind.Custom("revoked-approval-counted")))
+            }
+            // Last: an exploration reports the first failure of a state, so the specific kinds lead.
+            if !s.approved {
+                broken.push(verify.FailureId.invariant("INV-GATE-1", verify.FailureKind.Custom("merge-needs-current-approval")))
+            }
+        }
+    }
+}
+
+priv fn perm_of(code: u8) -> Permission {
+    if code == 0u8 {
+        Permission.NoAccess
+    } else if code == 1u8 {
+        Permission.Read
+    } else if code == 2u8 {
+        Permission.Triage
+    } else if code == 3u8 {
+        Permission.Write
+    } else if code == 4u8 {
+        Permission.Maintain
+    } else {
+        Permission.Admin
+    }
+}
+
+priv fn sha_of(code: u8) -> str {
+    if code == 0u8 { "aaaaaaaa" } else { "bbbbbbbb" }
+}
+
+priv fn mk_review(reviewer: u64, perm: u8, bot: bool, state: ReviewState, sha: u8, at: u64) -> Review {
+    Review {
+        reviewer: reviewer,
+        permission: perm_of(perm),
+        is_bot: bot,
+        state: state,
+        commit_sha: sha_of(sha),
+        submitted_at: at,
+    }
+}
+
+priv fn concrete_reviews(s: GateState) -> Vec<Review> {
+    let out: Vec<Review> = []
+    if s.review != 0u8 {
+        let state = if s.review == 1u8 { ReviewState.Approved } else { ReviewState.ChangesRequested }
+        let at: u64 = if s.fresh { 11u64 } else { 9u64 }
+        out.push(mk_review(1u64, s.perm, s.bot, state, s.review_sha, at))
+    }
+    out
+}
+
+priv fn gate_reach_body(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    let m = GateModel { bug: 0u8 }
+    let perm: u8 = t.uint_span(0u64, 5u64).to_u8()
+    let bot: bool = t.uint_span(0u64, 3u64) == 0u64
+    let s = GateState {
+        protected: t.uint_span(0u64, 1u64) == 1u64,
+        perm: perm,
+        bot: bot,
+        head: 0u8,
+        review: 0u8,
+        review_sha: 0u8,
+        fresh: false,
+        approved: false,
+        revoked: false,
+        pushed_over: false,
+    }
+    let head = Head { sha: sha_of(0u8), since: 1u64 }
+    let reviews: Vec<Review> = []
+    for i: u64 in 0u64..32u64 {
+        let now: u64 = i + 2u64
+        let acts: Vec<GateAct> = []
+        verify.Model.actions(m, s, mut acts)
+        let idx: u64 = t.pick(acts.len())
+        let .Some { value: act } = acts.get_cloned(idx) else {
+            return verify.Check.fail("gate", verify.FailureKind.Custom("action-get"), "missing action")
+        }
+        let .Some { value: ns } = verify.Model.step(m, s, act) else {
+            return verify.Check.fail("gate", verify.FailureKind.Custom("step"), "enabled action refused")
+        }
+        match (act) {
+            GateAct.Approve { sha } => reviews.push(mk_review(1u64, perm, bot, ReviewState.Approved, sha, now)),
+            GateAct.RequestChanges { sha } => reviews.push(mk_review(1u64, perm, bot, ReviewState.ChangesRequested, sha, now)),
+            GateAct.Dismiss { sha } => reviews.push(mk_review(1u64, perm, bot, ReviewState.Dismissed, sha, now)),
+            GateAct.Comment { sha } => reviews.push(mk_review(1u64, perm, bot, ReviewState.Commented, sha, now)),
+            GateAct.Push { sha, protected: _ } => {
+                head = push(head, sha_of(sha), now)
+            }
+        }
+        s = ns
+        let merged: bool = decide(s.protected, head, reviews) == Decision.Merge
+        if merged != model_allows(m, s) {
+            return verify.Check.fail("gate", verify.FailureKind.Custom("decision-drift"), "implementation/model decision disagree")
+        }
+        rt.sometimes("approved_protected_merge", s.protected && merged)
+        rt.sometimes("unprotected_merge", !s.protected && merged)
+        rt.sometimes("protected_blocked", s.protected && !merged)
+        rt.sometimes("stale_approval_refused", s.protected && !merged && s.review == 1u8 && s.review_sha != s.head)
+        rt.sometimes("push_dismissed_approval", s.protected && !merged && s.pushed_over && s.review == 1u8)
+        rt.sometimes("force_push_back_refused", s.protected && !merged && s.pushed_over && s.review == 1u8 && s.review_sha == s.head && !s.bot && s.perm >= 3u8)
+        rt.sometimes("bot_approval_refused", s.protected && !merged && s.bot && s.review == 1u8 && s.review_sha == s.head && s.fresh)
+        rt.sometimes("non_write_refused", s.protected && !merged && s.perm < 3u8 && s.review == 1u8 && s.review_sha == s.head && s.fresh)
+        rt.sometimes("revoked_approval_refused", s.protected && !merged && s.revoked)
+    }
+    verify.Check.Pass
+}
+
+test "INV-GATE-1: exhaustive merge-gate model is proved" {
+    let sp = verify.spec<GateModel, GateState, GateAct>(GateModel { bug: 0u8 })
+    let found = sp.try_explore(.{ name: "gate" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+}
+
+test "INV-GATE-1: every reachable state and action agrees with the implementation" {
+    let m = GateModel { bug: 0u8 }
+    let sp = verify.spec<GateModel, GateState, GateAct>(m)
+    let found = sp.try_explore(.{ name: "gate_tie" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let space = found.space
+    let merged_protected: u64 = 0u64
+    let refused: u64 = 0u64
+    for idx: u64 in 0u64..space.states_len() {
+        let .Some { value: s } = space.get_cloned(idx) else {
+            continue
+        }
+        let head = Head { sha: sha_of(s.head), since: 10u64 }
+        let got: bool = decide(s.protected, head, concrete_reviews(s)) == Decision.Merge
+        assert got == model_allows(m, s)
+        if s.protected {
+            if got { merged_protected = merged_protected + 1u64 } else { refused = refused + 1u64 }
+        }
+        let acts: Vec<GateAct> = []
+        verify.Model.actions(m, s, mut acts)
+        for k: u64 in 0u64..acts.len() {
+            let .Some { value: act } = acts.get_cloned(k) else {
+                continue
+            }
+            let .Some { value: ns } = verify.Model.step(m, s, act) else {
+                assert false
+                continue
+            }
+            let next_head = Head { sha: sha_of(s.head), since: 10u64 }
+            let reviews = concrete_reviews(s)
+            match (act) {
+                GateAct.Approve { sha } => reviews.push(mk_review(1u64, s.perm, s.bot, ReviewState.Approved, sha, 12u64)),
+                GateAct.RequestChanges { sha } => reviews.push(mk_review(1u64, s.perm, s.bot, ReviewState.ChangesRequested, sha, 12u64)),
+                GateAct.Dismiss { sha } => reviews.push(mk_review(1u64, s.perm, s.bot, ReviewState.Dismissed, sha, 12u64)),
+                GateAct.Comment { sha } => reviews.push(mk_review(1u64, s.perm, s.bot, ReviewState.Commented, sha, 12u64)),
+                GateAct.Push { sha, protected: _ } => {
+                    next_head = push(next_head, sha_of(sha), 12u64)
+                }
+            }
+            let after: bool = decide(ns.protected, next_head, reviews) == Decision.Merge
+            assert after == model_allows(m, ns)
+        }
+    }
+    assert merged_protected > 0u64 && refused > 0u64
+}
+
+test "INV-GATE-1 anti-vacuity: random histories match the implementation and reach key states" {
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "approved_protected_merge")
+    reach.expect(.Sometimes, "unprotected_merge")
+    reach.expect(.Sometimes, "protected_blocked")
+    reach.expect(.Sometimes, "stale_approval_refused")
+    reach.expect(.Sometimes, "push_dismissed_approval")
+    reach.expect(.Sometimes, "force_push_back_refused")
+    reach.expect(.Sometimes, "bot_approval_refused")
+    reach.expect(.Sometimes, "non_write_refused")
+    reach.expect(.Sometimes, "revoked_approval_refused")
+    let proof = verify.simulate_with(
+        "gate_reach",
+        verify.CampaignOptions { seed: 17u64, trials: 512u64, shrink_replays: 64u64 },
+        mut reach,
+        gate_reach_body,
+    )
+    proof.assert_ok()
+    reach.assert_all()
+}
+
+test "INV-GATE-1 mutation: merging a protected PR without approval is caught" {
+    let mutant = verify.spec<GateModel, GateState, GateAct>(GateModel { bug: 1u8 })
+        .try_explore(.{ name: "gate_no_approval" }).verdict
+    verify.assert_all_break([
+        verify.breaks("no-approval", mutant, op: .Some("INV-GATE-1"), kind: .Some(verify.FailureKind.Custom("merge-needs-current-approval"))),
+    ])
+}
+
+test "INV-GATE-1 mutation: counting a bot approval is caught" {
+    let mutant = verify.spec<GateModel, GateState, GateAct>(GateModel { bug: 2u8 })
+        .try_explore(.{ name: "gate_bot" }).verdict
+    verify.assert_all_break([
+        verify.breaks("bot-counts", mutant, op: .Some("INV-GATE-1"), kind: .Some(verify.FailureKind.Custom("bot-approval-counted"))),
+    ])
+}
+
+test "INV-GATE-1 mutation: counting a stale approval is caught" {
+    let mutant = verify.spec<GateModel, GateState, GateAct>(GateModel { bug: 3u8 })
+        .try_explore(.{ name: "gate_stale" }).verdict
+    verify.assert_all_break([
+        verify.breaks("stale-counts", mutant, op: .Some("INV-GATE-1"), kind: .Some(verify.FailureKind.Custom("stale-approval-counted"))),
+    ])
+}
+
+test "INV-GATE-1 mutation: counting a non-write approval is caught" {
+    let mutant = verify.spec<GateModel, GateState, GateAct>(GateModel { bug: 4u8 })
+        .try_explore(.{ name: "gate_non_write" }).verdict
+    verify.assert_all_break([
+        verify.breaks("non-write-counts", mutant, op: .Some("INV-GATE-1"), kind: .Some(verify.FailureKind.Custom("non-write-approval-counted"))),
+    ])
+}
+
+test "INV-GATE-1 mutation: a force-push back reviving an approval is caught" {
+    let mutant = verify.spec<GateModel, GateState, GateAct>(GateModel { bug: 5u8 })
+        .try_explore(.{ name: "gate_revive" }).verdict
+    verify.assert_all_break([
+        verify.breaks("push-back-revives", mutant, op: .Some("INV-GATE-1"), kind: .Some(verify.FailureKind.Custom("push-kept-approval"))),
+    ])
+}
+
+test "INV-GATE-1 mutation: ignoring a revoked approval is caught" {
+    let mutant = verify.spec<GateModel, GateState, GateAct>(GateModel { bug: 6u8 })
+        .try_explore(.{ name: "gate_revoked" }).verdict
+    verify.assert_all_break([
+        verify.breaks("revoke-ignored", mutant, op: .Some("INV-GATE-1"), kind: .Some(verify.FailureKind.Custom("revoked-approval-counted"))),
+    ])
+}
+
+test "INV-GATE-1 mutation: blocking unprotected PRs is caught" {
+    let mutant = verify.spec<GateModel, GateState, GateAct>(GateModel { bug: 7u8 })
+        .try_explore(.{ name: "gate_block_all" }).verdict
+    verify.assert_all_break([
+        verify.breaks("blocks-unprotected", mutant, op: .Some("INV-GATE-1"), kind: .Some(verify.FailureKind.Custom("unprotected-blocked"))),
+    ])
+}
+
+test "INV-GATE-1 mutation: a new commit not dismissing approval is caught" {
+    let mutant = verify.spec<GateModel, GateState, GateAct>(GateModel { bug: 8u8 })
+        .try_explore(.{ name: "gate_carry_over" }).verdict
+    verify.assert_all_break([
+        verify.breaks("push-carries-approval", mutant, op: .Some("INV-GATE-1"), kind: .Some(verify.FailureKind.Custom("push-kept-approval"))),
+    ])
+}
+
+priv fn random_state(mut t: std.Tape) -> ReviewState {
+    let n: u64 = t.uint_span(0u64, 3u64)
+    if n == 0u64 {
+        ReviewState.Approved
+    } else if n == 1u64 {
+        ReviewState.ChangesRequested
+    } else if n == 2u64 {
+        ReviewState.Dismissed
+    } else {
+        ReviewState.Commented
+    }
+}
+
+/// Reviews by up to three reviewers. `only` forces one disqualifying trait onto all of them:
+/// 1 bot, 2 other SHA, 3 no write access, 4 submitted before the head moved.
+priv fn random_reviews(mut t: std.Tape, only: u8) -> Vec<Review> {
+    let out: Vec<Review> = []
+    let n: u64 = t.uint_span(0u64, 6u64)
+    for _i: u64 in 0u64..n {
+        let reviewer: u64 = t.uint_span(1u64, 3u64)
+        let perm: u8 = if only == 3u8 { t.uint_span(0u64, 2u64).to_u8() } else { t.uint_span(2u64, 5u64).to_u8() }
+        let bot: bool = only == 1u8 || t.uint_span(0u64, 4u64) == 0u64
+        let sha: u8 = if only == 2u8 { 1u8 } else if t.uint_span(0u64, 3u64) == 0u64 { 1u8 } else { 0u8 }
+        let at: u64 = if only == 4u8 { t.uint_span(1u64, 10u64) } else { t.uint_span(9u64, 20u64) }
+        out.push(mk_review(reviewer, perm, bot, random_state(mut t), sha, at))
+    }
+    out
+}
+
+priv fn test_head() -> Head {
+    Head { sha: sha_of(0u8), since: 10u64 }
+}
+
+test "bots, other SHAs, non-writers and pre-push reviews never count" {
+    verify.property(name: "gate_bot_never", seed: 51u64, trials: 512u64, shrink_replays: 64u64) { mut t =>
+        !has_human_approval(test_head(), random_reviews(mut t, 1u8))
+    }
+    verify.property(name: "gate_head_mismatch_never", seed: 52u64, trials: 512u64, shrink_replays: 64u64) { mut t =>
+        !has_human_approval(test_head(), random_reviews(mut t, 2u8))
+    }
+    verify.property(name: "gate_non_write_never", seed: 53u64, trials: 512u64, shrink_replays: 64u64) { mut t =>
+        !has_human_approval(test_head(), random_reviews(mut t, 3u8))
+    }
+    verify.property(name: "gate_before_push_never", seed: 54u64, trials: 512u64, shrink_replays: 64u64) { mut t =>
+        !has_human_approval(test_head(), random_reviews(mut t, 4u8))
+    }
+}
+
+test "many reviewers: each reviewer's latest non-comment review is the one that counts" {
+    verify.property(name: "gate_latest_per_reviewer", seed: 55u64, trials: 1024u64, shrink_replays: 64u64) { mut t =>
+        let reviews = random_reviews(mut t, 0u8)
+        let expected = false
+        for who: u64 in 1u64..=3u64 {
+            let counts = false
+            for i: u64 in 0u64..reviews.len() {
+                if reviews[i].reviewer == who && reviews[i].state != ReviewState.Commented {
+                    counts = reviews[i].state == ReviewState.Approved
+                        && !reviews[i].is_bot
+                        && (reviews[i].permission == Permission.Write
+                            || reviews[i].permission == Permission.Maintain
+                            || reviews[i].permission == Permission.Admin)
+                        && reviews[i].commit_sha == sha_of(0u8)
+                        && reviews[i].submitted_at > 10u64
+                }
+            }
+            if counts { expected = true }
+        }
+        has_human_approval(test_head(), reviews) == expected
+    }
+}
+
+test "a push dismisses every earlier approval; re-pushing the same SHA changes nothing" {
+    let approval: Vec<Review> = [mk_review(1u64, 3u8, false, ReviewState.Approved, 0u8, 11u64)]
+    let a = test_head()
+    assert has_human_approval(a, approval)
+    assert has_human_approval(push(test_head(), sha_of(0u8), 20u64), approval)
+    let b = push(a, sha_of(1u8), 20u64)
+    assert !has_human_approval(b, approval)
+    assert !has_human_approval(push(b, sha_of(0u8), 30u64), approval)
+}
+
+test "unknown head or tied timestamps fail closed" {
+    let approval: Vec<Review> = [mk_review(1u64, 3u8, false, ReviewState.Approved, 0u8, 10u64)]
+    assert !has_human_approval(test_head(), approval)
+    assert !has_human_approval(Head { sha: sha_of(0u8), since: 0u64 }, approval)
+    let blank: Vec<Review> = [Review {
+        reviewer: 1u64,
+        permission: Permission.Admin,
+        is_bot: false,
+        state: ReviewState.Approved,
+        commit_sha: "",
+        submitted_at: 11u64,
+    }]
+    assert !has_human_approval(Head { sha: "", since: 10u64 }, blank)
+}
+
+test "protected paths match the gate-file list, renames and owner marks" {
+    let none: Vec<str> = []
+    for p in [
+        ".github/workflows/ci.yml", ".github/actions/x/action.yml", ".github/CODEOWNERS",
+        "tools/factory/merge.py", "tools/factory/factory-check.sh", "tools/factory/render.py",
+        "factory.json", "RULES.md", "scripts/ci/check_rules.py", "scripts/agents/merge_pr.py",
+        ".opencode/agents/merger.md", "scripts/gates.sh", "scripts/gates-blood.sh",
+        "scripts/gates-rules.sh", "src/gate.blood", "src/gate_verify.blood",
+    ] {
+        assert is_protected_path(p, none)
+    }
+    for p in ["src/slots.blood", "README.md", "docs/RULES.md", ".github/workflows.md", "scripts/cid/x", "xfactory.json"] {
+        assert !is_protected_path(p, none)
+    }
+    let marked: Vec<str> = ["release/", "labels.yml", ""]
+    assert is_protected_path("release/manifest.json", marked)
+    assert is_protected_path("labels.yml", marked)
+    assert !is_protected_path("labels.yml.bak", marked)
+    assert !is_protected_path("releases/x", marked)
+
+    let plain: Vec<ChangedFile> = [ChangedFile { path: "src/main.blood", previous_path: Option.None }]
+    let renamed: Vec<ChangedFile> = [ChangedFile { path: "old.md", previous_path: Option.Some { value: "RULES.md" } }]
+    let mixed: Vec<ChangedFile> = [
+        ChangedFile { path: "src/main.blood", previous_path: Option.None },
+        ChangedFile { path: ".github/workflows/ci.yml", previous_path: Option.None },
+    ]
+    let empty: Vec<ChangedFile> = []
+    let no_reviews: Vec<Review> = []
+    assert merge_decision(plain, none, test_head(), no_reviews) == Decision.Merge
+    assert merge_decision(renamed, none, test_head(), no_reviews) == Decision.NeedsHumanApproval
+    assert merge_decision(mixed, none, test_head(), no_reviews) == Decision.NeedsHumanApproval
+    assert merge_decision(empty, none, test_head(), no_reviews) == Decision.NeedsHumanApproval
+}
+
+test "any file below a protected directory is protected" {
+    verify.property(name: "gate_prefix_protected", seed: 56u64, trials: 256u64, shrink_replays: 64u64) { mut t =>
+        let dirs: Vec<str> = [
+            ".github/workflows/", ".github/actions/", "tools/factory/",
+            ".opencode/agents/", "scripts/ci/", "scripts/agents/",
+        ]
+        let parts: Vec<str> = ["a", "b", "/", ".", "-", "x.yml"]
+        let path = dirs.get_cloned(t.pick(dirs.len())) ?? ""
+        let n: u64 = t.uint_span(0u64, 6u64)
+        for _i: u64 in 0u64..n {
+            path.push(parts.get_cloned(t.pick(parts.len())) ?? "")
+        }
+        let none: Vec<str> = []
+        is_protected_path(path, none)
+    }
+}

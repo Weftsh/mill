@@ -28,7 +28,7 @@ Hosted uses five Weft-published role apps; self-host operators register their ow
 
 Merger (`merge.py`) refuses to merge a PR that changes any gate file without approval by a human collaborator on the **current head** (`ADR-0008`, `INV-GATE-1`):
 
-Protected paths: `.github/workflows/**`, `.github/actions/**`, `.github/CODEOWNERS`, `tools/factory/**` (including `merge.py`, `factory-check.sh`, `render.py`), `factory.json` security/gate commands (`GATES`, `STACK_UP`, `WALK` security gates), label/workflow config, release manifest files, and any repo file the owner marks protected.
+Protected paths: `.github/workflows/**`, `.github/actions/**`, `.github/CODEOWNERS`, `tools/factory/**` (including `merge.py`, `factory-check.sh`, `render.py`), `factory.json`, `RULES.md`, `.opencode/agents/**`, `scripts/ci/**`, `scripts/agents/**`, `scripts/gates.sh`, `scripts/gates-blood.sh`, `scripts/gates-rules.sh`, `src/gate.blood`, `src/gate_verify.blood`, label/workflow config, release manifest files, and any repo file the owner marks protected. Renamed files carry their previous path, so moving a protected file is also a gate change.
 
 - Approval means a GitHub review/approval from a non-bot identity with write access, on the current head. Bot approvals, including Weft agents and the owner's automations, never count. New commits dismiss approval.
 - The rule is enforced by `merge.py`, not only by the check script. A PR that tries to weaken the rule is itself a gate-file change.

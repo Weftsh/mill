@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.gate
+
+// Gate-file merge gate (ADR-0008, INV-GATE-1, `docs/trd/08-identity-and-security.md`).
+// A PR touching a protected path merges only with a human approval, by someone with write
+// access, of the current head.
+
+@derive(Copy, Eq, Show)
+pub enum Permission {
+    NoAccess,
+    Read,
+    Triage,
+    Write,
+    Maintain,
+    Admin,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReviewState {
+    Approved,
+    ChangesRequested,
+    Dismissed,
+    Commented,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Decision {
+    Merge,
+    NeedsHumanApproval,
+}
+
+pub struct Review {
+    pub reviewer: u64,
+    pub permission: Permission,
+    pub is_bot: bool,
+    pub state: ReviewState,
+    pub commit_sha: str,
+    pub submitted_at: u64,
+}
+
+/// `since` is when this SHA became the PR head, as observed by GitHub. It is never a commit's
+/// author or committer date, which the pusher controls.
+pub struct Head {
+    pub sha: str,
+    pub since: u64,
+}
+
+/// A renamed file carries its old path too, so moving a gate file away is still a gate change.
+pub struct ChangedFile {
+    pub path: str,
+    pub previous_path: Option<str>,
+}
+
+/// `owner_marked` entries ending in `/` protect a whole directory; others match one file.
+pub fn is_protected_path(path: str, owner_marked: Vec<str>) -> bool {
+    if path.starts_with(".github/workflows/") || path.starts_with(".github/actions/") { return true }
+    if path.starts_with("tools/factory/") || path.starts_with(".opencode/agents/") { return true }
+    if path.starts_with("scripts/ci/") || path.starts_with("scripts/agents/") { return true }
+    if path == ".github/CODEOWNERS" || path == "factory.json" || path == "RULES.md" { return true }
+    if path == "scripts/gates.sh" || path == "scripts/gates-blood.sh" || path == "scripts/gates-rules.sh" {
+        return true
+    }
+    if path == "src/gate.blood" || path == "src/gate_verify.blood" { return true }
+    for i: u64 in 0u64..owner_marked.len() {
+        let mark = owner_marked.get_cloned(i) ?? ""
+        if path == mark || (mark.ends_with("/") && path.starts_with(mark)) { return true }
+    }
+    false
+}
+
+/// An empty file list is treated as protected: it means the caller learned nothing about the PR.
+pub fn touches_protected(changed: Vec<ChangedFile>, owner_marked: Vec<str>) -> bool {
+    if changed.len() == 0u64 { return true }
+    for i: u64 in 0u64..changed.len() {
+        if is_protected_path(changed[i].path, owner_marked) { return true }
+        match changed[i].previous_path {
+            Option.Some { value } => {
+                if is_protected_path(value, owner_marked) { return true }
+            }
+            Option.None => {}
+        }
+    }
+    false
+}
+
+pub fn has_write_access(permission: Permission) -> bool {
+    match permission {
+        Permission.NoAccess => false,
+        Permission.Read => false,
+        Permission.Triage => false,
+        Permission.Write => true,
+        Permission.Maintain => true,
+        Permission.Admin => true,
+    }
+}
+
+/// A new head SHA restarts the clock, which dismisses every earlier approval, including one of a
+/// SHA that is later force-pushed back.
+pub fn push(head: Head, sha: str, at: u64) -> Head {
+    if sha == head.sha {
+        Head { sha: head.sha.clone(), since: head.since }
+    } else {
+        Head { sha: sha.clone(), since: at }
+    }
+}
+
+priv fn approves_head(head: Head, review: Review) -> bool {
+    review.state == ReviewState.Approved
+        && !review.is_bot
+        && has_write_access(review.permission)
+        && review.commit_sha == head.sha
+        && review.submitted_at > head.since
+}
+
+/// `reviews` is in submission order. A reviewer's later approval, change request or dismissal
+/// replaces their earlier one; a comment does not.
+priv fn superseded(reviews: Vec<Review>, at: u64) -> bool {
+    for j: u64 in (at + 1u64)..reviews.len() {
+        if reviews[j].reviewer == reviews[at].reviewer && reviews[j].state != ReviewState.Commented {
+            return true
+        }
+    }
+    false
+}
+
+pub fn has_human_approval(head: Head, reviews: Vec<Review>) -> bool {
+    if head.sha.is_empty() || head.since == 0u64 { return false }
+    for i: u64 in 0u64..reviews.len() {
+        if approves_head(head, reviews[i]) && !superseded(reviews, i) { return true }
+    }
+    false
+}
+
+pub fn decide(protected: bool, head: Head, reviews: Vec<Review>) -> Decision {
+    if !protected || has_human_approval(head, reviews) {
+        Decision.Merge
+    } else {
+        Decision.NeedsHumanApproval
+    }
+}
+
+/// The gate-file rule only. `Merge` here does not replace CI, verdict or label guards.
+pub fn merge_decision(changed: Vec<ChangedFile>, owner_marked: Vec<str>, head: Head, reviews: Vec<Review>) -> Decision {
+    decide(touches_protected(changed, owner_marked), head, reviews)
+}

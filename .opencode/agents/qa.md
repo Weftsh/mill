@@ -66,6 +66,11 @@ Commit `<full 40-char head SHA>`
 ```
 Use `TEST VERDICT: FAIL` if anything failed or could not be run.
 
+Round cap: count signed QA verdict comments already on the PR (or use the caller's round number)
+before posting. You may post at most three rounds total per PR. If this would be round four or later
+and the owner has not explicitly authorized a new round, do not post a verdict; report `ESCALATE`
+to the caller with the remaining failures instead.
+
 Then update labels:
 - PASS: `gh pr edit <number> --add-label qa-pass --remove-label needs-fix`
 - FAIL: `gh pr edit <number> --remove-label qa-pass --add-label needs-fix`

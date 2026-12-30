@@ -142,6 +142,15 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     if !sample_builder_starts() {
         std.sys.Stdio.write_out("scheduler smoke failed\n")?
     }
+    // Smoke self-check: an unapproved gate-file change must be refused. The extra line breaks the
+    // exact-output smoke in `scripts/gates-blood.sh`.
+    let head = mill.gate.push(mill.gate.Head { sha: "", since: 0u64 }, "head", 1u64)
+    let changed: Vec<mill.gate.ChangedFile> = [mill.gate.ChangedFile { path: "RULES.md", previous_path: Option.None }]
+    let owner_marked: Vec<str> = []
+    let reviews: Vec<mill.gate.Review> = []
+    if mill.gate.merge_decision(changed, owner_marked, head, reviews) == mill.gate.Decision.Merge {
+        std.sys.Stdio.write_out("gate self-check failed\n")?
+    }
     let cap: u64 = mill.slots.compute_slots(4u64, 7u64, 60u64, Option.None)
     let limits = mill.slots.cli_limits(Option.None, Option.None)
     let claude = Option.Some { value: mill.slots.Cli.Claude }
