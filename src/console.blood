@@ -1,0 +1,571 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.console
+
+// Metadata-only console view model (TRD-12, ADR-0001). It deliberately contains no
+// transcript, diff, log-tail, prompt or session-content fields; source views are live-proxied
+// by the worker and never belong to this model. Every external string is carried as an
+// `Untrusted` cell so the `pkg/tui`/`pkg/ui` mount can use its safe text leaf and never raw
+// HTML or shell text. Rendering is pure; `update` is the only state transition.
+
+/// Width budget for untrusted display cells; `ui.tokens.fit` enforces it.
+pub const TEXT_COLS: u64 = 48u64
+
+/// Hard limits for untrusted text before width fitting: 100 invisible scalars cannot hide
+/// behind zero terminal width, and huge inputs cannot force unbounded allocation or scanning.
+const UNTRUSTED_MAX_SCALARS: u64 = 96u64
+const UNTRUSTED_MAX_SCAN_BYTES: u64 = 2048u64
+
+@derive(Copy, Eq, Show)
+pub enum Filter {
+    All,
+    Project(u64),
+    State(mill.jobs.JobState),
+}
+
+/// Interactive events accepted by the console screen.
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    Filter(Filter),
+    SelectJob(u64),
+    ClearSelection,
+    ResumeBudget(u64),
+}
+
+@derive(Copy, Eq, Show)
+pub enum BudgetState {
+    Open,
+    SoftPaused,
+    HardPaused,
+}
+
+/// `Untrusted` must be drawn with a text leaf (`text_untrusted` in `pkg/tui`), never as markup.
+@derive(Copy, Eq, Show)
+pub enum CellKind {
+    Label,
+    Metadata,
+    Untrusted,
+}
+
+@derive(Eq, Show)
+pub struct ProjectRow {
+    pub id: u64,
+    pub name: str,
+    pub repo_count: u64,
+}
+
+/// Metadata for one run/job row. No source, prompt, transcript, diff or log field belongs here.
+@derive(Eq, Show)
+pub struct JobRow {
+    pub id: u64,
+    pub project_id: u64,
+    pub repo: str,
+    pub item_number: u64,
+    pub stage: mill.routing.Stage,
+    pub state: mill.jobs.JobState,
+    pub model: str,
+    pub provider: Option<mill.routing.Provider>,
+    pub tokens: u64,
+    pub cost_micro_usd: u64,
+    pub cost_estimated: bool,
+    pub duration_secs: u64,
+    pub failovers: u64,
+}
+
+@derive(Eq, Show)
+pub struct ServerRow {
+    pub id: u64,
+    pub name: str,
+    pub status: mill.slots.ServerStatus,
+    pub slots: u64,
+    pub leased: u64,
+}
+
+@derive(Eq, Show)
+pub struct BudgetRow {
+    pub project_id: u64,
+    pub plan: mill.budget.Project,
+}
+
+@derive(Eq, Show)
+pub struct Dashboard {
+    pub projects: Vec<ProjectRow>,
+    pub jobs: Vec<JobRow>,
+    pub servers: Vec<ServerRow>,
+    pub budgets: Vec<BudgetRow>,
+    pub failover_count: u64,
+}
+
+@derive(Eq, Show)
+pub struct Model {
+    pub dashboard: Dashboard,
+    pub filter: Filter,
+    pub selected: Option<u64>,
+}
+
+@derive(Eq, Show)
+pub struct Cell {
+    pub kind: CellKind,
+    pub text: str,
+}
+
+@derive(Eq, Show)
+pub struct Action {
+    pub label: Cell,
+    pub msg: Msg,
+}
+
+@derive(Eq, Show)
+pub struct ScreenRow {
+    pub cells: Vec<Cell>,
+    pub action: Option<Msg>,
+    pub selected: bool,
+}
+
+@derive(Eq, Show)
+pub struct Section {
+    pub title: Cell,
+    pub header: Vec<Cell>,
+    pub rows: Vec<ScreenRow>,
+}
+
+@derive(Eq, Show)
+pub struct Screen {
+    pub title: Cell,
+    pub filters: Vec<Action>,
+    pub sections: Vec<Section>,
+}
+
+pub fn new_model(move dashboard: Dashboard) -> Model {
+    Model { dashboard: dashboard, filter: Filter.All, selected: Option.None }
+}
+
+priv fn job_matches(job: JobRow, filter: Filter) -> bool {
+    match filter {
+        Filter.All => true,
+        Filter.Project(id) => job.project_id == id,
+        Filter.State(state) => job.state == state,
+    }
+}
+
+pub fn visible_jobs(dashboard: Dashboard, filter: Filter) -> Vec<JobRow> {
+    let out: Vec<JobRow> = []
+    for job in dashboard.jobs {
+        if job_matches(job, filter) { out.push(job.clone()) }
+    }
+    out
+}
+
+pub fn update(mut m: Model, move msg: Msg) {
+    match move msg {
+        Msg.Filter(next) => {
+            m.filter = next
+            match m.selected {
+                Option.Some { value: id } => {
+                    let shown: bool = false
+                    for job in visible_jobs(m.dashboard, next) {
+                        if job.id == id { shown = true }
+                    }
+                    if !shown { m.selected = Option.None }
+                },
+                Option.None => {}
+            }
+        },
+        Msg.SelectJob(id) => {
+            let shown: bool = false
+            for job in visible_jobs(m.dashboard, m.filter) {
+                if job.id == id { shown = true }
+            }
+            if shown { m.selected = Option.Some { value: id } }
+        },
+        Msg.ClearSelection => { m.selected = Option.None },
+        Msg.ResumeBudget(project_id) => {
+            let budgets: Vec<BudgetRow> = []
+            for row in m.dashboard.budgets {
+                if row.project_id == project_id {
+                    match mill.budget.resume(row.plan) {
+                        Option.Some { value: next } => {
+                            budgets.push(BudgetRow { project_id: row.project_id, plan: next })
+                        },
+                        Option.None => budgets.push(row.clone()),
+                    }
+                } else {
+                    budgets.push(row.clone())
+                }
+            }
+            m.dashboard.budgets = budgets
+        },
+    }
+}
+
+pub fn budget_state(plan: mill.budget.Project) -> BudgetState {
+    if mill.budget.hard_stopped(plan) { return BudgetState.HardPaused }
+    let paused: bool = plan.daily.gate == mill.budget.SoftGate.Paused
+        || plan.monthly.gate == mill.budget.SoftGate.Paused
+    if paused { BudgetState.SoftPaused } else { BudgetState.Open }
+}
+
+/// Formats micro-USD for the console; estimated totals carry an explicit marker (TRD-12).
+pub fn format_cost(cost_micro_usd: u64, estimated: bool) -> str {
+    if estimated { "${cost_micro_usd} uUSD (est)" } else { "${cost_micro_usd} uUSD" }
+}
+
+pub fn format_duration(secs: u64) -> str {
+    "${secs}s"
+}
+
+priv fn provider_label(provider: mill.routing.Provider) -> str {
+    match provider {
+        mill.routing.Provider.Vercel => "Vercel",
+        mill.routing.Provider.OpenRouter => "OpenRouter",
+        mill.routing.Provider.OpenCodeGo => "OpenCode Go",
+        mill.routing.Provider.Anthropic => "Anthropic",
+        mill.routing.Provider.OpenAi => "OpenAI",
+        mill.routing.Provider.Xai => "xAI",
+        mill.routing.Provider.ClaudeCli => "Claude CLI",
+        mill.routing.Provider.CodexCli => "Codex CLI",
+    }
+}
+
+priv fn stage_label(stage: mill.routing.Stage) -> str {
+    match stage {
+        mill.routing.Stage.Coordinator => "Coordinator",
+        mill.routing.Stage.Merger => "Merger",
+        mill.routing.Stage.IssueChecker => "Issue checker",
+        mill.routing.Stage.DeployWatcher => "Deploy watcher",
+        mill.routing.Stage.ReleaseWatcher => "Release watcher",
+        mill.routing.Stage.Releaser => "Releaser",
+        mill.routing.Stage.Questions => "Questions",
+        mill.routing.Stage.Scoreboard => "Scoreboard",
+        mill.routing.Stage.Builder => "Builder",
+        mill.routing.Stage.Fixer => "Fixer",
+        mill.routing.Stage.ErrorFixer => "Error fixer",
+        mill.routing.Stage.Reviewer => "Reviewer",
+        mill.routing.Stage.QaTester => "QA tester",
+        mill.routing.Stage.Planner => "Planner",
+        mill.routing.Stage.DesignExplorer => "Design explorer",
+        mill.routing.Stage.Gardener => "Gardener",
+        mill.routing.Stage.FeedbackClassification => "Feedback classification",
+    }
+}
+
+priv fn state_label(state: mill.jobs.JobState) -> str {
+    match state {
+        mill.jobs.JobState.Queued => "Queued",
+        mill.jobs.JobState.Leased => "Leased",
+        mill.jobs.JobState.Running => "Running",
+        mill.jobs.JobState.Succeeded => "Succeeded",
+        mill.jobs.JobState.Failed => "Failed",
+        mill.jobs.JobState.TimedOut => "Timed out",
+        mill.jobs.JobState.Cancelled => "Cancelled",
+        mill.jobs.JobState.Skipped => "Skipped",
+        mill.jobs.JobState.EnvironmentFailed => "Environment failed",
+    }
+}
+
+priv fn server_status_label(status: mill.slots.ServerStatus) -> str {
+    match status {
+        mill.slots.ServerStatus.Online => "Online",
+        mill.slots.ServerStatus.Draining => "Draining",
+        mill.slots.ServerStatus.Paused => "Paused",
+        mill.slots.ServerStatus.Offline => "Offline",
+        mill.slots.ServerStatus.Removed => "Removed",
+    }
+}
+
+priv fn budget_state_label(state: BudgetState) -> str {
+    match state {
+        BudgetState.Open => "Open",
+        BudgetState.SoftPaused => "Soft paused",
+        BudgetState.HardPaused => "Hard paused",
+    }
+}
+
+priv fn cap_label(cap: Option<u64>) -> str {
+    match cap {
+        Option.Some { value } => "${value}",
+        Option.None => "none",
+    }
+}
+
+priv fn label_cell(text: str) -> Cell {
+    Cell { kind: CellKind.Label, text: text.clone() }
+}
+
+priv fn meta_cell(text: str) -> Cell {
+    Cell { kind: CellKind.Metadata, text: text.clone() }
+}
+
+/// End of an OSC/DCS/SOS/PM/APC string sequence (terminated by BEL or ST), bounded to `n`.
+/// Unterminated sequences consume the rest of the scan so no payload leaks into the cell.
+priv fn ansi_string_end(bytes: [u8], from: u64, n: u64) -> u64 {
+    let i: u64 = from
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == 0x07u8 { return i + 1u64 }
+        if b == 0x1Bu8 && i + 1u64 < n && bytes[i + 1u64] == 0x5Cu8 { return i + 2u64 }
+        i = i + 1u64
+    }
+    n
+}
+
+/// End of a CSI sequence: parameter/intermediate bytes until the 0x40..=0x7E final byte.
+priv fn ansi_csi_end(bytes: [u8], from: u64, n: u64) -> u64 {
+    let i: u64 = from
+    while i < n {
+        let b: u8 = bytes[i]
+        if b >= 0x40u8 && b <= 0x7Eu8 { return i + 1u64 }
+        if b < 0x20u8 || b > 0x3Fu8 { return i }
+        i = i + 1u64
+    }
+    n
+}
+
+/// Byte offset after a complete ESC sequence starting at `from`; two-byte escapes skip one scalar.
+priv fn escape_end(s: str, from: u64, n: u64) -> u64 {
+    if from >= n { return n }
+    let bytes: [u8] = s
+    let b: u8 = bytes[from]
+    if b == 0x5Bu8 { return ansi_csi_end(bytes, from + 1u64, n) }
+    if b == 0x5Du8 || b == 0x50u8 || b == 0x58u8 || b == 0x5Eu8 || b == 0x5Fu8 {
+        return ansi_string_end(bytes, from + 1u64, n)
+    }
+    let d: std.text.Decoded = std.text.decode_char_bounded(s, from, n)
+    if d.len == 0u64 { return from + 1u64 }
+    from + d.len
+}
+
+/// Strips terminal escapes/OSC payloads, controls, bidi formatters and invisible format scalars
+/// from untrusted text; collapses line breaks and tabs to single spaces; hard-caps the scanned
+/// bytes and output scalar count. Callers then width-clamp with `ui.tokens.fit`.
+priv fn sanitize_untrusted(s: str) -> str {
+    let total: u64 = s.len()
+    let n: u64 = if total > UNTRUSTED_MAX_SCAN_BYTES { UNTRUSTED_MAX_SCAN_BYTES } else { total }
+    let bytes: [u8] = s
+    let cap: u64 = if n < 128u64 { n } else { 128u64 }
+    let out: str = std.text.with_capacity(cap)
+    let i: u64 = 0u64
+    let emitted: u64 = 0u64
+    let pending_space: bool = false
+    while i < n && emitted < UNTRUSTED_MAX_SCALARS {
+        let d: std.text.Decoded = std.text.decode_char_bounded(s, i, n)
+        let cp: u32 = d.c
+        let step: u64 = if d.len == 0u64 { 1u64 } else { d.len }
+        if cp == 0x1Bu32 {
+            i = escape_end(s, i + step, n)
+        } else if cp == 0x9Bu32 {
+            i = ansi_csi_end(bytes, i + step, n)
+        } else if cp == 0x90u32 || cp == 0x98u32 || cp == 0x9Du32 || cp == 0x9Eu32 || cp == 0x9Fu32 {
+            i = ansi_string_end(bytes, i + step, n)
+        } else if cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Bu32 || cp == 0x0Cu32
+            || cp == 0x0Du32 || cp == 0x85u32 || cp == 0x2028u32 || cp == 0x2029u32 {
+            pending_space = true
+            i = i + step
+        } else if std.text.is_term_hazard(cp) || ui.tokens.is_hidden_or_control(cp) {
+            i = i + step
+        } else {
+            if pending_space && emitted > 0u64 { out.push(" ") }
+            pending_space = false
+            std.text.push_scalar(mut out, cp)
+            emitted = emitted + 1u64
+            i = i + step
+        }
+    }
+    out
+}
+
+/// Untrusted text is marked as such, sanitized (no terminal escapes, controls, bidi or invisible
+/// format scalars), and width-clamped with `ui.tokens`; never markup.
+priv fn untrusted_cell(text: str) -> Cell {
+    let clean: str = sanitize_untrusted(text)
+    Cell {
+        kind: CellKind.Untrusted,
+        text: ui.tokens.fit(clean, TEXT_COLS, ui.tokens.Cut.Middle),
+    }
+}
+
+priv fn project_name(dashboard: Dashboard, id: u64) -> Option<str> {
+    for project in dashboard.projects {
+        if project.id == id { return Option.Some { value: project.name.clone() } }
+    }
+    Option.None
+}
+
+priv fn filter_actions(dashboard: Dashboard) -> Vec<Action> {
+    let out: Vec<Action> = []
+    out.push(Action { label: label_cell("All"), msg: Msg.Filter(Filter.All) })
+    for project in dashboard.projects {
+        out.push(Action {
+            label: untrusted_cell(project.name),
+            msg: Msg.Filter(Filter.Project(project.id)),
+        })
+    }
+    out.push(Action { label: label_cell("Running"), msg: Msg.Filter(Filter.State(mill.jobs.JobState.Running)) })
+    out.push(Action { label: label_cell("Failed"), msg: Msg.Filter(Filter.State(mill.jobs.JobState.Failed)) })
+    out
+}
+
+priv fn projects_section(dashboard: Dashboard) -> Section {
+    let rows: Vec<ScreenRow> = []
+    for project in dashboard.projects {
+        let cells: Vec<Cell> = [
+            meta_cell("#${project.id}"),
+            untrusted_cell(project.name),
+            meta_cell("${project.repo_count}"),
+        ].to_vec()
+        rows.push(ScreenRow {
+            cells: cells,
+            action: Option.Some { value: Msg.Filter(Filter.Project(project.id)) },
+            selected: false,
+        })
+    }
+    Section {
+        title: label_cell("Projects"),
+        header: [label_cell("Id"), label_cell("Project"), label_cell("Repos")].to_vec(),
+        rows: rows,
+    }
+}
+
+priv fn jobs_section(dashboard: Dashboard, filter: Filter, selected: Option<u64>) -> Section {
+    let rows: Vec<ScreenRow> = []
+    for job in visible_jobs(dashboard, filter) {
+        let project: Cell = match project_name(dashboard, job.project_id) {
+            Option.Some { value: name } => untrusted_cell(name),
+            Option.None => meta_cell("#${job.project_id}"),
+        }
+        let model: Cell = if job.model.is_empty() { meta_cell("script") } else { untrusted_cell(job.model) }
+        let provider: Cell = match job.provider {
+            Option.Some { value: value } => meta_cell(provider_label(value)),
+            Option.None => meta_cell("none"),
+        }
+        let run_text: str = "${job.repo}#${job.item_number}"
+        let cells: Vec<Cell> = [
+            meta_cell("#${job.id}"),
+            project,
+            untrusted_cell(run_text),
+            meta_cell(state_label(job.state)),
+            meta_cell(stage_label(job.stage)),
+            model,
+            provider,
+            meta_cell("${job.tokens}"),
+            meta_cell(format_cost(job.cost_micro_usd, job.cost_estimated)),
+            meta_cell(format_duration(job.duration_secs)),
+            meta_cell("${job.failovers}"),
+        ].to_vec()
+        let is_selected: bool = match selected {
+            Option.Some { value: id } => id == job.id,
+            Option.None => false,
+        }
+        rows.push(ScreenRow {
+            cells: cells,
+            action: Option.Some { value: Msg.SelectJob(job.id) },
+            selected: is_selected,
+        })
+    }
+    Section {
+        title: label_cell("Jobs"),
+        header: [
+            label_cell("Id"), label_cell("Project"), label_cell("Run"), label_cell("State"),
+            label_cell("Stage"), label_cell("Model"), label_cell("Provider"),
+            label_cell("Tokens"), label_cell("Cost"), label_cell("Duration"),
+            label_cell("Failover"),
+        ].to_vec(),
+        rows: rows,
+    }
+}
+
+priv fn servers_section(dashboard: Dashboard) -> Section {
+    let rows: Vec<ScreenRow> = []
+    for server in dashboard.servers {
+        let free: u64 = mill.slots.free_slots(server.slots, server.leased)
+        let cells: Vec<Cell> = [
+            meta_cell("#${server.id}"),
+            untrusted_cell(server.name),
+            meta_cell(server_status_label(server.status)),
+            meta_cell("${server.slots}"),
+            meta_cell("${server.leased}"),
+            meta_cell("${free}"),
+        ].to_vec()
+        rows.push(ScreenRow { cells: cells, action: Option.None, selected: false })
+    }
+    Section {
+        title: label_cell("Servers"),
+        header: [
+            label_cell("Id"), label_cell("Server"), label_cell("Status"),
+            label_cell("Slots"), label_cell("Leased"), label_cell("Free"),
+        ].to_vec(),
+        rows: rows,
+    }
+}
+
+priv fn budgets_section(dashboard: Dashboard) -> Section {
+    let rows: Vec<ScreenRow> = []
+    for row in dashboard.budgets {
+        let project: Cell = match project_name(dashboard, row.project_id) {
+            Option.Some { value: name } => untrusted_cell(name),
+            Option.None => meta_cell("#${row.project_id}"),
+        }
+        let state: BudgetState = budget_state(row.plan)
+        let cells: Vec<Cell> = [
+            project,
+            meta_cell(budget_state_label(state)),
+            meta_cell(format_cost(row.plan.daily.spent, row.plan.daily.has_estimated)),
+            meta_cell(cap_label(row.plan.daily.hard)),
+            meta_cell(format_cost(row.plan.monthly.spent, row.plan.monthly.has_estimated)),
+            meta_cell(cap_label(row.plan.monthly.hard)),
+        ].to_vec()
+        rows.push(ScreenRow { cells: cells, action: Option.None, selected: false })
+    }
+    Section {
+        title: label_cell("Budgets"),
+        header: [
+            label_cell("Project"), label_cell("State"), label_cell("Daily spent"),
+            label_cell("Daily cap"), label_cell("Monthly spent"), label_cell("Monthly cap"),
+        ].to_vec(),
+        rows: rows,
+    }
+}
+
+priv fn summary_section(dashboard: Dashboard, filter: Filter, selected: Option<u64>) -> Section {
+    let visible: u64 = visible_jobs(dashboard, filter).len()
+    let selected_text: str = match selected {
+        Option.Some { value: id } => "#${id}",
+        Option.None => "none",
+    }
+    let rows: Vec<ScreenRow> = [
+        ScreenRow {
+            cells: [meta_cell("Failover count"), meta_cell("${dashboard.failover_count}")].to_vec(),
+            action: Option.None,
+            selected: false,
+        },
+        ScreenRow {
+            cells: [meta_cell("Visible jobs"), meta_cell("${visible}")].to_vec(),
+            action: Option.None,
+            selected: false,
+        },
+        ScreenRow {
+            cells: [meta_cell("Selected job"), meta_cell(selected_text)].to_vec(),
+            action: Option.None,
+            selected: false,
+        },
+    ].to_vec()
+    Section {
+        title: label_cell("Summary"),
+        header: [label_cell("Metric"), label_cell("Value")].to_vec(),
+        rows: rows,
+    }
+}
+
+pub fn screen(m: Model) -> Screen {
+    let sections: Vec<Section> = [
+        projects_section(m.dashboard),
+        jobs_section(m.dashboard, m.filter, m.selected),
+        servers_section(m.dashboard),
+        budgets_section(m.dashboard),
+        summary_section(m.dashboard, m.filter, m.selected),
+    ].to_vec()
+    Screen {
+        title: label_cell("Weft Factory console"),
+        filters: filter_actions(m.dashboard),
+        sections: sections,
+    }
+}
