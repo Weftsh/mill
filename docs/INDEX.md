@@ -1,0 +1,81 @@
+# Documentation Index
+
+Read [`AGENTS.md`](../AGENTS.md) first. Then load only the context packet and canonical docs for your task. Every file has front matter with a short `summary`.
+
+## Core
+
+| Doc | Summary |
+|---|---|
+| [`STATUS.md`](STATUS.md) | Current state, milestone, open questions |
+| [`GLOSSARY.md`](GLOSSARY.md) | Shared terms |
+| [`TRACEABILITY.md`](TRACEABILITY.md) | Requirements → design → invariants |
+
+## PRD
+
+| Doc | Summary |
+|---|---|
+| [`prd/01-summary-and-goals.md`](prd/01-summary-and-goals.md) | Summary, problem, glue-first philosophy, goals and non-goals |
+| [`prd/02-plans-and-pricing.md`](prd/02-plans-and-pricing.md) | Hosted/self-host pricing aligned with weft.sh, included updates |
+| [`prd/03-onboarding.md`](prd/03-onboarding.md) | Onboarding flow, environment detection, auto-detection and quick start |
+| [`prd/04-providers-and-subscriptions.md`](prd/04-providers-and-subscriptions.md) | Provider choices, automatic routing, consumer subscription boundary |
+| [`prd/05-stages-and-routing.md`](prd/05-stages-and-routing.md) | 16 stages, deterministic scripts vs model callers, tiers and weights |
+| [`prd/06-posthog.md`](prd/06-posthog.md) | Errors, feedback, deploy watcher, scoreboard loop |
+| [`prd/07-projects-and-budgets.md`](prd/07-projects-and-budgets.md) | Workspace → project → repos, spend, budgets, reports |
+| [`prd/08-failover.md`](prd/08-failover.md) | Fallback chains, cooldowns, spillover guardrails, reporting |
+| [`prd/09-requirements.md`](prd/09-requirements.md) | Canonical requirement IDs `PRD-1`…`PRD-35` |
+| [`prd/10-metrics-and-rollout.md`](prd/10-metrics-and-rollout.md) | Success metrics, operational metrics, rollout phases |
+| [`prd/11-licensing-and-risks.md`](prd/11-licensing-and-risks.md) | FSL licensing, risks, open questions |
+
+## TRD
+
+| Doc | Summary |
+|---|---|
+| [`trd/01-architecture.md`](trd/01-architecture.md) | Glue-first constraint, component map, data flow |
+| [`trd/02-reuse-maps.md`](trd/02-reuse-maps.md) | OpenCode reuse, software-factory reuse, T3 Code patterns |
+| [`trd/03-control-plane.md`](trd/03-control-plane.md) | Webhooks, cron, labels, queue, dedupe, metadata-only console |
+| [`trd/04-worker-and-sandbox.md`](trd/04-worker-and-sandbox.md) | Worker protocol, per-job sandbox, credential broker, lifecycle |
+| [`trd/05-environment-profiles.md`](trd/05-environment-profiles.md) | Setup/startup scripts, env injection, services, caching, trust |
+| [`trd/06-routing-failover.md`](trd/06-routing-failover.md) | Provider discovery, routing algorithm, local CLIs, failover |
+| [`trd/07-autosizing.md`](trd/07-autosizing.md) | Server caps, slot capacity, weights, scheduling |
+| [`trd/08-identity-and-security.md`](trd/08-identity-and-security.md) | GitHub App roles, tokens, secrets, gate-file approval, consumer security |
+| [`trd/09-updates.md`](trd/09-updates.md) | Signed releases, canary/stable, delivery, rollback, migrations |
+| [`trd/10-posthog.md`](trd/10-posthog.md) | Webhook signing, dedupe, deploy comparison, config |
+| [`trd/11-projects-usage-budgets.md`](trd/11-projects-usage-budgets.md) | Usage ledger, budgets, hard caps, reports/digests |
+| [`trd/12-ui-and-marketplace.md`](trd/12-ui-and-marketplace.md) | Dashboard views, Marketplace fit, update rules |
+| [`trd/13-verification-policy.md`](trd/13-verification-policy.md) | Blood boundary, formal verification standard, CI gates |
+| [`trd/14-failures-and-milestones.md`](trd/14-failures-and-milestones.md) | Failure behavior, milestones M0–M6 |
+
+## Decisions
+
+| ADR | Decision |
+|---|---|
+| [`adr/0001-metadata-only-console.md`](adr/0001-metadata-only-console.md) | Console stores metadata only; source views are proxied |
+| [`adr/0002-whole-runtime-sandbox.md`](adr/0002-whole-runtime-sandbox.md) | Whole stage runtime runs in a per-job sandbox |
+| [`adr/0003-autosizing-capacity.md`](adr/0003-autosizing-capacity.md) | Capacity from totals minus reserves; no over-size exception |
+| [`adr/0004-routing-matrix-model-callers.md`](adr/0004-routing-matrix-model-callers.md) | Routing matrix covers only model callers |
+| [`adr/0005-pricing-aligned-with-weft.md`](adr/0005-pricing-aligned-with-weft.md) | Pricing mirrors weft.sh hosted model |
+| [`adr/0006-budget-enforcement.md`](adr/0006-budget-enforcement.md) | Budgets backed by provider caps and per-job limits |
+| [`adr/0007-posthog-signing.md`](adr/0007-posthog-signing.md) | PostHog webhook signing key and verification |
+| [`adr/0008-gate-file-human-approval.md`](adr/0008-gate-file-human-approval.md) | Gate files need human approval to merge |
+| [`adr/0009-postgres-only.md`](adr/0009-postgres-only.md) | Postgres is the only datastore/queue backend |
+| [`adr/0010-blood-and-formal-verification.md`](adr/0010-blood-and-formal-verification.md) | Blood first-party code and verification standard |
+| [`adr/0011-environment-profiles.md`](adr/0011-environment-profiles.md) | Environment profiles for scripts and env injection |
+| [`adr/0012-repo-name-and-fsl-license.md`](adr/0012-repo-name-and-fsl-license.md) | Repo `Weftsh/mill`, license `FSL-1.1-ALv2` |
+
+## Invariants and context packets
+
+| Doc | Summary |
+|---|---|
+| [`invariants/README.md`](invariants/README.md) | Invariant format and model/property requirements |
+| [`invariants/control-plane.md`](invariants/control-plane.md) | Job, delivery, lease and metadata invariants |
+| [`invariants/security.md`](invariants/security.md) | Sandbox, secret, environment and gate invariants |
+| [`invariants/routing-budgets.md`](invariants/routing-budgets.md) | Routing, failover, budget and slot invariants |
+| [`invariants/updates-environments.md`](invariants/updates-environments.md) | Update, rollback, environment and cache invariants |
+| [`context/README.md`](context/README.md) | How to use task packets |
+| [`context/control-plane.md`](context/control-plane.md) | Control-plane tasks |
+| [`context/worker.md`](context/worker.md) | Worker and sandbox tasks |
+| [`context/routing-and-budgets.md`](context/routing-and-budgets.md) | Routing, failover, spend, slots |
+| [`context/security.md`](context/security.md) | Identity, approvals, secrets |
+| [`context/environment-profiles.md`](context/environment-profiles.md) | Environment profile tasks |
+| [`context/updates.md`](context/updates.md) | Release delivery and rollback |
+| [`context/verification.md`](context/verification.md) | Blood and proof work |

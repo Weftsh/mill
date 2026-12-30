@@ -1,0 +1,53 @@
+---
+id: TRD-03
+status: active
+summary: Webhook intake, cron, label rules, Postgres queue, dedupe, job states, leases and metadata-only console.
+requirements: [PRD-4, PRD-5, PRD-10, PRD-29, PRD-24]
+depends_on: [ADR-0001, ADR-0009, TRD-11]
+---
+
+# TRD: Control plane
+
+The control plane is first-party Blood code with a Postgres database (`ADR-0009`). It stores **metadata only** (`ADR-0001`): no transcripts, diffs, logs, prompts-with-source, session content or secret values.
+
+## Intake and scheduling
+
+- Verify GitHub webhooks with `X-Hub-Signature-256`; verify PostHog webhooks per `trd/10-posthog.md`; verify Slack callbacks per Slack signing secret.
+- Map `labeled` events to stage jobs using the rules in `docs/setup.md` from `software-factory`.
+- Cron: Coordinator hourly and after merges; Releaser, Release watcher, Gardener and Questions hourly; Error fixer hourly or by PostHog webhook; Scoreboard each morning. Cron lives in the control plane.
+- A labeled filter sees all labels on the item, so the old state comes off first and the new one goes on last; filters keep their does-not-have parts.
+- `stop-all` stops new work except Deploy watcher, Questions and Scoreboard; `hold` is skipped; `urgent` goes first.
+- The coordinator keeps its pace of at most 10 issue starts an hour unless the owner raises it. The cap is visible in the dashboard and alerts when hit; never silent.
+- Deterministic script stages are not model-routed; only model callers have chains (`ADR-0004`).
+
+## Queue and dedupe
+
+Postgres tables (metadata): `workspace`, `project`, `project_repo`, `repository`, `server`, `job`, `job_attempt`, `job_usage`, `delivery`, `lease`, `outbox`, `failover_event`, `provider_cooldown`, `job_checkpoint_meta`, `posthog_*` mappings, `release`, `server_release`, `repo_environment_meta`. Queue transport may use pg-boss or `SELECT … FOR UPDATE SKIP LOCKED`; only Postgres.
+
+```
+job_key = repo + ":" + kind(issue|pr|schedule) + ":" + number + ":" + stage + ":" + head_sha_or_schedule_slot
+```
+
+- Delivery IDs are stored and repeats ignored.
+- A second job with the same `job_key` while one is queued or running is dropped.
+- Job states: `queued`, `leased`, `running`, `succeeded`, `failed`, `timed_out`, `cancelled`, `skipped`, `environment_failed`.
+- Job transitions and dispatch outbox rows commit in one transaction; dashboards are notified after commit. Ordering is preserved per GitHub issue.
+- Leases expire if heartbeat stops (worker offline after 90 seconds); an expired lease returns the job to `queued` once, then the coordinator sweep catches the rest.
+
+## Metadata-only console contract
+
+- Console API returns metadata: project, repo, issue/PR, stage, model, provider, tokens, cost, durations, state, timestamps, error class, release version, failover events.
+- Transcript, diff, log tail and session views are fetched through a live authenticated request proxied to the owning worker over its outbound connection. The control plane does not write the response body to disk, memory caches beyond the request, logs, analytics or error reports; it sets `Cache-Control: no-store`.
+- If the worker is offline, the console shows metadata plus “source unavailable.”
+- `job_checkpoint_meta` stores only location/size/hash on worker, never checkpoint contents.
+- Acceptance test scans Postgres, API schemas, logs, backups and fixtures for transcript/diff/log/session content fields (`INV-META-1`).
+
+## Data retention
+
+Retention periods are metadata only and configurable; raw webhook bodies are not retained beyond request processing (event IDs and mapping keys are stored). Hosted fair-use retention limits are published before launch (`PRD-02`).
+
+## Security boundaries
+
+- Every query filters by `workspace_id`; every project-scoped query also filters by authorized `project_id`.
+- Tokens are minted only for a leased job's repo, role and TTL; a worker cannot request a token for another repo, role or tenant.
+- No endpoint accepts, stores, relays or refreshes consumer subscription tokens (`INV-SEC-4`).

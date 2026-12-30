@@ -1,0 +1,59 @@
+---
+id: TRD-11
+status: active
+summary: Usage ledger, attribution, project credentials, soft/hard budgets, provider backstops and segmented reports.
+requirements: [PRD-8, PRD-24, PRD-25, PRD-26, PRD-28, PRD-33]
+depends_on: [ADR-0001, ADR-0006, TRD-03, TRD-06]
+---
+
+# TRD: Projects, usage and budgets
+
+## Data model and attribution
+
+- Control-plane tenant is the workspace. Add `project` (id, workspace_id, name, budget, credential_refs, slack_channel, posthog_connection_id, digest settings) and `project_repo` (workspace_id, project_id, repo_id). Unique `(workspace_id, repo_id)` keeps a repository in one project.
+- `job_usage` ledger: `run_id`, `attempt`, `workspace_id`, `project_id`, `repo_id`, `stage`, `model`, `input_tokens`, `cached_tokens`, `output_tokens`, `est_cost_usd`, `billing_kind`, `price_table_version`, `estimated` (bool), `recorded_at`. One row per attempt and model so escalation/failover across models attributes correctly. `input_tokens` excludes cached tokens; cached tokens priced separately using price table in effect at run time.
+- Every OpenCode session reports model and tokens; local Codex adapter reports same fields. Control plane aggregates into spend/reports. Usage writes are idempotent by `(run, attempt, model)`. Workers report periodically and when run ends, fails or times out. If provider omits usage, mark `estimated`.
+- **Lost usage on crash:** worker persists unreported usage locally and sends on reconnect. Unreconciled attempts count as estimated at the reservation amount and appear as `estimated` in reports.
+- Capture project at run start. Moving a repo between projects changes future attribution only; historical usage keeps original project.
+- Price table is versioned data in releases with effective dates; never hard-code prices in worker logic. Use integer micro-USD or decimal, no floats for money.
+
+## Project credentials and budgets
+
+```json
+{
+  "workspace_id": "internal",
+  "project_id": "assetremix",
+  "name": "AssetRemix",
+  "repos": ["admin-remix/asset-getter-frontend", "admin-remix/asset-getter-backend"],
+  "model_credentials": { "gateway": "worker:workspace/internal/vercel-ai-gateway" },
+  "budget": {
+    "daily_usd": { "soft": 15, "hard": 20 },
+    "monthly_usd": { "soft": 240, "hard": 300 },
+    "timezone": "UTC"
+  },
+  "hard_cap_backstop": { "mode": "provider_cap", "provider_cap_ref": "vercel:project-key-1" },
+  "integrations": {
+    "slack_channel": "#assetremix-factory",
+    "posthog": { "host": "https://us.posthog.com", "project_id": "12345", "api_key_ref": "worker:projects/assetremix/posthog" }
+  },
+  "scoreboard": { "daily": true, "weekly": true }
+}
+```
+
+- Budget illustration only; null means no cap. Each repo's `factory.json` references workspace_id and project_id.
+- Optional project-scoped model keys stay on worker under project-specific ref. Only jobs for that project receive the key. Missing/invalid project key pauses that project's jobs; never fall back to workspace key or another project's key.
+- Default: all projects share workspace inference credentials (one gateway key or local CLI subscription across workspace). Dedicated key only if team opts in.
+- **Hard cap backstop is required** (`ADR-0006`): each project with a hard budget must have either a provider/gateway hard spend cap or a dedicated per-project gateway key with its own cap. Provider-side caps are the backstop for metering lag; app-level budgets are the primary policy.
+- Before leasing a job, atomically reserve estimated amount against both daily and monthly budgets inside a project transaction. Reconcile with recorded usage as job runs; release remainder at end.
+- Apply same checks to retries, escalations, failover and feedback classification. Escalation/fallback uses only credentials allowed for that project.
+- Soft cap: running jobs finish; no new dispatch; owner can acknowledge and resume. Hard cap: no dispatch; running job interrupted when approaching cap; reserve margin because final model response can arrive after check; resumes only on reset or raised cap.
+- Per-job `max_tokens` and `max_time` caps are enforced by worker/broker. Gateway allowance spillover skip only if gateway exposes allowance state; otherwise capped key is required.
+- Periods reset in project timezone (UTC default). A pause affects only that project.
+
+## Segmented dashboards and digests
+
+- All queries filter by `workspace_id` and authorized `project_id`. PostHog mappings carry both. Shared PostHog project: route by repo service/environment filter; unmatched events go to project shared queue, never duplicated across repos.
+- `POST /webhooks/posthog/:repo_id` remains; shared project receiver `POST /webhooks/posthog/projects/:project_id` has its own secret.
+- Daily/weekly Scoreboard jobs deduplicated by `(workspace_id, project_id, cadence, period)`, delivered to project Slack channel or workspace default. Build digests from stored aggregates, no model calls.
+- Each project digest reports spend by stage/model, cost per merged PR, remaining budget, PostHog errors triaged/resolved, feedback converted to PRs and regression reverts.
+- Invariants: `INV-BUDGET-1` reservations + recorded usage ≤ hard cap (modulo bounded in-flight reservation); `INV-BUDGET-2` failover/escalation/retry cannot bypass paused project; `INV-BUDGET-3` hard-cap project has backstop and per-job caps; `INV-USAGE-1` usage idempotent and attributed per attempt/model; `INV-USAGE-2` repo in one project, historical attribution stable.

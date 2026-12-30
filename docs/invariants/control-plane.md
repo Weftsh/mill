@@ -1,0 +1,27 @@
+---
+id: INV-CONTROL-PLANE
+status: active
+summary: Job, dedupe, metadata-only console, PostHog and usage-attribution invariants.
+requirements: [PRD-4, PRD-5, PRD-7, PRD-10, PRD-29, PRD-20, PRD-21, PRD-22, PRD-25]
+depends_on: [TRD-03, TRD-10, TRD-11]
+---
+
+# Control-plane invariants
+
+| ID | Invariant | Kind | Target | Status |
+|---|---|---|---|---|
+| INV-JOB-1 | A job is created only for a valid label/cron transition; a deterministic script stage creates no model-routing row and a model stage always has a chain. | M | job intake model | planned |
+| INV-JOB-2 | For a fixed `job_key`, at most one job is queued/leased/running; duplicate deliveries are idempotent and an expired lease requeues once, then is caught by the coordinator sweep. | M | job lifecycle + dedupe model | planned |
+| INV-JOB-3 | `stop-all` blocks new work except Deploy watcher, Questions and Scoreboard; `hold` items are skipped; `urgent` is selected before normal; `needs-human` is not auto-started. | M | stop/hold scheduler model | planned |
+| INV-META-1 | No API response, Postgres row, log or analytics event contains transcript, diff, log-tail or session-content fields; source proxy responses are `no-store`, bounded to the request and never persisted. | T | DB/API/log acceptance scan | planned |
+| INV-META-2 | When the owning worker is offline or removed, source-view requests return metadata plus “source unavailable” and never fall back to cached content. | T | console proxy test | planned |
+| INV-PH-1 | PostHog webhook with invalid/missing signature, timestamp older than 5 minutes, wrong project or oversized body is rejected before creating a job or mapping row; valid delivery returns 202 without a model call. | T | receiver contract test with test vectors | planned |
+| INV-PH-2 | Duplicate PostHog occurrences for the same mapping key never create a second issue or start a second run; an issued GitHub update is batched at most once per 5 minutes per issue; a crash between DB reserve and GitHub create recovers via the hidden marker. | M | PostHog mapping state model | planned |
+| INV-PH-3 | A revert PR is never opened without a confirmed spike meeting configured absolute and multiplier thresholds and a clean PostHog read; at most one revert PR per deploy SHA; revert merging requires human approval in v1. | M + T | deploy-watcher model; fake PostHog tests | planned |
+| INV-USAGE-1 | Each usage write is idempotent by `(run, attempt, model)`; every attempt has one attribution row (estimated if unreported); cached tokens are priced separately from input tokens. | M + P | usage ledger model; cost property test | planned |
+| INV-USAGE-2 | A repository belongs to one project per workspace; moving a repo affects future attribution only; historical rows never change project. | P | attribution property test | planned |
+
+## Notes
+
+- Performance/liveness: a valid job eventually leaves `queued` if a capable worker exists and no budget/environment block applies, or is surfaced to the owner.
+- Time is modeled abstractly for lease expiry and the 5-minute PostHog batch window.

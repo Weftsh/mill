@@ -1,0 +1,50 @@
+---
+id: TRACEABILITY
+status: active
+summary: Requirement IDs mapped to design docs and invariants. Update in the same PR as behavior changes.
+---
+
+# Traceability
+
+Legend: `M` model check (`pkg/verify`, must reach `.Proved`), `P` property-based test, `T` contract/integration test. Status is `planned` until the test exists and runs in CI.
+
+| Requirement | Design | Invariants |
+|---|---|---|
+| PRD-1 | `trd/03-control-plane.md`, `prd/03-onboarding.md` | INV-ENV-2, INV-META-2 |
+| PRD-2 | `prd/05-stages-and-routing.md`, `trd/05-environment-profiles.md` | INV-ENV-1 |
+| PRD-3 | `prd/05-stages-and-routing.md`, `trd/06-routing-failover.md` | INV-ROUTE-1 |
+| PRD-4 | `trd/03-control-plane.md` | INV-JOB-1 |
+| PRD-5 | `trd/03-control-plane.md` | INV-JOB-2 |
+| PRD-6 | `trd/07-autosizing.md` | INV-SLOT-1 |
+| PRD-7 | `trd/12-ui-and-marketplace.md` | INV-META-1 |
+| PRD-8 | `trd/11-projects-usage-budgets.md` | INV-USAGE-1 |
+| PRD-9 | `trd/03-control-plane.md`, `prd/06-posthog.md` | — |
+| PRD-10 | `trd/03-control-plane.md` | INV-JOB-3 |
+| PRD-11 | `trd/08-identity-and-security.md` | INV-GATE-1 |
+| PRD-12 | `trd/08-identity-and-security.md` | INV-SEC-3 |
+| PRD-13 | `trd/04-worker-and-sandbox.md` | INV-SLOT-2 |
+| PRD-14 | `trd/03-control-plane.md`, `trd/09-updates.md` | — |
+| PRD-15 | `trd/09-updates.md` | INV-UPD-1 |
+| PRD-16 | `prd/04-providers-and-subscriptions.md`, `trd/06-routing-failover.md` | INV-ROUTE-1 |
+| PRD-17 | `trd/06-routing-failover.md` | INV-ROUTE-2 |
+| PRD-18 | `trd/08-identity-and-security.md` | INV-SEC-4 |
+| PRD-19 | `trd/09-updates.md` | INV-UPD-1, INV-UPD-2 |
+| PRD-20 | `trd/10-posthog.md` | INV-PH-1 |
+| PRD-21 | `trd/10-posthog.md` | INV-PH-2 |
+| PRD-22 | `trd/10-posthog.md` | INV-PH-3 |
+| PRD-23 | `prd/06-posthog.md` | — |
+| PRD-24 | `prd/07-projects-and-budgets.md` | INV-USAGE-2 |
+| PRD-25 | `trd/11-projects-usage-budgets.md` | INV-BUDGET-1 |
+| PRD-26 | `trd/11-projects-usage-budgets.md` | INV-USAGE-2 |
+| PRD-27 | `trd/06-routing-failover.md` | INV-ROUTE-3 |
+| PRD-28 | `trd/06-routing-failover.md`, `trd/11-projects-usage-budgets.md` | INV-BUDGET-2, INV-ROUTE-4 |
+| PRD-29 | `trd/03-control-plane.md`, `ADR-0001` | INV-META-1 |
+| PRD-30 | `trd/04-worker-and-sandbox.md`, `ADR-0002` | INV-SEC-1, INV-SEC-2 |
+| PRD-31 | `trd/05-environment-profiles.md`, `ADR-0011` | INV-ENV-1, INV-ENV-2 |
+| PRD-32 | `trd/05-environment-profiles.md` | INV-ENV-3 |
+| PRD-33 | `trd/11-projects-usage-budgets.md`, `ADR-0006` | INV-BUDGET-3 |
+| PRD-34 | `trd/08-identity-and-security.md`, `ADR-0008` | INV-GATE-1 |
+| PRD-35 | `trd/13-verification-policy.md`, `ADR-0010` | INV-VERIFY-1 |
+| PRD-4, PRD-9 | `trd/05-environment-profiles.md` (startup services) | INV-ENV-1 |
+
+Detailed invariant → model/test mapping lives in each `docs/invariants/*.md` file and is filled in as `pkg/verify` specs land.
