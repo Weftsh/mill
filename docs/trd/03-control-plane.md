@@ -34,6 +34,12 @@ job_key = repo + ":" + kind(issue|pr|schedule) + ":" + number + ":" + stage + ":
 - Job transitions and dispatch outbox rows commit in one transaction; dashboards are notified after commit. Ordering is preserved per GitHub issue.
 - Leases expire if heartbeat stops (worker offline after 90 seconds); an expired lease returns the job to `queued` once, then the coordinator sweep catches the rest.
 
+## Postgres schema prototype
+
+`db/migrations/0001_control_plane.sql` defines the metadata-only schema (ADR-0001, ADR-0009) for the listed tables plus `posthog_project_mapping`, `posthog_issue_mapping` and `setup_run_meta`: tenant-scoped foreign keys (`workspace_id`, authorized `project_id`), unique `project_repo (workspace_id, repo_id)`, a partial unique index for one queued/leased/running job per `job_key`, `delivery` primary key on `delivery_id`, unique `job_usage (run_id, attempt, model)`, partial unique indexes for one active lease per job and one active server release per server, and transactional `outbox` rows. Money is `bigint` micro-USD; timestamps are `timestamptz`; token fields are configured booleans and secret-store refs only (no values); there are no transcript/diff/log/prompt/session-content columns. Migrations use expand/contract (TRD-09).
+
+The local integration harness `scripts/testing/postgres_schema.py` requires `WEFT_TEST_DATABASE_URL`, creates a unique temporary schema, applies all migrations, verifies the table/column/metadata-only contract, partial indexes, idempotency, tenant foreign keys, lease rules and transactional job+outbox commit/rollback, then drops the temporary schema. It is not wired into `scripts/gates.sh` or CI yet because CI has no Postgres service; the live Postgres store/service layer and HTTP persistence remain pending. Run locally with `WEFT_TEST_DATABASE_URL` set to a disposable local Postgres connection URL: `python3 scripts/testing/postgres_schema.py`. The filename intentionally avoids the `test_*.py` gate-naming convention while the Postgres CI service is pending (R-06).
+
 ## Metadata-only console contract
 
 - Console API returns metadata: project, repo, issue/PR, stage, model, provider, tokens, cost, durations, state, timestamps, error class, release version, failover events.
