@@ -141,6 +141,10 @@ priv fn env_smoke() -> bool {
     let plan: Vec<str> = ["DATABASE_URL"]
     let resolved = mill.env.resolve_for_job(profile, available, plan)
     let .Ready { profile: ready } = resolved else { return false }
+    let initial_state = mill.env.initial_resolution_state()
+    let resolved_state = mill.env.resolve_state(profile, available, plan)
+    let leased_state = mill.env.lease_resolution(resolved_state) ?? resolved_state
+    let run_state = mill.env.run_resolution(leased_state) ?? leased_state
     let values: Vec<mill.env.SecretValue> = [
         mill.env.SecretValue { name: "DATABASE_URL", value: "smoke-secret" },
     ]
@@ -176,6 +180,10 @@ priv fn env_smoke() -> bool {
         && mill.env.cache_hit(inputs, entry)
         && diff.len() == 0u64
         && redacted.len() == 1u64
+        && !initial_state.resolved
+        && resolved_state.ready
+        && leased_state.leased
+        && run_state.running
 }
 
 // One delivery through requeue, completion and skip; the built binary's smoke check fails if not.

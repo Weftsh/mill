@@ -20,25 +20,31 @@ struct LifeState {
     pub started: bool,
     pub healthy: bool,
     pub failed_once: bool,
+    pub model_called: bool,
 }
 
-impl verify.Named<LifecycleAction> for LifecycleModel {
-    fn action_name(_m: Self, a: LifecycleAction) -> str {
+@derive(Copy, Eq, Hash)
+enum LifeAct {
+    Advance { action: LifecycleAction },
+    ModelCall,
+}
+
+impl verify.Named<LifeAct> for LifecycleModel {
+    fn action_name(_m: Self, a: LifeAct) -> str {
         match a {
-            LifecycleAction.PrepareOk => "prepare ok",
-            LifecycleAction.PrepareFail => "prepare fail",
-            LifecycleAction.StartOk => "start ok",
-            LifecycleAction.StartFail => "start fail",
-            LifecycleAction.HealthcheckOk => "healthcheck ok",
-            LifecycleAction.HealthcheckFail => "healthcheck fail",
-            LifecycleAction.Cleanup => "cleanup",
+            LifeAct.Advance { action } => match action {
+                LifecycleAction.PrepareOk => "prepare ok",
+                LifecycleAction.PrepareFail => "prepare fail",
+                LifecycleAction.StartOk => "start ok",
+                LifecycleAction.StartFail => "start fail",
+                LifecycleAction.HealthcheckOk => "healthcheck ok",
+                LifecycleAction.HealthcheckFail => "healthcheck fail",
+                LifecycleAction.Cancel => "cancel",
+                LifecycleAction.Cleanup => "cleanup",
+            },
+            LifeAct.ModelCall => "model call",
         }
     }
-}
-
-priv fn life_model_allowed(m: LifecycleModel, s: LifeState) -> bool {
-    if m.bug == 4u8 && s.failed_once { return true }
-    s.phase == Phase.Running && !s.cleaned
 }
 
 /// `bug == 1`: prepare success enters running directly, skipping start and healthcheck.
@@ -47,106 +53,138 @@ priv fn life_model_allowed(m: LifecycleModel, s: LifeState) -> bool {
 /// `bug == 4`: a failed environment admits a model call.
 /// `bug == 5`: cleanup is allowed before a terminal phase.
 /// `bug == 6`: start failure pretends the services stage succeeded.
-priv fn life_step(m: LifecycleModel, s: LifeState, a: LifecycleAction) -> Option<LifeState> {
-    if s.cleaned { return Option.None }
+priv fn life_step(m: LifecycleModel, s: LifeState, a: LifeAct) -> Option<LifeState> {
     match a {
-        LifecycleAction.PrepareOk => {
-            if s.phase != Phase.Preparing { return Option.None }
-            let next: Phase = if m.bug == 1u8 { Phase.Running } else { Phase.Starting }
+        LifeAct.ModelCall => {
+            let allowed: bool = (s.phase == Phase.Running && !s.cleaned)
+                || (m.bug == 4u8 && s.failed_once)
+            if !allowed { return Option.None }
             Option.Some { value: LifeState {
-                phase: next,
-                cleaned: false,
-                prepared: true,
+                phase: s.phase,
+                cleaned: s.cleaned,
+                prepared: s.prepared,
                 started: s.started,
                 healthy: s.healthy,
                 failed_once: s.failed_once,
+                model_called: true,
             } }
         }
-        LifecycleAction.PrepareFail => {
-            if s.phase != Phase.Preparing { return Option.None }
-            let next: Phase = if m.bug == 3u8 { Phase.Preparing } else { Phase.EnvironmentFailed }
-            Option.Some { value: LifeState {
-                phase: next,
-                cleaned: false,
-                prepared: s.prepared,
-                started: s.started,
-                healthy: s.healthy,
-                failed_once: true,
-            } }
-        }
-        LifecycleAction.StartOk => {
-            if s.phase != Phase.Starting { return Option.None }
-            Option.Some { value: LifeState {
-                phase: Phase.Checking,
-                cleaned: false,
-                prepared: s.prepared,
-                started: true,
-                healthy: s.healthy,
-                failed_once: s.failed_once,
-            } }
-        }
-        LifecycleAction.StartFail => {
-            if s.phase != Phase.Starting { return Option.None }
-            let next: Phase = if m.bug == 6u8 { Phase.Checking } else { Phase.EnvironmentFailed }
-            Option.Some { value: LifeState {
-                phase: next,
-                cleaned: false,
-                prepared: s.prepared,
-                started: s.started,
-                healthy: s.healthy,
-                failed_once: true,
-            } }
-        }
-        LifecycleAction.HealthcheckOk => {
-            if s.phase != Phase.Checking { return Option.None }
-            Option.Some { value: LifeState {
-                phase: Phase.Running,
-                cleaned: false,
-                prepared: s.prepared,
-                started: s.started,
-                healthy: true,
-                failed_once: s.failed_once,
-            } }
-        }
-        LifecycleAction.HealthcheckFail => {
-            if s.phase != Phase.Checking { return Option.None }
-            let next: Phase = if m.bug == 2u8 { Phase.Running } else { Phase.EnvironmentFailed }
-            Option.Some { value: LifeState {
-                phase: next,
-                cleaned: false,
-                prepared: s.prepared,
-                started: s.started,
-                healthy: s.healthy,
-                failed_once: true,
-            } }
-        }
-        LifecycleAction.Cleanup => {
-            if m.bug == 5u8 {
-                Option.Some { value: LifeState {
-                    phase: s.phase,
-                    cleaned: true,
-                    prepared: s.prepared,
-                    started: s.started,
-                    healthy: s.healthy,
-                    failed_once: s.failed_once,
-                } }
-            } else if s.phase == Phase.Running || s.phase == Phase.EnvironmentFailed {
-                Option.Some { value: LifeState {
-                    phase: s.phase,
-                    cleaned: true,
-                    prepared: s.prepared,
-                    started: s.started,
-                    healthy: s.healthy,
-                    failed_once: s.failed_once,
-                } }
-            } else {
-                Option.None
+        LifeAct.Advance { action } => {
+            if s.cleaned { return Option.None }
+            match action {
+                LifecycleAction.PrepareOk => {
+                    if s.phase != Phase.Preparing { return Option.None }
+                    let next: Phase = if m.bug == 1u8 { Phase.Running } else { Phase.Starting }
+                    Option.Some { value: LifeState {
+                        phase: next,
+                        cleaned: false,
+                        prepared: true,
+                        started: s.started,
+                        healthy: s.healthy,
+                        failed_once: s.failed_once,
+                        model_called: s.model_called,
+                    } }
+                }
+                LifecycleAction.PrepareFail => {
+                    if s.phase != Phase.Preparing { return Option.None }
+                    let next: Phase = if m.bug == 3u8 { Phase.Preparing } else { Phase.EnvironmentFailed }
+                    Option.Some { value: LifeState {
+                        phase: next,
+                        cleaned: false,
+                        prepared: s.prepared,
+                        started: s.started,
+                        healthy: s.healthy,
+                        failed_once: true,
+                        model_called: s.model_called,
+                    } }
+                }
+                LifecycleAction.StartOk => {
+                    if s.phase != Phase.Starting { return Option.None }
+                    Option.Some { value: LifeState {
+                        phase: Phase.Checking,
+                        cleaned: false,
+                        prepared: s.prepared,
+                        started: true,
+                        healthy: s.healthy,
+                        failed_once: s.failed_once,
+                        model_called: s.model_called,
+                    } }
+                }
+                LifecycleAction.StartFail => {
+                    if s.phase != Phase.Starting { return Option.None }
+                    let next: Phase = if m.bug == 6u8 { Phase.Checking } else { Phase.EnvironmentFailed }
+                    Option.Some { value: LifeState {
+                        phase: next,
+                        cleaned: false,
+                        prepared: s.prepared,
+                        started: s.started,
+                        healthy: s.healthy,
+                        failed_once: true,
+                        model_called: s.model_called,
+                    } }
+                }
+                LifecycleAction.HealthcheckOk => {
+                    if s.phase != Phase.Checking { return Option.None }
+                    Option.Some { value: LifeState {
+                        phase: Phase.Running,
+                        cleaned: false,
+                        prepared: s.prepared,
+                        started: s.started,
+                        healthy: true,
+                        failed_once: s.failed_once,
+                        model_called: s.model_called,
+                    } }
+                }
+                LifecycleAction.HealthcheckFail => {
+                    if s.phase != Phase.Checking { return Option.None }
+                    let next: Phase = if m.bug == 2u8 { Phase.Running } else { Phase.EnvironmentFailed }
+                    Option.Some { value: LifeState {
+                        phase: next,
+                        cleaned: false,
+                        prepared: s.prepared,
+                        started: s.started,
+                        healthy: s.healthy,
+                        failed_once: true,
+                        model_called: s.model_called,
+                    } }
+                }
+                LifecycleAction.Cancel => {
+                    if s.phase == Phase.Preparing || s.phase == Phase.Starting || s.phase == Phase.Checking {
+                        Option.Some { value: LifeState {
+                            phase: Phase.Cancelled,
+                            cleaned: false,
+                            prepared: s.prepared,
+                            started: s.started,
+                            healthy: s.healthy,
+                            failed_once: s.failed_once,
+                            model_called: s.model_called,
+                        } }
+                    } else {
+                        Option.None
+                    }
+                }
+                LifecycleAction.Cleanup => {
+                    if m.bug == 5u8 || s.phase == Phase.Running
+                        || s.phase == Phase.EnvironmentFailed || s.phase == Phase.Cancelled {
+                        Option.Some { value: LifeState {
+                            phase: s.phase,
+                            cleaned: true,
+                            prepared: s.prepared,
+                            started: s.started,
+                            healthy: s.healthy,
+                            failed_once: s.failed_once,
+                            model_called: s.model_called,
+                        } }
+                    } else {
+                        Option.None
+                    }
+                }
             }
         }
     }
 }
 
-impl verify.Model<LifeState, LifecycleAction> for LifecycleModel {
+impl verify.Model<LifeState, LifeAct> for LifecycleModel {
     fn init(_m: Self, mut out: Vec<LifeState>) {
         out.push(LifeState {
             phase: Phase.Preparing,
@@ -155,62 +193,73 @@ impl verify.Model<LifeState, LifecycleAction> for LifecycleModel {
             started: false,
             healthy: false,
             failed_once: false,
+            model_called: false,
         })
     }
 
-    fn actions(_m: Self, _s: LifeState, mut out: Vec<LifecycleAction>) {
-        out.push(LifecycleAction.PrepareOk)
-        out.push(LifecycleAction.PrepareFail)
-        out.push(LifecycleAction.StartOk)
-        out.push(LifecycleAction.StartFail)
-        out.push(LifecycleAction.HealthcheckOk)
-        out.push(LifecycleAction.HealthcheckFail)
-        out.push(LifecycleAction.Cleanup)
+    fn actions(_m: Self, _s: LifeState, mut out: Vec<LifeAct>) {
+        out.push(LifeAct.Advance { action: LifecycleAction.PrepareOk })
+        out.push(LifeAct.Advance { action: LifecycleAction.PrepareFail })
+        out.push(LifeAct.Advance { action: LifecycleAction.StartOk })
+        out.push(LifeAct.Advance { action: LifecycleAction.StartFail })
+        out.push(LifeAct.Advance { action: LifecycleAction.HealthcheckOk })
+        out.push(LifeAct.Advance { action: LifecycleAction.HealthcheckFail })
+        out.push(LifeAct.Advance { action: LifecycleAction.Cancel })
+        out.push(LifeAct.Advance { action: LifecycleAction.Cleanup })
+        out.push(LifeAct.ModelCall)
     }
 
-    fn step(m: Self, s: LifeState, a: LifecycleAction) -> Option<LifeState> {
+    fn step(m: Self, s: LifeState, a: LifeAct) -> Option<LifeState> {
         life_step(m, s, a)
     }
 
-    fn check(m: Self, s: LifeState, mut broken: Vec<verify.FailureId>) {
+    fn check(_m: Self, s: LifeState, mut broken: Vec<verify.FailureId>) {
         if s.phase == Phase.Running && !(s.prepared && s.started && s.healthy) {
             broken.push(verify.FailureId.invariant("INV-ENV-1", verify.FailureKind.Custom("running-before-ready")))
         }
         if s.failed_once && s.phase != Phase.EnvironmentFailed {
             broken.push(verify.FailureId.invariant("INV-ENV-1", verify.FailureKind.Custom("failure-not-terminal")))
         }
-        if s.failed_once && life_model_allowed(m, s) {
+        if s.failed_once && s.model_called {
             broken.push(verify.FailureId.invariant("INV-ENV-1", verify.FailureKind.Custom("model-call-after-failure")))
         }
-        if s.cleaned && s.phase != Phase.Running && s.phase != Phase.EnvironmentFailed {
+        if s.cleaned && s.phase != Phase.Running && s.phase != Phase.EnvironmentFailed && s.phase != Phase.Cancelled {
             broken.push(verify.FailureId.invariant("INV-ENV-1", verify.FailureKind.Custom("cleanup-before-terminal")))
+        }
+        if s.model_called && !(s.prepared && s.started && s.healthy) {
+            broken.push(verify.FailureId.invariant("INV-ENV-1", verify.FailureKind.Custom("running-before-ready")))
         }
     }
 }
 
-priv fn life_witnesses(a: LifecycleAction, next: Option<LifeState>) -> Vec<str> {
+priv fn life_witnesses(a: LifeAct, next: Option<LifeState>) -> Vec<str> {
     let out: Vec<str> = []
     match next {
-        Option.Some { value: ns } => {
-            match a {
+        Option.Some { value: ns } => match a {
+            LifeAct.Advance { action } => match action {
                 LifecycleAction.PrepareFail => if ns.phase == Phase.EnvironmentFailed { out.push("failed_prepare") },
                 LifecycleAction.StartFail => if ns.phase == Phase.EnvironmentFailed { out.push("failed_start") },
                 LifecycleAction.HealthcheckFail => if ns.phase == Phase.EnvironmentFailed { out.push("failed_healthcheck") },
                 LifecycleAction.HealthcheckOk => if ns.phase == Phase.Running && !ns.cleaned { out.push("running") },
+                LifecycleAction.Cancel => if ns.phase == Phase.Cancelled { out.push("cancelled") },
                 LifecycleAction.Cleanup => {
                     if ns.cleaned && ns.phase == Phase.Running { out.push("cleaned_running") }
                     if ns.cleaned && ns.phase == Phase.EnvironmentFailed { out.push("cleaned_failed") }
+                    if ns.cleaned && ns.phase == Phase.Cancelled { out.push("cleaned_cancelled") }
                 }
                 _ => {}
-            }
-        }
+            },
+            LifeAct.ModelCall => if ns.model_called && ns.phase == Phase.Running && !ns.cleaned {
+                out.push("model_called_running")
+            },
+        },
         Option.None => {}
     }
     out
 }
 
-priv fn life_verdict(bug: u8, name: str) -> verify.Proof<LifecycleAction> {
-    verify.spec<LifecycleModel, LifeState, LifecycleAction>(LifecycleModel { bug: bug })
+priv fn life_verdict(bug: u8, name: str) -> verify.Proof<LifeAct> {
+    verify.spec<LifecycleModel, LifeState, LifeAct>(LifecycleModel { bug: bug })
         .try_explore(.{ name: name.clone() }).verdict
 }
 
@@ -220,21 +269,26 @@ priv fn life_caught(mutant: str, bug: u8, kind: str) -> verify.BreakVerdict {
 
 test "INV-ENV-1: exhaustive environment lifecycle model is proved and reaches failure and cleanup" {
     let m = LifecycleModel { bug: 0u8 }
-    let sp = verify.spec<LifecycleModel, LifeState, LifecycleAction>(m)
+    let sp = verify.spec<LifecycleModel, LifeState, LifeAct>(m)
     let found = sp.try_explore(.{ name: "env_lifecycle" })
     let assert verify.Proof.Proved { .. } = found.verdict
     let space = found.space
     let rt: verify.ReachTracker = verify.ReachTracker.new()
-    for name in ["running", "failed_prepare", "failed_start", "failed_healthcheck", "cleaned_running", "cleaned_failed"] {
+    for name in [
+        "running", "failed_prepare", "failed_start", "failed_healthcheck",
+        "cleaned_running", "cleaned_failed", "cancelled", "cleaned_cancelled",
+        "model_called_running",
+    ] {
         rt.expect(.Reachable, name)
     }
     for idx: u64 in 0u64..space.states_len() {
         let .Some { value: s } = space.get_cloned(idx) else { continue }
         assert !(s.phase == Phase.Running && !(s.prepared && s.started && s.healthy))
         assert !(s.failed_once && s.phase != Phase.EnvironmentFailed)
-        assert !(s.failed_once && life_model_allowed(m, s))
-        assert !(s.cleaned && s.phase != Phase.Running && s.phase != Phase.EnvironmentFailed)
-        let acts: Vec<LifecycleAction> = []
+        assert !(s.failed_once && s.model_called)
+        assert !(s.cleaned && s.phase != Phase.Running && s.phase != Phase.EnvironmentFailed && s.phase != Phase.Cancelled)
+        assert !(s.model_called && !(s.prepared && s.started && s.healthy))
+        let acts: Vec<LifeAct> = []
         verify.Model.actions(m, s, mut acts)
         for i: u64 in 0u64..acts.len() {
             let .Some { value: a } = acts.get_cloned(i) else { continue }
@@ -258,28 +312,34 @@ test "INV-ENV-1 mutations: every lifecycle failure path has a caught mutant" {
 
 test "INV-ENV-1: model transitions match the lifecycle implementation" {
     let m = LifecycleModel { bug: 0u8 }
-    let sp = verify.spec<LifecycleModel, LifeState, LifecycleAction>(m)
+    let sp = verify.spec<LifecycleModel, LifeState, LifeAct>(m)
     let found = sp.try_explore(.{ name: "env_lifecycle_equiv" })
     let assert verify.Proof.Proved { .. } = found.verdict
     let space = found.space
     for idx: u64 in 0u64..space.states_len() {
         let .Some { value: s } = space.get_cloned(idx) else { continue }
         let life = Lifecycle { phase: s.phase, cleaned: s.cleaned }
-        assert model_call_allowed(life) == life_model_allowed(m, s)
         assert environment_ready(life) == (s.phase == Phase.Running && !s.cleaned)
         assert environment_failed(life) == (s.phase == Phase.EnvironmentFailed)
-        let acts: Vec<LifecycleAction> = []
+        let acts: Vec<LifeAct> = []
         verify.Model.actions(m, s, mut acts)
         for i: u64 in 0u64..acts.len() {
             let .Some { value: a } = acts.get_cloned(i) else { continue }
-            let got = advance(life, a)
-            let want = life_step(m, s, a)
-            match want {
-                Option.Some { value: w } => {
-                    let .Some { value: g } = got else { assert false; continue }
-                    assert g.phase == w.phase && g.cleaned == w.cleaned
+            match a {
+                LifeAct.Advance { action } => {
+                    let got = advance(life, action)
+                    let want = life_step(m, s, a)
+                    match want {
+                        Option.Some { value: w } => {
+                            let .Some { value: g } = got else { assert false; continue }
+                            assert g.phase == w.phase && g.cleaned == w.cleaned
+                        }
+                        Option.None => assert got.is_none(),
+                    }
                 }
-                Option.None => assert got.is_none(),
+                LifeAct.ModelCall => {
+                    assert model_call_allowed(life) == life_step(m, s, a).is_some()
+                }
             }
         }
     }
@@ -293,7 +353,7 @@ test "INV-ENV-1 property: no failure permits retry or a model call" {
             LifecycleAction.PrepareOk, LifecycleAction.PrepareFail,
             LifecycleAction.StartOk, LifecycleAction.StartFail,
             LifecycleAction.HealthcheckOk, LifecycleAction.HealthcheckFail,
-            LifecycleAction.Cleanup,
+            LifecycleAction.Cancel, LifecycleAction.Cleanup,
         ]
         for _i: u64 in 0u64..12u64 {
             let .Some { value: a } = actions.get_cloned(t.pick(actions.len())) else { return true }
@@ -324,6 +384,17 @@ test "INV-ENV-1 property: no failure permits retry or a model call" {
         } else {
             !model_call_allowed(life) || (life.phase == Phase.Running && !life.cleaned)
         }
+    }
+    let preparing = new_lifecycle()
+    let in_start = advance(preparing, LifecycleAction.PrepareOk) ?? preparing
+    let in_check = advance(in_start, LifecycleAction.StartOk) ?? in_start
+    for setup in [preparing, in_start, in_check] {
+        let cancelled = advance(setup, LifecycleAction.Cancel) ?? setup
+        assert cancelled.phase == Phase.Cancelled && !cancelled.cleaned
+        assert !model_call_allowed(cancelled) && !environment_ready(cancelled)
+        let cleaned = advance(cancelled, LifecycleAction.Cleanup) ?? cancelled
+        assert cleaned.phase == Phase.Cancelled && cleaned.cleaned
+        assert !model_call_allowed(cleaned) && !environment_ready(cleaned)
     }
 }
 
@@ -525,6 +596,26 @@ priv fn name_list(present: bool) -> Vec<str> {
     out
 }
 
+priv fn resolution_matches(want: ResolveState, got: ResolutionState) -> bool {
+    want.resolved == got.resolved
+        && want.explicit == got.explicit
+        && want.ready == got.ready
+        && want.failed == got.failed
+        && want.secret_present == got.secret_present
+        && want.leased == got.leased
+        && want.running == got.running
+}
+
+priv fn option_resolution_matches(want: Option<ResolveState>, got: Option<ResolutionState>) -> bool {
+    match want {
+        Option.Some { value: w } => match got {
+            Option.Some { value: g } => resolution_matches(w, g),
+            Option.None => false,
+        },
+        Option.None => got.is_none(),
+    }
+}
+
 test "INV-ENV-2: exhaustive resolved-profile model is proved and reaches all outcomes" {
     let m = ResolveModel { bug: 0u8 }
     let sp = verify.spec<ResolveModel, ResolveState, ResolveAct>(m)
@@ -564,8 +655,21 @@ test "INV-ENV-2 mutations: every resolver/injection invariant has a caught mutan
     ])
 }
 
-test "INV-ENV-2: model resolution outcomes match resolve_for_job for every input" {
+test "INV-ENV-2: model resolution/lease/run transitions match implementation for every input" {
     let m = ResolveModel { bug: 0u8 }
+    let initial = ResolveState {
+        mode: 0u8,
+        available: false,
+        in_plan: false,
+        resolved: false,
+        explicit: false,
+        ready: false,
+        failed: false,
+        secret_present: false,
+        leased: false,
+        running: false,
+    }
+    assert resolution_matches(initial, initial_resolution_state())
     for mode: u8 in 0u8..3u8 {
         for available in [false, true] {
             for in_plan in [false, true] {
@@ -583,6 +687,8 @@ test "INV-ENV-2: model resolution outcomes match resolve_for_job for every input
                 }
                 let got = resolve_step(m, s, ResolveAct.Resolve)
                 let .Some { value: ns } = got else { assert false; continue }
+                let got_state = resolve_state(profile_for_mode(mode), name_list(available), name_list(in_plan))
+                assert resolution_matches(ns, got_state)
                 let res = resolve_for_job(profile_for_mode(mode), name_list(available), name_list(in_plan))
                 match res {
                     Resolution.Ready { profile: rp } => {
@@ -601,6 +707,22 @@ test "INV-ENV-2: model resolution outcomes match resolve_for_job for every input
                         } else {
                             let .SecretNotInInjectionPlan = reason else { assert false }
                         }
+                    }
+                }
+                let want_lease = resolve_step(m, ns, ResolveAct.Lease)
+                let got_lease = lease_resolution(got_state)
+                assert option_resolution_matches(want_lease, got_lease)
+                match got_lease {
+                    Option.Some { value: leased_impl } => {
+                        let .Some { value: leased_model } = want_lease else { assert false; continue }
+                        let want_run = resolve_step(m, leased_model, ResolveAct.Run)
+                        let got_run = run_resolution(leased_impl)
+                        assert option_resolution_matches(want_run, got_run)
+                    }
+                    Option.None => {
+                        let want_run = resolve_step(m, ns, ResolveAct.Run)
+                        let got_run = run_resolution(got_state)
+                        assert option_resolution_matches(want_run, got_run)
                     }
                 }
             }
@@ -736,6 +858,10 @@ test "INV-ENV-2: missing or out-of-plan secrets fail closed and only planned sec
         }
         Resolution.Failed { reason: _ } => assert false,
     }
+    let unplanned_entries: Vec<EnvEntry> = [secret_entry("DATABASE_URL", "DATABASE_URL")]
+    let unplanned = ResolvedProfile { env: unplanned_entries, secrets: empty }
+    let planned_values: Vec<SecretValue> = [SecretValue { name: "DATABASE_URL", value: "must-not-inject" }]
+    assert inject_resolved(unplanned, planned_values).is_none()
 }
 
 // ===========================================================================
@@ -801,37 +927,39 @@ priv fn approval_kind(code: u8) -> ApprovalKind {
 /// `bug == 4`: unapproved PR head profile is effective.
 /// `bug == 5`: bot review counts as human approval.
 /// `bug == 6`: approval from another SHA counts.
-/// `bug == 7`: a fork PR gets repo secrets / head profile.
-/// `bug == 8`: approval carries over to a new head.
+/// `bug == 7`: a fork PR gets repo secrets.
+/// `bug == 8`: approval carries over to a new head/context.
+/// `bug == 9`: a fork PR writes the shared prepare cache.
+/// `bug == 10`: a fork PR mutates default-branch state.
+/// `bug == 11`: a fork PR head profile is effective.
 priv fn model_trust_policy(m: TrustModel, s: TrustState) -> TrustPolicy {
     let human_ok: bool = s.approval == 1u8 || (s.approval == 2u8 && m.bug == 5u8)
     let sha_ok: bool = s.approval_sha == s.head || m.bug == 6u8
     let approved: bool = s.approval != 0u8 && human_ok && sha_ok
     let trusted_head: bool = if s.fork {
-        m.bug == 7u8
+        m.bug == 11u8
     } else if s.changes {
         approved || m.bug == 4u8
     } else {
         true
     }
     let effective: ProfileSource = if trusted_head { ProfileSource.PrHead } else { ProfileSource.DefaultBranch }
-    let fork_bug: bool = s.fork && m.bug == 7u8
     let head_repo_secrets: bool = if s.fork {
-        fork_bug
+        m.bug == 7u8
     } else if s.changes && !approved {
         m.bug == 1u8
     } else {
         true
     }
     let head_cache_write: bool = if s.fork {
-        fork_bug
+        m.bug == 9u8
     } else if s.changes && !approved {
         m.bug == 2u8
     } else {
         true
     }
     let head_default_write: bool = if s.fork {
-        fork_bug
+        m.bug == 10u8
     } else if s.changes && !approved {
         m.bug == 3u8
     } else {
@@ -848,7 +976,10 @@ priv fn model_trust_policy(m: TrustModel, s: TrustState) -> TrustPolicy {
 priv fn trust_step(m: TrustModel, s: TrustState, a: TrustAct) -> Option<TrustState> {
     match a {
         TrustAct.Push { sha, fork, changes } => {
-            if sha == s.head { return Option.None }
+            let same_sha: bool = sha == s.head
+            if same_sha && fork == s.fork && changes == s.changes {
+                return Option.Some { value: s }
+            }
             if m.bug == 8u8 && s.approval != 0u8 {
                 Option.Some { value: TrustState {
                     fork: fork,
@@ -906,11 +1037,9 @@ impl verify.Model<TrustState, TrustAct> for TrustModel {
 
     fn actions(_m: Self, s: TrustState, mut out: Vec<TrustAct>) {
         for sha: u8 in 0u8..2u8 {
-            if sha != s.head {
-                for fork in [false, true] {
-                    for changes in [false, true] {
-                        out.push(TrustAct.Push { sha: sha, fork: fork, changes: changes })
-                    }
+            for fork in [false, true] {
+                for changes in [false, true] {
+                    out.push(TrustAct.Push { sha: sha, fork: fork, changes: changes })
                 }
             }
             for human in [false, true] {
@@ -949,8 +1078,19 @@ impl verify.Model<TrustState, TrustAct> for TrustModel {
                 }
             }
         }
-        if s.fork && p.head_repo_secrets {
-            broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("fork-repo-secrets")))
+        if s.fork {
+            if p.head_repo_secrets {
+                broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("fork-repo-secrets")))
+            }
+            if p.head_cache_write {
+                broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("fork-cache-write")))
+            }
+            if p.head_default_write {
+                broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("fork-default-write")))
+            }
+            if p.effective == ProfileSource.PrHead {
+                broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("fork-head-effective")))
+            }
         }
         if !s.fork && s.changes && s.carried && p.effective == ProfileSource.PrHead {
             broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("approval-carried-over-push")))
@@ -1059,6 +1199,9 @@ test "INV-ENV-3 mutations: every trust boundary has a caught mutant" {
         trust_caught("stale-approval-counts", 6u8, "stale-approval-accepted"),
         trust_caught("fork-gets-secrets", 7u8, "fork-repo-secrets"),
         trust_caught("approval-carried-over-push", 8u8, "approval-carried-over-push"),
+        trust_caught("fork-writes-shared-cache", 9u8, "fork-cache-write"),
+        trust_caught("fork-mutates-default-state", 10u8, "fork-default-write"),
+        trust_caught("fork-head-effective", 11u8, "fork-head-effective"),
     ])
 }
 
@@ -1123,6 +1266,33 @@ test "INV-ENV-3: unapproved PR-head changes fall back to default and forks never
     let fork_policy = trust_policy(fork)
     assert fork_policy.effective == ProfileSource.DefaultBranch
     assert !fork_policy.head_repo_secrets && !fork_policy.head_cache_write && !fork_policy.head_default_write
+}
+
+test "INV-ENV-3: same-SHA push changing fork or environment flags is not trusted" {
+    let approved = review_trust(new_trust_head(false, true, "head-1"), true, "head-1")
+    assert trust_policy(approved).effective == ProfileSource.PrHead
+    let same = push_trust(approved, "head-1", false, true)
+    assert approval_on_current_head(same) && trust_policy(same).effective == ProfileSource.PrHead
+
+    let unapproved = new_trust_head(false, true, "head-u")
+    let same_unapproved = push_trust(unapproved, "head-u", false, true)
+    assert same_unapproved.approval == ApprovalKind.None && !approval_on_current_head(same_unapproved)
+    assert trust_policy(same_unapproved).effective == ProfileSource.DefaultBranch
+
+    let forked = push_trust(approved, "head-1", true, true)
+    assert forked.fork && forked.changes_environment && forked.head_sha == "head-1"
+    assert forked.approval == ApprovalKind.None && !approval_on_current_head(forked)
+    let fp = trust_policy(forked)
+    assert fp.effective == ProfileSource.DefaultBranch
+    assert !fp.head_repo_secrets && !fp.head_cache_write && !fp.head_default_write
+
+    let clean = review_trust(new_trust_head(false, false, "head-2"), true, "head-2")
+    let changed = push_trust(clean, "head-2", false, true)
+    assert changed.changes_environment && changed.head_sha == "head-2"
+    assert changed.approval == ApprovalKind.None && !approval_on_current_head(changed)
+    let cp = trust_policy(changed)
+    assert cp.effective == ProfileSource.DefaultBranch
+    assert !cp.head_repo_secrets && !cp.head_cache_write && !cp.head_default_write
 }
 
 // ===========================================================================
@@ -1204,25 +1374,25 @@ impl verify.Model<CacheState, CacheAct> for CacheModel {
             broken.push(verify.FailureId.invariant("INV-ENV-4", verify.FailureKind.Custom("job-output-seeded")))
         }
         if model_cache_hit(m, s) {
-            if m.bug == 1u8 && (s.mask & 1u64) != 0u64 {
+            if (s.mask & 1u64) != 0u64 {
                 broken.push(verify.FailureId.invariant("INV-ENV-4", verify.FailureKind.Custom("repo-mismatch-hit")))
             }
-            if m.bug == 2u8 && (s.mask & 2u64) != 0u64 {
+            if (s.mask & 2u64) != 0u64 {
                 broken.push(verify.FailureId.invariant("INV-ENV-4", verify.FailureKind.Custom("tenant-mismatch-hit")))
             }
-            if m.bug == 3u8 && (s.mask & 4u64) != 0u64 {
+            if (s.mask & 4u64) != 0u64 {
                 broken.push(verify.FailureId.invariant("INV-ENV-4", verify.FailureKind.Custom("profile-mismatch-hit")))
             }
-            if m.bug == 4u8 && (s.mask & 8u64) != 0u64 {
+            if (s.mask & 8u64) != 0u64 {
                 broken.push(verify.FailureId.invariant("INV-ENV-4", verify.FailureKind.Custom("lockfile-mismatch-hit")))
             }
-            if m.bug == 5u8 && (s.mask & 16u64) != 0u64 {
+            if (s.mask & 16u64) != 0u64 {
                 broken.push(verify.FailureId.invariant("INV-ENV-4", verify.FailureKind.Custom("base-mismatch-hit")))
             }
-            if m.bug == 6u8 && (s.mask & 32u64) != 0u64 {
+            if (s.mask & 32u64) != 0u64 {
                 broken.push(verify.FailureId.invariant("INV-ENV-4", verify.FailureKind.Custom("arch-mismatch-hit")))
             }
-            if m.bug == 7u8 && (s.mask & 64u64) != 0u64 {
+            if (s.mask & 64u64) != 0u64 {
                 broken.push(verify.FailureId.invariant("INV-ENV-4", verify.FailureKind.Custom("image-mismatch-hit")))
             }
         }
