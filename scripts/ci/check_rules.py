@@ -618,6 +618,8 @@ def check_agent_flow(root: Path) -> list[Violation]:
             out.append(Violation("R-10", rel, 1, "must have a description"))
         if not text.startswith("---"):
             out.append(Violation("R-10", rel, 1, "must start with front matter"))
+        if name in ("reviewer", "qa") and "at most three rounds" not in text:
+            out.append(Violation("R-10", rel, 1, "must cap review/QA rounds at three and escalate after a third block/fail"))
         rules = _front_matter_permissions(text)
         if name == "merger":
             expectations = (

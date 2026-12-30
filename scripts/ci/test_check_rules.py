@@ -70,6 +70,7 @@ REVIEWER = (
     '    resource: "*"\n'
     "    effect: deny\n"
     "---\n"
+    "You may post at most three rounds per PR, then escalate.\n"
 )
 
 QA = (
@@ -94,6 +95,7 @@ QA = (
     '    resource: "*"\n'
     "    effect: deny\n"
     "---\n"
+    "You may post at most three rounds per PR, then escalate.\n"
 )
 
 MINIMAL_FILES = {
@@ -670,6 +672,12 @@ class CheckRulesTests(unittest.TestCase):
             "console-anthropic/claude-sonnet-5-6", "opencode/free"
         )
         self.assertIn("R-10", rule_ids({".opencode/agents/reviewer.md": wrong}))
+
+    def test_r10_agents_must_cap_rounds_at_three(self) -> None:
+        for rel in (".opencode/agents/reviewer.md", ".opencode/agents/qa.md"):
+            with self.subTest(rel=rel):
+                bad = MINIMAL_FILES[rel].replace("at most three rounds", "unlimited rounds")
+                self.assertIn("R-10", rule_ids({rel: bad}))
 
     def test_r10_missing_merge_guard_is_rejected(self) -> None:
         self.assertIn("R-10", rule_ids({"scripts/agents/merge_pr.py": None}))

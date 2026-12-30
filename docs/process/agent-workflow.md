@@ -59,7 +59,11 @@ In a session where custom agent IDs are not selectable, launch `general` subagen
    On pass: `gh pr edit <n> --add-label qa-pass --remove-label needs-fix`.
    On fail: `gh pr edit <n> --remove-label qa-pass --add-label needs-fix`.
 5. If either blocks, the author fixes, pushes, and both agents run again against the new head.
-   Old verdicts are stale by design: the guard matches full commit SHAs.
+   Old verdicts are stale by design: the guard matches full commit SHAs. **Round cap:** reviewer and QA
+   each count their own signed verdict comments on the PR and may post at most three rounds total.
+   If a third round ends in BLOCK/FAIL, stop and report an escalation to the owner with the remaining
+   blockers; do not post a fourth-round verdict unless the owner explicitly authorizes a new round
+   in the caller prompt or PR thread.
 6. When CI is green and both labels are set, the merger runs:
 
    ```sh
