@@ -333,6 +333,17 @@ class MergeGuardTests(unittest.TestCase):
             good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
         )
 
+    def test_unsigned_word_before_verdict_is_reviewer_not_qa(self) -> None:
+        for body_start in ("Unit test - VERDICT: BLOCK", "After re-test, VERDICT: BLOCK"):
+            with self.subTest(body_start=body_start):
+                body = body_start + "\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
+                comment = {"body": body, "authorAssociation": "MEMBER"}
+                self.assert_blocked(
+                    good_pr(),
+                    good_checks(),
+                    [review("PASS"), qa("PASS"), comment, qa("PASS")],
+                )
+
     def test_changed_signature_newer_block_blocks_merge(self) -> None:
         body = (
             "VERDICT: BLOCK\nCommit `" + HEAD + "`\n\nRules impact: issue\n— Reviewer (rerun)"

@@ -407,6 +407,18 @@ class CheckRulesTests(unittest.TestCase):
             rule_ids({"unittest.py": "# SPDX-License-Identifier: FSL-1.1-ALv2\n"}),
         )
 
+    def test_r06_root_unittest_package_shadow_is_rejected(self) -> None:
+        self.assertIn(
+            "R-06",
+            rule_ids(
+                {
+                    "unittest/__init__.py": (
+                        "# SPDX-License-Identifier: FSL-1.1-ALv2\n"
+                    )
+                }
+            ),
+        )
+
     def test_r06_or_operator_is_rejected(self) -> None:
         bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace(
             "blood check\n", "x=1 || x=2\nblood check\n"
