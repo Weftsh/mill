@@ -9,7 +9,7 @@ Weft Factory is licensed under `FSL-1.1-ALv2` (see [`LICENSE.md`](LICENSE.md)). 
 | `Weftsh/software-factory` | MIT | 16 agent prompts, label state machine, coordinator and merge scripts, examples |
 | `anomalyco/opencode` (`@opencode/*` packages) | MIT | Server, clients, UI components and plugins |
 | T3 Code (`pingdotgg/t3code`) | MIT | Design patterns only; no code copied unless attributed here |
-| Blood (`anomalyco/blood`) | MIT | Implementation language and `pkg/verify`; compiler pinned by version |
+| Blood (`anomalyco/blood`) | MIT | Implementation language, `pkg/verify` and pure `pkg/ui/tokens`; compiler pinned by version |
 | `Weftsh/opencode-github-triggers` | MIT (v0.1.0, pinned commit `96ec78aa547519729383f52a5c99c7351a672f78`) | Inbound GitHub label triggers: poll plus optional signed webhook wake, label/stop rules, run dedupe; wrapped by our job hook |
 | OpenCode dependencies and npm packages | per package | Pin exact versions and record license in the release SBOM |
 

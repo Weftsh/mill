@@ -84,6 +84,56 @@ priv fn jobs_smoke() -> bool {
     q.deliver("d2", key) == mill.jobs.Intake.Created && q.close_queued(key, mill.jobs.JobState.Skipped)
 }
 
+/// Builds one metadata-only console view and applies a filter/selection without rendering.
+priv fn console_smoke() -> bool {
+    let plan = mill.budget.new_project(
+        mill.budget.new_period(Option.Some { value: 100u64 }, Option.Some { value: 200u64 }),
+        mill.budget.new_period(Option.None, Option.Some { value: 1000u64 }),
+        10u64,
+    )
+    let dashboard = mill.console.Dashboard {
+        projects: [
+            mill.console.ProjectRow { id: 1u64, name: "Weft", repo_count: 1u64 },
+        ].to_vec(),
+        jobs: [
+            mill.console.JobRow {
+                id: 1u64,
+                project_id: 1u64,
+                repo: "Weftsh/mill",
+                item_number: 1u64,
+                stage: mill.routing.Stage.Builder,
+                state: mill.jobs.JobState.Running,
+                model: "glm-5",
+                provider: Option.Some { value: mill.routing.Provider.Vercel },
+                tokens: 10u64,
+                cost_micro_usd: 20u64,
+                cost_estimated: true,
+                duration_secs: 5u64,
+                failovers: 1u64,
+            },
+        ].to_vec(),
+        servers: [
+            mill.console.ServerRow {
+                id: 1u64,
+                name: "worker-1",
+                status: mill.slots.ServerStatus.Online,
+                slots: 4u64,
+                leased: 1u64,
+            },
+        ].to_vec(),
+        budgets: [mill.console.BudgetRow { project_id: 1u64, plan: plan }].to_vec(),
+        failover_count: 1u64,
+    }
+    let model = mill.console.new_model(move dashboard)
+    mill.console.update(mut model, mill.console.Msg.Filter(mill.console.Filter.Project(1u64)))
+    mill.console.update(mut model, mill.console.Msg.SelectJob(1u64))
+    let view = mill.console.screen(model)
+    view.filters.len() > 0u64
+        && view.sections.len() == 5u64
+        && model.selected == Option.Some { value: 1u64 }
+        && mill.console.budget_state(plan) == mill.console.BudgetState.Open
+}
+
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     assert budget_self_check()
     let cap: u64 = mill.slots.compute_slots(4u64, 7u64, 60u64, Option.None)
@@ -101,5 +151,6 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
         std.sys.Stdio.write_out("failover smoke failed\n")?
     }
     let jobs: str = if jobs_smoke() { "" } else { " jobs=broken" }
-    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}\n")?
+    let console: str = if console_smoke() { "" } else { " console=broken" }
+    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}\n")?
 }

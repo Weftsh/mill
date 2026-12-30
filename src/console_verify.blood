@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.console
+
+priv fn sample_dashboard() -> Dashboard {
+    let projects: Vec<ProjectRow> = [
+        ProjectRow { id: 1u64, name: "Weft", repo_count: 2u64 },
+        ProjectRow {
+            id: 2u64,
+            name: "<script>alert(1)</script> a-very-long-external-project-name-that-needs-clamping",
+            repo_count: 1u64,
+        },
+    ].to_vec()
+    let jobs: Vec<JobRow> = [
+        JobRow {
+            id: 101u64,
+            project_id: 1u64,
+            repo: "Weftsh/mill",
+            item_number: 12u64,
+            stage: mill.routing.Stage.Builder,
+            state: mill.jobs.JobState.Running,
+            model: "glm-5",
+            provider: Option.Some { value: mill.routing.Provider.Vercel },
+            tokens: 1234u64,
+            cost_micro_usd: 250000u64,
+            cost_estimated: false,
+            duration_secs: 42u64,
+            failovers: 1u64,
+        },
+        JobRow {
+            id: 102u64,
+            project_id: 1u64,
+            repo: "Weftsh/mill",
+            item_number: 13u64,
+            stage: mill.routing.Stage.Reviewer,
+            state: mill.jobs.JobState.Queued,
+            model: "opus",
+            provider: Option.Some { value: mill.routing.Provider.ClaudeCli },
+            tokens: 0u64,
+            cost_micro_usd: 0u64,
+            cost_estimated: true,
+            duration_secs: 0u64,
+            failovers: 0u64,
+        },
+        JobRow {
+            id: 103u64,
+            project_id: 2u64,
+            repo: "../evil;rm -rf /",
+            item_number: 7u64,
+            stage: mill.routing.Stage.Fixer,
+            state: mill.jobs.JobState.Failed,
+            model: "",
+            provider: Option.None,
+            tokens: 99u64,
+            cost_micro_usd: 7u64,
+            cost_estimated: false,
+            duration_secs: 300u64,
+            failovers: 2u64,
+        },
+    ].to_vec()
+    let servers: Vec<ServerRow> = [
+        ServerRow { id: 1u64, name: "worker-a", status: mill.slots.ServerStatus.Online, slots: 4u64, leased: 2u64 },
+        ServerRow { id: 2u64, name: "worker-b", status: mill.slots.ServerStatus.Draining, slots: 2u64, leased: 3u64 },
+    ].to_vec()
+    let day = mill.budget.new_period(Option.Some { value: 500000u64 }, Option.Some { value: 1000000u64 })
+    let month = mill.budget.new_period(Option.None, Option.Some { value: 2000000u64 })
+    let plan = mill.budget.new_project(day, month, 10000u64)
+    let budgets: Vec<BudgetRow> = [
+        BudgetRow { project_id: 1u64, plan: plan },
+        BudgetRow { project_id: 2u64, plan: plan },
+    ].to_vec()
+    Dashboard {
+        projects: projects,
+        jobs: jobs,
+        servers: servers,
+        budgets: budgets,
+        failover_count: 3u64,
+    }
+}
+
+test "console screen shows metadata, safe untrusted cells and server/budget summaries" {
+    let model = new_model(sample_dashboard())
+    let view = screen(model)
+    assert view.title.kind == CellKind.Label
+    assert view.title.text == "Weft Factory console"
+    assert view.filters.len() == 5u64
+    assert view.filters[1u64].label.kind == CellKind.Untrusted
+    assert std.text.str_width(view.filters[1u64].label.text) <= TEXT_COLS
+    assert view.sections.len() == 5u64
+
+    let jobs_view = view.sections[1u64]
+    assert jobs_view.title.text == "Jobs"
+    assert jobs_view.header.len() == 11u64
+    assert jobs_view.rows.len() == 3u64
+    let first = jobs_view.rows[0u64]
+    assert first.cells[0u64].text == "#101"
+    assert first.cells[1u64].kind == CellKind.Untrusted && first.cells[1u64].text == "Weft"
+    assert first.cells[2u64].kind == CellKind.Untrusted && first.cells[2u64].text == "Weftsh/mill#12"
+    assert first.cells[3u64].text == "Running"
+    assert first.cells[4u64].text == "Builder"
+    assert first.cells[5u64].kind == CellKind.Untrusted && first.cells[5u64].text == "glm-5"
+    assert first.cells[6u64].text == "Vercel"
+    assert first.cells[7u64].text == "1234"
+    assert first.cells[8u64].text == "250000 uUSD"
+    assert first.cells[9u64].text == "42s"
+    assert first.cells[10u64].text == "1"
+    assert first.action == Option.Some { value: Msg.SelectJob(101u64) }
+    assert !first.selected
+
+    let third = jobs_view.rows[2u64]
+    assert third.cells[1u64].kind == CellKind.Untrusted
+    assert std.text.str_width(third.cells[1u64].text) <= TEXT_COLS
+    assert third.cells[2u64].kind == CellKind.Untrusted
+    assert third.cells[5u64].text == "script"
+    assert third.cells[6u64].text == "none"
+    assert third.cells[8u64].text == "7 uUSD"
+
+    let servers_view = view.sections[2u64]
+    assert servers_view.rows.len() == 2u64
+    assert servers_view.rows[0u64].cells[3u64].text == "4"
+    assert servers_view.rows[0u64].cells[5u64].text == "2"
+    assert servers_view.rows[1u64].cells[5u64].text == "0"
+
+    let budgets_view = view.sections[3u64]
+    assert budgets_view.rows.len() == 2u64
+    assert budgets_view.rows[0u64].cells[1u64].text == "Open"
+    assert budgets_view.rows[0u64].cells[3u64].text == "1000000"
+
+    let summary = view.sections[4u64]
+    assert summary.rows[0u64].cells[1u64].text == "3"
+    assert summary.rows[1u64].cells[1u64].text == "3"
+}
+
+test "console filter, selection and clear transitions use the Msg enum" {
+    let model = new_model(sample_dashboard())
+    update(mut model, Msg.Filter(Filter.Project(1u64)))
+    assert model.filter == Filter.Project(1u64)
+    assert visible_jobs(model.dashboard, model.filter).len() == 2u64
+    update(mut model, Msg.SelectJob(102u64))
+    assert model.selected == Option.Some { value: 102u64 }
+    let selected_view = screen(model)
+    assert selected_view.sections[1u64].rows[1u64].selected
+    assert !selected_view.sections[1u64].rows[0u64].selected
+    assert selected_view.sections[4u64].rows[2u64].cells[1u64].text == "#102"
+
+    update(mut model, Msg.Filter(Filter.State(mill.jobs.JobState.Failed)))
+    assert visible_jobs(model.dashboard, model.filter).len() == 1u64
+    assert model.selected == Option.None
+
+    update(mut model, Msg.SelectJob(999u64))
+    assert model.selected == Option.None
+    update(mut model, Msg.SelectJob(103u64))
+    assert model.selected == Option.Some { value: 103u64 }
+    update(mut model, Msg.ClearSelection)
+    assert model.selected == Option.None
+    assert visible_jobs(model.dashboard, Filter.All).len() == 3u64
+    assert visible_jobs(model.dashboard, Filter.Project(2u64)).len() == 1u64
+    assert visible_jobs(model.dashboard, Filter.State(mill.jobs.JobState.Running)).len() == 1u64
+}
+
+test "console budget state, cost and duration labels preserve metadata semantics" {
+    let day = mill.budget.new_period(Option.Some { value: 10u64 }, Option.Some { value: 100u64 })
+    let month = mill.budget.new_period(Option.None, Option.None)
+    let open = mill.budget.new_project(day, month, 1u64)
+    assert budget_state(open) == BudgetState.Open
+    let soft = open
+    soft.daily.gate = mill.budget.SoftGate.Paused
+    assert budget_state(soft) == BudgetState.SoftPaused
+    let hard = open
+    hard.daily.hard_stop = true
+    assert budget_state(hard) == BudgetState.HardPaused
+    assert format_cost(42u64, false) == "42 uUSD"
+    assert format_cost(42u64, true) == "42 uUSD (est)"
+    assert format_duration(300u64) == "300s"
+}
+
+test "console view-model properties: filters, visible selection and bounded untrusted cells" {
+    verify.property(name: "console_view", seed: 81u64, trials: 128u64, shrink_replays: 32u64) { mut t =>
+        let model = new_model(sample_dashboard())
+        let pick: u64 = t.uint_span(0u64, 4u64)
+        let filter: Filter = match pick {
+            0u64 => Filter.All,
+            1u64 => Filter.Project(1u64),
+            2u64 => Filter.Project(2u64),
+            3u64 => Filter.State(mill.jobs.JobState.Running),
+            _ => Filter.State(mill.jobs.JobState.Failed),
+        }
+        update(mut model, Msg.Filter(filter))
+        let visible = visible_jobs(model.dashboard, filter)
+        let ok: bool = true
+        for row in visible {
+            if !job_matches(row, filter) { ok = false }
+        }
+        if filter == Filter.All && visible.len() != 3u64 { ok = false }
+        if filter == Filter.Project(1u64) && visible.len() != 2u64 { ok = false }
+        if filter == Filter.State(mill.jobs.JobState.Failed) && visible.len() != 1u64 { ok = false }
+
+        let id: u64 = 101u64 + t.uint_span(0u64, 2u64)
+        update(mut model, Msg.SelectJob(id))
+        let should_select: bool = false
+        for row in visible {
+            if row.id == id { should_select = true }
+        }
+        match model.selected {
+            Option.Some { value: got } => if got != id || !should_select { ok = false },
+            Option.None => if should_select { ok = false },
+        }
+        let view = screen(model)
+        for action in view.filters {
+            if action.label.kind == CellKind.Untrusted && std.text.str_width(action.label.text) > TEXT_COLS {
+                ok = false
+            }
+        }
+        for section in view.sections {
+            for row in section.rows {
+                for cell in row.cells {
+                    if cell.kind == CellKind.Untrusted && std.text.str_width(cell.text) > TEXT_COLS {
+                        ok = false
+                    }
+                }
+            }
+        }
+        ok
+    }
+}
