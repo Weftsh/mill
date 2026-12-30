@@ -57,4 +57,4 @@ summary: Current state of the Weft Factory plan and implementation.
 - Prototype the control-plane Postgres schema and service layer; confirm the SDK bridge and AWS-LC crypto path.
 - Confirm open questions 4–6.
 - Resolve the remaining PostHog webhook-signing capability question (ADR-0007).
-- Build the thin `opencode-github-triggers` job hook contract for matched-label-to-Postgres-job handoff and wire the pinned `opencode-slack-notify` plugin into factory config/contract tests; Scoreboard digest and interactive Slack paths remain pending (`ADR-0013`).
+- Build the Blood control-plane job-hook endpoint/receiver for `opencode-github-triggers` `jobHook` mode (deterministic delivery-id dedupe, Bearer env secret, idempotent job creation, contract tests) and wire the pinned `opencode-slack-notify` plugin into factory config/contract tests; Scoreboard digest and interactive Slack paths remain pending (`ADR-0013`).
