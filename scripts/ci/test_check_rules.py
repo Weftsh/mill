@@ -4,11 +4,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import check_rules  # noqa: E402
@@ -164,18 +166,50 @@ def write_repo(root: Path, overrides: dict[str, str | None] | None = None) -> No
         path.write_text(content, encoding="utf-8")
 
 
-def rule_ids(overrides: dict[str, str | None] | None = None) -> set[str]:
+def _patched_digests(overrides: dict[str, str | None] | None) -> dict[str, str]:
+    patched: dict[str, str] = {}
+    for rel in check_rules.EXPECTED_GATE_DIGESTS:
+        if overrides and rel in overrides and overrides[rel] is not None:
+            patched[rel] = hashlib.sha256(
+                str(overrides[rel]).encode("utf-8")
+            ).hexdigest()
+    return patched
+
+
+def _run_with(overrides: dict[str, str | None] | None, patch_digests: bool):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         write_repo(root, overrides)
-        return {v.rule for v in check_rules.run_checks(root)}
+        if patch_digests:
+            with mock.patch.dict(
+                check_rules.EXPECTED_GATE_DIGESTS, _patched_digests(overrides)
+            ):
+                return check_rules.run_checks(root)
+        return check_rules.run_checks(root)
+
+
+def rule_ids(overrides: dict[str, str | None] | None = None) -> set[str]:
+    """Rule IDs with pinned-file digests updated for overrides.
+
+    This ensures negative fixtures for pinned files exercise the actual pattern
+    checks instead of passing only because the exact-byte digest differs.
+    """
+    return {v.rule for v in _run_with(overrides, True)}
+
+
+def rule_ids_raw(overrides: dict[str, str | None] | None = None) -> set[str]:
+    """Rule IDs without updating pinned digests (tests digest enforcement)."""
+    return {v.rule for v in _run_with(overrides, False)}
+
+
+def violations(
+    overrides: dict[str, str | None] | None = None, *, patch_digests: bool = True
+):
+    return _run_with(overrides, patch_digests)
 
 
 def messages(overrides: dict[str, str | None] | None = None) -> list[str]:
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        write_repo(root, overrides)
-        return [v.render() for v in check_rules.run_checks(root)]
+    return [v.render() for v in violations(overrides)]
 
 
 class CheckRulesTests(unittest.TestCase):
@@ -299,6 +333,52 @@ class CheckRulesTests(unittest.TestCase):
             ),
         )
 
+    def test_r06_changed_shebang_is_rejected_by_exact_bytes(self) -> None:
+        bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace(
+            "#!/usr/bin/env bash\n", "#!/usr/bin/env true\n"
+        )
+        self.assertIn("R-06", rule_ids_raw({"scripts/gates-blood.sh": bad}))
+        self.assertIn("R-06", rule_ids({"scripts/gates-blood.sh": bad}))
+
+    def test_r06_changed_shebang_to_syntax_check_mode_is_rejected(self) -> None:
+        bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace(
+            "#!/usr/bin/env bash\n", "#!/bin/bash -n\n"
+        )
+        self.assertIn("R-06", rule_ids_raw({"scripts/gates-blood.sh": bad}))
+        self.assertIn("R-06", rule_ids({"scripts/gates-blood.sh": bad}))
+
+    def test_r06_comment_edit_is_rejected_by_exact_bytes(self) -> None:
+        bad = MINIMAL_FILES["scripts/gates-blood.sh"] + "# harmless comment\n"
+        self.assertIn("R-06", rule_ids_raw({"scripts/gates-blood.sh": bad}))
+
+    def test_r06_hidden_line_separator_is_rejected(self) -> None:
+        for sep in ("\u2028", "\u2029", "\x0c", "\x0b"):
+            with self.subTest(sep=repr(sep)):
+                bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace(
+                    "blood test --frozen\n",
+                    "# x" + sep + "blood test --frozen\n",
+                )
+                self.assertIn("R-06", rule_ids_raw({"scripts/gates-blood.sh": bad}))
+                self.assertIn("R-06", rule_ids({"scripts/gates-blood.sh": bad}))
+
+    def test_r06_lone_carriage_return_is_rejected(self) -> None:
+        bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace(
+            "blood test --frozen\n",
+            "# x\rblood test --frozen\n",
+        )
+        self.assertIn("R-06", rule_ids_raw({"scripts/gates-blood.sh": bad}))
+        self.assertIn("R-06", rule_ids({"scripts/gates-blood.sh": bad}))
+
+    def test_r06_workflow_indentation_change_is_rejected_by_exact_bytes(self) -> None:
+        bad = WORKFLOW.replace("  push:\n    branches: [main]\n", "  pull_request:\n    push:\n      branches: [main]\n")
+        # Ensure actual indentation mutation differs from original.
+        bad = WORKFLOW.replace(
+            "  pull_request:\n  push:\n    branches: [main]\n",
+            "  pull_request:\n    push:\n      branches: [main]\n",
+        )
+        self.assertNotEqual(WORKFLOW, bad)
+        self.assertIn("R-06", rule_ids_raw({".github/workflows/ci.yml": bad}))
+
     def test_r06_or_exit_zero_is_rejected(self) -> None:
         bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace(
             "blood check\n", "blood check || exit 0\n"
@@ -368,7 +448,7 @@ class CheckRulesTests(unittest.TestCase):
         bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace(
             "blood check\n", "blood check\ntrue\n"
         )
-        self.assertIn("R-06", rule_ids({"scripts/gates-blood.sh": bad}))
+        self.assertIn("R-06", rule_ids_raw({"scripts/gates-blood.sh": bad}))
 
     def test_r06_workflow_if_false_expression_is_rejected(self) -> None:
         bad = WORKFLOW.replace(

@@ -245,6 +245,48 @@ class MergeGuardTests(unittest.TestCase):
             good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
         )
 
+    def test_unsigned_numbered_block_blocks_merge(self) -> None:
+        body = "1. VERDICT: BLOCK\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
+        comment = {"body": body, "authorAssociation": "MEMBER"}
+        self.assert_blocked(
+            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+        )
+
+    def test_unsigned_word_prefixed_block_blocks_merge(self) -> None:
+        for prefix in ("Final", "Reviewer", "Agent"):
+            with self.subTest(prefix=prefix):
+                body = (
+                    prefix
+                    + " VERDICT: BLOCK\nCommit `"
+                    + HEAD
+                    + "`\n\nRules impact: issue\n"
+                )
+                comment = {"body": body, "authorAssociation": "MEMBER"}
+                self.assert_blocked(
+                    good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+                )
+
+    def test_unsigned_checkbox_block_blocks_merge(self) -> None:
+        body = "- [x] VERDICT: BLOCK\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
+        comment = {"body": body, "authorAssociation": "MEMBER"}
+        self.assert_blocked(
+            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+        )
+
+    def test_unsigned_html_bold_block_blocks_merge(self) -> None:
+        body = "<b>VERDICT: BLOCK</b>\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
+        comment = {"body": body, "authorAssociation": "MEMBER"}
+        self.assert_blocked(
+            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+        )
+
+    def test_unsigned_numbered_qa_fail_blocks_merge(self) -> None:
+        body = "1. TEST VERDICT: FAIL\nCommit `" + HEAD + "`\n\nBroken.\n"
+        comment = {"body": body, "authorAssociation": "MEMBER"}
+        self.assert_blocked(
+            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+        )
+
     def test_changed_signature_newer_block_blocks_merge(self) -> None:
         body = (
             "VERDICT: BLOCK\nCommit `" + HEAD + "`\n\nRules impact: issue\n— Reviewer (rerun)"
