@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import hashlib
 import os
 import re
 import sys
@@ -71,6 +72,12 @@ WEAKENING_TOKENS = (
     "@ignore",
     "#[ignore]",
 )
+EXPECTED_GATE_DIGESTS = {
+    ".github/workflows/ci.yml": "5c5d3e7e205fc44b3f48b865a4972cd38a40d5d535ee9909c230cfc9a21be0b7",
+    "scripts/gates.sh": "81c417c1d78b53776ddfa647f6d2d722ed085b3cef17b74bd54313af6a3c2541",
+    "scripts/gates-blood.sh": "a017c23b3cfbc6d9bb8dc8c54fad6201fd07747cbfeae1d39adc5ee98b2c2036",
+    "scripts/gates-rules.sh": "db5de548a9d2a77d58848192016a1cfb8967efafdcdef8c37bbeea0bedcdb5f5",
+}
 GATE_ACTIVE_COMMANDS = {
     "scripts/gates-blood.sh": (
         "blood check",
@@ -143,6 +150,35 @@ def active_lines(text: str) -> list[tuple[int, str]]:
             continue
         out.append((lineno, stripped))
     return out
+
+
+def normalized_digest(text: str) -> str:
+    lines = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
+def strip_shell_comment(line: str) -> str:
+    quote = ""
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if quote:
+            if ch == "\\" and quote == '"':
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        else:
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch == "#" and (i == 0 or line[i - 1].isspace()):
+                return line[:i]
+        i += 1
+    return line
 
 
 def top_level_active(text: str) -> list[tuple[int, str]]:
@@ -287,6 +323,20 @@ def check_gates(root: Path, files: list[tuple[str, str]]) -> list[Violation]:
         out.append(Violation("R-06", workflow_rel, 1, "CI workflow is required"))
         return out
 
+    for rel, expected_digest in EXPECTED_GATE_DIGESTS.items():
+        text = read_text(root, rel)
+        if text is None:
+            continue
+        if normalized_digest(text) != expected_digest:
+            out.append(
+                Violation(
+                    "R-06",
+                    rel,
+                    1,
+                    "active gate/CI lines differ from the pinned reviewed lines",
+                )
+            )
+
     for rel, commands in GATE_ACTIVE_COMMANDS.items():
         text = read_text(root, rel)
         if text is None:
@@ -307,7 +357,7 @@ def check_gates(root: Path, files: list[tuple[str, str]]) -> list[Violation]:
         ):
             out.append(Violation("R-06", rel, 1, "gate script must actively run `blood build` at top level"))
         for lineno, line in lines:
-            code = re.sub(r"\s+#.*$", "", line)
+            code = strip_shell_comment(line).rstrip()
             if re.search(r"\bexit\b", code) and not re.search(r"\bexit\s+1\b", code):
                 out.append(Violation("R-06", rel, lineno, "gate script must not exit early"))
             if "||" in code:

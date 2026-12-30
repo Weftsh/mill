@@ -217,6 +217,34 @@ class MergeGuardTests(unittest.TestCase):
         comment = {"body": body, "authorAssociation": "MEMBER"}
         self.assert_blocked(good_pr(), good_checks(), [comment, qa("PASS")])
 
+    def test_unsigned_dash_list_block_blocks_merge(self) -> None:
+        body = "- VERDICT: BLOCK\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
+        comment = {"body": body, "authorAssociation": "MEMBER"}
+        self.assert_blocked(
+            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+        )
+
+    def test_unsigned_lowercase_block_blocks_merge(self) -> None:
+        body = "verdict: block\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
+        comment = {"body": body, "authorAssociation": "MEMBER"}
+        self.assert_blocked(
+            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+        )
+
+    def test_unsigned_emoji_prefixed_block_blocks_merge(self) -> None:
+        body = "🚫 VERDICT: BLOCK\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
+        comment = {"body": body, "authorAssociation": "MEMBER"}
+        self.assert_blocked(
+            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+        )
+
+    def test_unsigned_dash_list_qa_fail_blocks_merge(self) -> None:
+        body = "- TEST VERDICT: FAIL\nCommit `" + HEAD + "`\n\nBroken.\n"
+        comment = {"body": body, "authorAssociation": "MEMBER"}
+        self.assert_blocked(
+            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+        )
+
     def test_changed_signature_newer_block_blocks_merge(self) -> None:
         body = (
             "VERDICT: BLOCK\nCommit `" + HEAD + "`\n\nRules impact: issue\n— Reviewer (rerun)"

@@ -17,41 +17,14 @@ SPDX = "// SPDX-License-Identifier: FSL-1.1-ALv2\n"
 CHECKOUT_SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1"
 INSTALLER_SHA = "29e42b571c5a519500dd65a94a285d20ade25f9a953f78c935f139309b526251"
 
-WORKFLOW = (
-    "# SPDX-License-Identifier: FSL-1.1-ALv2\n"
-    "name: CI\n"
-    "on:\n"
-    "  pull_request:\n"
-    "  push:\n"
-    "    branches: [main]\n"
-    "permissions:\n"
-    "  contents: read\n"
-    "jobs:\n"
-    "  blood:\n"
-    "    name: blood\n"
-    "    runs-on: ubuntu-latest\n"
-    "    steps:\n"
-    f"      - uses: actions/checkout@{CHECKOUT_SHA}\n"
-    "        with:\n"
-    "          persist-credentials: false\n"
-    "      - name: Install pinned Blood\n"
-    "        env:\n"
-    f"          BLOOD_INSTALLER_SHA256: {INSTALLER_SHA}\n"
-    "        run: |\n"
-    "          version=$(cat .blood-version)\n"
-    '          curl -fsSL https://blood-lang.org/install.sh -o "$installer"\n'
-    '          echo "$BLOOD_INSTALLER_SHA256  $installer" | sha256sum -c -\n'
-    '          sh "$installer" --version "$version"\n'
-    "      - run: ./scripts/gates-blood.sh\n"
-    "  rules:\n"
-    "    name: rules\n"
-    "    runs-on: ubuntu-latest\n"
-    "    steps:\n"
-    f"      - uses: actions/checkout@{CHECKOUT_SHA}\n"
-    "        with:\n"
-    "          persist-credentials: false\n"
-    "      - run: ./scripts/gates-rules.sh\n"
-)
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def repo_file(rel: str) -> str:
+    return (REPO_ROOT / rel).read_text(encoding="utf-8")
+
+
+WORKFLOW = repo_file(".github/workflows/ci.yml")
 
 RULES_MD = "# Rules\n\n" + "\n".join(f"| R-{i:02d} | rule | checker |" for i in range(1, 15)) + "\n"
 
@@ -145,31 +118,9 @@ MINIMAL_FILES = {
         + "}\n"
     ),
     ".github/workflows/ci.yml": WORKFLOW,
-    "scripts/gates.sh": (
-        "#!/usr/bin/env bash\n"
-        "# SPDX-License-Identifier: FSL-1.1-ALv2\n"
-        "set -euo pipefail\n"
-        'here="$(cd "$(dirname "$0")" && pwd)"\n'
-        '"$here/gates-blood.sh"\n'
-        '"$here/gates-rules.sh"\n'
-    ),
-    "scripts/gates-blood.sh": (
-        "#!/usr/bin/env bash\n"
-        "# SPDX-License-Identifier: FSL-1.1-ALv2\n"
-        "set -euo pipefail\n"
-        "blood check\n"
-        "blood lint\n"
-        "blood test --frozen\n"
-        'blood build -o "$tmp/mill"\n'
-    ),
-    "scripts/gates-rules.sh": (
-        "#!/usr/bin/env bash\n"
-        "# SPDX-License-Identifier: FSL-1.1-ALv2\n"
-        "set -euo pipefail\n"
-        "python3 scripts/ci/check_rules.py\n"
-        "python3 -m unittest discover -s scripts/ci -p 'test_*.py'\n"
-        "python3 -m unittest discover -s scripts/agents -p 'test_*.py'\n"
-    ),
+    "scripts/gates.sh": repo_file("scripts/gates.sh"),
+    "scripts/gates-blood.sh": repo_file("scripts/gates-blood.sh"),
+    "scripts/gates-rules.sh": repo_file("scripts/gates-rules.sh"),
     "scripts/agents/merge_pr.py": (
         "# SPDX-License-Identifier: FSL-1.1-ALv2\n"
         'REQUIRED_CHECKS = ("blood", "rules")\n'
@@ -389,6 +340,36 @@ class CheckRulesTests(unittest.TestCase):
         )
         self.assertIn("R-06", rule_ids({"scripts/gates-blood.sh": bad}))
 
+    def test_r06_quoted_hash_does_not_hide_exit_zero(self) -> None:
+        bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace(
+            "blood check\n", "blood check\necho \" #\"; exit 0\n"
+        )
+        self.assertIn("R-06", rule_ids({"scripts/gates-blood.sh": bad}))
+
+    def test_r06_backslash_continuation_is_rejected(self) -> None:
+        bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace(
+            "blood test --frozen\n", "false && \\\nblood test --frozen\n"
+        )
+        self.assertIn("R-06", rule_ids({"scripts/gates-blood.sh": bad}))
+
+    def test_r06_exec_true_is_rejected(self) -> None:
+        bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace(
+            "blood check\n", "exec true\nblood check\n"
+        )
+        self.assertIn("R-06", rule_ids({"scripts/gates-blood.sh": bad}))
+
+    def test_r06_subshell_wrapped_command_is_rejected(self) -> None:
+        bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace(
+            "blood test --frozen\n", "false && (\nblood test --frozen\n)\n"
+        )
+        self.assertIn("R-06", rule_ids({"scripts/gates-blood.sh": bad}))
+
+    def test_r06_pinned_gate_lines_reject_extra_command(self) -> None:
+        bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace(
+            "blood check\n", "blood check\ntrue\n"
+        )
+        self.assertIn("R-06", rule_ids({"scripts/gates-blood.sh": bad}))
+
     def test_r06_workflow_if_false_expression_is_rejected(self) -> None:
         bad = WORKFLOW.replace(
             "  rules:\n", "  rules:\n    if: ${{ false }}\n"
@@ -439,8 +420,8 @@ class CheckRulesTests(unittest.TestCase):
 
     def test_r06_commented_out_workflow_gate_is_rejected(self) -> None:
         bad = WORKFLOW.replace(
-            "      - run: ./scripts/gates-rules.sh\n",
-            "      - run: \"# ./scripts/gates-rules.sh\"\n",
+            "        run: ./scripts/gates-rules.sh\n",
+            "        run: \"# ./scripts/gates-rules.sh\"\n",
         )
         self.assertIn("R-06", rule_ids({".github/workflows/ci.yml": bad}))
 

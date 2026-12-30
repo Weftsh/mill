@@ -142,7 +142,7 @@ def evaluate(pr: dict[str, Any], checks: list[dict[str, Any]], comments: list[An
 
     review = _latest_verdict(
         comments,
-        shape_re=re.compile(r"^[\s*_#`>]*VERDICT\b"),
+        shape_re=re.compile(r"^[^A-Za-z0-9]*VERDICT\b", re.IGNORECASE),
         verdict_re=REVIEW_VERDICT,
         signature=SIG_REVIEWER,
     )
@@ -167,7 +167,7 @@ def evaluate(pr: dict[str, Any], checks: list[dict[str, Any]], comments: list[An
 
     qa = _latest_verdict(
         comments,
-        shape_re=re.compile(r"^[\s*_#`>]*TEST\s+VERDICT\b"),
+        shape_re=re.compile(r"^[^A-Za-z0-9]*TEST\s+VERDICT\b", re.IGNORECASE),
         verdict_re=QA_VERDICT,
         signature=SIG_QA,
     )
