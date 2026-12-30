@@ -163,7 +163,7 @@ FORBIDDEN_CONTENT_COLUMN = re.compile(
 FORBIDDEN_SECRET_COLUMN = re.compile(
     r"(?:^|_)(?:password|passwd|pwd|passphrase|secret|secrets|token|api_key|apikey|"
     r"private_key|access_key|secret_key|client_key|signing_key|credential|credentials|"
-    r"cookie|cookies|bearer|auth_token|webhook_secret|client_secret)(?:_|$)",
+    r"cookie|cookies|bearer|auth|authorization|auth_token|webhook_secret|client_secret)(?:_|$)",
     re.IGNORECASE,
 )
 ALLOWED_SECRET_METADATA_SUFFIXES = ("_ref", "_refs", "_configured")
@@ -431,6 +431,7 @@ def run_checks(psql: Psql) -> int:
             (fake_url + "?unsupported=TAILSECRET", "TAILSECRET"),
             (question_url + "?unsupported=TAILSECRET", "TAILSECRET"),
             (fake_url + "?sslmode=require&sslmode=disable", "require"),
+            (question_url + "?sslmode=require&sslmode=disable", "require"),
         ):
             try:
                 Psql(bad_url)
@@ -462,6 +463,9 @@ def run_checks(psql: Psql) -> int:
             "api_key_ref",
             "webhook_secret_ref",
             "model_credential_refs",
+            "auth_ref",
+            "authorization_ref",
+            "authorization_configured",
         ):
             if is_forbidden_secret_column(allowed):
                 raise CheckFailure(f"allowed metadata column flagged: {allowed}")
@@ -480,6 +484,8 @@ def run_checks(psql: Psql) -> int:
             "passphrase",
             "client_key",
             "signing_key",
+            "auth",
+            "authorization",
         ):
             if not is_forbidden_secret_column(forbidden):
                 raise CheckFailure(f"forbidden secret-like column missed: {forbidden}")
@@ -554,7 +560,7 @@ def run_checks(psql: Psql) -> int:
             "review_token text, api_key text, webhook_secret text, "
             "client_secret text, password text, token text, secret text, "
             "credential text, credentials text, cookie text, bearer text, "
-            "passphrase text, client_key text, signing_key text);"
+            "passphrase text, client_key text, signing_key text, auth text, \"authorization\" text);"
         )
         try:
             fixture_rows = psql.rows(
@@ -570,6 +576,7 @@ def run_checks(psql: Psql) -> int:
                 "review_token", "api_key", "webhook_secret", "client_secret",
                 "password", "token", "secret", "credential", "credentials",
                 "cookie", "bearer", "passphrase", "client_key", "signing_key",
+                "auth", "authorization",
             }
             if not expected.issubset(caught):
                 raise CheckFailure(
