@@ -1,0 +1,518 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.store_it
+
+// Local Postgres integration driver for the store slice. The Python wrapper
+// scripts/testing/postgres_store.py creates a disposable schema, applies the migration and base
+// fixtures, runs this binary, and cleans up. This binary is never started by `blood test` or the
+// normal server binary; it uses the test-only unaudited crypto/plaintext TLS layers for local
+// Postgres only.
+
+@derive(Eq, Show)
+struct Report {
+    pub passed: u64,
+    pub failed: u64,
+}
+
+priv fn check(mut report: Report, ok: bool, name: str) needs { std.sys.Stdio } {
+    if ok {
+        report.passed += 1u64
+        std.sys.Stdio.eprintln("PASS ${name}")
+    } else {
+        report.failed += 1u64
+        std.sys.Stdio.eprintln("FAIL ${name}")
+    }
+}
+
+priv fn cell_text(cell: Option<Vec<u8>>) -> str {
+    match cell {
+        Option.Some { value } => {
+            let parsed: Option<str> = try {
+                Option.Some { value: std.bytes.to_str(value.view_of())? }
+            } catch {
+                std.Malformed { .. } => Option.None,
+            }
+            parsed ?? ""
+        }
+        Option.None => "",
+    }
+}
+
+priv fn scalar_text(mut conn: pg.Conn, sql: str, params: [pg.Param]) -> str needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    let res: pg.QueryResult = conn.query(sql, params, 0u64, pg.PrepareMode.None)?
+    if res.rows.len() == 0u64 { return "" }
+    cell_text(res.rows[0u64][0u64].clone())
+}
+
+priv fn scalar_int(mut conn: pg.Conn, sql: str, params: [pg.Param]) -> i64 needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    let text: str = scalar_text(mut conn, sql, params)?
+    if text.is_empty() { return 0i64 }
+    try {
+        std.num.parse_i64(text)?
+    } catch {
+        std.Malformed { .. } => -1i64,
+        std.Overflow { .. } => -1i64,
+    }
+}
+
+priv fn count_where(
+    mut conn: pg.Conn,
+    table: str,
+    where_sql: str,
+    params: [pg.Param],
+) -> i64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    // Table/where fragments are compile-time constants supplied only by this test driver.
+    scalar_int(mut conn, "SELECT count(*) FROM ${table} WHERE ${where_sql}", params)?
+}
+
+priv fn issue_trigger(
+    workspace_id: str,
+    project_id: str,
+    repo_id: str,
+    delivery_id: str,
+    job_id: str,
+    job_key: str,
+    number: u64,
+    stage: str,
+) -> mill.store.TriggerRequest {
+    mill.store.TriggerRequest {
+        workspace_id: workspace_id.clone(),
+        project_id: project_id.clone(),
+        repo_id: repo_id.clone(),
+        delivery_id: delivery_id.clone(),
+        job_id: job_id.clone(),
+        job_key: job_key.clone(),
+        kind: mill.jobs.JobKind.Issue,
+        number: Option.Some { value: number },
+        stage: stage.clone(),
+        head_sha: Option.None,
+        schedule_slot: Option.None,
+    }
+}
+
+priv fn lease_req(
+    workspace_id: str,
+    project_id: str,
+    job_id: str,
+    server_id: str,
+    worker_id: str,
+    lease_seconds: u64,
+) -> mill.store.LeaseRequest {
+    mill.store.LeaseRequest {
+        workspace_id: workspace_id.clone(),
+        project_id: project_id.clone(),
+        job_id: job_id.clone(),
+        server_id: server_id.clone(),
+        worker_id: worker_id.clone(),
+        lease_seconds: lease_seconds,
+    }
+}
+
+priv fn lease_ref(workspace_id: str, project_id: str, job_id: str, epoch: u64) -> mill.store.LeaseRef {
+    mill.store.LeaseRef {
+        workspace_id: workspace_id.clone(),
+        project_id: project_id.clone(),
+        job_id: job_id.clone(),
+        epoch: epoch,
+    }
+}
+
+priv fn complete_req(
+    workspace_id: str,
+    project_id: str,
+    job_id: str,
+    epoch: u64,
+    outcome: mill.jobs.JobState,
+) -> mill.store.CompleteRequest {
+    mill.store.CompleteRequest {
+        workspace_id: workspace_id.clone(),
+        project_id: project_id.clone(),
+        job_id: job_id.clone(),
+        epoch: epoch,
+        outcome: outcome,
+    }
+}
+
+priv fn renew_req(workspace_id: str, project_id: str, job_id: str, epoch: u64, lease_seconds: u64) -> mill.store.RenewRequest {
+    mill.store.RenewRequest {
+        workspace_id: workspace_id.clone(),
+        project_id: project_id.clone(),
+        job_id: job_id.clone(),
+        epoch: epoch,
+        lease_seconds: lease_seconds,
+    }
+}
+
+priv fn exercise(mut conn: pg.Conn, mut report: Report) -> () needs {
+    std.sys.Stdio, std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    let ws_a: str = "ws_a"
+    let ws_b: str = "ws_b"
+    let proj_a: str = "proj_a"
+    let proj_b: str = "proj_b"
+    let repo_a: str = "repo_a"
+    let repo_b: str = "repo_b"
+    let srv_a: str = "srv_a"
+
+    let .Some { value: key1 } = mill.jobs.job_key("Weftsh/mill", mill.jobs.JobKind.Issue, 1u64, "builder", "rule-x") else {
+        check(mut report, false, "job_key helper")
+        return
+    }
+
+    // 1. Atomic trigger intake: job + delivery + outbox.
+    let req1 = issue_trigger(ws_a, proj_a, repo_a, "d1", "job_1", key1.clone(), 1u64, "builder")
+    let r1: mill.store.AcceptResult = mill.store.accept_trigger(mut conn, req1)?
+    let created1: bool = match r1 {
+        mill.store.AcceptResult.Created { job_id, job_key } => job_id == "job_1" && job_key == key1,
+        _ => false,
+    }
+    check(mut report, created1, "accept_trigger creates job/delivery/outbox atomically")
+    let job1_state = mill.store.job_state(mut conn, ws_a, proj_a, "job_1")?
+    check(mut report, job1_state == Option.Some { value: mill.jobs.JobState.Queued }, "created job starts queued")
+    let delivery1 = count_where(mut conn, "delivery", "workspace_id = $1 AND delivery_id = $2 AND job_id = $3", [
+        pg.Param.text(ws_a), pg.Param.text("d1"), pg.Param.text("job_1"),
+    ])?
+    check(mut report, delivery1 == 1i64, "created trigger records linked delivery")
+    let outbox_queued = count_where(mut conn, "outbox", "workspace_id = $1 AND aggregate_id = $2 AND event_type = $3", [
+        pg.Param.text(ws_a), pg.Param.text("job_1"), pg.Param.text("job.queued"),
+    ])?
+    check(mut report, outbox_queued == 1i64, "created trigger commits job.queued outbox")
+    let payload1: str = scalar_text(mut conn, "SELECT payload::text FROM outbox WHERE workspace_id = $1 AND event_key = $2", [
+        pg.Param.text(ws_a), pg.Param.text("job_1:job.queued:0"),
+    ])?
+    check(mut report, payload1 == "{\"state\": \"queued\", \"attempt\": 0}" || payload1 == "{\"state\":\"queued\",\"attempt\":0}", "outbox payload is typed metadata only")
+
+    // 2. Delivery idempotency and active job_key conflict.
+    let req_replay = issue_trigger(ws_a, proj_a, repo_a, "d1", "job_replay_ignored", key1.clone(), 1u64, "builder")
+    let replay: mill.store.AcceptResult = mill.store.accept_trigger(mut conn, req_replay)?
+    let replay_ok: bool = match replay {
+        mill.store.AcceptResult.Existing { job_id, job_key } => job_id == "job_1" && job_key == key1,
+        _ => false,
+    }
+    check(mut report, replay_ok, "duplicate delivery returns Existing and creates no job")
+    let jobs_after_replay = count_where(mut conn, "job", "workspace_id = $1", [pg.Param.text(ws_a)])?
+    let deliveries_after_replay = count_where(mut conn, "delivery", "workspace_id = $1", [pg.Param.text(ws_a)])?
+    let outbox_after_replay = count_where(mut conn, "outbox", "workspace_id = $1", [pg.Param.text(ws_a)])?
+    check(mut report, jobs_after_replay == 1i64 && deliveries_after_replay == 1i64 && outbox_after_replay == 1i64, "Existing/replay mutates nothing")
+
+    let req2 = issue_trigger(ws_a, proj_a, repo_a, "d2", "job_2", key1.clone(), 1u64, "builder")
+    let conflict: mill.store.AcceptResult = mill.store.accept_trigger(mut conn, req2)?
+    let conflict_ok: bool = match conflict {
+        mill.store.AcceptResult.Conflict { job_id, job_key } => job_id == "job_1" && job_key == key1,
+        _ => false,
+    }
+    check(mut report, conflict_ok, "new delivery with active job_key returns Conflict")
+    let d2_link = count_where(mut conn, "delivery", "workspace_id = $1 AND delivery_id = $2 AND job_id = $3", [
+        pg.Param.text(ws_a), pg.Param.text("d2"), pg.Param.text("job_1"),
+    ])?
+    let jobs_after_conflict = count_where(mut conn, "job", "workspace_id = $1", [pg.Param.text(ws_a)])?
+    let outbox_after_conflict = count_where(mut conn, "outbox", "workspace_id = $1", [pg.Param.text(ws_a)])?
+    check(mut report, d2_link == 1i64 && jobs_after_conflict == 1i64 && outbox_after_conflict == 1i64, "Conflict records delivery without second job or outbox")
+    let conflict_replay: mill.store.AcceptResult = mill.store.accept_trigger(mut conn, issue_trigger(ws_a, proj_a, repo_a, "d2", "job_2_retry", key1.clone(), 1u64, "builder"))?
+    let conflict_replay_ok: bool = match conflict_replay {
+        mill.store.AcceptResult.Existing { job_id, job_key } => job_id == "job_1" && job_key == key1,
+        _ => false,
+    }
+    check(mut report, conflict_replay_ok, "replaying a conflict delivery returns Existing")
+
+    // 3. Cross-tenant isolation: same delivery ID and key are scoped by workspace.
+    let req_b1 = issue_trigger(ws_b, proj_b, repo_b, "d1", "job_b1", key1.clone(), 1u64, "builder")
+    let b1: mill.store.AcceptResult = mill.store.accept_trigger(mut conn, req_b1)?
+    let b1_ok: bool = match b1 {
+        mill.store.AcceptResult.Created { job_id, job_key } => job_id == "job_b1" && job_key == key1,
+        _ => false,
+    }
+    let jobs_b_after = count_where(mut conn, "job", "workspace_id = $1", [pg.Param.text(ws_b)])?
+    let jobs_a_after = count_where(mut conn, "job", "workspace_id = $1", [pg.Param.text(ws_a)])?
+    check(mut report, b1_ok && jobs_b_after == 1i64 && jobs_a_after == 1i64, "same delivery/job_key in another workspace is independent")
+
+    let req_bad = issue_trigger(ws_b, proj_a, repo_a, "d_bad", "job_bad", "Weftsh/mill:issue:77:builder:bad", 77u64, "builder")
+    let bad_try: Result<mill.store.AcceptResult, pg.Error> = try mill.store.accept_trigger(mut conn, req_bad)
+    let bad_rejected: bool = bad_try is Result.Err { .. }
+    let jobs_b_bad = count_where(mut conn, "job", "workspace_id = $1", [pg.Param.text(ws_b)])?
+    let deliveries_b_bad = count_where(mut conn, "delivery", "workspace_id = $1", [pg.Param.text(ws_b)])?
+    let outbox_b_bad = count_where(mut conn, "outbox", "workspace_id = $1", [pg.Param.text(ws_b)])?
+    check(mut report, bad_rejected && jobs_b_bad == 1i64 && deliveries_b_bad == 1i64 && outbox_b_bad == 1i64, "cross-tenant trigger rejected with no partial writes")
+
+    // 4. Lease acquire/start/renew/complete and stale holder fencing on job_1.
+    let acquired: Option<mill.store.LeaseGrant> = mill.store.acquire_lease(mut conn, lease_req(ws_a, proj_a, "job_1", srv_a, "worker-1", 90u64))?
+    let grant1_ok: bool = match acquired {
+        Option.Some { value: grant } => grant.epoch == 1u64 && grant.lease_id > 0i64,
+        Option.None => false,
+    }
+    check(mut report, grant1_ok, "acquire_lease grants epoch 1 and lease row")
+    let leased_state = mill.store.job_state(mut conn, ws_a, proj_a, "job_1")?
+    check(mut report, leased_state == Option.Some { value: mill.jobs.JobState.Leased }, "acquire moves job to leased")
+    let active_leases1 = count_where(mut conn, "lease", "workspace_id = $1 AND job_id = $2 AND state = 'active'", [
+        pg.Param.text(ws_a), pg.Param.text("job_1"),
+    ])?
+    check(mut report, active_leases1 == 1i64, "one active lease per job")
+    let second_acquire: Option<mill.store.LeaseGrant> = mill.store.acquire_lease(mut conn, lease_req(ws_a, proj_a, "job_1", srv_a, "worker-2", 90u64))?
+    let active_leases2 = count_where(mut conn, "lease", "workspace_id = $1 AND job_id = $2 AND state = 'active'", [
+        pg.Param.text(ws_a), pg.Param.text("job_1"),
+    ])?
+    check(mut report, second_acquire.is_none() && active_leases2 == 1i64, "second acquire on leased job is refused")
+
+    let started: bool = mill.store.start_lease(mut conn, lease_ref(ws_a, proj_a, "job_1", 1u64))?
+    let start_stale: bool = mill.store.start_lease(mut conn, lease_ref(ws_a, proj_a, "job_1", 99u64))?
+    let running_state = mill.store.job_state(mut conn, ws_a, proj_a, "job_1")?
+    check(mut report, started && !start_stale && running_state == Option.Some { value: mill.jobs.JobState.Running }, "start_lease fences stale epoch and moves running")
+
+    let renewed: bool = mill.store.renew_lease(mut conn, renew_req(ws_a, proj_a, "job_1", 1u64, 180u64))?
+    let renew_stale: bool = mill.store.renew_lease(mut conn, renew_req(ws_a, proj_a, "job_1", 99u64, 180u64))?
+    check(mut report, renewed && !renew_stale, "renew_lease refreshes live lease and refuses stale epoch")
+
+    let completed: bool = mill.store.complete_lease(mut conn, complete_req(ws_a, proj_a, "job_1", 1u64, mill.jobs.JobState.Succeeded))?
+    let completed_state = mill.store.job_state(mut conn, ws_a, proj_a, "job_1")?
+    let stale_complete: bool = mill.store.complete_lease(mut conn, complete_req(ws_a, proj_a, "job_1", 1u64, mill.jobs.JobState.Succeeded))?
+    let active_leases3 = count_where(mut conn, "lease", "workspace_id = $1 AND job_id = $2 AND state = 'active'", [
+        pg.Param.text(ws_a), pg.Param.text("job_1"),
+    ])?
+    let released_leases = count_where(mut conn, "lease", "workspace_id = $1 AND job_id = $2 AND state = 'released'", [
+        pg.Param.text(ws_a), pg.Param.text("job_1"),
+    ])?
+    check(mut report, completed && !stale_complete && completed_state == Option.Some { value: mill.jobs.JobState.Succeeded } && active_leases3 == 0i64 && released_leases == 1i64, "complete releases lease once; stale completion rejected")
+
+    // Cross-tenant lease operations against ws_a job must fail.
+    let cross_tenant_renew: bool = mill.store.renew_lease(mut conn, renew_req(ws_b, proj_b, "job_1", 1u64, 60u64))?
+    let cross_tenant_complete: bool = mill.store.complete_lease(mut conn, complete_req(ws_b, proj_b, "job_1", 1u64, mill.jobs.JobState.Failed))?
+    let cross_tenant_expire: mill.store.ExpireOutcome = mill.store.expire_lease(mut conn, lease_ref(ws_b, proj_b, "job_1", 1u64))?
+    let cross_ok: bool = !cross_tenant_renew && !cross_tenant_complete
+        && cross_tenant_expire == mill.store.ExpireOutcome.Rejected
+    let job1_after_cross = mill.store.job_state(mut conn, ws_a, proj_a, "job_1")?
+    check(mut report, cross_ok && job1_after_cross == Option.Some { value: mill.jobs.JobState.Succeeded }, "cross-tenant lease operations cannot mutate another workspace")
+
+    // 5. Terminal re-arm, epoch growth across successive jobs, complete from leased.
+    let req3 = issue_trigger(ws_a, proj_a, repo_a, "d3", "job_3", key1.clone(), 1u64, "builder")
+    let r3: mill.store.AcceptResult = mill.store.accept_trigger(mut conn, req3)?
+    let r3_ok: bool = match r3 {
+        mill.store.AcceptResult.Created { job_id, job_key } => job_id == "job_3" && job_key == key1,
+        _ => false,
+    }
+    let acquired3: Option<mill.store.LeaseGrant> = mill.store.acquire_lease(mut conn, lease_req(ws_a, proj_a, "job_3", srv_a, "worker-3", 90u64))?
+    let grant3_ok: bool = match acquired3 {
+        Option.Some { value: grant } => grant.epoch == 2u64,
+        Option.None => false,
+    }
+    check(mut report, r3_ok && grant3_ok, "terminal re-arm creates job and epoch keeps growing across key")
+    let failed_from_leased: bool = mill.store.complete_lease(mut conn, complete_req(ws_a, proj_a, "job_3", 2u64, mill.jobs.JobState.Failed))?
+    let job3_state = mill.store.job_state(mut conn, ws_a, proj_a, "job_3")?
+    check(mut report, failed_from_leased && job3_state == Option.Some { value: mill.jobs.JobState.Failed }, "leased job can complete failed, not succeeded")
+    let job1_stale_after_rearm: bool = mill.store.complete_lease(mut conn, complete_req(ws_a, proj_a, "job_1", 1u64, mill.jobs.JobState.Succeeded))?
+    check(mut report, !job1_stale_after_rearm, "old job lease token cannot write after terminal")
+
+    // 6. Expiry requeues once, then times out; stale holder cannot renew/start/complete.
+    let req4 = issue_trigger(ws_a, proj_a, repo_a, "d4", "job_4", key1.clone(), 1u64, "builder")
+    let r4: mill.store.AcceptResult = mill.store.accept_trigger(mut conn, req4)?
+    let r4_ok: bool = match r4 {
+        mill.store.AcceptResult.Created { job_id, .. } => job_id == "job_4",
+        _ => false,
+    }
+    let acquired4: Option<mill.store.LeaseGrant> = mill.store.acquire_lease(mut conn, lease_req(ws_a, proj_a, "job_4", srv_a, "worker-4", 90u64))?
+    let grant4_ok: bool = match acquired4 {
+        Option.Some { value: grant } => grant.epoch == 3u64,
+        Option.None => false,
+    }
+    let exp1: mill.store.ExpireOutcome = mill.store.expire_lease(mut conn, lease_ref(ws_a, proj_a, "job_4", 3u64))?
+    let job4_after1 = mill.store.job_state(mut conn, ws_a, proj_a, "job_4")?
+    let requeue_count = count_where(mut conn, "job", "workspace_id = $1 AND id = $2 AND requeue_count = 1", [
+        pg.Param.text(ws_a), pg.Param.text("job_4"),
+    ])?
+    let stale_after_expire: bool = mill.store.complete_lease(mut conn, complete_req(ws_a, proj_a, "job_4", 3u64, mill.jobs.JobState.Failed))? 
+        || mill.store.start_lease(mut conn, lease_ref(ws_a, proj_a, "job_4", 3u64))?
+        || mill.store.renew_lease(mut conn, renew_req(ws_a, proj_a, "job_4", 3u64, 60u64))?
+    let exp_again: mill.store.ExpireOutcome = mill.store.expire_lease(mut conn, lease_ref(ws_a, proj_a, "job_4", 3u64))?
+    check(mut report, r4_ok && grant4_ok && exp1 == mill.store.ExpireOutcome.Requeued && job4_after1 == Option.Some { value: mill.jobs.JobState.Queued } && requeue_count == 1i64 && !stale_after_expire && exp_again == mill.store.ExpireOutcome.Rejected, "first expiry requeues once and stale holder is fenced")
+
+    let acquired4b: Option<mill.store.LeaseGrant> = mill.store.acquire_lease(mut conn, lease_req(ws_a, proj_a, "job_4", srv_a, "worker-4b", 90u64))?
+    let grant4b_ok: bool = match acquired4b {
+        Option.Some { value: grant } => grant.epoch == 4u64,
+        Option.None => false,
+    }
+    let exp2: mill.store.ExpireOutcome = mill.store.expire_lease(mut conn, lease_ref(ws_a, proj_a, "job_4", 4u64))?
+    let job4_after2 = mill.store.job_state(mut conn, ws_a, proj_a, "job_4")?
+    let stale_after_timeout: bool = mill.store.complete_lease(mut conn, complete_req(ws_a, proj_a, "job_4", 4u64, mill.jobs.JobState.Succeeded))?
+    check(mut report, grant4b_ok && exp2 == mill.store.ExpireOutcome.TimedOut && job4_after2 == Option.Some { value: mill.jobs.JobState.TimedOut } && !stale_after_timeout, "second expiry times out and frees active key")
+
+    // 7. Due-lease sweep path.
+    let req5 = issue_trigger(ws_a, proj_a, repo_a, "d5", "job_5", key1.clone(), 1u64, "builder")
+    let r5: mill.store.AcceptResult = mill.store.accept_trigger(mut conn, req5)?
+    let r5_ok: bool = match r5 {
+        mill.store.AcceptResult.Created { job_id, .. } => job_id == "job_5",
+        _ => false,
+    }
+    let acquired5: Option<mill.store.LeaseGrant> = mill.store.acquire_lease(mut conn, lease_req(ws_a, proj_a, "job_5", srv_a, "worker-5", 1u64))?
+    let grant5_ok: bool = match acquired5 {
+        Option.Some { value: grant } => grant.epoch == 5u64,
+        Option.None => false,
+    }
+    let _ = conn.query("SELECT pg_sleep(1.1)", [], 0u64, pg.PrepareMode.None)?
+    let swept: u64 = mill.store.expire_due_leases(mut conn, ws_a)?
+    let job5_after = mill.store.job_state(mut conn, ws_a, proj_a, "job_5")?
+    check(mut report, r5_ok && grant5_ok && swept == 1u64 && job5_after == Option.Some { value: mill.jobs.JobState.Queued }, "expire_due_leases sweeps due active lease and requeues")
+
+    // 8. Transaction rollback and commit of job+delivery+outbox.
+    let req_rollback = issue_trigger(ws_a, proj_a, repo_a, "d_rollback", "job_rollback", "Weftsh/mill:issue:55:builder:rollback", 55u64, "builder")
+    let rollback_try: Result<u64, pg.Error> = try conn.tx<u64>(|mut c: pg.Conn| -> u64 {
+        let _ = mill.store.accept_trigger_in_tx(mut c, req_rollback.clone())?
+        fail pg.Error.Config("rollback probe")
+    })
+    let rolled_back: bool = rollback_try is Result.Err { .. }
+    let rb_jobs = count_where(mut conn, "job", "workspace_id = $1 AND id = $2", [
+        pg.Param.text(ws_a), pg.Param.text("job_rollback"),
+    ])?
+    let rb_deliveries = count_where(mut conn, "delivery", "workspace_id = $1 AND delivery_id = $2", [
+        pg.Param.text(ws_a), pg.Param.text("d_rollback"),
+    ])?
+    let rb_outbox = count_where(mut conn, "outbox", "workspace_id = $1 AND event_key = $2", [
+        pg.Param.text(ws_a), pg.Param.text("job_rollback:job.queued:0"),
+    ])?
+    check(mut report, rolled_back && rb_jobs == 0i64 && rb_deliveries == 0i64 && rb_outbox == 0i64, "rolled-back transaction leaves no job, delivery or outbox row")
+
+    let req_commit = issue_trigger(ws_a, proj_a, repo_a, "d_commit", "job_commit", "Weftsh/mill:issue:56:builder:commit", 56u64, "builder")
+    let committed_result: mill.store.AcceptResult = conn.tx<mill.store.AcceptResult>(|mut c: pg.Conn| -> mill.store.AcceptResult {
+        mill.store.accept_trigger_in_tx(mut c, req_commit.clone())?
+    })?
+    let committed_ok: bool = match committed_result {
+        mill.store.AcceptResult.Created { job_id, .. } => job_id == "job_commit",
+        _ => false,
+    }
+    let cm_jobs = count_where(mut conn, "job", "workspace_id = $1 AND id = $2", [
+        pg.Param.text(ws_a), pg.Param.text("job_commit"),
+    ])?
+    let cm_deliveries = count_where(mut conn, "delivery", "workspace_id = $1 AND delivery_id = $2", [
+        pg.Param.text(ws_a), pg.Param.text("d_commit"),
+    ])?
+    let cm_outbox = count_where(mut conn, "outbox", "workspace_id = $1 AND event_key = $2", [
+        pg.Param.text(ws_a), pg.Param.text("job_commit:job.queued:0"),
+    ])?
+    check(mut report, committed_ok && cm_jobs == 1i64 && cm_deliveries == 1i64 && cm_outbox == 1i64, "committed transaction persists job, delivery and outbox")
+
+    // 9. Parameterized SQL: quotes in identifiers/metadata must be stored literally.
+    let req_inject = issue_trigger(ws_a, proj_a, repo_a, "d_inject", "job_inject'--", "Weftsh/mill:issue:99:builder:rule'; DROP TABLE job;--", 99u64, "builder")
+    let injected: mill.store.AcceptResult = mill.store.accept_trigger(mut conn, req_inject)?
+    let injected_ok: bool = match injected {
+        mill.store.AcceptResult.Created { job_id, job_key } => job_id == "job_inject'--" && job_key == "Weftsh/mill:issue:99:builder:rule'; DROP TABLE job;--",
+        _ => false,
+    }
+    let inject_rows = count_where(mut conn, "job", "workspace_id = $1 AND id = $2 AND job_key = $3", [
+        pg.Param.text(ws_a), pg.Param.text("job_inject'--"), pg.Param.text("Weftsh/mill:issue:99:builder:rule'; DROP TABLE job;--"),
+    ])?
+    let table_still = count_where(mut conn, "job", "workspace_id = $1", [pg.Param.text(ws_a)])?
+    check(mut report, injected_ok && inject_rows == 1i64 && table_still > 0i64, "parameterized SQL stores hostile strings literally")
+
+    // 10. Outbox poll/claim/dispatch, ordering per issue, workspace isolation and metadata-only values.
+    let polled: Vec<mill.store.OutboxRow> = mill.store.poll_outbox(mut conn, ws_a, 100u64)?
+    let poll_b: Vec<mill.store.OutboxRow> = mill.store.poll_outbox(mut conn, ws_b, 100u64)?
+    let metadata_only: bool = {
+        let ok: bool = true
+        for row in polled {
+            if row.aggregate_type != "job" {
+                ok = false
+            }
+            if !row.payload.contains("\"state\":") || !row.payload.contains("\"attempt\":") {
+                ok = false
+            }
+            if row.payload.contains("job_key") || row.payload.contains("delivery")
+                || row.payload.contains("prompt") || row.payload.contains("transcript")
+                || row.payload.contains("diff") || row.payload.contains("secret") {
+                ok = false
+            }
+        }
+        ok
+    }
+    let ws_a_pending = count_where(mut conn, "outbox", "workspace_id = $1 AND dispatched_at IS NULL", [pg.Param.text(ws_a)])?
+    let ws_b_pending = count_where(mut conn, "outbox", "workspace_id = $1 AND dispatched_at IS NULL", [pg.Param.text(ws_b)])?
+    check(mut report, polled.len() > 0u64 && polled.len().to_i64() == ws_a_pending && poll_b.len().to_i64() == ws_b_pending && metadata_only, "poll_outbox is workspace-scoped and metadata-only")
+
+    let issue1_order_ok: bool = {
+        let events: Vec<str> = []
+        for row in polled {
+            if row.aggregate_id == "job_1" {
+                events.push(row.event_type.clone())
+            }
+        }
+        events.len() == 4u64
+            && events[0u64] == "job.queued"
+            && events[1u64] == "job.leased"
+            && events[2u64] == "job.running"
+            && events[3u64] == "job.succeeded"
+    }
+    check(mut report, issue1_order_ok, "outbox preserves per-issue event order")
+
+    let claimed: Vec<mill.store.OutboxRow> = mill.store.claim_outbox(mut conn, ws_a, 1u64)?
+    let claim_ok: bool = claimed.len() == 1u64 && claimed[0u64].attempts == 1i32
+    let claimed_id: i64 = if claimed.len() == 1u64 { claimed[0u64].id } else { 0i64 }
+    let dispatch_wrong_ws: bool = mill.store.mark_outbox_dispatched(mut conn, ws_b, claimed_id)?
+    let dispatched: bool = mill.store.mark_outbox_dispatched(mut conn, ws_a, claimed_id)?
+    let dispatched_again: bool = mill.store.mark_outbox_dispatched(mut conn, ws_a, claimed_id)?
+    let polled_after: Vec<mill.store.OutboxRow> = mill.store.poll_outbox(mut conn, ws_a, 100u64)?
+    let gone_after_dispatch: bool = {
+        let found: bool = false
+        for row in polled_after {
+            if row.id == claimed_id {
+                found = true
+            }
+        }
+        !found
+    }
+    check(mut report, claim_ok && !dispatch_wrong_ws && dispatched && !dispatched_again && gone_after_dispatch, "claim increments attempts and dispatch is one-way and workspace-scoped")
+
+    // 11. Validation rejects before mutation.
+    let req_invalid = issue_trigger(ws_a, proj_a, repo_a, "bad delivery", "job_invalid", "Weftsh/mill:issue:100:builder:bad", 100u64, "builder")
+    let invalid: mill.store.AcceptResult = mill.store.accept_trigger(mut conn, req_invalid)?
+    let invalid_ok: bool = match invalid {
+        mill.store.AcceptResult.Rejected { reason } => reason == mill.store.RejectReason.InvalidDeliveryId,
+        _ => false,
+    }
+    let invalid_jobs = count_where(mut conn, "job", "workspace_id = $1 AND id = $2", [
+        pg.Param.text(ws_a), pg.Param.text("job_invalid"),
+    ])?
+    check(mut report, invalid_ok && invalid_jobs == 0i64, "invalid delivery is rejected without mutating state")
+}
+
+priv fn run(url: str, schema: str) -> u8 needs {
+    std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    try {
+        let conn: pg.Conn = mill.store.connect(url)?
+        defer conn.close()
+        mill.store.use_schema(mut conn, schema)?
+        let report = Report { passed: 0u64, failed: 0u64 }
+        exercise(mut conn, mut report)?
+        std.sys.Stdio.eprintln("SUMMARY: ${report.passed} passed, ${report.failed} failed")
+        if report.failed == 0u64 { 0u8 } else { 1u8 }
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("store_it: database operation failed: ${e}")
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll,
+    std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} {
+    let url: Option<str> = std.sys.Env.var("WEFT_TEST_DATABASE_URL")
+    let schema: Option<str> = std.sys.Env.var("WEFT_TEST_SCHEMA")
+    match (url, schema) {
+        (Option.Some { value: db_url }, Option.Some { value: schema_name }) => {
+            provide { crypto.Unaudited, tls.Disabled } {
+                run(db_url, schema_name)
+            }
+        }
+        (Option.None, _) => {
+            std.sys.Stdio.eprintln("WEFT_TEST_DATABASE_URL is not set")
+            1u8
+        }
+        (_, Option.None) => {
+            std.sys.Stdio.eprintln("WEFT_TEST_SCHEMA is not set")
+            1u8
+        }
+    }
+}

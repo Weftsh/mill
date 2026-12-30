@@ -1,0 +1,1045 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.store
+
+// Transactional Postgres persistence core for jobs, deliveries, leases and the outbox
+// (docs/trd/03-control-plane.md, docs/invariants/control-plane.md, ADR-0009).
+//
+// Every SQL string in this module is a compile-time constant with positional parameters ($1...).
+// Tenant-scoped queries always filter by workspace_id and, where the row is project-scoped, by
+// project_id. No free-form JSONB is accepted: outbox payloads are built from typed job states
+// and numeric lease epochs only, so this slice stores metadata only. JSONB validation for other
+// tables and budget reservation persistence remain pending.
+
+pub const SQL_ADVISORY_LOCK_DELIVERY: str ="SELECT pg_advisory_xact_lock(hashtext($1 || ':' || $2)::bigint)"
+pub const SQL_FIND_DELIVERY: str ="SELECT d.job_id, COALESCE(j.job_key, d.event_key, '') FROM delivery d LEFT JOIN job j ON j.workspace_id = d.workspace_id AND j.project_id = d.project_id AND j.repo_id = d.repository_id AND j.id = d.job_id WHERE d.workspace_id = $1 AND d.delivery_id = $2 FOR UPDATE OF d"
+pub const SQL_FIND_ACTIVE_JOB: str ="SELECT id FROM job WHERE workspace_id = $1 AND job_key = $2 AND state IN ('queued', 'leased', 'running') FOR UPDATE"
+pub const SQL_INSERT_JOB: str ="INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage, head_sha, schedule_slot, state, delivery_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'queued', $11) ON CONFLICT (workspace_id, job_key) WHERE state IN ('queued', 'leased', 'running') DO NOTHING RETURNING id"
+pub const SQL_INSERT_DELIVERY: str ="INSERT INTO delivery (delivery_id, workspace_id, project_id, repository_id, source, event_kind, event_key, status, job_id, processed_at) VALUES ($1, $2, $3, $4, 'github', $5, $6, 'processed', $7, now()) ON CONFLICT (workspace_id, delivery_id) DO NOTHING RETURNING delivery_id"
+pub const SQL_INSERT_OUTBOX: str ="INSERT INTO outbox (workspace_id, project_id, aggregate_type, aggregate_id, event_type, event_key, ordering_key, payload) VALUES ($1, $2, 'job', $3, $4, $5, $6, $7::jsonb) RETURNING id"
+pub const SQL_SELECT_JOB_FOR_LEASE: str ="SELECT job_key, state, requeue_count FROM job WHERE workspace_id = $1 AND project_id = $2 AND id = $3 FOR UPDATE"
+pub const SQL_NEXT_EPOCH: str ="SELECT COALESCE(MAX(l.attempt), 0) + 1 FROM lease l JOIN job j ON j.workspace_id = l.workspace_id AND j.project_id = l.project_id AND j.id = l.job_id WHERE j.workspace_id = $1 AND j.job_key = $2"
+pub const SQL_INSERT_LEASE: str ="INSERT INTO lease (workspace_id, project_id, job_id, attempt, server_id, worker_id, state, acquired_at, heartbeat_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, 'active', now(), now(), now() + make_interval(secs => $7::int)) RETURNING id"
+pub const SQL_MARK_LEASED: str ="UPDATE job SET state = 'leased', updated_at = now() WHERE workspace_id = $1 AND project_id = $2 AND id = $3 AND state = 'queued'"
+pub const SQL_SELECT_JOB_STATE: str ="SELECT state, requeue_count FROM job WHERE workspace_id = $1 AND project_id = $2 AND id = $3 FOR UPDATE"
+pub const SQL_FIND_ACTIVE_LEASE: str ="SELECT id FROM lease WHERE workspace_id = $1 AND project_id = $2 AND job_id = $3 AND attempt = $4 AND state = 'active' FOR UPDATE"
+pub const SQL_MARK_RUNNING: str ="UPDATE job SET state = 'running', started_at = COALESCE(started_at, now()), updated_at = now() WHERE workspace_id = $1 AND project_id = $2 AND id = $3 AND state = 'leased'"
+pub const SQL_RENEW_LEASE: str ="UPDATE lease SET heartbeat_at = now(), expires_at = now() + make_interval(secs => $5::int) WHERE workspace_id = $1 AND project_id = $2 AND job_id = $3 AND attempt = $4 AND state = 'active' AND expires_at > now() AND EXISTS (SELECT 1 FROM job j WHERE j.workspace_id = lease.workspace_id AND j.project_id = lease.project_id AND j.id = lease.job_id AND j.state IN ('leased', 'running'))"
+pub const SQL_RELEASE_LEASE: str ="UPDATE lease SET state = 'released', released_at = now() WHERE id = $1 AND workspace_id = $2 AND project_id = $3 AND job_id = $4 AND state = 'active'"
+pub const SQL_COMPLETE_JOB: str ="UPDATE job SET state = $4, finished_at = now(), updated_at = now() WHERE workspace_id = $1 AND project_id = $2 AND id = $3"
+pub const SQL_EXPIRE_LEASE: str ="UPDATE lease SET state = 'expired', expired_at = now() WHERE id = $1 AND workspace_id = $2 AND project_id = $3 AND job_id = $4 AND state = 'active'"
+pub const SQL_REQUEUE_JOB: str ="UPDATE job SET state = 'queued', requeue_count = 1, queued_at = now(), updated_at = now() WHERE workspace_id = $1 AND project_id = $2 AND id = $3 AND requeue_count = 0"
+pub const SQL_TIMEOUT_JOB: str ="UPDATE job SET state = 'timed_out', updated_at = now(), finished_at = now() WHERE workspace_id = $1 AND project_id = $2 AND id = $3"
+pub const SQL_DUE_LEASES: str ="SELECT job_id, attempt FROM lease WHERE workspace_id = $1 AND state = 'active' AND expires_at <= now() ORDER BY id LIMIT 100"
+pub const SQL_POLL_OUTBOX: str ="SELECT id, project_id, aggregate_type, aggregate_id, event_type, event_key, ordering_key, payload::text, attempts FROM outbox WHERE workspace_id = $1 AND dispatched_at IS NULL ORDER BY ordering_key NULLS FIRST, id ASC LIMIT $2"
+pub const SQL_CLAIM_OUTBOX: str ="WITH picked AS (SELECT id FROM outbox WHERE workspace_id = $1 AND dispatched_at IS NULL ORDER BY ordering_key NULLS FIRST, id ASC LIMIT $2 FOR UPDATE SKIP LOCKED) UPDATE outbox SET attempts = attempts + 1 WHERE workspace_id = $1 AND id IN (SELECT id FROM picked) RETURNING id, project_id, aggregate_type, aggregate_id, event_type, event_key, ordering_key, payload::text, attempts"
+pub const SQL_DISPATCH_OUTBOX: str ="UPDATE outbox SET dispatched_at = now() WHERE workspace_id = $1 AND id = $2 AND dispatched_at IS NULL"
+pub const SQL_JOB_ORDER: str = "SELECT repo_id, kind, number FROM job WHERE workspace_id = $1 AND project_id = $2 AND id = $3"
+
+pub const SQL_SET_SCHEMA: str ="SELECT set_config('search_path', $1, false)"
+pub const SQL_CURRENT_SCHEMA: str ="SELECT current_schema()"
+@derive(Copy, Eq, Show)
+pub enum RejectReason {
+    InvalidWorkspace,
+    InvalidProject,
+    InvalidRepo,
+    InvalidDeliveryId,
+    InvalidJobId,
+    InvalidJobKey,
+    InvalidStage,
+    InvalidKindShape,
+    InvalidHeadSha,
+    InvalidScheduleSlot,
+}
+
+@derive(Eq, Show)
+pub enum AcceptResult {
+    Created { job_id: str, job_key: str },
+    Existing { job_id: str, job_key: str },
+    Conflict { job_id: str, job_key: str },
+    Rejected { reason: RejectReason },
+}
+
+@derive(Eq, Show)
+pub struct TriggerRequest {
+    pub workspace_id: str,
+    pub project_id: str,
+    pub repo_id: str,
+    pub delivery_id: str,
+    pub job_id: str,
+    pub job_key: str,
+    pub kind: mill.jobs.JobKind,
+    pub number: Option<u64>,
+    pub stage: str,
+    pub head_sha: Option<str>,
+    pub schedule_slot: Option<str>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct LeaseGrant {
+    pub lease_id: i64,
+    pub epoch: u64,
+}
+
+@derive(Eq, Show)
+pub struct LeaseRequest {
+    pub workspace_id: str,
+    pub project_id: str,
+    pub job_id: str,
+    pub server_id: str,
+    pub worker_id: str,
+    pub lease_seconds: u64,
+}
+
+@derive(Eq, Show)
+pub struct LeaseRef {
+    pub workspace_id: str,
+    pub project_id: str,
+    pub job_id: str,
+    pub epoch: u64,
+}
+
+@derive(Eq, Show)
+pub struct CompleteRequest {
+    pub workspace_id: str,
+    pub project_id: str,
+    pub job_id: str,
+    pub epoch: u64,
+    pub outcome: mill.jobs.JobState,
+}
+
+@derive(Eq, Show)
+pub struct RenewRequest {
+    pub workspace_id: str,
+    pub project_id: str,
+    pub job_id: str,
+    pub epoch: u64,
+    pub lease_seconds: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExpireOutcome {
+    Requeued,
+    TimedOut,
+    Rejected,
+}
+
+@derive(Eq, Show)
+pub struct OutboxRow {
+    pub id: i64,
+    pub project_id: Option<str>,
+    pub aggregate_type: str,
+    pub aggregate_id: str,
+    pub event_type: str,
+    pub event_key: Option<str>,
+    pub ordering_key: Option<str>,
+    pub payload: str,
+    pub attempts: i32,
+}
+
+pub fn kind_name(kind: mill.jobs.JobKind) -> str {
+    match kind {
+        mill.jobs.JobKind.Issue => "issue",
+        mill.jobs.JobKind.Pr => "pr",
+        mill.jobs.JobKind.Schedule => "schedule",
+    }
+}
+
+pub fn event_kind(kind: mill.jobs.JobKind) -> str {
+    match kind {
+        mill.jobs.JobKind.Issue => "issue",
+        mill.jobs.JobKind.Pr => "pull_request",
+        mill.jobs.JobKind.Schedule => "schedule",
+    }
+}
+
+pub fn state_name(state: mill.jobs.JobState) -> str {
+    match state {
+        mill.jobs.JobState.Queued => "queued",
+        mill.jobs.JobState.Leased => "leased",
+        mill.jobs.JobState.Running => "running",
+        mill.jobs.JobState.Succeeded => "succeeded",
+        mill.jobs.JobState.Failed => "failed",
+        mill.jobs.JobState.TimedOut => "timed_out",
+        mill.jobs.JobState.Cancelled => "cancelled",
+        mill.jobs.JobState.Skipped => "skipped",
+        mill.jobs.JobState.EnvironmentFailed => "environment_failed",
+    }
+}
+
+pub fn parse_state(name: str) -> Option<mill.jobs.JobState> {
+    if name == "queued" { return Option.Some { value: mill.jobs.JobState.Queued } }
+    if name == "leased" { return Option.Some { value: mill.jobs.JobState.Leased } }
+    if name == "running" { return Option.Some { value: mill.jobs.JobState.Running } }
+    if name == "succeeded" { return Option.Some { value: mill.jobs.JobState.Succeeded } }
+    if name == "failed" { return Option.Some { value: mill.jobs.JobState.Failed } }
+    if name == "timed_out" { return Option.Some { value: mill.jobs.JobState.TimedOut } }
+    if name == "cancelled" { return Option.Some { value: mill.jobs.JobState.Cancelled } }
+    if name == "skipped" { return Option.Some { value: mill.jobs.JobState.Skipped } }
+    if name == "environment_failed" { return Option.Some { value: mill.jobs.JobState.EnvironmentFailed } }
+    Option.None
+}
+
+pub fn can_grant(state: mill.jobs.JobState) -> bool {
+    state is mill.jobs.JobState.Queued
+}
+
+pub fn has_live_state(state: mill.jobs.JobState) -> bool {
+    state is mill.jobs.JobState.Leased | mill.jobs.JobState.Running
+}
+
+pub fn completion_allowed(current: mill.jobs.JobState, outcome: mill.jobs.JobState) -> bool {
+    let job = mill.jobs.Job { state: current, lease_epoch: 0u64, requeued: false }
+    mill.jobs.complete(job, 0u64, outcome).is_some()
+}
+
+pub fn expiry_state(requeued: bool) -> mill.jobs.JobState {
+    if requeued { mill.jobs.JobState.TimedOut } else { mill.jobs.JobState.Queued }
+}
+
+pub fn job_event_type(state: mill.jobs.JobState) -> str {
+    "job.${state_name(state)}"
+}
+
+pub fn job_event_payload(state: mill.jobs.JobState, epoch: u64) -> str {
+    "{\"state\":\"${state_name(state)}\",\"attempt\":${epoch}}"
+}
+
+pub fn job_event_key(job_id: str, event_type: str, epoch: u64) -> str {
+    "${job_id}:${event_type}:${epoch}"
+}
+
+pub fn ordering_key(repo_id: str, kind: mill.jobs.JobKind, number: Option<u64>) -> Option<str> {
+    match kind {
+        mill.jobs.JobKind.Issue | mill.jobs.JobKind.Pr => match number {
+            Option.Some { value } => Option.Some { value: "${repo_id}:${kind_name(kind)}:${value}" },
+            Option.None => Option.None,
+        },
+        mill.jobs.JobKind.Schedule => Option.None,
+    }
+}
+
+priv fn text_ok(value: str, max_len: u64) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > max_len { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+    }
+    true
+}
+
+priv fn lower_hex_sha(value: str) -> bool {
+    if value.len() != 40u64 { return false }
+    for i: u64 in 0u64..40u64 {
+        let b: u8 = value.byte(i)
+        let digit: bool = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !digit { return false }
+    }
+    true
+}
+
+pub fn schema_ident_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > 63u64 { return false }
+    let first: u8 = value.byte(0u64)
+    if !((first >= 97u8 && first <= 122u8) || first == 95u8) { return false }
+    for i: u64 in 1u64..n {
+        let b: u8 = value.byte(i)
+        if !((b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8) { return false }
+    }
+    true
+}
+
+pub fn validate_trigger(req: TriggerRequest) -> Option<RejectReason> {
+    if !text_ok(req.workspace_id, 128u64) { return Option.Some { value: RejectReason.InvalidWorkspace } }
+    if !text_ok(req.project_id, 128u64) { return Option.Some { value: RejectReason.InvalidProject } }
+    if !text_ok(req.repo_id, 128u64) { return Option.Some { value: RejectReason.InvalidRepo } }
+    if !mill.job_hook.delivery_id_ok(req.delivery_id) {
+        return Option.Some { value: RejectReason.InvalidDeliveryId }
+    }
+    if !text_ok(req.job_id, 128u64) { return Option.Some { value: RejectReason.InvalidJobId } }
+    if !text_ok(req.job_key, 1024u64) { return Option.Some { value: RejectReason.InvalidJobKey } }
+    if !text_ok(req.stage, 128u64) { return Option.Some { value: RejectReason.InvalidStage } }
+    match req.kind {
+        mill.jobs.JobKind.Issue => {
+            if req.number is Option.None || req.head_sha is Option.Some { value: _ }
+                || req.schedule_slot is Option.Some { value: _ } {
+                return Option.Some { value: RejectReason.InvalidKindShape }
+            }
+            let .Some { value: n } = req.number else { return Option.Some { value: RejectReason.InvalidKindShape } }
+            if n == 0u64 || n > 2147483647u64 {
+                return Option.Some { value: RejectReason.InvalidKindShape }
+            }
+        }
+        mill.jobs.JobKind.Pr => {
+            if req.number is Option.None || req.schedule_slot is Option.Some { value: _ } {
+                return Option.Some { value: RejectReason.InvalidKindShape }
+            }
+            let .Some { value: n } = req.number else { return Option.Some { value: RejectReason.InvalidKindShape } }
+            if n == 0u64 || n > 2147483647u64 {
+                return Option.Some { value: RejectReason.InvalidKindShape }
+            }
+            let .Some { value: sha } = req.head_sha else {
+                return Option.Some { value: RejectReason.InvalidHeadSha }
+            }
+            if !lower_hex_sha(sha) { return Option.Some { value: RejectReason.InvalidHeadSha } }
+        }
+        mill.jobs.JobKind.Schedule => {
+            if req.number is Option.Some { value: _ } || req.head_sha is Option.Some { value: _ } {
+                return Option.Some { value: RejectReason.InvalidKindShape }
+            }
+            let .Some { value: slot } = req.schedule_slot else {
+                return Option.Some { value: RejectReason.InvalidScheduleSlot }
+            }
+            if !text_ok(slot, 128u64) {
+                return Option.Some { value: RejectReason.InvalidScheduleSlot }
+            }
+        }
+    }
+    Option.None
+}
+
+pub fn lease_request_ok(req: LeaseRequest) -> bool {
+    text_ok(req.workspace_id, 128u64) && text_ok(req.project_id, 128u64)
+        && text_ok(req.job_id, 128u64) && text_ok(req.server_id, 128u64)
+        && text_ok(req.worker_id, 128u64) && req.lease_seconds >= 1u64
+        && req.lease_seconds <= 604800u64
+}
+
+pub fn lease_ref_ok(req: LeaseRef) -> bool {
+    text_ok(req.workspace_id, 128u64) && text_ok(req.project_id, 128u64)
+        && text_ok(req.job_id, 128u64) && req.epoch >= 1u64
+}
+
+pub fn renew_request_ok(req: RenewRequest) -> bool {
+    text_ok(req.workspace_id, 128u64) && text_ok(req.project_id, 128u64)
+        && text_ok(req.job_id, 128u64) && req.epoch >= 1u64
+        && req.lease_seconds >= 1u64 && req.lease_seconds <= 604800u64
+}
+
+pub fn complete_request_ok(req: CompleteRequest) -> bool {
+    text_ok(req.workspace_id, 128u64) && text_ok(req.project_id, 128u64)
+        && text_ok(req.job_id, 128u64) && req.epoch >= 1u64
+}
+
+/// Connects using the pg package. Callers provide crypto/TLS services (local tests may use
+/// plaintext `tls.Disabled` and `crypto.Unaudited`; production should use the audited layers).
+pub fn connect(url: str) -> pg.Conn needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} fails { pg.Error } {
+    let config: pg.Config = pg.Config.from_url(url)?
+    pg.connect(config)?
+}
+
+/// Selects one validated schema for this connection and verifies it took effect. The schema name
+/// is passed as a parameter to set_config, never interpolated into SQL.
+pub fn use_schema(mut conn: pg.Conn, schema: str) -> () needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !schema_ident_ok(schema) {
+        fail pg.Error.Config("invalid schema identifier")
+    }
+    let _ = conn.query(SQL_SET_SCHEMA, [pg.Param.text(schema.clone())], 0u64, pg.PrepareMode.None)?
+    let current: pg.QueryResult = conn.query(SQL_CURRENT_SCHEMA, [], 0u64, pg.PrepareMode.None)?
+    let got: str = if current.rows.len() > 0u64 {
+        text_cell(current.rows[0u64][0u64].clone()) ?? ""
+    } else {
+        ""
+    }
+    if got != schema {
+        fail pg.Error.Config("search_path did not select the requested schema")
+    }
+}
+
+priv fn text_cell(cell: Option<Vec<u8>>) -> Option<str> {
+    match cell {
+        Option.Some { value } => {
+            let parsed: Option<str> = try {
+                Option.Some { value: std.bytes.to_str(value.view_of())? }
+            } catch {
+                std.Malformed { .. } => Option.None,
+            }
+            parsed
+        }
+        Option.None => Option.None,
+    }
+}
+
+priv fn text_or_empty(cell: Option<Vec<u8>>) -> str {
+    match text_cell(cell) {
+        Option.Some { value } => value,
+        Option.None => "",
+    }
+}
+
+priv fn int_cell(cell: Option<Vec<u8>>) -> Option<i64> {
+    match text_cell(cell) {
+        Option.Some { value } => {
+            let parsed: Option<i64> = try {
+                Option.Some { value: std.num.parse_i64(value)? }
+            } catch {
+                std.Malformed { .. } => Option.None,
+                std.Overflow { .. } => Option.None,
+            }
+            parsed
+        }
+        Option.None => Option.None,
+    }
+}
+
+priv fn row_count(result: pg.QueryResult) -> u64 {
+    result.rows.len()
+}
+
+priv fn affected(result: i64) -> bool {
+    result > 0i64
+}
+
+priv fn insert_outbox(
+    mut conn: pg.Conn,
+    workspace_id: str,
+    project_id: str,
+    aggregate_id: str,
+    event_type: str,
+    event_key: str,
+    ordering: Option<str>,
+    payload: str,
+) -> () needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let ordering_param: pg.Param = match ordering {
+        Option.Some { value } => pg.Param.text(value),
+        Option.None => pg.Param.null(),
+    }
+    let res: pg.QueryResult = conn.query(SQL_INSERT_OUTBOX, [
+        pg.Param.text(workspace_id),
+        pg.Param.text(project_id),
+        pg.Param.text(aggregate_id),
+        pg.Param.text(event_type),
+        pg.Param.text(event_key),
+        ordering_param,
+        pg.Param.text(payload),
+    ], 0u64, pg.PrepareMode.None)?
+    if row_count(res) != 1u64 {
+        fail pg.Error.Protocol("outbox insert did not return one row")
+    }
+}
+
+priv fn find_delivery(mut conn: pg.Conn, workspace_id: str, delivery_id: str) -> Option<(str, str)> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    let res: pg.QueryResult = conn.query(SQL_FIND_DELIVERY, [
+        pg.Param.text(workspace_id),
+        pg.Param.text(delivery_id),
+    ], 0u64, pg.PrepareMode.None)?
+    if res.rows.len() == 0u64 { return Option.None }
+    let job_id: str = text_or_empty(res.rows[0u64][0u64].clone())
+    let job_key: str = text_or_empty(res.rows[0u64][1u64].clone())
+    Option.Some { value: (job_id, job_key) }
+}
+
+priv fn record_delivery(
+    mut conn: pg.Conn,
+    req: TriggerRequest,
+    job_id: str,
+) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let res: pg.QueryResult = conn.query(SQL_INSERT_DELIVERY, [
+        pg.Param.text(req.delivery_id.clone()),
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(req.project_id.clone()),
+        pg.Param.text(req.repo_id.clone()),
+        pg.Param.text(event_kind(req.kind)),
+        pg.Param.text(req.job_key.clone()),
+        pg.Param.text(job_id),
+    ], 0u64, pg.PrepareMode.None)?
+    affected(res.rows_affected) && row_count(res) > 0u64
+}
+
+/// Creates or resolves a job from a validated metadata-only trigger inside the caller's
+/// transaction. The public `accept_trigger` owns the transaction; exposing this helper lets
+/// tests exercise rollback while keeping all job/delivery/outbox writes in one transaction.
+pub fn accept_trigger_in_tx(mut conn: pg.Conn, req: TriggerRequest) -> AcceptResult needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    match validate_trigger(req) {
+        Option.Some { value: reason } => return AcceptResult.Rejected { reason: reason },
+        Option.None => {}
+    }
+
+    // Serializes concurrent intakes of the same workspace+delivery ID before dedupe lookup.
+    let _ = conn.query(SQL_ADVISORY_LOCK_DELIVERY, [
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(req.delivery_id.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+
+    match find_delivery(mut conn, req.workspace_id.clone(), req.delivery_id.clone())? {
+        Option.Some { value: recorded } => {
+            let (job_id, job_key) = recorded
+            return AcceptResult.Existing { job_id: job_id, job_key: job_key }
+        }
+        Option.None => {}
+    }
+
+    let active: pg.QueryResult = conn.query(SQL_FIND_ACTIVE_JOB, [
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(req.job_key.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+
+    if active.rows.len() > 0u64 {
+        let existing_id: str = text_or_empty(active.rows[0u64][0u64].clone())
+        let inserted: bool = record_delivery(mut conn, req.clone(), existing_id.clone())?
+        if !inserted {
+            match find_delivery(mut conn, req.workspace_id.clone(), req.delivery_id.clone())? {
+                Option.Some { value: recorded } => {
+                    let (job_id, job_key) = recorded
+                    return AcceptResult.Existing { job_id: job_id, job_key: job_key }
+                }
+                Option.None => {}
+            }
+        }
+        return AcceptResult.Conflict { job_id: existing_id, job_key: req.job_key.clone() }
+    }
+
+    let number_param: pg.Param = match req.number {
+        Option.Some { value } => pg.Param.text("${value}"),
+        Option.None => pg.Param.null(),
+    }
+    let head_param: pg.Param = match req.head_sha {
+        Option.Some { value } => pg.Param.text(value),
+        Option.None => pg.Param.null(),
+    }
+    let slot_param: pg.Param = match req.schedule_slot {
+        Option.Some { value } => pg.Param.text(value),
+        Option.None => pg.Param.null(),
+    }
+
+    let inserted_job: pg.QueryResult = conn.query(SQL_INSERT_JOB, [
+        pg.Param.text(req.job_id.clone()),
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(req.project_id.clone()),
+        pg.Param.text(req.repo_id.clone()),
+        pg.Param.text(req.job_key.clone()),
+        pg.Param.text(kind_name(req.kind)),
+        number_param,
+        pg.Param.text(req.stage.clone()),
+        head_param,
+        slot_param,
+        pg.Param.text(req.delivery_id.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+
+    if row_count(inserted_job) == 0u64 {
+        // A concurrent intake created the active job; resolve it as a conflict and record delivery.
+        let raced: pg.QueryResult = conn.query(SQL_FIND_ACTIVE_JOB, [
+            pg.Param.text(req.workspace_id.clone()),
+            pg.Param.text(req.job_key.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if raced.rows.len() == 0u64 {
+            fail pg.Error.Protocol("job insert conflicted without an active job")
+        }
+        let existing_id: str = text_or_empty(raced.rows[0u64][0u64].clone())
+        let inserted: bool = record_delivery(mut conn, req.clone(), existing_id.clone())?
+        if !inserted {
+            match find_delivery(mut conn, req.workspace_id.clone(), req.delivery_id.clone())? {
+                Option.Some { value: recorded } => {
+                    let (job_id, job_key) = recorded
+                    return AcceptResult.Existing { job_id: job_id, job_key: job_key }
+                }
+                Option.None => {}
+            }
+        }
+        return AcceptResult.Conflict { job_id: existing_id, job_key: req.job_key.clone() }
+    }
+
+    let inserted: bool = record_delivery(mut conn, req.clone(), req.job_id.clone())?
+    if !inserted {
+        match find_delivery(mut conn, req.workspace_id.clone(), req.delivery_id.clone())? {
+            Option.Some { value: recorded } => {
+                let (job_id, job_key) = recorded
+                return AcceptResult.Existing { job_id: job_id, job_key: job_key }
+            }
+            Option.None => {}
+        }
+        fail pg.Error.Protocol("delivery insert did not record the accepted trigger")
+    }
+
+    let event_type: str = job_event_type(mill.jobs.JobState.Queued)
+    let event_key: str = job_event_key(req.job_id.clone(), event_type.clone(), 0u64)
+    let ordering: Option<str> = ordering_key(req.repo_id.clone(), req.kind, req.number)
+    insert_outbox(
+        mut conn,
+        req.workspace_id.clone(),
+        req.project_id.clone(),
+        req.job_id.clone(),
+        event_type,
+        event_key,
+        ordering,
+        job_event_payload(mill.jobs.JobState.Queued, 0u64),
+    )?
+    AcceptResult.Created { job_id: req.job_id.clone(), job_key: req.job_key.clone() }
+}
+
+pub fn accept_trigger(mut conn: pg.Conn, req: TriggerRequest) -> AcceptResult needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    match validate_trigger(req.clone()) {
+        Option.Some { value: reason } => return AcceptResult.Rejected { reason: reason },
+        Option.None => {}
+    }
+    conn.tx<AcceptResult>(|mut c: pg.Conn| -> AcceptResult {
+        accept_trigger_in_tx(mut c, req.clone())?
+    })?
+}
+
+pub fn acquire_lease(mut conn: pg.Conn, req: LeaseRequest) -> Option<LeaseGrant> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !lease_request_ok(req.clone()) { return Option.None }
+    conn.tx<Option<LeaseGrant>>(|mut c: pg.Conn| -> Option<LeaseGrant> {
+        acquire_lease_in_tx(mut c, req.clone())?
+    })?
+}
+
+@inline
+pub fn acquire_lease_in_tx(mut conn: pg.Conn, req: LeaseRequest) -> Option<LeaseGrant> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !lease_request_ok(req.clone()) { return Option.None }
+    let jobs: pg.QueryResult = conn.query(SQL_SELECT_JOB_FOR_LEASE, [
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(req.project_id.clone()),
+        pg.Param.text(req.job_id.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    if jobs.rows.len() == 0u64 { return Option.None }
+    let job_key: str = text_or_empty(jobs.rows[0u64][0u64].clone())
+    let state_name_sql: str = text_or_empty(jobs.rows[0u64][1u64].clone())
+    let .Some { value: state } = parse_state(state_name_sql) else { return Option.None }
+    if !can_grant(state) { return Option.None }
+
+    let ep: pg.QueryResult = conn.query(SQL_NEXT_EPOCH, [
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(job_key.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    if ep.rows.len() != 1u64 { fail pg.Error.Protocol("epoch query returned no row") }
+    let .Some { value: epoch_i64 } = int_cell(ep.rows[0u64][0u64].clone()) else {
+        fail pg.Error.Protocol("epoch was null")
+    }
+    if epoch_i64 < 1i64 { fail pg.Error.Protocol("lease epoch out of range") }
+    let epoch: u64 = epoch_i64.to_u64()
+
+    let lease: pg.QueryResult = conn.query(SQL_INSERT_LEASE, [
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(req.project_id.clone()),
+        pg.Param.text(req.job_id.clone()),
+        pg.Param.text("${epoch}"),
+        pg.Param.text(req.server_id.clone()),
+        pg.Param.text(req.worker_id.clone()),
+        pg.Param.text("${req.lease_seconds}"),
+    ], 0u64, pg.PrepareMode.None)?
+    if lease.rows.len() != 1u64 { fail pg.Error.Protocol("lease insert returned no row") }
+    let .Some { value: lease_id } = int_cell(lease.rows[0u64][0u64].clone()) else {
+        fail pg.Error.Protocol("lease id was null")
+    }
+
+    let updated: i64 = conn.exec(SQL_MARK_LEASED, [
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(req.project_id.clone()),
+        pg.Param.text(req.job_id.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    if !affected(updated) {
+        fail pg.Error.Protocol("job was not queued at lease commit")
+    }
+
+    let event_type: str = job_event_type(mill.jobs.JobState.Leased)
+    let event_key: str = job_event_key(req.job_id.clone(), event_type.clone(), epoch)
+    let ordering: Option<str> = match parse_job_number(mut conn, req.workspace_id.clone(), req.project_id.clone(), req.job_id.clone())? {
+        Option.Some { value } => Option.Some { value: value },
+        Option.None => Option.None,
+    }
+    insert_outbox(
+        mut conn,
+        req.workspace_id.clone(),
+        req.project_id.clone(),
+        req.job_id.clone(),
+        event_type,
+        event_key,
+        ordering,
+        job_event_payload(mill.jobs.JobState.Leased, epoch),
+    )?
+    Option.Some { value: LeaseGrant { lease_id: lease_id, epoch: epoch } }
+}
+
+// Lease events copy the job's existing issue ordering key so dashboards observe transitions in
+// issue order. The job row is already locked by the caller's transaction.
+priv fn parse_job_number(
+    mut conn: pg.Conn,
+    workspace_id: str,
+    project_id: str,
+    job_id: str,
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let q: pg.QueryResult = conn.query(
+        SQL_JOB_ORDER,
+        [
+            pg.Param.text(workspace_id),
+            pg.Param.text(project_id),
+            pg.Param.text(job_id),
+        ],
+        0u64,
+        pg.PrepareMode.None,
+    )?
+    if q.rows.len() == 0u64 { return Option.None }
+    let repo_id: str = text_or_empty(q.rows[0u64][0u64].clone())
+    let kind_text: str = text_or_empty(q.rows[0u64][1u64].clone())
+    let number_i: Option<i64> = int_cell(q.rows[0u64][2u64].clone())
+    if kind_text == "schedule" || number_i is Option.None { return Option.None }
+    match number_i {
+        Option.Some { value: n } => Option.Some { value: "${repo_id}:${kind_text}:${n}" },
+        Option.None => Option.None,
+    }
+}
+
+pub fn start_lease(mut conn: pg.Conn, req: LeaseRef) -> bool needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !lease_ref_ok(req.clone()) { return false }
+    conn.tx<bool>(|mut c: pg.Conn| -> bool {
+        start_lease_in_tx(mut c, req.clone())?
+    })?
+}
+
+@inline
+pub fn start_lease_in_tx(mut conn: pg.Conn, req: LeaseRef) -> bool needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !lease_ref_ok(req.clone()) { return false }
+    let jobs: pg.QueryResult = conn.query(SQL_SELECT_JOB_STATE, [
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(req.project_id.clone()),
+        pg.Param.text(req.job_id.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    if jobs.rows.len() == 0u64 { return false }
+    let state_text: str = text_or_empty(jobs.rows[0u64][0u64].clone())
+    let .Some { value: state } = parse_state(state_text) else { return false }
+    if !(state is mill.jobs.JobState.Leased) { return false }
+    let lease: pg.QueryResult = conn.query(SQL_FIND_ACTIVE_LEASE, [
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(req.project_id.clone()),
+        pg.Param.text(req.job_id.clone()),
+        pg.Param.text("${req.epoch}"),
+    ], 0u64, pg.PrepareMode.None)?
+    if lease.rows.len() != 1u64 { return false }
+    let updated: i64 = conn.exec(SQL_MARK_RUNNING, [
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(req.project_id.clone()),
+        pg.Param.text(req.job_id.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    if !affected(updated) { return false }
+    let event_type: str = job_event_type(mill.jobs.JobState.Running)
+    let event_key: str = job_event_key(req.job_id.clone(), event_type.clone(), req.epoch)
+    let ordering: Option<str> = parse_job_number(
+        mut conn,
+        req.workspace_id.clone(),
+        req.project_id.clone(),
+        req.job_id.clone(),
+    )?
+    insert_outbox(
+        mut conn,
+        req.workspace_id.clone(),
+        req.project_id.clone(),
+        req.job_id.clone(),
+        event_type,
+        event_key,
+        ordering,
+        job_event_payload(mill.jobs.JobState.Running, req.epoch),
+    )?
+    true
+}
+
+pub fn renew_lease(mut conn: pg.Conn, req: RenewRequest) -> bool needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !renew_request_ok(req.clone()) { return false }
+    let updated: i64 = conn.exec(SQL_RENEW_LEASE, [
+        pg.Param.text(req.workspace_id),
+        pg.Param.text(req.project_id),
+        pg.Param.text(req.job_id),
+        pg.Param.text("${req.epoch}"),
+        pg.Param.text("${req.lease_seconds}"),
+    ], 0u64, pg.PrepareMode.None)?
+    affected(updated)
+}
+
+pub fn complete_lease(mut conn: pg.Conn, req: CompleteRequest) -> bool needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !complete_request_ok(req.clone()) { return false }
+    conn.tx<bool>(|mut c: pg.Conn| -> bool {
+        complete_lease_in_tx(mut c, req.clone())?
+    })?
+}
+
+@inline
+pub fn complete_lease_in_tx(mut conn: pg.Conn, req: CompleteRequest) -> bool needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !complete_request_ok(req.clone()) { return false }
+    let jobs: pg.QueryResult = conn.query(SQL_SELECT_JOB_STATE, [
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(req.project_id.clone()),
+        pg.Param.text(req.job_id.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    if jobs.rows.len() == 0u64 { return false }
+    let state_text: str = text_or_empty(jobs.rows[0u64][0u64].clone())
+    let .Some { value: state } = parse_state(state_text) else { return false }
+    if !completion_allowed(state, req.outcome) { return false }
+    let lease: pg.QueryResult = conn.query(SQL_FIND_ACTIVE_LEASE, [
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(req.project_id.clone()),
+        pg.Param.text(req.job_id.clone()),
+        pg.Param.text("${req.epoch}"),
+    ], 0u64, pg.PrepareMode.None)?
+    if lease.rows.len() != 1u64 { return false }
+    let .Some { value: lease_id } = int_cell(lease.rows[0u64][0u64].clone()) else { return false }
+    let released: i64 = conn.exec(SQL_RELEASE_LEASE, [
+        pg.Param.text("${lease_id}"),
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(req.project_id.clone()),
+        pg.Param.text(req.job_id.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    if !affected(released) { return false }
+    let updated: i64 = conn.exec(SQL_COMPLETE_JOB, [
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(req.project_id.clone()),
+        pg.Param.text(req.job_id.clone()),
+        pg.Param.text(state_name(req.outcome)),
+    ], 0u64, pg.PrepareMode.None)?
+    if !affected(updated) { return false }
+    let event_type: str = job_event_type(req.outcome)
+    let event_key: str = job_event_key(req.job_id.clone(), event_type.clone(), req.epoch)
+    let ordering: Option<str> = parse_job_number(
+        mut conn,
+        req.workspace_id.clone(),
+        req.project_id.clone(),
+        req.job_id.clone(),
+    )?
+    insert_outbox(
+        mut conn,
+        req.workspace_id.clone(),
+        req.project_id.clone(),
+        req.job_id.clone(),
+        event_type,
+        event_key,
+        ordering,
+        job_event_payload(req.outcome, req.epoch),
+    )?
+    true
+}
+
+pub fn expire_lease(mut conn: pg.Conn, req: LeaseRef) -> ExpireOutcome needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !lease_ref_ok(req.clone()) { return ExpireOutcome.Rejected }
+    conn.tx<ExpireOutcome>(|mut c: pg.Conn| -> ExpireOutcome {
+        expire_lease_in_tx(mut c, req.clone())?
+    })?
+}
+
+@inline
+pub fn expire_lease_in_tx(mut conn: pg.Conn, req: LeaseRef) -> ExpireOutcome needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !lease_ref_ok(req.clone()) { return ExpireOutcome.Rejected }
+    let jobs: pg.QueryResult = conn.query(SQL_SELECT_JOB_STATE, [
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(req.project_id.clone()),
+        pg.Param.text(req.job_id.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    if jobs.rows.len() == 0u64 { return ExpireOutcome.Rejected }
+    let state_text: str = text_or_empty(jobs.rows[0u64][0u64].clone())
+    let .Some { value: state } = parse_state(state_text) else { return ExpireOutcome.Rejected }
+    if !has_live_state(state) { return ExpireOutcome.Rejected }
+    let requeue_i: Option<i64> = int_cell(jobs.rows[0u64][1u64].clone())
+    let requeued: bool = match requeue_i {
+        Option.Some { value } => value >= 1i64,
+        Option.None => false,
+    }
+    let lease: pg.QueryResult = conn.query(SQL_FIND_ACTIVE_LEASE, [
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(req.project_id.clone()),
+        pg.Param.text(req.job_id.clone()),
+        pg.Param.text("${req.epoch}"),
+    ], 0u64, pg.PrepareMode.None)?
+    if lease.rows.len() != 1u64 { return ExpireOutcome.Rejected }
+    let .Some { value: lease_id } = int_cell(lease.rows[0u64][0u64].clone()) else {
+        return ExpireOutcome.Rejected
+    }
+    let expired: i64 = conn.exec(SQL_EXPIRE_LEASE, [
+        pg.Param.text("${lease_id}"),
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(req.project_id.clone()),
+        pg.Param.text(req.job_id.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    if !affected(expired) { return ExpireOutcome.Rejected }
+
+    let next_state: mill.jobs.JobState = expiry_state(requeued)
+    let outcome: ExpireOutcome = if next_state is mill.jobs.JobState.TimedOut {
+        let updated: i64 = conn.exec(SQL_TIMEOUT_JOB, [
+            pg.Param.text(req.workspace_id.clone()),
+            pg.Param.text(req.project_id.clone()),
+            pg.Param.text(req.job_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if !affected(updated) { fail pg.Error.Protocol("timed_out update failed") }
+        ExpireOutcome.TimedOut
+    } else {
+        let updated: i64 = conn.exec(SQL_REQUEUE_JOB, [
+            pg.Param.text(req.workspace_id.clone()),
+            pg.Param.text(req.project_id.clone()),
+            pg.Param.text(req.job_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if !affected(updated) { fail pg.Error.Protocol("requeue update failed") }
+        ExpireOutcome.Requeued
+    }
+
+    let event_type: str = if next_state is mill.jobs.JobState.TimedOut {
+        "job.timed_out"
+    } else {
+        "job.requeued"
+    }
+    let event_key: str = job_event_key(req.job_id.clone(), event_type.clone(), req.epoch)
+    let ordering: Option<str> = parse_job_number(
+        mut conn,
+        req.workspace_id.clone(),
+        req.project_id.clone(),
+        req.job_id.clone(),
+    )?
+    insert_outbox(
+        mut conn,
+        req.workspace_id.clone(),
+        req.project_id.clone(),
+        req.job_id.clone(),
+        event_type,
+        event_key,
+        ordering,
+        job_event_payload(next_state, req.epoch),
+    )?
+    outcome
+}
+
+/// Expires up to 100 due active leases for one workspace, applying the same once-requeue then
+/// timed_out transition as explicit expiry. Returns the number of leases transitioned.
+pub fn expire_due_leases(mut conn: pg.Conn, workspace_id: str) -> u64 needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !text_ok(workspace_id, 128u64) { return 0u64 }
+    conn.tx<u64>(|mut c: pg.Conn| -> u64 {
+        let due: pg.QueryResult = c.query(SQL_DUE_LEASES, [
+            pg.Param.text(workspace_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        let applied: u64 = 0u64
+        for row in due.rows {
+            let job_id: str = text_or_empty(row[0u64].clone())
+            let .Some { value: attempt_i } = int_cell(row[1u64].clone()) else { continue }
+            if attempt_i < 1i64 { continue }
+            let project_q: pg.QueryResult = c.query(
+                "SELECT project_id FROM lease WHERE workspace_id = $1 AND job_id = $2 AND attempt = $3 AND state = 'active'",
+                [
+                    pg.Param.text(workspace_id.clone()),
+                    pg.Param.text(job_id.clone()),
+                    pg.Param.text("${attempt_i}"),
+                ],
+                0u64,
+                pg.PrepareMode.None,
+            )?
+            if project_q.rows.len() != 1u64 { continue }
+            let project_id: str = text_or_empty(project_q.rows[0u64][0u64].clone())
+            let out = expire_lease_in_tx(mut c, LeaseRef {
+                workspace_id: workspace_id.clone(),
+                project_id: project_id,
+                job_id: job_id,
+                epoch: attempt_i.to_u64(),
+            })?
+            if out != ExpireOutcome.Rejected { applied = applied + 1u64 }
+        }
+        applied
+    })?
+}
+
+pub fn poll_outbox(mut conn: pg.Conn, workspace_id: str, limit: u64) -> Vec<OutboxRow> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !text_ok(workspace_id, 128u64) || limit == 0u64 || limit > 1000u64 { return [] }
+    let res: pg.QueryResult = conn.query(SQL_POLL_OUTBOX, [
+        pg.Param.text(workspace_id),
+        pg.Param.text("${limit}"),
+    ], 0u64, pg.PrepareMode.None)?
+    decode_outbox_rows(res)
+}
+
+pub fn claim_outbox(mut conn: pg.Conn, workspace_id: str, limit: u64) -> Vec<OutboxRow> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !text_ok(workspace_id, 128u64) || limit == 0u64 || limit > 1000u64 { return [] }
+    let res: pg.QueryResult = conn.query(SQL_CLAIM_OUTBOX, [
+        pg.Param.text(workspace_id),
+        pg.Param.text("${limit}"),
+    ], 0u64, pg.PrepareMode.None)?
+    decode_outbox_rows(res)
+}
+
+pub fn mark_outbox_dispatched(mut conn: pg.Conn, workspace_id: str, outbox_id: i64) -> bool needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !text_ok(workspace_id, 128u64) || outbox_id < 1i64 { return false }
+    let updated: i64 = conn.exec(SQL_DISPATCH_OUTBOX, [
+        pg.Param.text(workspace_id),
+        pg.Param.text("${outbox_id}"),
+    ], 0u64, pg.PrepareMode.None)?
+    affected(updated)
+}
+
+priv fn decode_outbox_rows(res: pg.QueryResult) -> Vec<OutboxRow> {
+    let rows: Vec<OutboxRow> = []
+    for row in res.rows {
+        let id: i64 = int_cell(row[0u64].clone()) ?? 0i64
+        let project_id: Option<str> = text_cell(row[1u64].clone())
+        let aggregate_type: str = text_or_empty(row[2u64].clone())
+        let aggregate_id: str = text_or_empty(row[3u64].clone())
+        let event_type: str = text_or_empty(row[4u64].clone())
+        let event_key: Option<str> = text_cell(row[5u64].clone())
+        let ordering: Option<str> = text_cell(row[6u64].clone())
+        let payload: str = text_or_empty(row[7u64].clone())
+        let attempts_i: i64 = int_cell(row[8u64].clone()) ?? 0i64
+        rows.push(OutboxRow {
+            id: id,
+            project_id: project_id,
+            aggregate_type: aggregate_type,
+            aggregate_id: aggregate_id,
+            event_type: event_type,
+            event_key: event_key,
+            ordering_key: ordering,
+            payload: payload,
+            attempts: attempts_i.to_i32(),
+        })
+    }
+    rows
+}
+
+/// Reads one job's state inside a workspace/project for verification and callers that need the
+/// current metadata state without exposing content fields.
+pub fn job_state(mut conn: pg.Conn, workspace_id: str, project_id: str, job_id: str) -> Option<mill.jobs.JobState> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !text_ok(workspace_id, 128u64) || !text_ok(project_id, 128u64) || !text_ok(job_id, 128u64) {
+        return Option.None
+    }
+    let res: pg.QueryResult = conn.query(
+        "SELECT state FROM job WHERE workspace_id = $1 AND project_id = $2 AND id = $3",
+        [
+            pg.Param.text(workspace_id),
+            pg.Param.text(project_id),
+            pg.Param.text(job_id),
+        ],
+        0u64,
+        pg.PrepareMode.None,
+    )?
+    if res.rows.len() == 0u64 { return Option.None }
+    parse_state(text_or_empty(res.rows[0u64][0u64].clone()))
+}
