@@ -71,6 +71,7 @@ priv fn m_roll(w: Period, margin: u64) -> Period {
     let n: Period = w
     n.spent = 0u64
     n.overrun = 0u64
+    n.has_estimated = false
     if w.gate == SoftGate.Acked { n.gate = SoftGate.Clear }
     n.hard_stop = false
     if m_near(n, margin) { n.hard_stop = true }
@@ -258,6 +259,8 @@ impl verify.Model<MoneyState, MoneyAct> for MoneyModel {
                 if lost > 0u64 {
                     let .Some { value: st } = money_record(m, p, r, lost) else { return Option.None }
                     p = st.project
+                    p.daily.has_estimated = true
+                    p.monthly.has_estimated = true
                     r = st.reservation
                 }
                 let .Some { value: done } = money_close(m, p, r) else { return Option.None }
