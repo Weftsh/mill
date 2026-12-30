@@ -339,6 +339,45 @@ priv fn cost_from_rates(rate_input: u64, rate_cached: u64, rate_output: u64, rep
     add_sat(add_sat(a, b), c)
 }
 
+/// Replacement row that always keeps the original row's attribution and identity fields.
+priv fn replacement_row(
+    existing: UsageRow,
+    seq: u64,
+    input_tokens: u64,
+    cached_tokens: u64,
+    output_tokens: u64,
+    cost_micro_usd: u64,
+    billing: BillingKind,
+    price_version: str,
+    estimated: bool,
+    recorded_at: u64,
+    rate_input: u64,
+    rate_cached: u64,
+    rate_output: u64,
+) -> UsageRow {
+    UsageRow {
+        run: existing.run,
+        attempt: existing.attempt,
+        workspace: existing.workspace,
+        project: existing.project,
+        repo: existing.repo,
+        stage: existing.stage.clone(),
+        model: existing.model.clone(),
+        seq: seq,
+        input_tokens: input_tokens,
+        cached_tokens: cached_tokens,
+        output_tokens: output_tokens,
+        cost_micro_usd: cost_micro_usd,
+        billing: billing,
+        price_version: price_version.clone(),
+        estimated: estimated,
+        recorded_at: recorded_at,
+        rate_input: rate_input,
+        rate_cached: rate_cached,
+        rate_output: rate_output,
+    }
+}
+
 /// Records a cumulative usage report for `(run, attempt, model)`.
 ///
 /// Reports are ordered by `seq` per key. A stale older sequence, a conflicting reuse of the
@@ -361,6 +400,15 @@ pub fn UsageLedger.record(
         return WriteOutcome { kind: WriteKind.Rejected, cost_micro_usd: 0u64 }
     }
     let key = UsageKey { run: ctx.run, attempt: attempt, model: model.clone() }
+    if report.estimated && report.input_tokens == 0u64 && report.cached_tokens == 0u64 && report.output_tokens == 0u64 {
+        // An estimated report carrying no usage is unreported: ignore it so a later close
+        // still writes the reservation estimate instead of a zero-cost row.
+        let existing_cost: u64 = match l.rows.lookup(key.clone()) {
+            Option.Some { value: row } => row.cost_micro_usd,
+            Option.None => 0u64,
+        }
+        return WriteOutcome { kind: WriteKind.Stale, cost_micro_usd: existing_cost }
+    }
     match l.rows.lookup(key.clone()) {
         Option.Some { value: existing } => {
             let placeholder: bool = existing.seq == 0u64 && existing.estimated
@@ -374,27 +422,11 @@ pub fn UsageLedger.record(
                 if cost > u64.MAX - base {
                     return WriteOutcome { kind: WriteKind.Rejected, cost_micro_usd: 0u64 }
                 }
-                l.rows.insert(key, UsageRow {
-                    run: existing.run,
-                    attempt: existing.attempt,
-                    workspace: existing.workspace,
-                    project: existing.project,
-                    repo: existing.repo,
-                    stage: existing.stage.clone(),
-                    model: existing.model.clone(),
-                    seq: report.seq,
-                    input_tokens: report.input_tokens,
-                    cached_tokens: report.cached_tokens,
-                    output_tokens: report.output_tokens,
-                    cost_micro_usd: cost,
-                    billing: report.billing,
-                    price_version: price.version.clone(),
-                    estimated: report.estimated,
-                    recorded_at: at,
-                    rate_input: price.input_rate,
-                    rate_cached: price.cached_rate,
-                    rate_output: price.output_rate,
-                })
+                l.rows.insert(key, replacement_row(
+                    existing, report.seq, report.input_tokens, report.cached_tokens,
+                    report.output_tokens, cost, report.billing, price.version, report.estimated,
+                    at, price.input_rate, price.cached_rate, price.output_rate,
+                ))
                 l.attributed.insert(AttemptKey { run: ctx.run, attempt: attempt })
                 l.charged_micro_usd = base + cost
                 return WriteOutcome { kind: WriteKind.Recorded, cost_micro_usd: cost }
@@ -415,27 +447,12 @@ pub fn UsageLedger.record(
             if same_usage(existing, report) {
                 // Same cumulative totals on a newer sequence keep the originally recorded price,
                 // but advance the applied sequence so later older reports are ignored.
-                l.rows.insert(key, UsageRow {
-                    run: existing.run,
-                    attempt: existing.attempt,
-                    workspace: existing.workspace,
-                    project: existing.project,
-                    repo: existing.repo,
-                    stage: existing.stage.clone(),
-                    model: existing.model.clone(),
-                    seq: report.seq,
-                    input_tokens: existing.input_tokens,
-                    cached_tokens: existing.cached_tokens,
-                    output_tokens: existing.output_tokens,
-                    cost_micro_usd: existing.cost_micro_usd,
-                    billing: existing.billing,
-                    price_version: existing.price_version.clone(),
-                    estimated: existing.estimated,
-                    recorded_at: at,
-                    rate_input: existing.rate_input,
-                    rate_cached: existing.rate_cached,
-                    rate_output: existing.rate_output,
-                })
+                l.rows.insert(key, replacement_row(
+                    existing, report.seq, existing.input_tokens, existing.cached_tokens,
+                    existing.output_tokens, existing.cost_micro_usd, existing.billing,
+                    existing.price_version, existing.estimated, at,
+                    existing.rate_input, existing.rate_cached, existing.rate_output,
+                ))
                 return WriteOutcome { kind: WriteKind.Duplicate, cost_micro_usd: existing.cost_micro_usd }
             }
             let cost: u64 = cost_from_rates(existing.rate_input, existing.rate_cached, existing.rate_output, report)
@@ -443,27 +460,12 @@ pub fn UsageLedger.record(
             if cost > u64.MAX - base {
                 return WriteOutcome { kind: WriteKind.Rejected, cost_micro_usd: 0u64 }
             }
-            l.rows.insert(key, UsageRow {
-                run: existing.run,
-                attempt: existing.attempt,
-                workspace: existing.workspace,
-                project: existing.project,
-                repo: existing.repo,
-                stage: existing.stage.clone(),
-                model: existing.model.clone(),
-                seq: report.seq,
-                input_tokens: report.input_tokens,
-                cached_tokens: report.cached_tokens,
-                output_tokens: report.output_tokens,
-                cost_micro_usd: cost,
-                billing: report.billing,
-                price_version: existing.price_version.clone(),
-                estimated: report.estimated,
-                recorded_at: at,
-                rate_input: existing.rate_input,
-                rate_cached: existing.rate_cached,
-                rate_output: existing.rate_output,
-            })
+            l.rows.insert(key, replacement_row(
+                existing, report.seq, report.input_tokens, report.cached_tokens,
+                report.output_tokens, cost, report.billing, existing.price_version,
+                report.estimated, at, existing.rate_input, existing.rate_cached,
+                existing.rate_output,
+            ))
             l.attributed.insert(AttemptKey { run: ctx.run, attempt: attempt })
             l.charged_micro_usd = base + cost
             WriteOutcome { kind: WriteKind.Recorded, cost_micro_usd: cost }

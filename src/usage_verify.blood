@@ -106,6 +106,7 @@ priv fn model_ctx() -> RunContext {
 /// `bug == 12`: a retry/later report is repriced with the incoming price table.
 /// `bug == 13`: an estimated report replaces a real row.
 /// `bug == 14`: an estimated report erases a reservation placeholder.
+/// `bug == 15`: a zero-token estimated report is recorded as a real zero-cost row.
 @derive(Copy)
 struct UsageModel {
     pub bug: u8,
@@ -157,6 +158,7 @@ enum ModelReport {
     HighV1,
     HighV2,
     EstReport,
+    EstZero,
 }
 
 @derive(Copy, Eq, Hash)
@@ -180,6 +182,7 @@ impl verify.Named<UsageAct> for UsageModel {
                     ModelReport.HighV1 => "high-v1",
                     ModelReport.HighV2 => "high-v2",
                     ModelReport.EstReport => "est-report",
+                    ModelReport.EstZero => "est-zero",
                 }
                 "write a=${attempt} m=${model} ${k}"
             }
@@ -294,7 +297,9 @@ priv fn report_of(seq: u64, input: u64, cached: u64, output: u64, estimated: boo
 }
 
 priv fn mr_input(kind: ModelReport) -> u64 {
-    if kind == ModelReport.HighV1 || kind == ModelReport.HighV2 { 2u64 } else { 1u64 }
+    if kind == ModelReport.HighV1 || kind == ModelReport.HighV2 { 2u64 }
+    else if kind == ModelReport.EstZero { 0u64 }
+    else { 1u64 }
 }
 
 priv fn mr_cached(kind: ModelReport) -> u64 {
@@ -306,11 +311,14 @@ priv fn mr_output(kind: ModelReport) -> u64 {
 }
 
 priv fn mr_estimated(kind: ModelReport) -> bool {
-    kind == ModelReport.EstReport
+    kind == ModelReport.EstReport || kind == ModelReport.EstZero
 }
 
 priv fn mr_seq(kind: ModelReport) -> u64 {
-    if kind == ModelReport.Low { 1u64 } else if kind == ModelReport.EstReport { 3u64 } else { 2u64 }
+    if kind == ModelReport.Low { 1u64 }
+    else if kind == ModelReport.EstReport { 3u64 }
+    else if kind == ModelReport.EstZero { 4u64 }
+    else { 2u64 }
 }
 
 priv fn mr_price_v(kind: ModelReport) -> u8 {
@@ -363,6 +371,9 @@ priv fn same_content(old: ModelRow, kind: ModelReport) -> bool {
 }
 
 priv fn ghost_apply(old: Option<u8>, model: u8, kind: ModelReport) -> GhostResult {
+    if kind == ModelReport.EstZero {
+        return GhostResult { code: old, outcome: WriteKind.Stale }
+    }
     match old {
         Option.None => GhostResult {
             code: Option.Some { value: ghost_code_for(kind, mr_price_v(kind)) },
@@ -497,6 +508,10 @@ priv fn usage_write(m: UsageModel, s: UsageState, attempt: u8, model: u8, kind: 
             Option.Some { value: n }
         }
         WriteKind.Stale => {
+            if m.bug == 15u8 && kind == ModelReport.EstZero {
+                let row: ModelRow = report_row(model, kind, mr_price_v(kind))
+                return Option.Some { value: usage_apply_row(n, aa, am, row) }
+            }
             if m.bug == 14u8 && old_ghost == (Option.Some { value: G_EST_PLACEHOLDER }) && mr_estimated(kind) {
                 let row: ModelRow = report_row(model, kind, mr_price_v(kind))
                 return Option.Some { value: usage_apply_row(n, aa, am, row) }
@@ -505,7 +520,7 @@ priv fn usage_write(m: UsageModel, s: UsageState, attempt: u8, model: u8, kind: 
                 let row: ModelRow = report_row(model, kind, mr_price_v(kind))
                 return Option.Some { value: usage_apply_row(n, aa, am, row) }
             }
-            if m.bug == 11u8 && !inc_est_over_real {
+            if m.bug == 11u8 && !inc_est_over_real && kind != ModelReport.EstZero {
                 let pv: u8 = if old_is_report && old_is_real { old_price_v } else { mr_price_v(kind) }
                 let row: ModelRow = report_row(model, kind, pv)
                 return Option.Some { value: usage_apply_row(n, aa, am, row) }
@@ -547,7 +562,7 @@ impl verify.Model<UsageState, UsageAct> for UsageModel {
     fn actions(m: Self, s: UsageState, mut out: Vec<UsageAct>) {
         for attempt: u8 in 0u8..2u8 {
             for model: u8 in 0u8..2u8 {
-                for kind in [ModelReport.Low, ModelReport.HighV1, ModelReport.HighV2, ModelReport.EstReport] {
+                for kind in [ModelReport.Low, ModelReport.HighV1, ModelReport.HighV2, ModelReport.EstReport, ModelReport.EstZero] {
                     out.push(UsageAct.Write { attempt: attempt, model: model, kind: kind })
                 }
                 let closed: bool = if attempt == 0u8 { s.closed0 } else { s.closed1 }
@@ -675,6 +690,7 @@ priv fn observe_usage(mut rt: verify.ReachTracker, s: UsageState, a: UsageAct, n
                             }
                         }
                         WriteKind.Stale => {
+                            if kind == ModelReport.EstZero { rt.reachable("zero_estimate_ignored") }
                             let old_is_real: bool = match old_ghost {
                                 Option.Some { value: code } => code != G_EST_PLACEHOLDER && !expected_from_code(model, code).estimated,
                                 Option.None => false,
@@ -754,7 +770,8 @@ test "INV-USAGE-1: exhaustive usage ledger model is proved and key behaviors are
         "failover_across_attempts", "closed_reported", "duplicate_write", "duplicate_ignored",
         "write_recorded", "cumulative_report_updated", "actual_replaces_estimate",
         "other_model_after_estimate", "price_change_retry_ignored", "price_change_cumulative_pinned",
-        "stale_report_ignored", "estimated_report_refused", "estimated_placeholder_refused", "finish_unreported",
+        "stale_report_ignored", "estimated_report_refused", "estimated_placeholder_refused",
+        "zero_estimate_ignored", "finish_unreported",
         "finish_inserts_estimate", "finish_after_report", "late_write_after_finish",
     ] {
         rt.expect(.Reachable, name)
@@ -804,6 +821,7 @@ test "INV-USAGE-1 mutations: cached-as-input pricing, reprice and incomplete key
         usage_mutant_break("key-ignores-model", 7u8, "key-row-matches-ghost"),
         usage_mutant_break("key-ignores-attempt", 8u8, "key-row-matches-ghost"),
         usage_mutant_break("price-change-reprices", 12u8, "price-pinned"),
+        usage_mutant_break("zero-estimate-recorded", 15u8, "key-row-matches-ghost"),
     ])
 }
 
@@ -955,7 +973,8 @@ test "INV-USAGE-1 anti-vacuity: randomized ledger walk matches the model" {
         "duplicate_write", "duplicate_ignored", "cumulative_report_updated",
         "actual_replaces_estimate", "price_change_retry_ignored",
         "price_change_cumulative_pinned", "stale_report_ignored",
-        "estimated_report_refused", "estimated_placeholder_refused", "finish_unreported", "late_write_after_finish",
+        "estimated_report_refused", "estimated_placeholder_refused", "zero_estimate_ignored",
+        "finish_unreported", "late_write_after_finish",
     ] {
         reach.expect(.Reachable, name)
     }
@@ -1103,6 +1122,13 @@ test "INV-USAGE-1 property: price table selection uses effective dates and versi
 
 test "INV-USAGE-1 implementation: cumulative ordering, price pinning, estimates, bounds and attribution" {
     let ctx: RunContext = model_ctx()
+    let moved = RunContext {
+        run: ctx.run,
+        workspace: WorkspaceId { raw: 2u64 },
+        project: ProjectId { raw: 99u64 },
+        repo: RepoId { raw: 200u64 },
+        stage: "reviewer",
+    }
     let l: UsageLedger = UsageLedger.new()
     let first10 = report_of(1u64, 10u64, 0u64, 0u64, false)
     let final1000 = report_of(2u64, 1000u64, 0u64, 0u64, false)
@@ -1254,6 +1280,17 @@ test "INV-USAGE-1 implementation: cumulative ordering, price pinning, estimates,
         Option.Some { value: row } => assert row.price_version == "v2" && row.cost_micro_usd == 1000u64,
         Option.None => assert false,
     }
+    let moved_same_totals: WriteOutcome = l3.record(moved, 1u64, "m0", report_of(2u64, 1000u64, 0u64, 0u64, false), v2_win, 101u64)
+    assert moved_same_totals.kind == WriteKind.Duplicate && moved_same_totals.cost_micro_usd == 1000u64
+    assert l3.charged_micro_usd() == 5000u64
+    match l3.row(ctx.run, 1u64, "m0") {
+        Option.Some { value: row } => {
+            assert row.workspace == ctx.workspace && row.project == ctx.project
+            assert row.repo == ctx.repo && row.stage == "builder"
+            assert row.seq == 2u64 && row.price_version == "v2" && row.cost_micro_usd == 1000u64
+        }
+        Option.None => assert false,
+    }
     // Estimated report never replaces a real row, even with a higher sequence.
     let est_over_real: WriteOutcome = l3.record(ctx, 0u64, "m0", report_of(4u64, 1u64, 0u64, 0u64, true), v2_win, 101u64)
     assert est_over_real.kind == WriteKind.Stale && l3.charged_micro_usd() == 5000u64
@@ -1263,13 +1300,6 @@ test "INV-USAGE-1 implementation: cumulative ordering, price pinning, estimates,
     }
 
     // Replacement with a moved RunContext keeps the original attribution fields.
-    let moved = RunContext {
-        run: ctx.run,
-        workspace: WorkspaceId { raw: 2u64 },
-        project: ProjectId { raw: 99u64 },
-        repo: RepoId { raw: 200u64 },
-        stage: "reviewer",
-    }
     let moved_report = report_of(4u64, 3000u64, 0u64, 0u64, false)
     let moved_out: WriteOutcome = l3.record(moved, 0u64, "m0", moved_report, v2_win, 101u64)
     assert moved_out.kind == WriteKind.Recorded && moved_out.cost_micro_usd == 6000u64
@@ -1317,6 +1347,22 @@ test "INV-USAGE-1 implementation: cumulative ordering, price pinning, estimates,
             assert row.workspace == ctx.workspace && row.project == ctx.project
             assert row.repo == ctx.repo && row.stage == "builder"
             assert !row.estimated && row.seq == 1u64 && row.cost_micro_usd == 20u64
+        }
+        Option.None => assert false,
+    }
+    // Zero-token estimated report before close is ignored; closing still records reservation.
+    let l_zero_before: UsageLedger = UsageLedger.new()
+    let ignored_before: WriteOutcome = l_zero_before.record(ctx, 0u64, "m0", report_of(1u64, 0u64, 0u64, 0u64, true), model_price(0u8), 140u64)
+    assert ignored_before.kind == WriteKind.Stale && ignored_before.cost_micro_usd == 0u64
+    assert l_zero_before.row_count() == 0u64 && l_zero_before.charged_micro_usd() == 0u64
+    assert !l_zero_before.attempt_attributed(ctx.run, 0u64)
+    let close_after_zero: WriteOutcome = l_zero_before.close_attempt(ctx, 0u64, "m0", 5000u64, BillingKind.Api, "v1", 141u64)
+    assert close_after_zero.kind == WriteKind.Recorded && close_after_zero.cost_micro_usd == 5000u64
+    assert l_zero_before.charged_micro_usd() == 5000u64 && l_zero_before.row_count() == 1u64
+    match l_zero_before.row(ctx.run, 0u64, "m0") {
+        Option.Some { value: row } => {
+            assert row.estimated && row.seq == 0u64 && row.cost_micro_usd == 5000u64
+            assert row.input_tokens == 0u64 && row.cached_tokens == 0u64 && row.output_tokens == 0u64
         }
         Option.None => assert false,
     }
