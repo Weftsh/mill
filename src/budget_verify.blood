@@ -409,6 +409,7 @@ test "INV-BUDGET-1: implementation matches the money model on every reachable st
 /// `1`: soft pause not enforced. `2`: hard stop not enforced. `3`: retry, failover and
 /// classification skip both. `4`: one project's pause blocks the other. `5`: running jobs are
 /// never interrupted. `6`: resume lifts a hard stop. `7`: a reset lifts a soft pause.
+/// `8`: a monthly soft pause does not block dispatch. `9`: resume leaves a monthly soft pause.
 @derive(Copy)
 struct PauseModel {
     pub bug: u8,
@@ -540,7 +541,8 @@ priv fn pause_admit(m: PauseModel, s: PauseState, i: u8, kind: Kind, amount: u64
     if amount == 0u64 { return Option.None }
     let bypass: bool = m.bug == 3u8 && kind != Kind.Primary
     if !bypass {
-        if m.bug != 1u8 && m_soft(p) { return Option.None }
+        let soft_blocks: bool = if m.bug == 8u8 { p.daily.gate == SoftGate.Paused } else { m_soft(p) }
+        if m.bug != 1u8 && soft_blocks { return Option.None }
         if m.bug != 2u8 && m_hard(p) { return Option.None }
     }
     if m.bug == 4u8 {
@@ -561,7 +563,7 @@ priv fn pause_resume(m: PauseModel, p: Project) -> Option<Project> {
     if p.daily.gate == SoftGate.Paused {
         n.daily.gate = if p.daily.spent >= (p.daily.soft ?? 0u64) { SoftGate.Acked } else { SoftGate.Clear }
     }
-    if p.monthly.gate == SoftGate.Paused {
+    if p.monthly.gate == SoftGate.Paused && m.bug != 9u8 {
         n.monthly.gate = if p.monthly.spent >= (p.monthly.soft ?? 0u64) { SoftGate.Acked } else { SoftGate.Clear }
     }
     if m.bug == 6u8 {
@@ -646,7 +648,7 @@ priv fn pause_init() -> PauseState {
     let job = PauseJob { r: idle(), signaled: false, late: false }
     let clean = Watch { day: 0u64, month: 0u64, hold: false, ack_day: false, ack_month: false, stop_day: false, stop_month: false }
     PauseState {
-        p0: new_project(capped(Option.Some { value: 1u64 }, 3u64), capped(Option.None, 4u64), 1u64),
+        p0: new_project(capped(Option.Some { value: 1u64 }, 4u64), capped(Option.Some { value: 2u64 }, 5u64), 1u64),
         p1: new_project(capped(Option.None, 1u64), capped(Option.None, 1u64), 1u64),
         w0: clean,
         w1: clean,
@@ -687,8 +689,8 @@ impl verify.Model<PauseState, PauseAct> for PauseModel {
             out.push(PauseAct.Reset { project: i, window: Window.Monthly })
             if m_soft(proj(s, i)) { out.push(PauseAct.Resume { project: i }) }
         }
-        if (s.p0.daily.hard ?? 0u64) == 3u64 { out.push(PauseAct.Raise { project: 0u8, window: Window.Daily }) }
-        if (s.p0.monthly.hard ?? 0u64) == 4u64 { out.push(PauseAct.Raise { project: 0u8, window: Window.Monthly }) }
+        if (s.p0.daily.hard ?? 0u64) == 4u64 { out.push(PauseAct.Raise { project: 0u8, window: Window.Daily }) }
+        if (s.p0.monthly.hard ?? 0u64) == 5u64 { out.push(PauseAct.Raise { project: 0u8, window: Window.Monthly }) }
     }
 
     fn step(m: Self, s: PauseState, a: PauseAct) -> Option<PauseState> {
@@ -789,6 +791,9 @@ impl verify.Model<PauseState, PauseAct> for PauseModel {
         for i: u8 in 0u8..2u8 {
             let w: Watch = watch(s, i)
             let p: Project = proj(s, i)
+            if !w.hold && m_soft(p) {
+                broken.push(verify.FailureId.invariant("INV-BUDGET-2", verify.FailureKind.Custom("soft-resume")))
+            }
             let free: bool = !w.hold && !w.stop_day && !w.stop_month
             if free && m_fits(p.daily, 1u64, 0u64) && m_fits(p.monthly, 1u64, 0u64) {
                 if pause_admit(m, s, i, Kind.Primary, 1u64) is Option.None {
@@ -812,6 +817,9 @@ test "INV-BUDGET-2: exhaustive pause model with two projects and concurrent jobs
     reach.expect(.Sometimes, "daily_cap_raised")
     reach.expect(.Sometimes, "final_response_after_interrupt")
     reach.expect(.Sometimes, "soft_pause_survives_reset")
+    reach.expect(.Sometimes, "monthly_only_soft_pause")
+    reach.expect(.Sometimes, "monthly_soft_resumed")
+    reach.expect(.Sometimes, "monthly_pause_survives_reset")
     let space = found.space
     for idx: u64 in 0u64..space.states_len() {
         match space.get_cloned(idx) {
@@ -821,9 +829,12 @@ test "INV-BUDGET-2: exhaustive pause model with two projects and concurrent jobs
                 reach.sometimes("hard_stop_without_soft_pause", m_hard(s.p0) && !m_soft(s.p0))
                 reach.sometimes("other_project_dispatches", m_hard(s.p0) && s.c.r.open)
                 reach.sometimes("owner_resumed", s.p0.daily.gate == SoftGate.Acked && s.a.r.open)
-                reach.sometimes("daily_cap_raised", (s.p0.daily.hard ?? 0u64) == 4u64 && s.p0.daily.spent == 3u64)
+                reach.sometimes("daily_cap_raised", (s.p0.daily.hard ?? 0u64) == 5u64 && s.p0.daily.spent == 3u64)
                 reach.sometimes("final_response_after_interrupt", s.a.late)
                 reach.sometimes("soft_pause_survives_reset", m_soft(s.p0) && s.p0.daily.spent == 0u64 && s.p0.monthly.spent == 0u64)
+                reach.sometimes("monthly_only_soft_pause", s.p0.monthly.gate == SoftGate.Paused && s.p0.daily.gate != SoftGate.Paused && !m_hard(s.p0))
+                reach.sometimes("monthly_soft_resumed", s.p0.monthly.gate == SoftGate.Acked && s.w0.ack_month && !m_soft(s.p0))
+                reach.sometimes("monthly_pause_survives_reset", s.p0.monthly.gate == SoftGate.Paused && s.p0.monthly.spent == 0u64 && s.p0.daily.gate != SoftGate.Paused)
             }
             Option.None => {}
         }
@@ -846,6 +857,8 @@ test "INV-BUDGET-2 mutations: pause bypass, leakage, missing interrupt and wrong
         pause_break("no-interrupt", 5u8, "interrupt-near-cap"),
         pause_break("resume-lifts-hard", 6u8, "interrupt-near-cap"),
         pause_break("reset-lifts-soft", 7u8, "soft-blocks-dispatch"),
+        pause_break("monthly-soft-ignored", 8u8, "soft-blocks-dispatch"),
+        pause_break("monthly-resume-lost", 9u8, "soft-resume"),
     ])
 }
 
