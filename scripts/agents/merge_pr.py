@@ -38,7 +38,7 @@ COMMIT_LINE = re.compile(r"(?m)^Commit\s+`([0-9a-f]{40})`\s*$")
 RULES_IMPACT = re.compile(r"(?m)^Rules impact:[ \t]*\S.*$")
 SIG_REVIEWER = "— Reviewer"
 SIG_QA = "— QA"
-QA_SHAPE = re.compile(r"(?i)(?<![A-Za-z0-9])TEST\s+VERDICT(?![A-Za-z0-9])")
+QA_SHAPE = re.compile(r"(?i)(?<![A-Za-z0-9])TEST[^A-Za-z0-9]+VERDICT(?![A-Za-z0-9])")
 REVIEW_SHAPE = re.compile(r"(?i)(?<![A-Za-z0-9])VERDICT(?![A-Za-z0-9])")
 PASS_BUCKET = "pass"
 BLOCKING_LABELS = ("needs-fix",)
@@ -74,10 +74,10 @@ def _signed_by(body: str, signature: str) -> bool:
     return any(line.strip() == signature for line in body.splitlines())
 
 
-def _verdict_shaped(first_line: str, *, is_qa: bool) -> bool:
+def _verdict_shaped(text: str, *, is_qa: bool) -> bool:
     if is_qa:
-        return bool(QA_SHAPE.search(first_line))
-    return bool(REVIEW_SHAPE.search(QA_SHAPE.sub("", first_line)))
+        return bool(QA_SHAPE.search(text))
+    return bool(REVIEW_SHAPE.search(QA_SHAPE.sub("", text)))
 
 
 def _latest_verdict(
@@ -100,7 +100,7 @@ def _latest_verdict(
         body = comment.get("body", "")
         first = next((line.strip() for line in body.splitlines() if line.strip()), "")
         signed = _signed_by(body, signature)
-        if not signed and not _verdict_shaped(first, is_qa=is_qa):
+        if not signed and not _verdict_shaped(body, is_qa=is_qa):
             continue
         association = comment.get("authorAssociation")
         trusted = association in TRUSTED_ASSOCIATIONS

@@ -326,6 +326,12 @@ def check_gates(root: Path, files: list[tuple[str, str]]) -> list[Violation]:
         out.append(Violation("R-06", workflow_rel, 1, "CI workflow is required"))
         return out
 
+    for shadow in ("unittest.py",):
+        if (root / shadow).exists():
+            out.append(
+                Violation("R-06", shadow, 1, f"repository root must not shadow `{shadow}`")
+            )
+
     for rel, expected_digest in EXPECTED_GATE_DIGESTS.items():
         path = root / rel
         if not path.is_file():

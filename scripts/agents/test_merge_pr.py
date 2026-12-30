@@ -312,6 +312,27 @@ class MergeGuardTests(unittest.TestCase):
             good_pr(), good_checks(), [qa("PASS"), fail, review("PASS")]
         )
 
+    def test_unsigned_test_underscore_verdict_is_qa_not_reviewer(self) -> None:
+        body = "TEST_VERDICT: FAIL\nCommit `" + HEAD + "`\n\nBroken.\n"
+        comment = {"body": body, "authorAssociation": "MEMBER"}
+        self.assert_blocked(
+            good_pr(), good_checks(), [qa("PASS"), comment, review("PASS")]
+        )
+
+    def test_unsigned_markup_test_verdict_is_qa_not_reviewer(self) -> None:
+        body = "**TEST** VERDICT: FAIL\nCommit `" + HEAD + "`\n\nBroken.\n"
+        comment = {"body": body, "authorAssociation": "MEMBER"}
+        self.assert_blocked(
+            good_pr(), good_checks(), [qa("PASS"), comment, review("PASS")]
+        )
+
+    def test_unsigned_verdict_after_html_comment_blocks_merge(self) -> None:
+        body = "<!-- hidden -->\nVERDICT: BLOCK\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
+        comment = {"body": body, "authorAssociation": "MEMBER"}
+        self.assert_blocked(
+            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+        )
+
     def test_changed_signature_newer_block_blocks_merge(self) -> None:
         body = (
             "VERDICT: BLOCK\nCommit `" + HEAD + "`\n\nRules impact: issue\n— Reviewer (rerun)"
