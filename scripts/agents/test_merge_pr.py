@@ -203,6 +203,20 @@ class MergeGuardTests(unittest.TestCase):
             good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
         )
 
+    def test_unsigned_bolded_block_blocks_merge(self) -> None:
+        body = "**VERDICT: BLOCK**\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
+        comment = {"body": body, "authorAssociation": "MEMBER"}
+        self.assert_blocked(
+            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+        )
+
+    def test_bolded_pass_verdict_is_malformed_and_blocks(self) -> None:
+        body = (
+            "**VERDICT: PASS**\nCommit `" + HEAD + "`\n\nRules impact: sound\n— Reviewer"
+        )
+        comment = {"body": body, "authorAssociation": "MEMBER"}
+        self.assert_blocked(good_pr(), good_checks(), [comment, qa("PASS")])
+
     def test_changed_signature_newer_block_blocks_merge(self) -> None:
         body = (
             "VERDICT: BLOCK\nCommit `" + HEAD + "`\n\nRules impact: issue\n— Reviewer (rerun)"

@@ -395,6 +395,32 @@ class CheckRulesTests(unittest.TestCase):
         )
         self.assertIn("R-06", rule_ids({".github/workflows/ci.yml": bad}))
 
+    def test_r06_workflow_quoted_if_false_expression_is_rejected(self) -> None:
+        bad = WORKFLOW.replace(
+            "  rules:\n", '  rules:\n    "if": ${{ false }}\n'
+        )
+        self.assertIn("R-06", rule_ids({".github/workflows/ci.yml": bad}))
+
+    def test_r06_exit_zero_with_comment_fake_exit_one_is_rejected(self) -> None:
+        bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace(
+            "blood check\n", "blood check\nexit 0 # exit 1\n"
+        )
+        self.assertIn("R-06", rule_ids({"scripts/gates-blood.sh": bad}))
+
+    def test_r06_heredoc_hidden_command_is_rejected(self) -> None:
+        bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace(
+            "blood test --frozen\n",
+            "cat <<'EOF'\nblood test --frozen\nEOF\n",
+        )
+        self.assertIn("R-06", rule_ids({"scripts/gates-blood.sh": bad}))
+
+    def test_r06_brace_block_hidden_command_is_rejected(self) -> None:
+        bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace(
+            "blood test --frozen\n",
+            "false && {\nblood test --frozen\n}\n",
+        )
+        self.assertIn("R-06", rule_ids({"scripts/gates-blood.sh": bad}))
+
     def test_r06_commented_out_gate_command_is_rejected(self) -> None:
         bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace(
             "blood test --frozen", "# blood test --frozen"

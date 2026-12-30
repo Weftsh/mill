@@ -307,12 +307,17 @@ def check_gates(root: Path, files: list[tuple[str, str]]) -> list[Violation]:
         ):
             out.append(Violation("R-06", rel, 1, "gate script must actively run `blood build` at top level"))
         for lineno, line in lines:
-            if re.search(r"\bexit\b", line) and not re.search(r"\bexit\s+1\b", line):
+            code = re.sub(r"\s+#.*$", "", line)
+            if re.search(r"\bexit\b", code) and not re.search(r"\bexit\s+1\b", code):
                 out.append(Violation("R-06", rel, lineno, "gate script must not exit early"))
-            if "||" in line:
+            if "||" in code:
                 out.append(Violation("R-06", rel, lineno, "gate script must not swallow failures with `||`"))
-            if re.match(r"^set\s+\+", line):
+            if re.match(r"^set\s+\+", code):
                 out.append(Violation("R-06", rel, lineno, "gate script must not disable shell safety"))
+            if "<<" in code:
+                out.append(Violation("R-06", rel, lineno, "gate script must not use heredocs"))
+            if "{" in code or "}" in code:
+                out.append(Violation("R-06", rel, lineno, "gate script must not use brace blocks"))
             for token in WEAKENING_TOKENS:
                 if token in line:
                     out.append(Violation("R-06", rel, lineno, f"weakening token `{token}`"))
@@ -325,7 +330,7 @@ def check_gates(root: Path, files: list[tuple[str, str]]) -> list[Violation]:
     for lineno, line in enumerate(workflow.splitlines(), start=1):
         if line.strip().startswith("#"):
             continue
-        if re.search(r"(?i)\bif\s*:", line):
+        if re.search(r"(?i)['\"]?\bif\b['\"]?\s*:", line):
             out.append(Violation("R-06", workflow_rel, lineno, "CI workflow must not use conditional `if:`"))
     for token in ("pull_request", "push:"):
         if not any(token in line for line in workflow_active):
