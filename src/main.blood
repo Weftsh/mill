@@ -133,6 +133,7 @@ priv fn broker_smoke() -> bool {
         repo: mill.broker.RepoId { value: 2u64 },
         workspace: mill.broker.WorkspaceId { value: 3u64 },
         tenant: mill.broker.TenantId { value: 4u64 },
+        holder: mill.broker.WorkerId { value: 1u64 },
         stage: mill.scheduler.Stage.Reviewer,
         role: mill.broker.Role.Review,
         head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -147,7 +148,8 @@ priv fn broker_smoke() -> bool {
         role: lease.role,
         now: 5u64,
     }
-    let .Some { value: minted } = mill.broker.authorize_mint(apps, Option.Some { value: lease }, req) else {
+    let holder = mill.broker.WorkerId { value: 1u64 }
+    let .Some { value: minted } = mill.broker.authorize_mint(apps, Option.Some { value: lease }, req, holder) else {
         return false
     }
     if minted.app_id != 33u64 || minted.expires_at != 10u64
@@ -163,6 +165,7 @@ priv fn broker_smoke() -> bool {
         repo: mill.broker.RepoId { value: 2u64 },
         workspace: mill.broker.WorkspaceId { value: 3u64 },
         tenant: mill.broker.TenantId { value: 4u64 },
+        holder: mill.broker.WorkerId { value: 1u64 },
         stage: mill.scheduler.Stage.Reviewer,
         role: mill.broker.Role.Review,
         head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -179,8 +182,7 @@ priv fn broker_smoke() -> bool {
         action: mill.broker.BrokerAction.Comment,
         now: 5u64,
     }
-    let decision = mill.broker.authorize_broker_request(cfg, Option.Some { value: lease2 }, request)
-    if mill.broker.decision_exposes_raw_secret(decision) { return false }
+    let decision = mill.broker.authorize_broker_request(cfg, Option.Some { value: lease2 }, request, holder)
     let granted: bool = match decision {
         mill.broker.BrokerDecision.Granted { grant } => grant.identity.value == 201u64 && grant.is_bot,
         mill.broker.BrokerDecision.Denied { reason: _ } => false,
@@ -188,13 +190,13 @@ priv fn broker_smoke() -> bool {
     let store: mill.broker.SecretStore = mill.broker.SecretStore.new()
     store.set_review("smoke-secret-placeholder")
     let view = mill.broker.control_plane_tokens(store)
-    if mill.broker.control_plane_exposes_raw_secret(view) { return false }
     let approved = mill.broker.validate_config(cfg).is_ok()
     let lease3 = mill.broker.Lease {
         job: mill.broker.JobId { value: 1u64 },
         repo: mill.broker.RepoId { value: 2u64 },
         workspace: mill.broker.WorkspaceId { value: 3u64 },
         tenant: mill.broker.TenantId { value: 4u64 },
+        holder: mill.broker.WorkerId { value: 1u64 },
         stage: mill.scheduler.Stage.Reviewer,
         role: mill.broker.Role.Review,
         head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -204,7 +206,7 @@ priv fn broker_smoke() -> bool {
     let revoked = mill.broker.revoke_lease(lease3)
     let cleared = store.set_qa("smoke-qa-placeholder") && store.clear_review() && store.clear_qa()
     let reg: mill.broker.IdentityRegistry = mill.broker.IdentityRegistry.from_config(cfg)
-    let reg_ok: bool = reg.rotate_review(203u64) && reg.rotate_qa(204u64)
+    let reg_ok: bool = reg.rotate_review(cfg, 203u64) && reg.rotate_qa(cfg, 204u64)
         && mill.broker.IdentityRegistry.available(reg)
         && reg.marks_non_human(201u64)
         && (mill.broker.identity_is_automation(reg, cfg, mill.broker.IdentityId { value: 201u64 }) is Option.Some { value: true })

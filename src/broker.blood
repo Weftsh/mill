@@ -6,19 +6,24 @@ namespace mill.broker
 //
 // Responsibilities in this module (all pure, no I/O):
 // - authorize_mint: the control-plane mint decision for a GitHub App installation token,
-//   bound to the leased job, repository, workspace, tenant, role and TTL.
+//   bound to the authenticated lease-holder worker, leased job, repository, workspace, tenant,
+//   stage↔role mapping and TTL.
 // - resolve_slot/validate_config: optional worker-side REVIEW_TOKEN/QA_TOKEN validation,
 //   identity distinctness and fallback to the matching role app when a token is absent.
-// - authorize_broker_request: the worker broker grant for Reviewer/Gardener/QA comment and
-//   review requests, bound to the leased job, repository, head SHA, stage, role and TTL.
-// - gate_review_is_bot: configured token and role-app identities are automation identities,
-//   so merge-gate approval parsing must mark them non-human (is_bot).
-// - SecretStore/control_plane_tokens: worker-side opaque token storage and the metadata-only
-//   control-plane projection (status + secret reference, never a value).
+// - authorize_broker_request: the worker broker grant for Reviewer/Gardener/QA comment,
+//   review and label requests, bound to the lease holder, job, repository, head SHA, stage,
+//   role and TTL.
+// - gate_review_is_bot/gate_identity_is_human: configured current/retired token identities and
+//   role-app identities are automation identities, so merge-gate approval parsing must mark
+//   them non-human (is_bot); an unavailable registry fails closed.
+// - SecretStore/control_plane_tokens: worker-side token holder whose public API never returns
+//   values, plus the metadata-only control-plane projection (status + secret reference).
 //
-// Pending outside this pure core: the worker secret store persistence/KMS, GitHub identity
-// validation calls (login/id/account type/permissions), the localhost broker HTTP endpoint,
-// the GitHub transport that finally uses the stored value, and job-destruction cleanup.
+// Pending outside this pure core: a separate secret-store package/process boundary or KMS
+// (Blood 0.0.28 `priv` is package-readable), GitHub identity/permission validation calls and
+// role-app→bot-account ID mapping, identity-registry persistence, the localhost broker HTTP
+// endpoint, the GitHub transport that finally uses the stored value, merge-gate adapter wiring
+// and job-destruction cleanup.
 
 @derive(Copy, Eq, Hash, Show)
 pub enum Role {
@@ -54,13 +59,22 @@ pub struct IdentityId {
     pub value: u64,
 }
 
+/// The authenticated worker/server holding a lease. The control plane passes the caller
+/// identity from its authenticated connection, never from the request body.
+@derive(Copy, Eq, Hash, Show)
+pub struct WorkerId {
+    pub value: u64,
+}
+
 /// One-hour maximum lifetime for a minted GitHub App installation token.
 pub const MAX_TOKEN_TTL_SECS: u64 = 3600u64
 
 pub const REVIEW_SECRET_REF: str = "REVIEW_TOKEN"
 pub const QA_SECRET_REF: str = "QA_TOKEN"
 
-/// Five distinct GitHub App role identities (TRD-08).
+/// Five distinct GitHub App role IDs (TRD-08). GitHub's App ID and the app's bot user
+/// identity ID differ; the GitHub adapter must map an App ID to the account identity it
+/// reports (account-identity mapping still pending).
 @derive(Copy, Eq, Show)
 pub struct RoleApps {
     pub build: u64,
@@ -130,6 +144,7 @@ pub struct Lease {
     pub repo: RepoId,
     pub workspace: WorkspaceId,
     pub tenant: TenantId,
+    pub holder: WorkerId,
     pub stage: mill.scheduler.Stage,
     pub role: Role,
     pub head_sha: str,
@@ -170,12 +185,16 @@ pub struct TokenGrant {
     pub expires_at: u64,
 }
 
-/// Mint decision. Fails closed for no lease, an expired/revoked lease, any field mismatch and
-/// a role-app table whose identities are not five distinct non-zero apps. The token lifetime
-/// never exceeds the lease or one hour.
-pub fn authorize_mint(apps: RoleApps, lease: Option<Lease>, req: TokenRequest) -> Option<TokenGrant> {
+/// Mint decision. `caller` is the authenticated worker identity from the control-plane
+/// connection, never a request field. Fails closed for no lease, an expired/revoked lease, a
+/// caller that is not the lease holder, a role that does not match the leased stage, any
+/// field mismatch and a role-app table whose IDs are not five distinct non-zero apps. The
+/// token lifetime never exceeds the lease or one hour.
+pub fn authorize_mint(apps: RoleApps, lease: Option<Lease>, req: TokenRequest, caller: WorkerId) -> Option<TokenGrant> {
     let .Some { value: l } = lease else { return Option.None }
     if !lease_active(l, req.now) { return Option.None }
+    if caller != l.holder { return Option.None }
+    if l.role != role_for_stage(l.stage) { return Option.None }
     if req.job != l.job || req.repo != l.repo || req.workspace != l.workspace
         || req.tenant != l.tenant || req.role != l.role {
         return Option.None
@@ -425,8 +444,28 @@ priv fn in_retired(retired: Vec<u64>, identity: u64) -> bool {
     false
 }
 
-pub fn IdentityRegistry.rotate_review(mut reg: IdentityRegistry, identity: u64) -> bool {
-    if !reg.available || identity == 0u64 { return false }
+priv fn reserved_or_other_role(reg: IdentityRegistry, cfg: SecurityConfig, slot: TokenSlot, identity: u64) -> bool {
+    if identity == cfg.owner.value || app_id_in_use(cfg.apps, identity) { return true }
+    match (slot) {
+        TokenSlot.Review => {
+            if cfg.qa.configured && cfg.qa.identity.value == identity { return true }
+            if reg.qa_current == identity || in_retired(reg.qa_retired, identity) { return true }
+        }
+        TokenSlot.Qa => {
+            if cfg.review.configured && cfg.review.identity.value == identity { return true }
+            if reg.review_current == identity || in_retired(reg.review_retired, identity) { return true }
+        }
+    }
+    false
+}
+
+/// Rotate one role's identity. Rejects unavailable registry, zero identity, owner/merge/other
+/// role-app IDs and IDs already used by the other optional-token role so a rotation cannot
+/// permanently mark the owner or another role's identity non-human.
+pub fn IdentityRegistry.rotate_review(mut reg: IdentityRegistry, cfg: SecurityConfig, identity: u64) -> bool {
+    if !reg.available || identity == 0u64 || reserved_or_other_role(reg, cfg, TokenSlot.Review, identity) {
+        return false
+    }
     let old: u64 = reg.review_current
     if old != identity {
         if old > 0u64 && !in_retired(reg.review_retired, old) {
@@ -437,8 +476,10 @@ pub fn IdentityRegistry.rotate_review(mut reg: IdentityRegistry, identity: u64) 
     true
 }
 
-pub fn IdentityRegistry.rotate_qa(mut reg: IdentityRegistry, identity: u64) -> bool {
-    if !reg.available || identity == 0u64 { return false }
+pub fn IdentityRegistry.rotate_qa(mut reg: IdentityRegistry, cfg: SecurityConfig, identity: u64) -> bool {
+    if !reg.available || identity == 0u64 || reserved_or_other_role(reg, cfg, TokenSlot.Qa, identity) {
+        return false
+    }
     let old: u64 = reg.qa_current
     if old != identity {
         if old > 0u64 && !in_retired(reg.qa_retired, old) {
@@ -493,6 +534,7 @@ pub fn gate_identity_is_human(reg: IdentityRegistry, cfg: SecurityConfig, identi
 pub enum BrokerAction {
     Comment,
     Review,
+    Label,
 }
 
 @derive(Eq, Show)
@@ -529,6 +571,7 @@ pub enum BrokerDeny {
     NotEligibleStage,
     NoActiveLease,
     LeaseInactive,
+    WrongHolder,
     LeaseMismatch,
     HeadMismatch,
     RoleMismatch,
@@ -540,16 +583,13 @@ pub enum BrokerDecision {
     Denied { reason: BrokerDeny },
 }
 
-/// The broker decision is metadata only. Raw REVIEW_TOKEN/QA_TOKEN values stay in the worker
-/// secret store and are attached by the worker's GitHub transport, never in this reply.
-pub fn decision_exposes_raw_secret(_decision: BrokerDecision) -> bool {
-    false
-}
-
-/// Authorize one scoped Review/Gardener or QA comment/review broker request. The grant is
-/// bound to the leased job, repository, workspace, tenant, head SHA, stage, role and lease
-/// expiry. The token value is not part of the reply.
-pub fn authorize_broker_request(cfg: SecurityConfig, lease: Option<Lease>, req: BrokerRequest) -> BrokerDecision {
+/// Authorize one scoped Review/Gardener or QA comment/review/label broker request. `caller` is
+/// the authenticated worker identity for the leased job. The grant is bound to the lease
+/// holder, job, repository, workspace, tenant, head SHA, stage, role, action and lease expiry.
+/// The broker decision is metadata only: its type has no raw token field and it never receives
+/// the secret store, so raw REVIEW_TOKEN/QA_TOKEN values stay in the worker secret store and
+/// are attached only by the worker's GitHub transport.
+pub fn authorize_broker_request(cfg: SecurityConfig, lease: Option<Lease>, req: BrokerRequest, caller: WorkerId) -> BrokerDecision {
     let .Some { value: role } = broker_role_for_stage(req.stage) else {
         return BrokerDecision.Denied { reason: BrokerDeny.NotEligibleStage }
     }
@@ -558,6 +598,9 @@ pub fn authorize_broker_request(cfg: SecurityConfig, lease: Option<Lease>, req: 
     }
     if !lease_active(l, req.now) {
         return BrokerDecision.Denied { reason: BrokerDeny.LeaseInactive }
+    }
+    if caller != l.holder {
+        return BrokerDecision.Denied { reason: BrokerDeny.WrongHolder }
     }
     if l.stage != req.stage || l.role != role {
         return BrokerDecision.Denied { reason: BrokerDeny.RoleMismatch }
@@ -594,9 +637,12 @@ pub fn authorize_broker_request(cfg: SecurityConfig, lease: Option<Lease>, req: 
 // ---------------------------------------------------------------------------
 // Worker secret store and control-plane metadata projection.
 
-/// Opaque worker-side secret store. Values are private to this module; there is no getter,
-/// so they cannot be placed in job payloads, prompts, sandbox env, logs or control-plane
-/// storage through this API. The future worker transport reads them inside the broker only.
+/// Worker-side secret holder for the optional tokens. There is no public getter and no broker
+/// or control-plane API accepts or returns the values. Caveat: Blood 0.0.28 `priv` fields are
+/// readable anywhere in the same package, so this pure struct does not enforce cross-module
+/// isolation by itself; a separate secret-store package/process boundary or KMS is still
+/// pending. Direct tests check the broker decision and control-plane projection never echo a
+/// stored sentinel.
 pub struct SecretStore {
     priv review_value: Option<str>,
     priv qa_value: Option<str>,
@@ -673,9 +719,4 @@ pub fn control_plane_tokens(store: SecretStore) -> ControlPlaneTokens {
         qa: if qa_on { TokenStatus.Configured } else { TokenStatus.NotConfigured },
         qa_ref: if qa_on { Option.Some { value: SecretRef { name: QA_SECRET_REF } } } else { Option.None },
     }
-}
-
-/// Structural contract: the control-plane projection never carries a raw token value.
-pub fn control_plane_exposes_raw_secret(_status: ControlPlaneTokens) -> bool {
-    false
 }
