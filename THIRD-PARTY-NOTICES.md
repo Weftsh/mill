@@ -10,7 +10,7 @@ Weft Factory is licensed under `FSL-1.1-ALv2` (see [`LICENSE.md`](LICENSE.md)). 
 | `anomalyco/opencode` (`@opencode/*` packages) | MIT | Server, clients, UI components and plugins |
 | T3 Code (`pingdotgg/t3code`) | MIT | Design patterns only; no code copied unless attributed here |
 | Blood (`anomalyco/blood`) | MIT | Implementation language and `pkg/verify`; compiler pinned by version |
-| `Weftsh/opencode-github-triggers` | MIT (v0.1.0, pinned commit `96ec78aa547519729383f52a5c99c7351a672f78`) | Inbound GitHub label triggers: poll plus optional signed webhook wake, label/stop rules, run dedupe; wrapped by our job hook |
+| `Weftsh/opencode-github-triggers` | MIT (v0.2.0, pinned commit `ed0ffbdbd35fc5b0fffaa3a46767d14405daa35b`) | Inbound GitHub label triggers: poll plus optional signed webhook wake, label/stop rules, run dedupe; wrapped by our job hook |
 | `Weftsh/opencode-slack-notify` | MIT (v0.1.0, pinned commit `cf178e14a61a62fe3f9bbee6f8e8be7498df5612`) | Outbound Slack session notifications: OpenCode 2.7 V2 plugin, project/source scoped events, one-way incoming webhook, queue/retry, URL redaction |
 | OpenCode dependencies and npm packages | per package | Pin exact versions and record license in the release SBOM |
 
