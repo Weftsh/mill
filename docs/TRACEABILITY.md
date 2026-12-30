@@ -45,6 +45,7 @@ Legend: `M` model check (`pkg/verify`, must reach `.Proved`), `P` property-based
 | PRD-33 | `trd/11-projects-usage-budgets.md`, `ADR-0006` | INV-BUDGET-3 |
 | PRD-34 | `trd/08-identity-and-security.md`, `ADR-0008` | INV-GATE-1 |
 | PRD-35 | `trd/13-verification-policy.md`, `ADR-0010` | INV-VERIFY-1 |
+| PRD-36 | `prd/03-onboarding.md`, `trd/08-identity-and-security.md`, `trd/04-worker-and-sandbox.md`, `ADR-0008` | INV-SEC-5, INV-GATE-1 |
 | PRD-4, PRD-9 | `trd/05-environment-profiles.md` (startup services) | INV-ENV-1 |
 
 Detailed invariant → model/test mapping lives in each `docs/invariants/*.md` file and is filled in as `pkg/verify` specs land.
