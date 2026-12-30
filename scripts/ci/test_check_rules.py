@@ -401,6 +401,18 @@ class CheckRulesTests(unittest.TestCase):
         )
         self.assertIn("R-06", rule_ids({"scripts/gates-rules.sh": bad}))
 
+    def test_r06_or_operator_is_rejected(self) -> None:
+        bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace(
+            "blood check\n", "x=1 || x=2\nblood check\n"
+        )
+        self.assertIn("R-06", rule_ids({"scripts/gates-blood.sh": bad}))
+
+    def test_r06_set_plus_u_is_rejected(self) -> None:
+        bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace(
+            "blood check\n", "set +u\nblood check\n"
+        )
+        self.assertIn("R-06", rule_ids({"scripts/gates-blood.sh": bad}))
+
     def test_r06_set_plus_o_errexit_is_rejected(self) -> None:
         bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace(
             "blood check\n", "set +o errexit\nblood check\n"
