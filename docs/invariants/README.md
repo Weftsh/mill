@@ -22,7 +22,7 @@ An invariant is a property that must hold for every reachable state or transitio
 
 | ID | File |
 |---|---|
-| INV-JOB-1, INV-JOB-2, INV-JOB-3 | [`control-plane.md`](control-plane.md) |
+| INV-JOB-1, INV-JOB-2, INV-JOB-3, INV-JOB-4 | [`control-plane.md`](control-plane.md) |
 | INV-META-1, INV-META-2 | [`control-plane.md`](control-plane.md) |
 | INV-PH-1, INV-PH-2, INV-PH-3 | [`control-plane.md`](control-plane.md) |
 | INV-USAGE-1, INV-USAGE-2 | [`control-plane.md`](control-plane.md) |
