@@ -1,0 +1,312 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.store
+
+// Verification for the Postgres persistence slice: pure state/SQL-plan helpers, parameterization
+// and workspace-scoping checks, and contract equivalence with mill.jobs / mill.job_hook.
+// Live Postgres behavior is exercised by scripts/testing/postgres_store.py, which is not part of
+// the offline gate because CI has no Postgres service.
+
+priv fn all_states() -> Vec<mill.jobs.JobState> {
+    [
+        mill.jobs.JobState.Queued,
+        mill.jobs.JobState.Leased,
+        mill.jobs.JobState.Running,
+        mill.jobs.JobState.Succeeded,
+        mill.jobs.JobState.Failed,
+        mill.jobs.JobState.TimedOut,
+        mill.jobs.JobState.Cancelled,
+        mill.jobs.JobState.Skipped,
+        mill.jobs.JobState.EnvironmentFailed,
+    ].to_vec()
+}
+
+priv fn issue_request() -> TriggerRequest {
+    TriggerRequest {
+        workspace_id: "ws_a",
+        project_id: "proj_a",
+        repo_id: "repo_a",
+        delivery_id: "delivery_1",
+        job_id: "job_1",
+        job_key: "Weftsh/mill:issue:1:builder:rule",
+        kind: mill.jobs.JobKind.Issue,
+        number: Option.Some { value: 1u64 },
+        stage: "builder",
+        head_sha: Option.None,
+        schedule_slot: Option.None,
+    }
+}
+
+priv fn pr_request() -> TriggerRequest {
+    TriggerRequest {
+        workspace_id: "ws_a",
+        project_id: "proj_a",
+        repo_id: "repo_a",
+        delivery_id: "delivery_pr",
+        job_id: "job_pr",
+        job_key: "Weftsh/mill:pr:2:reviewer:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        kind: mill.jobs.JobKind.Pr,
+        number: Option.Some { value: 2u64 },
+        stage: "reviewer",
+        head_sha: Option.Some { value: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+        schedule_slot: Option.None,
+    }
+}
+
+priv fn schedule_request() -> TriggerRequest {
+    TriggerRequest {
+        workspace_id: "ws_a",
+        project_id: "proj_a",
+        repo_id: "repo_a",
+        delivery_id: "delivery_sched",
+        job_id: "job_sched",
+        job_key: "Weftsh/mill:schedule:0:gardener:2026-12-30T09:00:00Z",
+        kind: mill.jobs.JobKind.Schedule,
+        number: Option.None,
+        stage: "gardener",
+        head_sha: Option.None,
+        schedule_slot: Option.Some { value: "2026-12-30T09:00:00Z" },
+    }
+}
+
+priv fn rejected_by(req: TriggerRequest) -> Option<RejectReason> {
+    validate_trigger(req)
+}
+
+test "store state names round-trip and transitions match mill.jobs" {
+    for state in all_states() {
+        let name: str = state_name(state)
+        assert parse_state(name) == Option.Some { value: state }
+    }
+    assert parse_state("bogus").is_none()
+    assert parse_state("QUEUED").is_none()
+
+    for state in all_states() {
+        let job = mill.jobs.Job { state: state, lease_epoch: 0u64, requeued: false }
+        assert can_grant(state) == (mill.jobs.grant(job).is_some())
+        for outcome in all_states() {
+            let expected: bool = mill.jobs.complete(job, 0u64, outcome).is_some()
+            assert completion_allowed(state, outcome) == expected
+        }
+    }
+    for state in [mill.jobs.JobState.Leased, mill.jobs.JobState.Running] {
+        for requeued in [false, true] {
+            let job = mill.jobs.Job { state: state, lease_epoch: 0u64, requeued: requeued }
+            let expected: mill.jobs.JobState = match mill.jobs.expire(job, 0u64) {
+                Option.Some { value: expired } => expired.state,
+                Option.None => mill.jobs.JobState.Skipped,
+            }
+            assert expiry_state(requeued) == expected
+        }
+    }
+    assert has_live_state(mill.jobs.JobState.Leased) && has_live_state(mill.jobs.JobState.Running)
+    assert !has_live_state(mill.jobs.JobState.Queued) && !has_live_state(mill.jobs.JobState.TimedOut)
+}
+
+test "trigger validation accepts valid hook shapes and rejects malformed metadata" {
+    assert validate_trigger(issue_request()).is_none()
+    assert validate_trigger(pr_request()).is_none()
+    assert validate_trigger(schedule_request()).is_none()
+
+    let bad_delivery = issue_request()
+    bad_delivery.delivery_id = "delivery'; DROP TABLE job;--"
+    assert rejected_by(bad_delivery) == Option.Some { value: RejectReason.InvalidDeliveryId }
+
+    let empty_workspace = issue_request()
+    empty_workspace.workspace_id = ""
+    assert rejected_by(empty_workspace) == Option.Some { value: RejectReason.InvalidWorkspace }
+
+    let newline_stage = issue_request()
+    newline_stage.stage = "builder\n"
+    assert rejected_by(newline_stage) == Option.Some { value: RejectReason.InvalidStage }
+
+    let bad_pr_sha = pr_request()
+    bad_pr_sha.head_sha = Option.Some { value: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }
+    assert rejected_by(bad_pr_sha) == Option.Some { value: RejectReason.InvalidHeadSha }
+
+    let missing_pr_sha = pr_request()
+    missing_pr_sha.head_sha = Option.None
+    assert rejected_by(missing_pr_sha) == Option.Some { value: RejectReason.InvalidHeadSha }
+
+    let issue_with_sha = issue_request()
+    issue_with_sha.head_sha = Option.Some { value: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    assert rejected_by(issue_with_sha) == Option.Some { value: RejectReason.InvalidKindShape }
+
+    let schedule_with_number = schedule_request()
+    schedule_with_number.number = Option.Some { value: 1u64 }
+    assert rejected_by(schedule_with_number) == Option.Some { value: RejectReason.InvalidKindShape }
+
+    let schedule_empty_slot = schedule_request()
+    schedule_empty_slot.schedule_slot = Option.Some { value: "" }
+    assert rejected_by(schedule_empty_slot) == Option.Some { value: RejectReason.InvalidScheduleSlot }
+
+    let zero_issue = issue_request()
+    zero_issue.number = Option.Some { value: 0u64 }
+    assert rejected_by(zero_issue) == Option.Some { value: RejectReason.InvalidKindShape }
+}
+
+test "trigger validation agrees with job_hook for edge delivery IDs and job keys" {
+    for id in ["a", "A1._-", "0123456789abcdef", ""] {
+        let req = issue_request()
+        req.delivery_id = id.clone()
+        let hook_ok = mill.job_hook.delivery_id_ok(id)
+        assert (validate_trigger(req) is Option.None) == hook_ok
+    }
+    assert mill.jobs.job_key(
+        "Weftsh/mill",
+        mill.jobs.JobKind.Issue,
+        1u64,
+        "builder",
+        "rule",
+    ) == Option.Some { value: issue_request().job_key }
+}
+
+test "lease request validation enforces bounds and ids" {
+    let ok = LeaseRequest {
+        workspace_id: "ws_a",
+        project_id: "proj_a",
+        job_id: "job_1",
+        server_id: "srv_a",
+        worker_id: "worker_1",
+        lease_seconds: 90u64,
+    }
+    assert lease_request_ok(ok)
+
+    let zero_ttl = LeaseRequest {
+        workspace_id: "ws_a", project_id: "proj_a", job_id: "job_1",
+        server_id: "srv_a", worker_id: "worker_1", lease_seconds: 0u64,
+    }
+    assert !lease_request_ok(zero_ttl)
+    let huge_ttl = LeaseRequest {
+        workspace_id: "ws_a", project_id: "proj_a", job_id: "job_1",
+        server_id: "srv_a", worker_id: "worker_1", lease_seconds: 604801u64,
+    }
+    assert !lease_request_ok(huge_ttl)
+    let empty_worker = LeaseRequest {
+        workspace_id: "ws_a", project_id: "proj_a", job_id: "job_1",
+        server_id: "srv_a", worker_id: "", lease_seconds: 90u64,
+    }
+    assert !lease_request_ok(empty_worker)
+
+    assert lease_ref_ok(LeaseRef {
+        workspace_id: "ws_a", project_id: "proj_a", job_id: "job_1", epoch: 1u64,
+    })
+    assert !lease_ref_ok(LeaseRef {
+        workspace_id: "ws_a", project_id: "proj_a", job_id: "job_1", epoch: 0u64,
+    })
+    assert renew_request_ok(RenewRequest {
+        workspace_id: "ws_a", project_id: "proj_a", job_id: "job_1", epoch: 1u64, lease_seconds: 30u64,
+    })
+    assert !renew_request_ok(RenewRequest {
+        workspace_id: "ws_a", project_id: "proj_a", job_id: "job_1", epoch: 1u64, lease_seconds: 0u64,
+    })
+    assert complete_request_ok(CompleteRequest {
+        workspace_id: "ws_a", project_id: "proj_a", job_id: "job_1", epoch: 1u64,
+        outcome: mill.jobs.JobState.Succeeded,
+    })
+}
+
+test "outbox payloads and ordering keys are typed metadata only" {
+    assert job_event_payload(mill.jobs.JobState.Queued, 0u64) == "{\"state\":\"queued\",\"attempt\":0}"
+    assert job_event_payload(mill.jobs.JobState.Leased, 3u64) == "{\"state\":\"leased\",\"attempt\":3}"
+    assert job_event_payload(mill.jobs.JobState.TimedOut, 4u64) == "{\"state\":\"timed_out\",\"attempt\":4}"
+    for state in all_states() {
+        let payload: str = job_event_payload(state, 7u64)
+        assert payload.starts_with("{\"state\":\"")
+        assert payload.contains("\",\"attempt\":7}")
+        assert !payload.contains("transcript") && !payload.contains("diff") && !payload.contains("log")
+        assert !payload.contains("secret") && !payload.contains("prompt")
+        assert job_event_type(state) == "job.${state_name(state)}"
+    }
+    assert job_event_key("job_1", "job.queued", 0u64) == "job_1:job.queued:0"
+    assert job_event_key("job_1", "job.leased", 1u64) == "job_1:job.leased:1"
+    assert job_event_key("job_1", "job.leased", 1u64)
+        != job_event_key("job_1", "job.succeeded", 1u64)
+
+    assert ordering_key("repo_a", mill.jobs.JobKind.Issue, Option.Some { value: 42u64 })
+        == Option.Some { value: "repo_a:issue:42" }
+    assert ordering_key("repo_a", mill.jobs.JobKind.Pr, Option.Some { value: 9u64 })
+        == Option.Some { value: "repo_a:pr:9" }
+    assert ordering_key("repo_a", mill.jobs.JobKind.Schedule, Option.None).is_none()
+    assert ordering_key("repo_a", mill.jobs.JobKind.Issue, Option.None).is_none()
+    assert ordering_group(Option.Some { value: "repo_a:issue:1" }, "job", "job_1") == "repo_a:issue:1"
+    assert ordering_group(Option.None, "job", "job_1") == "job:job_1"
+}
+
+test "outbox claim and expiry plans preserve ordering, locking and due rechecks" {
+    assert SQL_CLAIM_OUTBOX.contains("DISTINCT ON (COALESCE(ordering_key, aggregate_type || ':' || aggregate_id))")
+    assert SQL_CLAIM_OUTBOX.contains("FOR UPDATE OF o SKIP LOCKED")
+    assert SQL_CLAIM_OUTBOX.contains("updated AS (UPDATE outbox")
+    assert SQL_CLAIM_OUTBOX.contains("FROM updated ORDER BY id ASC")
+    assert SQL_CLAIM_OUTBOX.contains("WHERE o.workspace_id = $1 AND o.dispatched_at IS NULL")
+    assert SQL_CLAIM_OUTBOX.contains("WHERE o.id = p.id AND o.workspace_id = $1 AND o.dispatched_at IS NULL")
+    assert SQL_ADVISORY_LOCK_ORDERING.contains("pg_advisory_xact_lock")
+    assert SQL_FIND_ACTIVE_LEASE.contains("(expires_at <= now())")
+    assert SQL_FIND_ACTIVE_LEASE.contains("FOR UPDATE")
+    assert SQL_DUE_LEASES.contains("project_id")
+    assert SQL_DUE_LEASES.contains("expires_at <= now()")
+    assert SQL_JOB_STATE_ONE.contains("workspace_id = $1")
+    assert SQL_FIND_ACTIVE_JOB.contains("project_id, repo_id")
+}
+
+test "schema identifier validation rejects injection" {
+    assert schema_ident_ok("weft_test_abc_123")
+    assert !schema_ident_ok("")
+    assert !schema_ident_ok("1abc")
+    assert !schema_ident_ok("Upper")
+    assert !schema_ident_ok("public; DROP SCHEMA public")
+    assert !schema_ident_ok("public\"")
+    assert !schema_ident_ok("a-b")
+    assert !schema_ident_ok("a.b")
+    let long = "a".repeat(64u64)
+    assert !schema_ident_ok(long)
+}
+
+test "every tenant SQL statement is parameterized and workspace scoped" {
+    let queries: Vec<str> = [
+        SQL_FIND_DELIVERY,
+        SQL_FIND_ACTIVE_JOB,
+        SQL_INSERT_JOB,
+        SQL_INSERT_DELIVERY,
+        SQL_INSERT_OUTBOX,
+        SQL_SELECT_JOB_FOR_LEASE,
+        SQL_NEXT_EPOCH,
+        SQL_INSERT_LEASE,
+        SQL_MARK_LEASED,
+        SQL_SELECT_JOB_STATE,
+        SQL_FIND_ACTIVE_LEASE,
+        SQL_MARK_RUNNING,
+        SQL_RENEW_LEASE,
+        SQL_RELEASE_LEASE,
+        SQL_COMPLETE_JOB,
+        SQL_EXPIRE_LEASE,
+        SQL_REQUEUE_JOB,
+        SQL_TIMEOUT_JOB,
+        SQL_DUE_LEASES,
+        SQL_POLL_OUTBOX,
+        SQL_CLAIM_OUTBOX,
+        SQL_DISPATCH_OUTBOX,
+        SQL_JOB_ORDER,
+        SQL_JOB_STATE_ONE,
+    ].to_vec()
+    for sql in queries {
+        assert sql.contains("workspace_id")
+        assert sql.contains("$1")
+        assert !sql.contains(";")
+    }
+    assert SQL_ADVISORY_LOCK_DELIVERY.contains("$1")
+        && SQL_ADVISORY_LOCK_DELIVERY.contains("$2")
+        && SQL_ADVISORY_LOCK_DELIVERY.contains("pg_advisory_xact_lock")
+    assert SQL_ADVISORY_LOCK_ORDERING.contains("$1")
+        && SQL_ADVISORY_LOCK_ORDERING.contains("$2")
+        && SQL_ADVISORY_LOCK_ORDERING.contains("pg_advisory_xact_lock")
+    assert SQL_INSERT_JOB.contains("ON CONFLICT (workspace_id, job_key)")
+    assert SQL_FIND_ACTIVE_JOB.contains("state IN ('queued', 'leased', 'running')")
+    assert SQL_RENEW_LEASE.contains("expires_at > now()")
+    assert SQL_REQUEUE_JOB.contains("requeue_count = 0")
+    assert SQL_TIMEOUT_JOB.contains("state = 'timed_out'")
+    assert SQL_CLAIM_OUTBOX.contains("FOR UPDATE OF o SKIP LOCKED")
+    assert SQL_DISPATCH_OUTBOX.contains("dispatched_at IS NULL")
+    assert !SQL_SET_SCHEMA.contains("search_path =") && SQL_SET_SCHEMA.contains("$1")
+    assert SQL_CURRENT_SCHEMA == "SELECT current_schema()"
+    assert !SQL_INSERT_OUTBOX.contains("transcript") && !SQL_INSERT_OUTBOX.contains("payload text")
+}

@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.store_it
+
+// The live Postgres integration driver is exercised by scripts/testing/postgres_store.py against
+// a disposable local schema. This offline test keeps R-08 and checks the store surface it relies
+// on without opening a database connection.
+
+test "integration driver relies on validated schema and typed outbox payload helpers" {
+    assert mill.store.schema_ident_ok("weft_test_1")
+    assert !mill.store.schema_ident_ok("bad schema")
+    assert mill.store.job_event_payload(mill.jobs.JobState.Queued, 0u64)
+        == "{\"state\":\"queued\",\"attempt\":0}"
+    assert mill.store.job_event_key("job_1", "job.queued", 0u64)
+        == "job_1:job.queued:0"
+}
