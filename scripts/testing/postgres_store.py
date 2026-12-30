@@ -42,30 +42,44 @@ INSERT INTO workspace (id, name) VALUES
     ('ws_a', 'Workspace A'),
     ('ws_b', 'Workspace B'),
     ('ws_c', 'Workspace C'),
-    ('ws_d', 'Workspace D');
+    ('ws_d', 'Workspace D'),
+    ('ws_e', 'Workspace E');
 INSERT INTO project (id, workspace_id, name) VALUES
     ('proj_a', 'ws_a', 'Project A'),
     ('proj_a2', 'ws_a', 'Project A2'),
     ('proj_b', 'ws_b', 'Project B'),
     ('proj_c', 'ws_c', 'Project C'),
-    ('proj_d', 'ws_d', 'Project D');
+    ('proj_d', 'ws_d', 'Project D'),
+    ('proj_e', 'ws_e', 'Project E');
 INSERT INTO repository (id, workspace_id, full_name) VALUES
     ('repo_a', 'ws_a', 'Weftsh/mill'),
     ('repo_move', 'ws_a', 'Weftsh/move'),
     ('repo_b', 'ws_b', 'Weftsh/mill'),
     ('repo_c', 'ws_c', 'Weftsh/c'),
-    ('repo_d', 'ws_d', 'Weftsh/d');
+    ('repo_d', 'ws_d', 'Weftsh/d'),
+    ('repo_e', 'ws_e', 'Weftsh/stress');
 INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
     ('ws_a', 'proj_a', 'repo_a'),
     ('ws_a', 'proj_a', 'repo_move'),
     ('ws_b', 'proj_b', 'repo_b'),
     ('ws_c', 'proj_c', 'repo_c'),
-    ('ws_d', 'proj_d', 'repo_d');
+    ('ws_d', 'proj_d', 'repo_d'),
+    ('ws_e', 'proj_e', 'repo_e');
 INSERT INTO server (id, workspace_id, name) VALUES
     ('srv_a', 'ws_a', 'server-a'),
     ('srv_b', 'ws_b', 'server-b'),
     ('srv_c', 'ws_c', 'server-c'),
-    ('srv_d', 'ws_d', 'server-d');
+    ('srv_d', 'ws_d', 'server-d'),
+    ('srv_e', 'ws_e', 'server-e');
+CREATE TABLE store_it_dispatch_log (
+    seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    workspace_id text NOT NULL,
+    outbox_id bigint NOT NULL,
+    aggregate_id text NOT NULL,
+    event_type text NOT NULL,
+    already_dispatched boolean NOT NULL,
+    marked_ok boolean NOT NULL
+);
 """
 
 
@@ -324,6 +338,91 @@ def run_concurrency_checks(probe: Path, base_env: dict[str, str], psql: Psql) ->
         record(ok, "claim after head dispatch advances FIFO to the next event", match.group(0) if match else after)
     except Exception as exc:  # noqa: BLE001
         record(False, "claim after head dispatch advances FIFO to the next event", psql.redact(str(exc)))
+
+    # Multi-dispatcher concurrent claim/dispatch stress: 12 workers hammer 96 events across
+    # three ordering groups, each claim + mark committed in one transaction. A claimed row
+    # must never already be dispatched, and each issue's events must dispatch in FIFO order.
+    first_recorded = False
+    second_recorded = False
+    workers: list[subprocess.Popen[str]] = []
+    try:
+        setup = run_scenario(probe, base_env, "stress_setup", psql, timeout=120)
+        match = re.search(r"STRESS_SETUP jobs=(\d+) events=(\d+)", setup)
+        if not match or match.group(1) != "24" or match.group(2) != "96":
+            raise CheckFailure(f"stress setup output unexpected: {setup}")
+        for _ in range(12):
+            workers.append(
+                subprocess.Popen(
+                    [str(probe)],
+                    cwd=str(ROOT),
+                    env=scenario_env(base_env, "dispatch_worker"),
+                    text=True,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+            )
+        worker_outputs: list[str] = []
+        for worker in workers:
+            try:
+                out, err = worker.communicate(timeout=90)
+            except subprocess.TimeoutExpired:
+                worker.kill()
+                out, err = worker.communicate()
+                raise CheckFailure(f"dispatch worker timed out: {psql.redact((out or '') + (err or ''))}") from None
+            text = psql.redact((out or "") + (err or ""))
+            if worker.returncode != 0:
+                raise CheckFailure(f"dispatch worker exited {worker.returncode}: {text}")
+            worker_outputs.append(text)
+        processed_sum = sum(
+            int(value)
+            for value in re.findall(r"DISPATCH_WORKER processed=(\d+)", "\n".join(worker_outputs))
+        )
+        summary = psql.scalar(
+            "SELECT count(*) || ':' || count(*) FILTER (WHERE already_dispatched) || ':' || "
+            "count(*) FILTER (WHERE NOT marked_ok) || ':' || count(DISTINCT outbox_id) "
+            "FROM store_it_dispatch_log WHERE workspace_id = 'ws_e';"
+        )
+        record(
+            summary == "96:0:0:96" and processed_sum == 96,
+            "multi-dispatcher claim/dispatch stress: no already-dispatched event returned",
+            f"log={summary} processed={processed_sum}",
+        )
+        first_recorded = True
+        rows = psql.rows(
+            "SELECT o.ordering_key || '|' || l.aggregate_id || ':' || l.event_type "
+            "FROM store_it_dispatch_log l JOIN outbox o ON o.id = l.outbox_id "
+            "WHERE l.workspace_id = 'ws_e' ORDER BY l.seq;"
+        )
+        by_group: dict[str, list[str]] = {}
+        for line in rows:
+            key, label = line.split("|", 1)
+            by_group.setdefault(key, []).append(label)
+        expected: dict[str, list[str]] = {}
+        for issue_i in range(3):
+            number = 301 + issue_i
+            key = f"repo_e:issue:{number}"
+            labels: list[str] = []
+            for stage_i in range(8):
+                job = f"job_stress_{issue_i}_{stage_i}"
+                for event_type in ("job.queued", "job.leased", "job.running", "job.succeeded"):
+                    labels.append(f"{job}:{event_type}")
+            expected[key] = labels
+        record(
+            by_group == expected,
+            "multi-dispatcher claim/dispatch stress: per-issue FIFO and no starvation",
+            f"groups={len(by_group)} rows={len(rows)}",
+        )
+        second_recorded = True
+    except Exception as exc:  # noqa: BLE001
+        detail = psql.redact(str(exc))
+        if not first_recorded:
+            record(False, "multi-dispatcher claim/dispatch stress: no already-dispatched event returned", detail)
+        if not second_recorded:
+            record(False, "multi-dispatcher claim/dispatch stress: per-issue FIFO and no starvation", detail)
+    finally:
+        for worker in workers:
+            kill_proc(worker)
 
     return passed, failed
 
