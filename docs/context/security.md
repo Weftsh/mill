@@ -2,7 +2,7 @@
 id: CTX-SECURITY
 status: active
 summary: Task packet for identity, approvals, secrets and PostHog signing.
-requirements: [PRD-11, PRD-12, PRD-18, PRD-20, PRD-34]
+requirements: [PRD-11, PRD-12, PRD-18, PRD-20, PRD-34, PRD-36]
 depends_on: [TRD-08, TRD-10, INV-SECURITY]
 ---
 
