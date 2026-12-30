@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.budget
+
+// Project budget ledger (ADR-0006, TRD-11). All money is integer micro-USD.
+//
+// These are pure transitions. The store that persists them must apply each one atomically
+// (the returned project and reservation together, in one project transaction) and must never
+// replay an old reservation value, or the exactly-once release guarantee does not hold.
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SoftGate {
+    Clear,
+    Paused,
+    Acked,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Window {
+    Daily,
+    Monthly,
+}
+
+/// One budget period. `None` caps mean no cap. `reserved` is the unused remainder of open
+/// reservations; `overrun` is the part of `spent` that was not covered by a reservation.
+/// `hard_stop` is latched until the period resets or its hard cap is raised.
+@derive(Copy, Eq, Hash, Show)
+pub struct Period {
+    pub soft: Option<u64>,
+    pub hard: Option<u64>,
+    pub reserved: u64,
+    pub spent: u64,
+    pub overrun: u64,
+    pub hard_stop: bool,
+    pub gate: SoftGate,
+}
+
+/// `margin` is how close recorded spend may get to a hard cap before running jobs are
+/// interrupted; it should cover one final model response.
+@derive(Copy, Eq, Hash, Show)
+pub struct Project {
+    pub daily: Period,
+    pub monthly: Period,
+    pub margin: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Reservation {
+    pub amount: u64,
+    pub remaining: u64,
+    pub recorded: u64,
+    pub open: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Step {
+    pub project: Project,
+    pub reservation: Reservation,
+}
+
+/// Provider-side hard cap that bounds metering lag.
+pub enum Backstop {
+    Missing,
+    ProviderCap { cap_ref: str },
+    DedicatedKey { key_ref: str, cap_micro_usd: u64 },
+}
+
+/// Limits the worker broker enforces on a job.
+@derive(Copy, Eq, Show)
+pub struct JobCaps {
+    pub max_tokens: Option<u64>,
+    pub max_time_secs: Option<u64>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum LeaseBlock {
+    MissingBackstop,
+    MissingTokenCap,
+    MissingTimeCap,
+}
+
+pub fn new_period(soft: Option<u64>, hard: Option<u64>) -> Period {
+    Period { soft: soft, hard: hard, reserved: 0u64, spent: 0u64, overrun: 0u64, hard_stop: false, gate: SoftGate.Clear }
+}
+
+pub fn new_project(daily: Period, monthly: Period, margin: u64) -> Project {
+    Project { daily: daily, monthly: monthly, margin: margin }
+}
+
+pub fn has_hard_cap(p: Project) -> bool {
+    (p.daily.hard is Option.Some { value: _ }) || (p.monthly.hard is Option.Some { value: _ })
+}
+
+priv fn backstop_ok(b: Backstop) -> bool {
+    match (b) {
+        Backstop.Missing => false,
+        Backstop.ProviderCap { cap_ref } => cap_ref.len() > 0u64,
+        Backstop.DedicatedKey { key_ref, cap_micro_usd } => key_ref.len() > 0u64 && cap_micro_usd > 0u64,
+    }
+}
+
+priv fn positive(limit: Option<u64>) -> bool {
+    match limit {
+        Option.Some { value } => value > 0u64,
+        Option.None => false,
+    }
+}
+
+/// Why this project and job may not be leased at all, independent of spend. Checks presence
+/// only: whether a referenced provider cap really exists is for the worker/provider adapter.
+pub fn lease_block(p: Project, backstop: Backstop, caps: JobCaps) -> Option<LeaseBlock> {
+    if has_hard_cap(p) && !backstop_ok(backstop) { return Option.Some { value: LeaseBlock.MissingBackstop } }
+    if !positive(caps.max_tokens) { return Option.Some { value: LeaseBlock.MissingTokenCap } }
+    if !positive(caps.max_time_secs) { return Option.Some { value: LeaseBlock.MissingTimeCap } }
+    Option.None
+}
+
+priv fn soft_paused(p: Project) -> bool {
+    p.daily.gate == SoftGate.Paused || p.monthly.gate == SoftGate.Paused
+}
+
+pub fn hard_stopped(p: Project) -> bool {
+    p.daily.hard_stop || p.monthly.hard_stop
+}
+
+pub fn can_dispatch(p: Project) -> bool {
+    !soft_paused(p) && !hard_stopped(p)
+}
+
+pub fn should_interrupt(p: Project, r: Reservation) -> bool {
+    r.open && hard_stopped(p)
+}
+
+priv fn fits(w: Period, amount: u64) -> bool {
+    match w.hard {
+        Option.Some { value } => {
+            let committed: u64 = w.spent + w.reserved
+            committed <= value && amount <= value - committed
+        }
+        Option.None => true,
+    }
+}
+
+priv fn near_hard(w: Period, margin: u64) -> bool {
+    match w.hard {
+        Option.Some { value } => {
+            let close: bool = w.spent > 0u64 && (margin >= value || w.spent >= value - margin)
+            close || w.spent + w.reserved > value
+        }
+        Option.None => false,
+    }
+}
+
+/// The only way to start an attempt: primary, retry, escalation, failover and feedback
+/// classification all reserve here, against both periods at once.
+pub fn reserve(p: Project, backstop: Backstop, caps: JobCaps, amount: u64) -> Option<Step> {
+    if lease_block(p, backstop, caps) is Option.Some { value: _ } { return Option.None }
+    if amount == 0u64 || !can_dispatch(p) { return Option.None }
+    if !fits(p.daily, amount) || !fits(p.monthly, amount) { return Option.None }
+    let next: Project = p
+    next.daily.reserved = p.daily.reserved + amount
+    next.monthly.reserved = p.monthly.reserved + amount
+    let r = Reservation { amount: amount, remaining: amount, recorded: 0u64, open: true }
+    Option.Some { value: Step { project: next, reservation: r } }
+}
+
+priv fn charge(w: Period, covered: u64, cost: u64, margin: u64) -> Period {
+    let next: Period = w
+    next.reserved = w.reserved - covered
+    next.spent = w.spent + cost
+    next.overrun = w.overrun + (cost - covered)
+    if near_hard(next, margin) { next.hard_stop = true }
+    match w.soft {
+        Option.Some { value } => {
+            if next.spent >= value && w.gate == SoftGate.Clear { next.gate = SoftGate.Paused }
+        }
+        Option.None => {}
+    }
+    next
+}
+
+/// Records usage on an open reservation. Usage that already happened is never refused for
+/// being over the reservation or a cap; the excess is tracked as `overrun`.
+pub fn record(p: Project, r: Reservation, cost: u64) -> Option<Step> {
+    if !r.open || cost == 0u64 { return Option.None }
+    let covered: u64 = if cost < r.remaining { cost } else { r.remaining }
+    if covered > p.daily.reserved || covered > p.monthly.reserved { return Option.None }
+    let next: Project = p
+    next.daily = charge(p.daily, covered, cost, p.margin)
+    next.monthly = charge(p.monthly, covered, cost, p.margin)
+    let res = Reservation { amount: r.amount, remaining: r.remaining - covered, recorded: r.recorded + cost, open: true }
+    Option.Some { value: Step { project: next, reservation: res } }
+}
+
+/// Ends an attempt and releases its unused remainder. A closed reservation returns `None`.
+pub fn close(p: Project, r: Reservation) -> Option<Step> {
+    if !r.open || r.remaining > p.daily.reserved || r.remaining > p.monthly.reserved { return Option.None }
+    let next: Project = p
+    next.daily.reserved = p.daily.reserved - r.remaining
+    next.monthly.reserved = p.monthly.reserved - r.remaining
+    let res = Reservation { amount: r.amount, remaining: 0u64, recorded: r.recorded, open: false }
+    Option.Some { value: Step { project: next, reservation: res } }
+}
+
+/// For an attempt whose usage was lost: counts the whole remainder as (estimated) spend and
+/// closes it (TRD-11).
+pub fn settle_estimated(p: Project, r: Reservation) -> Option<Step> {
+    if !r.open { return Option.None }
+    if r.remaining == 0u64 { return close(p, r) }
+    match record(p, r, r.remaining) {
+        Option.Some { value } => close(value.project, value.reservation),
+        Option.None => Option.None,
+    }
+}
+
+priv fn roll(w: Period, margin: u64) -> Period {
+    let next: Period = w
+    next.spent = 0u64
+    next.overrun = 0u64
+    next.hard_stop = false
+    if w.gate == SoftGate.Acked { next.gate = SoftGate.Clear }
+    if near_hard(next, margin) { next.hard_stop = true }
+    next
+}
+
+/// Starts a new period. Open reservations carry over; a soft pause still needs the owner.
+pub fn reset(p: Project, window: Window) -> Project {
+    let next: Project = p
+    match (window) {
+        Window.Daily => { next.daily = roll(p.daily, p.margin) }
+        Window.Monthly => { next.monthly = roll(p.monthly, p.margin) }
+    }
+    next
+}
+
+// A pause carried into a new period must not count as an acknowledgement of that period.
+priv fn acked(w: Period) -> SoftGate {
+    if w.gate != SoftGate.Paused { return w.gate }
+    match w.soft {
+        Option.Some { value } => if w.spent >= value { SoftGate.Acked } else { SoftGate.Clear },
+        Option.None => SoftGate.Clear,
+    }
+}
+
+/// Owner acknowledges a soft pause. Does not lift a hard stop.
+pub fn resume(p: Project) -> Option<Project> {
+    if !soft_paused(p) { return Option.None }
+    let next: Project = p
+    next.daily.gate = acked(p.daily)
+    next.monthly.gate = acked(p.monthly)
+    Option.Some { value: next }
+}
+
+priv fn raised(w: Period, to: u64, margin: u64) -> Option<Period> {
+    match w.hard {
+        Option.Some { value } => {
+            if to <= value { return Option.None }
+            let next: Period = w
+            next.hard = Option.Some { value: to }
+            next.hard_stop = near_hard(next, margin)
+            Option.Some { value: next }
+        }
+        Option.None => Option.None,
+    }
+}
+
+/// Owner raises one period's hard cap. Lowering or adding a cap is not handled here.
+pub fn raise_hard(p: Project, window: Window, to: u64) -> Option<Project> {
+    let next: Project = p
+    match (window) {
+        Window.Daily => match raised(p.daily, to, p.margin) {
+            Option.Some { value } => { next.daily = value }
+            Option.None => return Option.None,
+        },
+        Window.Monthly => match raised(p.monthly, to, p.margin) {
+            Option.Some { value } => { next.monthly = value }
+            Option.None => return Option.None,
+        },
+    }
+    Option.Some { value: next }
+}

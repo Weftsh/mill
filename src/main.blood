@@ -1,7 +1,29 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 namespace mill
 
+// No dispatcher exists yet, so startup runs one budget lifecycle through the ledger and traps
+// if it misbehaves.
+priv fn budget_self_check() -> bool {
+    let cap = Option.Some { value: 100u64 }
+    let project = mill.budget.new_project(
+        mill.budget.new_period(Option.Some { value: 1u64 }, cap),
+        mill.budget.new_period(Option.None, cap),
+        10u64,
+    )
+    let backstop = mill.budget.Backstop.ProviderCap { cap_ref: "self-check" }
+    let caps = mill.budget.JobCaps { max_tokens: Option.Some { value: 1u64 }, max_time_secs: Option.Some { value: 1u64 } }
+    let .Some { value: first } = mill.budget.reserve(project, backstop, caps, 90u64) else { return false }
+    let .Some { value: used } = mill.budget.record(first.project, first.reservation, 90u64) else { return false }
+    if !mill.budget.should_interrupt(used.project, used.reservation) { return false }
+    let .Some { value: done } = mill.budget.settle_estimated(used.project, used.reservation) else { return false }
+    let .Some { value: resumed } = mill.budget.resume(done.project) else { return false }
+    let .Some { value: raised } = mill.budget.raise_hard(resumed, mill.budget.Window.Daily, 200u64) else { return false }
+    let next = mill.budget.reset(mill.budget.reset(raised, mill.budget.Window.Daily), mill.budget.Window.Monthly)
+    mill.budget.can_dispatch(next) && next.daily.reserved == 0u64 && next.monthly.spent == 0u64
+}
+
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    assert budget_self_check()
     let cap: u64 = mill.slots.compute_slots(4u64, 7u64, 60u64, Option.None)
     let leased: u64 = mill.slots.lease(cap, 0u64, 3u64) ?? 0u64
     let released: u64 = mill.slots.release(leased, 3u64) ?? 0u64
