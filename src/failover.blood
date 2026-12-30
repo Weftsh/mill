@@ -137,8 +137,9 @@ pub fn claim_on_start(k: KeyState, job: u64, now: u64) -> KeyState {
 }
 
 /// A usage limit (re)starts the cooldown. A later end time is never shortened. A limit
-/// reported by another job while a probe is in flight keeps that probe claimed; only the
-/// probing job's own limit replaces the claim.
+/// reported by another job while a probe is in flight keeps that probe claimed and keeps
+/// the later end time pending; only the probing job's own limit replaces the claim. A
+/// successful probe clears the cooldown and discards any pending end from another job.
 pub fn on_limit(k: KeyState, job: u64, until: u64) -> KeyState {
     match (k.cooldown) {
         Cooldown.Probing { job: owner, until: pending } => {
@@ -157,7 +158,8 @@ pub fn on_limit(k: KeyState, job: u64, until: u64) -> KeyState {
     }
 }
 
-/// The provider answered (success or a quality failure). Only the probe clears a cooldown.
+/// The provider answered (success or a quality failure). Only the probe clears a cooldown;
+/// a successful probe discards any pending end recorded from another job's limit.
 pub fn on_response(k: KeyState, job: u64) -> KeyState {
     match (k.cooldown) {
         Cooldown.Probing { job: owner, until: _ } => if owner == job {

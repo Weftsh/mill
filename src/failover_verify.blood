@@ -21,6 +21,7 @@ namespace mill.failover
 /// 10 the probe is not claimed, so a second job probes too
 /// 11 a failed probe leaves the key clear
 /// 12 another job's limit overwrites an active probe claim (ProbeModel)
+/// 13 another job's limit keeps the probe claim but drops the pending cooldown end (ProbeModel)
 @derive(Copy)
 struct FailoverModel {
     pub bug: u8,
@@ -679,6 +680,8 @@ impl verify.Model<ProbeState, ProbeAct> for ProbeModel {
             if !s.key.unhealthy {
                 let updated: KeyState = if m.bug == 12u8 && has_pending_probe(s.key) && s.ghost != job + 1u64 {
                     old_on_limit(s.key, COOL_TICKS)
+                } else if m.bug == 13u8 && has_pending_probe(s.key) && s.ghost != job + 1u64 {
+                    s.key
                 } else {
                     on_limit(s.key, job, COOL_TICKS)
                 }
@@ -706,6 +709,8 @@ impl verify.Model<ProbeState, ProbeAct> for ProbeModel {
                 if s.key.unhealthy { return Option.None }
                 let updated: KeyState = if m.bug == 12u8 && has_pending_probe(s.key) && s.ghost != job + 1u64 {
                     old_on_limit(s.key, COOL_TICKS)
+                } else if m.bug == 13u8 && has_pending_probe(s.key) && s.ghost != job + 1u64 {
+                    s.key
                 } else {
                     on_limit(s.key, job, COOL_TICKS)
                 }
@@ -772,8 +777,11 @@ test "INV-ROUTE-3: exhaustive probe ownership model catches another job's limit 
     reach.assert_all()
     let mutant = verify.spec<ProbeModel, ProbeState, ProbeAct>(ProbeModel { bug: 12u8 })
         .try_explore(.{ name: "failover_probe_owner_bug" }).verdict
+    let cooldown_mutant = verify.spec<ProbeModel, ProbeState, ProbeAct>(ProbeModel { bug: 13u8 })
+        .try_explore(.{ name: "failover_probe_owner_cooldown_bug" }).verdict
     verify.assert_all_break([
         verify.breaks("other-job-limit-keeps-probe", mutant, op: .Some("INV-ROUTE-3"), kind: .Some(verify.FailureKind.Custom("single-probe"))),
+        verify.breaks("other-job-limit-keeps-cooldown", cooldown_mutant, op: .Some("INV-ROUTE-3"), kind: .Some(verify.FailureKind.Custom("probe-keeps-cooldown"))),
     ])
 }
 
