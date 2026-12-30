@@ -1,0 +1,1411 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+"""Postgres control-plane schema and constraint integration test.
+
+Requires WEFT_TEST_DATABASE_URL to point at a local Postgres database. The
+script creates a unique temporary schema, applies every SQL migration from
+db/migrations/ inside it, verifies the metadata-only schema contract and
+Postgres constraints/transactions, then drops only that temporary schema.
+
+Usage:
+  WEFT_TEST_DATABASE_URL='<local Postgres connection URL>' \
+    python3 scripts/testing/postgres_schema.py
+
+Set PSQL to override the psql binary path if it is not on PATH. No credential
+is stored in this repository; use a disposable local database.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import parse_qs, unquote
+
+ROOT = Path(__file__).resolve().parents[2]
+MIGRATIONS_DIR = ROOT / "db" / "migrations"
+
+REQUIRED_TABLES = {
+    "workspace",
+    "project",
+    "project_repo",
+    "repository",
+    "server",
+    "server_release",
+    "release",
+    "job",
+    "job_attempt",
+    "job_usage",
+    "delivery",
+    "lease",
+    "outbox",
+    "failover_event",
+    "provider_cooldown",
+    "job_checkpoint_meta",
+    "posthog_project_mapping",
+    "posthog_issue_mapping",
+    "repo_environment_meta",
+    "setup_run_meta",
+}
+
+REQUIRED_COLUMNS = {
+    "workspace": {
+        "id", "name", "slug", "plan", "review_token_configured", "review_token_ref",
+        "qa_token_configured", "qa_token_ref", "build_token_configured", "build_token_ref",
+        "merge_token_configured", "merge_token_ref", "ops_token_configured", "ops_token_ref",
+        "created_at", "updated_at",
+    },
+    "project": {
+        "id", "workspace_id", "name", "daily_soft_micro_usd", "daily_hard_micro_usd",
+        "monthly_soft_micro_usd", "monthly_hard_micro_usd", "timezone", "model_credential_refs",
+        "hard_cap_backstop_mode", "hard_cap_backstop_ref", "slack_channel",
+        "posthog_connection_id", "scoreboard_daily", "scoreboard_weekly", "created_at", "updated_at",
+    },
+    "project_repo": {"workspace_id", "project_id", "repo_id", "created_at"},
+    "repository": {"id", "workspace_id", "github_repo_id", "full_name", "default_branch", "installation_id"},
+    "server": {
+        "id", "workspace_id", "name", "status", "channel", "delivery_mode", "current_release_id",
+        "previous_release_id", "current_version", "previous_version", "total_slots", "leased_slots",
+        "reserved_slots", "last_heartbeat_at", "metadata",
+    },
+    "release": {
+        "id", "version", "channel", "manifest_sha256", "opencode_image", "worker_version",
+        "min_compatible_version", "changelog", "signature", "published_at",
+    },
+    "server_release": {
+        "id", "workspace_id", "server_id", "release_id", "channel", "delivery_mode", "status",
+        "offered_at", "staged_at", "activated_at", "failed_at", "error_class",
+    },
+    "job": {
+        "id", "workspace_id", "project_id", "repo_id", "job_key", "kind", "number", "stage",
+        "head_sha", "schedule_slot", "state", "priority", "hold", "delivery_id",
+        "release_version", "model", "provider", "error_class", "failover_count", "requeue_count",
+        "max_tokens", "max_time_seconds", "created_at", "updated_at", "queued_at", "started_at",
+        "finished_at",
+    },
+    "job_attempt": {
+        "id", "workspace_id", "project_id", "repo_id", "job_id", "attempt", "state",
+        "server_id", "worker_id", "provider", "model", "release_version", "error_class",
+        "started_at", "finished_at",
+    },
+    "job_usage": {
+        "id", "run_id", "attempt", "workspace_id", "project_id", "repo_id", "stage", "model",
+        "input_tokens", "cached_tokens", "output_tokens", "est_cost_micro_usd", "billing_kind",
+        "price_table_version", "estimated", "recorded_at",
+    },
+    "delivery": {
+        "delivery_id", "workspace_id", "project_id", "repository_id", "source", "event_kind",
+        "event_key", "payload_sha256", "status", "job_id", "received_at", "processed_at",
+    },
+    "lease": {
+        "id", "workspace_id", "project_id", "job_id", "attempt", "server_id", "worker_id",
+        "state", "acquired_at", "heartbeat_at", "expires_at", "released_at", "expired_at",
+    },
+    "outbox": {
+        "id", "workspace_id", "project_id", "aggregate_type", "aggregate_id", "event_type",
+        "event_key", "ordering_key", "payload", "created_at", "dispatched_at", "attempts",
+        "last_error_class",
+    },
+    "failover_event": {
+        "id", "workspace_id", "project_id", "job_id", "attempt", "from_provider", "from_model",
+        "to_provider", "to_model", "reason_class", "created_at",
+    },
+    "provider_cooldown": {
+        "id", "workspace_id", "provider", "model", "state", "reason_class", "started_at",
+        "ends_at", "probe_claimed_at", "cleared_at", "updated_at",
+    },
+    "job_checkpoint_meta": {
+        "id", "workspace_id", "project_id", "job_id", "attempt", "checkpoint_seq", "server_id",
+        "location_ref", "size_bytes", "sha256", "created_at",
+    },
+    "posthog_project_mapping": {
+        "workspace_id", "project_id", "posthog_host", "posthog_project_id", "api_key_ref",
+        "webhook_secret_ref", "created_at", "updated_at",
+    },
+    "posthog_issue_mapping": {
+        "id", "workspace_id", "project_id", "repo_id", "mapping_key", "posthog_issue_id",
+        "github_issue_number", "delivery_id", "state", "last_github_update_at",
+    },
+    "repo_environment_meta": {
+        "workspace_id", "project_id", "repo_id", "profile_hash", "profile_version",
+        "last_test_status", "last_test_at", "error_class", "metadata", "updated_at",
+    },
+    "setup_run_meta": {
+        "id", "workspace_id", "project_id", "repo_id", "job_id", "server_id", "attempt",
+        "purpose", "status", "exit_code", "error_class", "duration_ms", "profile_hash",
+        "started_at", "finished_at", "created_at",
+    },
+}
+
+MONEY_COLUMNS = {
+    "project": (
+        "daily_soft_micro_usd",
+        "daily_hard_micro_usd",
+        "monthly_soft_micro_usd",
+        "monthly_hard_micro_usd",
+    ),
+    "job_usage": ("est_cost_micro_usd",),
+}
+
+FORBIDDEN_CONTENT_COLUMN = re.compile(
+    r"(?:^|_)(?:transcript|transcripts|diff|diffs|log|logs|log_tail|prompt|prompts|"
+    r"content|contents|stdout|stderr|raw_body|body|body_text|session_content|session_data)(?:_|$)",
+    re.IGNORECASE,
+)
+
+# Raw secret/credential value columns are forbidden. Explicit secret-store
+# references (`*_ref`), configured-status booleans (`*_configured`) and token
+# usage counters (`input_tokens`, `cached_tokens`, `output_tokens`) are allowed.
+FORBIDDEN_SECRET_COLUMN = re.compile(
+    r"(?:^|_)(?:password|passwd|pwd|passphrase|secret|secrets|token|api_key|apikey|"
+    r"private_key|access_key|secret_key|client_key|signing_key|credential|credentials|"
+    r"cookie|cookies|bearer|auth|authorization|auth_token|webhook_secret|client_secret)(?:_|$)",
+    re.IGNORECASE,
+)
+ALLOWED_SECRET_METADATA_SUFFIXES = ("_ref", "_refs", "_configured")
+
+ALLOWED_QUERY_ENV = {
+    "sslmode": "PGSSLMODE",
+    "sslrootcert": "PGSSLROOTCERT",
+    "sslcert": "PGSSLCERT",
+    "sslkey": "PGSSLKEY",
+    "connect_timeout": "PGCONNECT_TIMEOUT",
+    "application_name": "PGAPPNAME",
+    "target_session_attrs": "PGTARGETSESSIONATTRS",
+    "channel_binding": "PGCHANNELBINDING",
+}
+
+
+class CheckFailure(Exception):
+    pass
+
+
+def is_forbidden_secret_column(column_name: str) -> bool:
+    lowered = column_name.lower()
+    if lowered.endswith(ALLOWED_SECRET_METADATA_SUFFIXES):
+        return False
+    return bool(FORBIDDEN_SECRET_COLUMN.search(lowered))
+
+
+def redact_secrets(text: str, secret_values: list[str]) -> str:
+    if not text:
+        return ""
+    out = text
+    for value in sorted({s for s in secret_values if s}, key=len, reverse=True):
+        out = out.replace(value, "<redacted>")
+    return re.sub(r"postgres(?:ql)?://\S+", "<redacted-database-url>", out, flags=re.IGNORECASE)
+
+
+def url_redaction_hints(url: str) -> list[str]:
+    """Collect the URL, userinfo and password fragments for redaction."""
+    hints = [url]
+    match = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://([^/]*)", url)
+    if match:
+        authority = match.group(1)
+        if "@" in authority:
+            userinfo = authority.rsplit("@", 1)[0]
+            hints.append(userinfo)
+            if ":" in userinfo:
+                password_part = userinfo.split(":", 1)[1]
+                hints.extend([password_part, unquote(password_part)])
+    return [hint for hint in hints if hint]
+
+
+def parse_database_url(url: str) -> tuple[dict[str, str], list[str]]:
+    """Parse the local test URL into libpq env vars without echoing URL pieces."""
+    scheme_match = re.match(r"^(postgres|postgresql)://", url)
+    if not scheme_match:
+        raise CheckFailure("WEFT_TEST_DATABASE_URL must use a Postgres URL scheme")
+    rest = url[scheme_match.end():]
+    slash = rest.find("/")
+    if slash == -1:
+        authority = rest
+        path_and_query = ""
+    else:
+        authority = rest[:slash]
+        path_and_query = rest[slash + 1:]
+    if "@" in authority:
+        userinfo, hostport = authority.rsplit("@", 1)
+    else:
+        userinfo, hostport = "", authority
+    if slash == -1 and "?" in hostport:
+        hostport, query_part = hostport.split("?", 1)
+        database_part = ""
+    elif "?" in path_and_query:
+        database_part, query_part = path_and_query.split("?", 1)
+    else:
+        database_part, query_part = path_and_query, ""
+    if userinfo:
+        if ":" in userinfo:
+            user_part, password_part = userinfo.split(":", 1)
+        else:
+            user_part, password_part = userinfo, None
+        username = unquote(user_part) if user_part else None
+        password = unquote(password_part) if password_part is not None else None
+    else:
+        username = None
+        password = None
+    if not hostport or any(ch.isspace() for ch in hostport) or "?" in hostport or "@" in hostport:
+        raise CheckFailure("WEFT_TEST_DATABASE_URL has an invalid host or port")
+    if hostport.startswith("["):
+        end = hostport.find("]")
+        if end == -1:
+            raise CheckFailure("WEFT_TEST_DATABASE_URL has an invalid host or port")
+        host = hostport[1:end]
+        suffix = hostport[end + 1:]
+        if suffix.startswith(":"):
+            port_part = suffix[1:]
+        elif suffix == "":
+            port_part = None
+        else:
+            raise CheckFailure("WEFT_TEST_DATABASE_URL has an invalid host or port")
+    else:
+        if hostport.count(":") > 1:
+            raise CheckFailure("WEFT_TEST_DATABASE_URL has an invalid host or port")
+        if ":" in hostport:
+            host, port_part = hostport.rsplit(":", 1)
+        else:
+            host, port_part = hostport, None
+    if not host:
+        raise CheckFailure("WEFT_TEST_DATABASE_URL must include a host")
+    query = parse_qs(query_part, keep_blank_values=True) if query_part else {}
+    conn_env: dict[str, str] = {}
+    for key, values in query.items():
+        lowered = key.lower()
+        if lowered == "options":
+            raise CheckFailure(
+                "WEFT_TEST_DATABASE_URL must not set libpq `options`; the harness sets search_path per session"
+            )
+        if lowered not in ALLOWED_QUERY_ENV:
+            raise CheckFailure("WEFT_TEST_DATABASE_URL contains an unsupported query parameter")
+        if len(values) != 1:
+            raise CheckFailure("WEFT_TEST_DATABASE_URL contains a duplicate query parameter")
+        conn_env[ALLOWED_QUERY_ENV[lowered]] = values[0]
+    conn_env["PGHOST"] = host
+    if port_part is not None:
+        if not port_part.isdigit():
+            raise CheckFailure("WEFT_TEST_DATABASE_URL has an invalid host or port")
+        port = int(port_part)
+        if not 1 <= port <= 65535:
+            raise CheckFailure("WEFT_TEST_DATABASE_URL has an invalid host or port")
+        conn_env["PGPORT"] = str(port)
+    if username is not None:
+        conn_env["PGUSER"] = username
+    if password is not None:
+        conn_env["PGPASSWORD"] = password
+    database = unquote(database_part)
+    if database:
+        conn_env["PGDATABASE"] = database
+    return conn_env, url_redaction_hints(url)
+
+
+class Psql:
+    def __init__(self, url: str, schema: str | None = None):
+        self.schema = schema
+        self._conn_env, self._secrets = parse_database_url(url)
+        self.binary = find_psql()
+        self.command = [self.binary, "-X", "-q", "-v", "ON_ERROR_STOP=1", "-At", "-f", "-"]
+
+    def redact(self, text: str) -> str:
+        return redact_secrets(text, self._secrets)
+
+    def _env(self, use_schema: bool) -> dict[str, str]:
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("PG")}
+        env.update(self._conn_env)
+        if use_schema and self.schema:
+            env["PGOPTIONS"] = f"-c search_path={self.schema}"
+        return env
+
+    def run(self, sql: str, *, use_schema: bool = True, check: bool = True, timeout: int = 120) -> subprocess.CompletedProcess[str]:
+        payload = sql
+        if use_schema and self.schema:
+            payload = f'SET search_path TO "{self.schema}";\n{sql}'
+        try:
+            proc = subprocess.run(
+                self.command,
+                input=payload,
+                text=True,
+                capture_output=True,
+                env=self._env(use_schema),
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            raise CheckFailure(f"psql timed out after {timeout}s") from None
+        except OSError as exc:
+            raise CheckFailure(f"could not run psql: {self.redact(str(exc))}") from None
+        if check and proc.returncode != 0:
+            detail = self.redact((proc.stderr or proc.stdout or "").strip())
+            raise CheckFailure(f"psql exited {proc.returncode}: {detail}")
+        return proc
+
+    def scalar(self, sql: str) -> str:
+        return self.run(sql).stdout.strip()
+
+    def rows(self, sql: str) -> list[str]:
+        out = self.run(sql).stdout.strip()
+        return out.splitlines() if out else []
+
+
+def find_psql() -> str:
+    override = os.environ.get("PSQL")
+    if override:
+        return override
+    found = shutil.which("psql")
+    if found:
+        return found
+    homebrew = Path("/opt/homebrew/bin/psql")
+    if homebrew.exists():
+        return str(homebrew)
+    raise CheckFailure("psql was not found; put psql on PATH or set PSQL")
+
+
+def expect_failure_block(statement: str, sqlstate_name: str, message: str) -> str:
+    return f"""
+DO $$
+BEGIN
+    BEGIN
+        {statement};
+        RAISE EXCEPTION '{message}';
+    EXCEPTION WHEN {sqlstate_name} THEN
+        NULL;
+    END;
+END
+$$;
+"""
+
+
+class Checks:
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def record(self, name: str, fn) -> None:
+        try:
+            detail = fn()
+        except Exception as exc:  # noqa: BLE001 - report every failure clearly
+            self.failed += 1
+            print(f"FAIL {name}: {exc}")
+        else:
+            self.passed += 1
+            suffix = f" ({detail})" if detail else ""
+            print(f"PASS {name}{suffix}")
+
+
+def run_checks(psql: Psql) -> int:
+    checks = Checks()
+
+    migration_files = sorted(MIGRATIONS_DIR.glob("*.sql"))
+    if not migration_files:
+        raise CheckFailure(f"no migrations found in {MIGRATIONS_DIR}")
+
+    def harness_safety_self_checks() -> str:
+        scheme = "postgres" + "ql"
+        fake_pw = "fake-" + "cred" + "-value"
+        fake_url = f"{scheme}://user:{fake_pw}@127.0.0.1:1/db"
+        probe = Psql(fake_url)
+        argv = " ".join(probe.command)
+        if fake_pw in argv or fake_url in argv:
+            raise CheckFailure("database URL or password appeared in psql argv")
+        probe_env = probe._env(True)
+        if probe_env.get("PGPASSWORD") != fake_pw:
+            raise CheckFailure("password was not passed through PGPASSWORD env")
+        redacted = probe.redact(f"failed for {fake_url} using {fake_pw}")
+        if fake_pw in redacted or fake_url in redacted:
+            raise CheckFailure("redaction left credentials in output")
+        question_secret = "FAKEpw" + "?TAILSECRET"
+        question_url = f"{scheme}://user:{question_secret}@127.0.0.1:1/db"
+        question_probe = Psql(question_url)
+        if question_probe._conn_env.get("PGPASSWORD") != question_secret:
+            raise CheckFailure("password containing unencoded ? was not parsed into PG env")
+        if "FAKEpw" in " ".join(question_probe.command) or "TAILSECRET" in " ".join(question_probe.command):
+            raise CheckFailure("password fragment appeared in psql argv")
+        question_redacted = question_probe.redact(f"failed for {question_url} using {question_secret}")
+        if "FAKEpw" in question_redacted or "TAILSECRET" in question_redacted:
+            raise CheckFailure("redaction left question-mark password fragment in output")
+        for bad_url, secret_fragment in (
+            (fake_url + "?options=-csearch_path%3Dpublic", "options"),
+            (fake_url + "?unsupported=TAILSECRET", "TAILSECRET"),
+            (question_url + "?unsupported=TAILSECRET", "TAILSECRET"),
+            (fake_url + "?sslmode=require&sslmode=disable", "require"),
+            (question_url + "?sslmode=require&sslmode=disable", "require"),
+        ):
+            try:
+                Psql(bad_url)
+            except CheckFailure as exc:
+                message = str(exc)
+                if secret_fragment in message and secret_fragment != "options":
+                    raise CheckFailure("parse error echoed URL/password fragment")
+                if "options" not in message and secret_fragment == "options":
+                    raise CheckFailure("options rejection message unclear")
+                if fake_pw in message or "FAKEpw" in message or "TAILSECRET" in message:
+                    raise CheckFailure("parse error echoed URL/password fragment")
+            else:
+                raise CheckFailure("disallowed URL parameter was accepted")
+        timeout_probe = Psql(fake_url)
+        timeout_probe.command = [sys.executable, "-c", "import time; time.sleep(5)"]
+        try:
+            timeout_probe.run("SELECT 1;", timeout=1)
+        except CheckFailure as exc:
+            if "timed out" not in str(exc) or fake_pw in str(exc) or fake_url in str(exc):
+                raise CheckFailure(f"timeout message was not safely redacted: {exc}")
+        else:
+            raise CheckFailure("timeout self-check did not time out")
+        for allowed in (
+            "review_token_ref",
+            "qa_token_ref",
+            "review_token_configured",
+            "qa_token_configured",
+            "input_tokens",
+            "api_key_ref",
+            "webhook_secret_ref",
+            "model_credential_refs",
+            "auth_ref",
+            "authorization_ref",
+            "authorization_configured",
+        ):
+            if is_forbidden_secret_column(allowed):
+                raise CheckFailure(f"allowed metadata column flagged: {allowed}")
+        for forbidden in (
+            "review_token",
+            "api_key",
+            "webhook_secret",
+            "client_secret",
+            "password",
+            "secret",
+            "token",
+            "credential",
+            "credentials",
+            "cookie",
+            "bearer",
+            "passphrase",
+            "client_key",
+            "signing_key",
+            "auth",
+            "authorization",
+        ):
+            if not is_forbidden_secret_column(forbidden):
+                raise CheckFailure(f"forbidden secret-like column missed: {forbidden}")
+        return "env-only auth, redacted errors/timeouts, unencoded-? password safe, options/query rejection, secret-name rules"
+
+    checks.record("harness secret/schema safety self-checks", harness_safety_self_checks)
+
+    def apply_migrations() -> str:
+        current = psql.scalar("SELECT current_schema();")
+        if current != psql.schema:
+            raise CheckFailure(f"session schema is {current!r}, expected {psql.schema!r}")
+        for path in migration_files:
+            psql.run(path.read_text(encoding="utf-8"))
+        current_after = psql.scalar("SELECT current_schema();")
+        if current_after != psql.schema:
+            raise CheckFailure(f"post-migration schema is {current_after!r}, expected {psql.schema!r}")
+        return ", ".join(path.name for path in migration_files)
+
+    checks.record("apply migrations inside temporary schema", apply_migrations)
+
+    def required_tables() -> str:
+        actual = set(psql.rows(
+            "SELECT table_name FROM information_schema.tables "
+            "WHERE table_schema = current_schema() AND table_type = 'BASE TABLE';"
+        ))
+        missing = sorted(REQUIRED_TABLES - actual)
+        if missing:
+            raise CheckFailure(f"missing tables: {', '.join(missing)}")
+        return f"{len(REQUIRED_TABLES)} tables"
+
+    checks.record("required metadata tables", required_tables)
+
+    def required_columns() -> str:
+        rows = psql.rows(
+            "SELECT table_name || '.' || column_name FROM information_schema.columns "
+            "WHERE table_schema = current_schema();"
+        )
+        actual: dict[str, set[str]] = {}
+        for row in rows:
+            table, column = row.split(".", 1)
+            actual.setdefault(table, set()).add(column)
+        missing = []
+        for table, columns in sorted(REQUIRED_COLUMNS.items()):
+            for column in sorted(columns - actual.get(table, set())):
+                missing.append(f"{table}.{column}")
+        if missing:
+            raise CheckFailure(f"missing columns: {', '.join(missing)}")
+        total = sum(len(cols) for cols in REQUIRED_COLUMNS.values())
+        return f"{total} required columns"
+
+    checks.record("required columns", required_columns)
+
+    def forbidden_content_and_secret_name_scan() -> str:
+        rows = psql.rows(
+            "SELECT table_name || '.' || column_name FROM information_schema.columns "
+            "WHERE table_schema = current_schema();"
+        )
+        bad_content = [
+            ref for ref in rows
+            if FORBIDDEN_CONTENT_COLUMN.search(ref.split(".", 1)[1])
+        ]
+        bad_secret = [
+            ref for ref in rows
+            if is_forbidden_secret_column(ref.split(".", 1)[1])
+        ]
+        if bad_content:
+            raise CheckFailure(f"forbidden content column names: {', '.join(sorted(bad_content))}")
+        if bad_secret:
+            raise CheckFailure(f"forbidden secret-value column names: {', '.join(sorted(bad_secret))}")
+        psql.run(
+            "CREATE TABLE negative_secret_fixture ("
+            "review_token text, api_key text, webhook_secret text, "
+            "client_secret text, password text, token text, secret text, "
+            "credential text, credentials text, cookie text, bearer text, "
+            "passphrase text, client_key text, signing_key text, auth text, \"authorization\" text);"
+        )
+        try:
+            fixture_rows = psql.rows(
+                "SELECT table_name || '.' || column_name FROM information_schema.columns "
+                "WHERE table_schema = current_schema() AND table_name = 'negative_secret_fixture';"
+            )
+            caught = {
+                ref.split(".", 1)[1]
+                for ref in fixture_rows
+                if is_forbidden_secret_column(ref.split(".", 1)[1])
+            }
+            expected = {
+                "review_token", "api_key", "webhook_secret", "client_secret",
+                "password", "token", "secret", "credential", "credentials",
+                "cookie", "bearer", "passphrase", "client_key", "signing_key",
+                "auth", "authorization",
+            }
+            if not expected.issubset(caught):
+                raise CheckFailure(
+                    f"negative secret fixture missed: {', '.join(sorted(expected - caught))}"
+                )
+        finally:
+            psql.run("DROP TABLE negative_secret_fixture;")
+        return f"scanned {len(rows)} column names; negative secret fixture caught {len(expected)} forbidden columns"
+
+    checks.record("column-name guard (content + secret-like names, negative fixture)", forbidden_content_and_secret_name_scan)
+
+    def money_types() -> str:
+        rows = psql.rows(
+            "SELECT table_name || '.' || column_name || ':' || data_type "
+            "FROM information_schema.columns WHERE table_schema = current_schema();"
+        )
+        types = {}
+        for row in rows:
+            ref, data_type = row.rsplit(":", 1)
+            types[ref] = data_type
+        wrong = []
+        for table, columns in MONEY_COLUMNS.items():
+            for column in columns:
+                ref = f"{table}.{column}"
+                if types.get(ref) != "bigint":
+                    wrong.append(f"{ref}={types.get(ref)}")
+        floats = [row for row in rows if row.rsplit(":", 1)[1] in ("real", "double precision")]
+        if wrong:
+            raise CheckFailure(f"money columns must be bigint: {', '.join(wrong)}")
+        if floats:
+            raise CheckFailure(f"floating-point columns forbidden: {', '.join(floats)}")
+        count = sum(len(cols) for cols in MONEY_COLUMNS.values())
+        return f"{count} bigint micro-USD columns, no float columns"
+
+    checks.record("integer micro-USD money columns", money_types)
+
+    def partial_unique_indexes() -> str:
+        rows = psql.rows(
+            "SELECT indexname || ' :: ' || indexdef FROM pg_indexes "
+            "WHERE schemaname = current_schema();"
+        )
+        indexes = {row.split(" :: ", 1)[0]: row.split(" :: ", 1)[1] for row in rows}
+
+        def require_unique_partial(name: str, *, table: str, fragments: tuple[str, ...]) -> None:
+            definition = indexes.get(name)
+            if not definition:
+                raise CheckFailure(f"missing index {name}")
+            lowered = definition.lower()
+            if not lowered.startswith(f"create unique index {name} "):
+                raise CheckFailure(f"{name} is not a unique index: {definition}")
+            if not re.search(rf"\bon (?:[a-z0-9_]+\.)?{re.escape(table)}\b", lowered):
+                raise CheckFailure(f"{name} is not on {table}: {definition}")
+            if " where " not in lowered:
+                raise CheckFailure(f"{name} is not partial: {definition}")
+            for fragment in fragments:
+                if fragment.lower() not in lowered:
+                    raise CheckFailure(f"{name} missing `{fragment}`: {definition}")
+
+        require_unique_partial(
+            "job_one_active_per_key_idx",
+            table="job",
+            fragments=("workspace_id", "job_key", "queued", "leased", "running"),
+        )
+        require_unique_partial(
+            "lease_one_active_per_job_idx",
+            table="lease",
+            fragments=("workspace_id", "job_id", "active"),
+        )
+        require_unique_partial(
+            "server_release_one_active_idx",
+            table="server_release",
+            fragments=("workspace_id", "server_id", "active"),
+        )
+
+        constraints = psql.rows(
+            "SELECT conrelid::regclass || ' :: ' || conname || ' :: ' || pg_get_constraintdef(oid) "
+            "FROM pg_constraint WHERE connamespace = current_schema()::regnamespace;"
+        )
+        defs = [row.lower() for row in constraints]
+
+        def require_constraint(table: str, needles: tuple[str, ...]) -> None:
+            if not any(
+                re.search(rf"(?:^|\.){re.escape(table)}\b", row) and all(needle in row for needle in needles)
+                for row in defs
+            ):
+                raise CheckFailure(f"missing constraint on {table}: {'; '.join(needles)}")
+
+        require_constraint("job_usage", ("unique (run_id, attempt, model)",))
+        require_constraint("delivery", ("primary key (workspace_id, delivery_id)",))
+        require_constraint("project_repo", ("primary key (workspace_id, repo_id)",))
+        require_constraint("job", ("foreign key (workspace_id, project_id)", "references project("))
+        require_constraint("job", ("foreign key (workspace_id, repo_id)", "references repository("))
+        require_constraint(
+            "job_usage",
+            ("foreign key (workspace_id, project_id, repo_id, run_id)", "references job(workspace_id, project_id, repo_id, id)"),
+        )
+        require_constraint(
+            "lease",
+            ("foreign key (workspace_id, project_id, job_id)", "references job(workspace_id, project_id, id)"),
+        )
+        require_constraint(
+            "job_attempt",
+            ("foreign key (workspace_id, project_id, repo_id, job_id)", "references job(workspace_id, project_id, repo_id, id)"),
+        )
+        require_constraint(
+            "delivery",
+            ("foreign key (workspace_id, project_id, repository_id, job_id)", "references job(workspace_id, project_id, repo_id, id)"),
+        )
+        require_constraint(
+            "failover_event",
+            ("foreign key (workspace_id, project_id, job_id)", "references job(workspace_id, project_id, id)"),
+        )
+        require_constraint(
+            "job_checkpoint_meta",
+            ("foreign key (workspace_id, project_id, job_id)", "references job(workspace_id, project_id, id)"),
+        )
+        require_constraint(
+            "setup_run_meta",
+            ("foreign key (workspace_id, project_id, repo_id, job_id)", "references job(workspace_id, project_id, repo_id, id)"),
+        )
+        fk_count = sum(1 for row in constraints if " :: " in row and "foreign key" in row.lower())
+        if fk_count < 30:
+            raise CheckFailure(f"expected composite FK coverage, found {fk_count}")
+        return f"workspace-scoped partial indexes, composite tenant FKs, {fk_count} foreign keys"
+
+    checks.record("partial unique indexes and tenant-scoped constraints", partial_unique_indexes)
+
+    def seed_rows() -> str:
+        psql.run(
+            """
+INSERT INTO workspace (id, name, slug)
+VALUES ('ws_test', 'Test Workspace', 'test-workspace');
+UPDATE workspace
+SET review_token_configured = true,
+    review_token_ref = 'secret-ref://workspace/review',
+    qa_token_configured = true,
+    qa_token_ref = 'secret-ref://workspace/qa'
+WHERE id = 'ws_test';
+INSERT INTO project (
+    id, workspace_id, name,
+    daily_soft_micro_usd, daily_hard_micro_usd,
+    monthly_soft_micro_usd, monthly_hard_micro_usd,
+    hard_cap_backstop_mode, hard_cap_backstop_ref
+) VALUES (
+    'proj_test', 'ws_test', 'Test Project',
+    15000000, 20000000, 240000000, 300000000,
+    'provider_cap', 'provider-cap-ref'
+);
+INSERT INTO repository (id, workspace_id, github_repo_id, full_name)
+VALUES ('repo_test', 'ws_test', 12345, 'example/repo');
+INSERT INTO project_repo (workspace_id, project_id, repo_id)
+VALUES ('ws_test', 'proj_test', 'repo_test');
+INSERT INTO release (
+    id, version, channel, manifest_sha256, opencode_image, worker_version,
+    min_compatible_version, changelog, signature
+) VALUES (
+    'rel_test', '2027.1.0', 'canary', repeat('a', 64),
+    'ghcr.io/example/opencode@sha256:' || repeat('b', 64),
+    '2027.1.0', '2026.12.0', 'release metadata', 'manifest-signature'
+);
+INSERT INTO server (id, workspace_id, name, status, worker_version)
+VALUES ('srv_test', 'ws_test', 'server-1', 'ready', '2027.1.0');
+INSERT INTO server_release (workspace_id, server_id, release_id, channel, delivery_mode, status)
+VALUES ('ws_test', 'srv_test', 'rel_test', 'canary', 'automatic', 'active');
+"""
+        )
+        row = psql.scalar(
+            "SELECT review_token_configured || ':' || qa_token_configured || ':' || "
+            "review_token_ref || ':' || qa_token_ref FROM workspace WHERE id = 'ws_test';"
+        )
+        if row != "true:true:secret-ref://workspace/review:secret-ref://workspace/qa":
+            raise CheckFailure(f"workspace token status/refs not stored as metadata: {row}")
+        return "workspace/project/repo/server/release rows"
+
+    checks.record("seed metadata and token status refs", seed_rows)
+
+    def active_job_uniqueness() -> str:
+        psql.run(
+            """
+INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage)
+VALUES ('job_1', 'ws_test', 'proj_test', 'repo_test',
+        'example/repo:issue:1:build:abc', 'issue', 1, 'build');
+"""
+        )
+        psql.run(expect_failure_block(
+            """
+INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage)
+VALUES ('job_dup_active', 'ws_test', 'proj_test', 'repo_test',
+        'example/repo:issue:1:build:abc', 'issue', 1, 'build')
+""",
+            "unique_violation",
+            "duplicate active job was accepted",
+        ))
+        psql.run(
+            """
+UPDATE job SET state = 'succeeded', finished_at = now() WHERE id = 'job_1';
+INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage)
+VALUES ('job_2', 'ws_test', 'proj_test', 'repo_test',
+        'example/repo:issue:1:build:abc', 'issue', 1, 'build');
+INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage)
+VALUES ('job_3', 'ws_test', 'proj_test', 'repo_test',
+        'example/repo:issue:2:build:def', 'issue', 2, 'build');
+"""
+        )
+        psql.run(expect_failure_block(
+            """
+INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage)
+VALUES ('job_dup_leased', 'ws_test', 'proj_test', 'repo_test',
+        'example/repo:issue:1:build:abc', 'issue', 1, 'build')
+""",
+            "unique_violation",
+            "duplicate active job was accepted after terminal re-arm",
+        ))
+        states = psql.scalar(
+            "SELECT string_agg(id || '=' || state, ',' ORDER BY id) FROM job "
+            "WHERE job_key = 'example/repo:issue:1:build:abc' AND workspace_id = 'ws_test';"
+        )
+        if states != "job_1=succeeded,job_2=queued":
+            raise CheckFailure(f"unexpected job states: {states}")
+        return "one active per workspace+job_key; terminal re-arm allowed"
+
+    checks.record("active job_key partial uniqueness", active_job_uniqueness)
+
+    def delivery_idempotency() -> str:
+        psql.run(
+            """
+INSERT INTO delivery (
+    delivery_id, workspace_id, project_id, repository_id, source,
+    event_kind, event_key, payload_sha256, status, job_id
+) VALUES (
+    'delivery_1', 'ws_test', 'proj_test', 'repo_test', 'github',
+    'issues', 'issues:1', repeat('c', 64), 'processed', 'job_2'
+);
+INSERT INTO delivery (
+    delivery_id, workspace_id, project_id, repository_id, source,
+    event_kind, event_key, payload_sha256, status, job_id
+) VALUES (
+    'delivery_1', 'ws_test', 'proj_test', 'repo_test', 'github',
+    'issues', 'issues:1', repeat('c', 64), 'processed', 'job_2'
+) ON CONFLICT (workspace_id, delivery_id) DO NOTHING;
+"""
+        )
+        psql.run(expect_failure_block(
+            """
+INSERT INTO delivery (delivery_id, workspace_id, source)
+VALUES ('delivery_1', 'ws_test', 'github')
+""",
+            "unique_violation",
+            "duplicate delivery_id was accepted in one workspace",
+        ))
+        count = psql.scalar(
+            "SELECT count(*) FROM delivery WHERE workspace_id = 'ws_test' AND delivery_id = 'delivery_1';"
+        )
+        if count != "1":
+            raise CheckFailure(f"expected one delivery row, found {count}")
+        return "workspace-scoped delivery_id primary key + idempotent insert"
+
+    checks.record("delivery idempotency", delivery_idempotency)
+
+    def usage_uniqueness() -> str:
+        psql.run(
+            """
+INSERT INTO job_usage (
+    run_id, attempt, workspace_id, project_id, repo_id, stage, model,
+    input_tokens, cached_tokens, output_tokens, est_cost_micro_usd,
+    billing_kind, price_table_version, estimated
+) VALUES (
+    'job_1', 1, 'ws_test', 'proj_test', 'repo_test', 'build', 'model-a',
+    100, 25, 40, 1234567, 'api', 'price-v1', false
+);
+INSERT INTO job_usage (
+    run_id, attempt, workspace_id, project_id, repo_id, stage, model,
+    input_tokens, cached_tokens, output_tokens, est_cost_micro_usd,
+    billing_kind, price_table_version, estimated
+) VALUES (
+    'job_1', 1, 'ws_test', 'proj_test', 'repo_test', 'build', 'model-a',
+    100, 25, 40, 1234567, 'api', 'price-v1', false
+) ON CONFLICT (run_id, attempt, model) DO NOTHING;
+"""
+        )
+        psql.run(expect_failure_block(
+            """
+INSERT INTO job_usage (
+    run_id, attempt, workspace_id, project_id, repo_id, stage, model,
+    est_cost_micro_usd, billing_kind, price_table_version
+) VALUES (
+    'job_1', 1, 'ws_test', 'proj_test', 'repo_test', 'build', 'model-a',
+    1, 'api', 'price-v1'
+)
+""",
+            "unique_violation",
+            "duplicate usage (run, attempt, model) was accepted",
+        ))
+        psql.run(
+            """
+INSERT INTO job_usage (
+    run_id, attempt, workspace_id, project_id, repo_id, stage, model,
+    input_tokens, cached_tokens, output_tokens, est_cost_micro_usd,
+    billing_kind, price_table_version, estimated
+) VALUES
+    ('job_1', 1, 'ws_test', 'proj_test', 'repo_test', 'build', 'model-b',
+     10, 0, 5, 800, 'api', 'price-v1', false),
+    ('job_1', 2, 'ws_test', 'proj_test', 'repo_test', 'build', 'model-a',
+     0, 0, 0, 500, 'estimated', 'price-v1', true);
+"""
+        )
+        summary = psql.scalar(
+            "SELECT count(*) || ':' || sum(est_cost_micro_usd) FROM job_usage "
+            "WHERE run_id = 'job_1';"
+        )
+        if summary != "3:1235867":
+            raise CheckFailure(f"usage rows/costs wrong: {summary}")
+        return "unique (run_id, attempt, model); per-attempt/model attribution"
+
+    checks.record("usage idempotency and attribution", usage_uniqueness)
+
+    def lease_constraints() -> str:
+        psql.run(
+            """
+INSERT INTO lease (
+    workspace_id, project_id, job_id, attempt, server_id, worker_id,
+    expires_at
+) VALUES (
+    'ws_test', 'proj_test', 'job_2', 1, 'srv_test', 'worker-1',
+    now() + interval '90 seconds'
+);
+"""
+        )
+        psql.run(expect_failure_block(
+            """
+INSERT INTO lease (
+    workspace_id, project_id, job_id, attempt, server_id, expires_at
+) VALUES (
+    'ws_test', 'proj_test', 'job_2', 2, 'srv_test', now() + interval '90 seconds'
+)
+""",
+            "unique_violation",
+            "second active lease for one job was accepted",
+        ))
+        psql.run(
+            """
+UPDATE lease SET state = 'released', released_at = now()
+WHERE job_id = 'job_2' AND state = 'active';
+INSERT INTO lease (
+    workspace_id, project_id, job_id, attempt, server_id, worker_id,
+    expires_at
+) VALUES (
+    'ws_test', 'proj_test', 'job_2', 2, 'srv_test', 'worker-2',
+    now() + interval '90 seconds'
+);
+"""
+        )
+        psql.run(expect_failure_block(
+            """
+INSERT INTO lease (
+    workspace_id, project_id, job_id, attempt, server_id, acquired_at, expires_at
+) VALUES (
+    'ws_test', 'proj_test', 'job_3', 1, 'srv_test', now(), now() - interval '1 second'
+)
+""",
+            "check_violation",
+            "lease with expires_at <= acquired_at was accepted",
+        ))
+        active = psql.scalar(
+            "SELECT count(*) FROM lease WHERE job_id = 'job_2' AND state = 'active';"
+        )
+        if active != "1":
+            raise CheckFailure(f"expected one active lease after release/reacquire, found {active}")
+        return "one active lease per job; expiry check enforced"
+
+    checks.record("lease uniqueness and validity constraints", lease_constraints)
+
+    def capacity_drop() -> str:
+        psql.run(
+            """
+UPDATE server SET total_slots = 4, leased_slots = 3 WHERE id = 'srv_test';
+UPDATE server SET total_slots = 1 WHERE id = 'srv_test';
+"""
+        )
+        state = psql.scalar(
+            "SELECT total_slots || ':' || leased_slots FROM server WHERE id = 'srv_test';"
+        )
+        if state != "1:3":
+            raise CheckFailure(f"capacity drop state wrong: {state}")
+        active = psql.scalar(
+            "SELECT count(*) FROM lease WHERE workspace_id = 'ws_test' AND server_id = 'srv_test' AND state = 'active';"
+        )
+        if active != "1":
+            raise CheckFailure(f"existing active lease lost on capacity drop: {active}")
+        checks_defs = psql.rows(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+            "WHERE conrelid = 'server'::regclass AND contype = 'c';"
+        )
+        if any("leased_slots" in d and "total_slots" in d for d in checks_defs):
+            raise CheckFailure("server still has a check blocking capacity drop below leased occupancy")
+        return "total_slots=1 with leased_slots=3 stored; active lease preserved; lease admission is app policy"
+
+    checks.record("server capacity drop below leased occupancy", capacity_drop)
+
+    def tenant_and_fk_constraints() -> str:
+        psql.run(
+            """
+INSERT INTO workspace (id, name) VALUES ('ws_other', 'Other Workspace');
+INSERT INTO project (id, workspace_id, name)
+VALUES ('proj_other', 'ws_other', 'Other Project');
+INSERT INTO repository (id, workspace_id, full_name)
+VALUES ('repo_other', 'ws_other', 'example/repo');
+INSERT INTO project (id, workspace_id, name)
+VALUES ('proj_test2', 'ws_test', 'Second Test Project');
+"""
+        )
+        psql.run(expect_failure_block(
+            """
+INSERT INTO project_repo (workspace_id, project_id, repo_id)
+VALUES ('ws_test', 'proj_test2', 'repo_test')
+""",
+            "unique_violation",
+            "one repository was mapped to a second project in the workspace",
+        ))
+        psql.run(expect_failure_block(
+            """
+INSERT INTO project_repo (workspace_id, project_id, repo_id)
+VALUES ('ws_test', 'proj_other', 'repo_other')
+""",
+            "foreign_key_violation",
+            "cross-workspace project_repo row was accepted",
+        ))
+        psql.run(expect_failure_block(
+            """
+INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage)
+VALUES ('job_bad_fk', 'ws_test', 'proj_test', 'repo_missing',
+        'example/repo:issue:99:build:missing', 'issue', 99, 'build')
+""",
+            "foreign_key_violation",
+            "job with missing repository was accepted",
+        ))
+        return "repository belongs to one project per workspace; direct tenant FKs enforced"
+
+    checks.record("tenant scoping and direct foreign keys", tenant_and_fk_constraints)
+
+    def project_scoping_for_repo_records() -> str:
+        psql.run(
+            """
+INSERT INTO posthog_issue_mapping (
+    workspace_id, project_id, repo_id, mapping_key, posthog_issue_id
+) VALUES ('ws_test', 'proj_test', 'repo_test', 'scoped-map-ok', 'ph-scoped-ok');
+INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_version)
+VALUES ('ws_test', 'proj_test', 'repo_test', 'profile-scoped-ok');
+INSERT INTO setup_run_meta (workspace_id, project_id, repo_id, purpose, status)
+VALUES ('ws_test', 'proj_test', 'repo_test', 'setup', 'succeeded');
+INSERT INTO delivery (delivery_id, workspace_id, project_id, repository_id, source)
+VALUES ('delivery_scoped_ok', 'ws_test', 'proj_test', 'repo_test', 'github');
+"""
+        )
+        negatives = [
+            (
+                "posthog_issue_mapping names non-owning project",
+                """
+INSERT INTO posthog_issue_mapping (
+    workspace_id, project_id, repo_id, mapping_key, posthog_issue_id
+) VALUES ('ws_test', 'proj_test2', 'repo_test', 'scoped-map-bad', 'ph-bad')
+""",
+            ),
+            (
+                "repo_environment_meta names non-owning project",
+                """
+INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_version)
+VALUES ('ws_test', 'proj_test2', 'repo_test', 'profile-bad')
+""",
+            ),
+            (
+                "setup_run_meta without job names non-owning project",
+                """
+INSERT INTO setup_run_meta (workspace_id, project_id, repo_id, purpose, status)
+VALUES ('ws_test', 'proj_test2', 'repo_test', 'setup', 'queued')
+""",
+            ),
+            (
+                "delivery names non-owning project",
+                """
+INSERT INTO delivery (delivery_id, workspace_id, project_id, repository_id, source)
+VALUES ('delivery_scoped_bad', 'ws_test', 'proj_test2', 'repo_test', 'github')
+""",
+            ),
+            (
+                "posthog_issue_mapping update names non-owning project",
+                """
+UPDATE posthog_issue_mapping
+SET project_id = 'proj_test2'
+WHERE workspace_id = 'ws_test' AND mapping_key = 'scoped-map-ok'
+""",
+            ),
+        ]
+        for label, statement in negatives:
+            psql.run(expect_failure_block(statement, "foreign_key_violation", f"{label} was accepted"))
+        psql.run(expect_failure_block(
+            """
+INSERT INTO delivery (delivery_id, workspace_id, repository_id, source)
+VALUES ('delivery_no_project', 'ws_test', 'repo_test', 'github')
+""",
+            "check_violation",
+            "delivery named a repository without a project",
+        ))
+        counts = psql.scalar(
+            "SELECT "
+            "(SELECT count(*) FROM posthog_issue_mapping WHERE mapping_key = 'scoped-map-ok') || ':' || "
+            "(SELECT count(*) FROM repo_environment_meta WHERE workspace_id = 'ws_test' AND repo_id = 'repo_test' AND project_id = 'proj_test') || ':' || "
+            "(SELECT count(*) FROM setup_run_meta WHERE workspace_id = 'ws_test' AND repo_id = 'repo_test' AND job_id IS NULL AND project_id = 'proj_test') || ':' || "
+            "(SELECT count(*) FROM delivery WHERE delivery_id = 'delivery_scoped_ok');"
+        )
+        if counts != "1:1:1:1":
+            raise CheckFailure(f"valid owning-project rows not stored: {counts}")
+        return "non-owning same-workspace project rejected for posthog/env/setup/delivery; owning project accepted"
+
+    checks.record("repository project ownership on new repo-scoped rows", project_scoping_for_repo_records)
+
+    def cross_tenant_isolation() -> str:
+        psql.run(
+            """
+INSERT INTO project_repo (workspace_id, project_id, repo_id)
+VALUES ('ws_other', 'proj_other', 'repo_other');
+INSERT INTO server (id, workspace_id, name)
+VALUES ('srv_other', 'ws_other', 'other-server');
+INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage)
+VALUES ('job_other', 'ws_other', 'proj_other', 'repo_other',
+        'example/repo:issue:1:build:abc', 'issue', 1, 'build');
+INSERT INTO delivery (delivery_id, workspace_id, source)
+VALUES ('delivery_1', 'ws_other', 'github');
+"""
+        )
+        same_key = psql.scalar(
+            "SELECT "
+            "(SELECT count(*) FROM job WHERE job_key = 'example/repo:issue:1:build:abc' AND workspace_id = 'ws_other') || ':' || "
+            "(SELECT count(*) FROM job WHERE job_key = 'example/repo:issue:1:build:abc' AND workspace_id = 'ws_test' AND state = 'queued');"
+        )
+        if same_key != "1:1":
+            raise CheckFailure(f"workspace-scoped job_key uniqueness failed: {same_key}")
+        same_delivery = psql.scalar(
+            "SELECT count(*) FROM delivery WHERE delivery_id = 'delivery_1';"
+        )
+        if same_delivery != "2":
+            raise CheckFailure(f"workspace-scoped delivery uniqueness failed: count={same_delivery}")
+
+        negatives = [
+            (
+                "lease references other-workspace job",
+                """
+INSERT INTO lease (workspace_id, project_id, job_id, attempt, server_id, expires_at)
+VALUES ('ws_other', 'proj_other', 'job_2', 1, 'srv_other', now() + interval '90 seconds')
+""",
+            ),
+            (
+                "lease references other-workspace server",
+                """
+INSERT INTO lease (workspace_id, project_id, job_id, attempt, server_id, expires_at)
+VALUES ('ws_other', 'proj_other', 'job_other', 1, 'srv_test', now() + interval '90 seconds')
+""",
+            ),
+            (
+                "job_usage bills other-workspace job to local project",
+                """
+INSERT INTO job_usage (
+    run_id, attempt, workspace_id, project_id, repo_id, stage, model,
+    est_cost_micro_usd, billing_kind, price_table_version
+) VALUES (
+    'job_2', 7, 'ws_other', 'proj_other', 'repo_other', 'build', 'model-a',
+    5, 'api', 'price-v1'
+)
+""",
+            ),
+            (
+                "job_attempt references other-workspace job",
+                """
+INSERT INTO job_attempt (workspace_id, project_id, repo_id, job_id, attempt, state)
+VALUES ('ws_other', 'proj_other', 'repo_other', 'job_2', 1, 'running')
+""",
+            ),
+            (
+                "job_attempt references other-workspace server",
+                """
+INSERT INTO job_attempt (workspace_id, project_id, repo_id, job_id, attempt, state, server_id)
+VALUES ('ws_other', 'proj_other', 'repo_other', 'job_other', 1, 'running', 'srv_test')
+""",
+            ),
+            (
+                "delivery links other-workspace job",
+                """
+INSERT INTO delivery (
+    delivery_id, workspace_id, project_id, repository_id, source, job_id
+) VALUES (
+    'delivery_cross_bad', 'ws_other', 'proj_other', 'repo_other', 'github', 'job_2'
+)
+""",
+            ),
+            (
+                "failover_event references other-workspace job",
+                """
+INSERT INTO failover_event (workspace_id, project_id, job_id, attempt, reason_class)
+VALUES ('ws_other', 'proj_other', 'job_2', 1, 'quota')
+""",
+            ),
+            (
+                "job_checkpoint_meta references other-workspace job",
+                """
+INSERT INTO job_checkpoint_meta (
+    workspace_id, project_id, job_id, attempt, server_id,
+    location_ref, size_bytes, sha256
+) VALUES (
+    'ws_other', 'proj_other', 'job_2', 1, 'srv_other',
+    'worker:/tmp/checkpoint', 1, repeat('a', 64)
+)
+""",
+            ),
+            (
+                "setup_run_meta references other-workspace job",
+                """
+INSERT INTO setup_run_meta (
+    workspace_id, project_id, repo_id, job_id, server_id, purpose, status
+) VALUES (
+    'ws_other', 'proj_other', 'repo_other', 'job_2', 'srv_other', 'setup', 'queued'
+)
+""",
+            ),
+            (
+                "server_release references other-workspace server",
+                """
+INSERT INTO server_release (workspace_id, server_id, release_id, channel, delivery_mode, status)
+VALUES ('ws_other', 'srv_test', 'rel_test', 'canary', 'automatic', 'pending')
+""",
+            ),
+            (
+                "outbox references other-workspace project",
+                """
+INSERT INTO outbox (workspace_id, project_id, aggregate_type, aggregate_id, event_type)
+VALUES ('ws_other', 'proj_test', 'job', 'x', 'job.queued')
+""",
+            ),
+            (
+                "posthog_project_mapping references other-workspace project",
+                """
+INSERT INTO posthog_project_mapping (workspace_id, project_id, posthog_host, posthog_project_id)
+VALUES ('ws_other', 'proj_test', 'https://us.posthog.com', '12345')
+""",
+            ),
+            (
+                "posthog_issue_mapping references other-workspace repo",
+                """
+INSERT INTO posthog_issue_mapping (
+    workspace_id, project_id, repo_id, mapping_key, posthog_issue_id
+) VALUES (
+    'ws_other', 'proj_other', 'repo_test', 'map-cross', 'ph-cross'
+)
+""",
+            ),
+            (
+                "repo_environment_meta references other-workspace repo",
+                """
+INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_version)
+VALUES ('ws_other', 'proj_other', 'repo_test', 'profile-v1')
+""",
+            ),
+            (
+                "job references other-workspace project",
+                """
+INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage)
+VALUES ('job_cross_bad', 'ws_other', 'proj_test', 'repo_other',
+        'example/repo:issue:9:build:bad', 'issue', 9, 'build')
+""",
+            ),
+        ]
+        for label, statement in negatives:
+            psql.run(expect_failure_block(statement, "foreign_key_violation", f"{label} was accepted"))
+        return f"{len(negatives)} cross-tenant references rejected; workspace-scoped key/delivery ids allowed"
+
+    checks.record("cross-tenant composite FK isolation", cross_tenant_isolation)
+
+    def outbox_transaction() -> str:
+        psql.run(
+            """
+BEGIN;
+UPDATE job SET state = 'leased', updated_at = now() WHERE id = 'job_2' AND state = 'queued';
+INSERT INTO outbox (
+    workspace_id, project_id, aggregate_type, aggregate_id, event_type,
+    event_key, ordering_key, payload
+) VALUES (
+    'ws_test', 'proj_test', 'job', 'job_2', 'job.leased',
+    'job_2:leased', 'example/repo:issue:1', '{"state":"leased"}'::jsonb
+);
+ROLLBACK;
+"""
+        )
+        after_rollback = psql.scalar(
+            "SELECT (SELECT state FROM job WHERE id = 'job_2') || ':' || "
+            "(SELECT count(*) FROM outbox WHERE workspace_id = 'ws_test');"
+        )
+        if after_rollback != "queued:0":
+            raise CheckFailure(f"rollback did not revert job+outbox: {after_rollback}")
+        psql.run(
+            """
+BEGIN;
+UPDATE job SET state = 'leased', updated_at = now() WHERE id = 'job_2' AND state = 'queued';
+INSERT INTO outbox (
+    workspace_id, project_id, aggregate_type, aggregate_id, event_type,
+    event_key, ordering_key, payload
+) VALUES (
+    'ws_test', 'proj_test', 'job', 'job_2', 'job.leased',
+    'job_2:leased', 'example/repo:issue:1', '{"state":"leased"}'::jsonb
+);
+COMMIT;
+"""
+        )
+        after_commit = psql.scalar(
+            "SELECT (SELECT state FROM job WHERE id = 'job_2') || ':' || "
+            "(SELECT count(*) FROM outbox WHERE workspace_id = 'ws_test' AND event_key = 'job_2:leased') || ':' || "
+            "(SELECT payload->>'state' FROM outbox WHERE event_key = 'job_2:leased');"
+        )
+        if after_commit != "leased:1:leased":
+            raise CheckFailure(f"commit did not persist job+outbox atomically: {after_commit}")
+        return "rollback reverts and commit persists job transition + outbox"
+
+    checks.record("transactional job transition + outbox", outbox_transaction)
+
+    def repo_move_preserves_history() -> str:
+        psql.run(
+            """
+INSERT INTO posthog_issue_mapping (
+    workspace_id, project_id, repo_id, mapping_key, posthog_issue_id
+) VALUES (
+    'ws_test', 'proj_test', 'repo_test', 'map-existing', 'ph-existing'
+);
+INSERT INTO setup_run_meta (workspace_id, project_id, repo_id, purpose, status)
+VALUES ('ws_test', 'proj_test', 'repo_test', 'setup', 'succeeded');
+UPDATE project_repo
+SET project_id = 'proj_test2'
+WHERE workspace_id = 'ws_test' AND repo_id = 'repo_test';
+INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage)
+VALUES ('job_move_new', 'ws_test', 'proj_test2', 'repo_test',
+        'example/repo:issue:3:build:moved', 'issue', 3, 'build');
+INSERT INTO setup_run_meta (workspace_id, project_id, repo_id, job_id, purpose, status)
+VALUES ('ws_test', 'proj_test', 'repo_test', 'job_2', 'environment_test', 'queued');
+INSERT INTO delivery (delivery_id, workspace_id, project_id, repository_id, source, job_id)
+VALUES ('delivery_job_hist', 'ws_test', 'proj_test', 'repo_test', 'github', 'job_2');
+"""
+        )
+        psql.run(expect_failure_block(
+            """
+INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage)
+VALUES ('job_move_old', 'ws_test', 'proj_test', 'repo_test',
+        'example/repo:issue:4:build:old', 'issue', 4, 'build')
+""",
+            "foreign_key_violation",
+            "new job used stale project mapping after repo move",
+        ))
+        state = psql.scalar(
+            "SELECT "
+            "(SELECT count(*) FROM job WHERE workspace_id = 'ws_test' AND repo_id = 'repo_test' AND project_id = 'proj_test') || ':' || "
+            "(SELECT count(*) FROM job WHERE id = 'job_move_new' AND project_id = 'proj_test2') || ':' || "
+            "(SELECT count(*) FROM job_usage WHERE run_id = 'job_1' AND project_id = 'proj_test') || ':' || "
+            "(SELECT project_id FROM project_repo WHERE workspace_id = 'ws_test' AND repo_id = 'repo_test');"
+        )
+        if state != "3:1:3:proj_test2":
+            raise CheckFailure(f"repo move changed historical attribution or mapping: {state}")
+        psql.run(
+            "DELETE FROM project_repo WHERE workspace_id = 'ws_test' AND repo_id = 'repo_test';"
+        )
+        remaining = psql.scalar(
+            "SELECT "
+            "(SELECT count(*) FROM job WHERE workspace_id = 'ws_test' AND repo_id = 'repo_test') || ':' || "
+            "(SELECT count(*) FROM job_usage WHERE workspace_id = 'ws_test' AND repo_id = 'repo_test') || ':' || "
+            "(SELECT count(*) FROM repo_environment_meta WHERE workspace_id = 'ws_test' AND repo_id = 'repo_test') || ':' || "
+            "(SELECT count(*) FROM posthog_issue_mapping WHERE workspace_id = 'ws_test' AND repo_id = 'repo_test') || ':' || "
+            "(SELECT count(*) FROM setup_run_meta WHERE workspace_id = 'ws_test' AND repo_id = 'repo_test');"
+        )
+        if remaining != "4:3:1:2:3":
+            raise CheckFailure(f"deleting repo mapping cascade-deleted history/metadata: {remaining}")
+        return "move updates future mapping only; stale project rejected; job-bound rows keep old project; history/meta retained"
+
+    checks.record("repo move preserves historical attribution (INV-USAGE-2)", repo_move_preserves_history)
+
+    print(f"SUMMARY: {checks.passed} passed, {checks.failed} failed")
+    return 0 if checks.failed == 0 else 1
+
+
+def main() -> int:
+    url = os.environ.get("WEFT_TEST_DATABASE_URL")
+    if not url:
+        print(
+            "WEFT_TEST_DATABASE_URL is not set.\n"
+            "Start a disposable local Postgres and export WEFT_TEST_DATABASE_URL to its connection URL,\n"
+            "for example a local OrbStack container; never commit the URL or its password.\n"
+            "Then rerun: python3 scripts/testing/postgres_schema.py",
+            file=sys.stderr,
+        )
+        return 1
+
+    schema = f"weft_test_{os.getpid()}_{secrets.token_hex(6)}"
+    if not re.fullmatch(r"weft_test_[a-z0-9_]{1,64}", schema):
+        print(f"internal error: unsafe schema name {schema!r}", file=sys.stderr)
+        return 1
+
+    psql: Psql | None = None
+    created = False
+    code = 1
+    try:
+        psql = Psql(url)
+        psql.schema = schema
+        psql.run(f'CREATE SCHEMA "{schema}";', use_schema=False)
+        created = True
+        code = run_checks(psql)
+    except Exception as exc:  # noqa: BLE001 - fail with clear redacted message
+        message = psql.redact(str(exc)) if psql else redact_secrets(str(exc), url_redaction_hints(url))
+        print(f"FAIL setup: {message}")
+        code = 1
+    finally:
+        if created and psql is not None:
+            try:
+                cleanup = psql.run(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE;', use_schema=False, check=False, timeout=30)
+            except Exception as exc:  # noqa: BLE001 - never traceback with unredacted output
+                print(f"FAIL cleanup temporary schema {schema}: {psql.redact(str(exc))}")
+                code = 1
+            else:
+                if cleanup.returncode == 0:
+                    print(f"PASS cleanup temporary schema {schema}")
+                else:
+                    detail = psql.redact((cleanup.stderr or cleanup.stdout or "").strip())
+                    print(f"FAIL cleanup temporary schema {schema}: {detail}")
+                    code = 1
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
