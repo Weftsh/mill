@@ -16,10 +16,10 @@ Before writing custom infrastructure, check for a maintained library or an exist
 
 | Area | Import / reuse | Thin glue we write (Blood unless noted) |
 |---|---|---|
-| Agent runtime, worktrees, permissions, policies, SSE, transcript/diff UI | `anomalyco/opencode`: `opencode serve`, `@opencode/client`, `@opencode/ui`, `@opencode/plugin` | Glue 1: control plane — metadata, webhook intake, dedupe, job queue, leases, budgets, routing |
+| Agent runtime, worktrees, permissions, policies, SSE, transcript/diff UI | `anomalyco/opencode`: `opencode serve`, `@opencode/client`, `@opencode/ui`, `@opencode/plugin` | Glue 1: control plane — metadata, dedupe, job queue, leases, budgets, routing |
 | 16 agent prompts, label state machine, coordinator and merge gates | `Weftsh/software-factory`: `agents/*.md`, `render.py`, `scripts/coordinator.py`, `scripts/merge.py`, `scripts/labels.sh`, `factory-check.sh` | Glue 2: routing — provider selection → routing matrix and fallback chains |
-| GitHub App auth, short-lived tokens, webhook verification | `@octokit/app`, `@octokit/webhooks` (stateless SDK bridge) or Blood `http` + `jwt` with AWS-LC | Glue 3: worker shim — outbound connection, slot sizing, sandbox lifecycle, `opencode serve` driver, local CLI adapters |
-| Queue, cron, billing, PostHog, Slack, UI primitives | pg-boss on Postgres; Stripe SDK; PostHog SDK; Slack SDK via bridge; `@opencode/ui`; shadcn/Tailwind only where `@opencode/ui` has no component | Glue 4: updates — signed bundles, delivery, rollback, override merge |
+| GitHub App auth, short-lived tokens, webhook verification | `@octokit/app`, `@octokit/webhooks` (stateless SDK bridge); `Weftsh/opencode-github-triggers` (MIT, pinned commit) for GitHub label poll + signed webhook wake (`ADR-0013`) | Glue 3: worker shim — outbound connection, slot sizing, sandbox lifecycle, `opencode serve` driver, local CLI adapters; map matched triggers to control-plane jobs |
+| Queue, cron, billing, PostHog, outbound webhooks, UI primitives | pg-boss on Postgres; Stripe SDK; PostHog SDK; `zenibako/opencode-webhooks` (MIT, pinned) for Slack/custom notifications with retries and rate-limit queue (`ADR-0013`); `@opencode/ui`; shadcn/Tailwind only where `@opencode/ui` has no component | Glue 4: updates — signed bundles, delivery, rollback, override merge; metadata-only outbound payload filters |
 | Crypto, TLS, verification | Blood `crypto.awslc` / `tls.awslc`, `pkg/verify`, `http`, `jwt`, `pg` | Glue 5: environment profiles — schema, resolver, trust gate, cache key, redaction |
 | State machines and invariants | Blood `pkg/verify` | Glue 6: verification models and property tests |
 

@@ -28,6 +28,15 @@ Checked against `anomalyco/opencode` v2.7.0 and OpenCode docs; `sst/opencode` re
 | Extensions | `@opencode/plugin` | Factory plugin for stage context, start marks, guardrails |
 | Schedules | `/api/experimental/automation` | Not used in v1; control plane owns cron |
 
+## OpenCode webhook plugin reuse map
+
+| Plugin (MIT, pin by commit/version) | Reuse | Do not rebuild |
+|---|---|---|
+| `Weftsh/opencode-github-triggers` | Label rules for issues/PRs, `without` veto labels, stop label, poll plus optional signed webhook wake, run dedupe, canonical-checkout ownership, worktree concurrency | GitHub label poller, webhook wake listener, stop-label/run bookkeeping (`ADR-0013`) |
+| `zenibako/opencode-webhooks` | Outbound Slack Workflow Builder/custom webhooks, event filters, payload transforms, exponential-backoff retries, rate-limit queue | Slack/webhook delivery formatting, retry/backoff and rate-limit queue (`ADR-0013`) |
+
+Outbound payloads stay metadata-only (`ADR-0001`). Webhook URLs and signing secrets are referenced by name, never logged.
+
 ## software-factory reuse map
 
 | Piece | Role |

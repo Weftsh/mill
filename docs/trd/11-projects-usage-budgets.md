@@ -54,6 +54,6 @@ depends_on: [ADR-0001, ADR-0006, TRD-03, TRD-06]
 
 - All queries filter by `workspace_id` and authorized `project_id`. PostHog mappings carry both. Shared PostHog project: route by repo service/environment filter; unmatched events go to project shared queue, never duplicated across repos.
 - `POST /webhooks/posthog/:repo_id` remains; shared project receiver `POST /webhooks/posthog/projects/:project_id` has its own secret.
-- Daily/weekly Scoreboard jobs deduplicated by `(workspace_id, project_id, cadence, period)`, delivered to project Slack channel or workspace default. Build digests from stored aggregates, no model calls.
+- Daily/weekly Scoreboard jobs deduplicated by `(workspace_id, project_id, cadence, period)`, delivered to project Slack channel or workspace default through `zenibako/opencode-webhooks` (`ADR-0013`) with metadata-only payloads. Build digests from stored aggregates, no model calls.
 - Each project digest reports spend by stage/model, cost per merged PR, remaining budget, PostHog errors triaged/resolved, feedback converted to PRs and regression reverts.
 - Invariants: `INV-BUDGET-1` reservations + recorded usage ≤ hard cap (modulo bounded in-flight reservation); `INV-BUDGET-2` failover/escalation/retry cannot bypass paused project; `INV-BUDGET-3` hard-cap project has backstop and per-job caps; `INV-USAGE-1` usage idempotent and attributed per attempt/model; `INV-USAGE-2` repo in one project, historical attribution stable.
