@@ -1,0 +1,436 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.console_tui
+
+// Real `pkg/tui` mount for the metadata-only console (`mill.console`, TRD-12, ADR-0001).
+// The view model owns filters, job selection and budget updates; this module translates
+// `mill.console.Screen` cells into retained-frame widgets and forwards input back as
+// `mill.console.Msg`. Every external string is drawn through `text_untrusted`. The
+// onboarding/tokens screen carries only `mill.broker.ControlPlaneTokens` metadata (status and
+// secret-reference names); it has no input field and no state that can hold a token value
+// (PRD-36, TRD-08).
+
+@derive(Copy, Eq, Show)
+pub enum ScreenKind {
+    Runs,
+    Budgets,
+    Onboarding,
+}
+
+/// Input messages accepted by the TUI. Values never enter this type.
+@derive(Copy, Eq, Show)
+pub enum TuiMsg {
+    Show(ScreenKind),
+    Console(mill.console.Msg),
+}
+
+@derive(Eq, Show)
+pub struct AppState {
+    pub console: mill.console.Model,
+    pub tokens: mill.broker.ControlPlaneTokens,
+    pub screen: ScreenKind,
+}
+
+pub fn new_state(move console: mill.console.Model, move tokens: mill.broker.ControlPlaneTokens) -> AppState {
+    AppState { console: console, tokens: tokens, screen: ScreenKind.Runs }
+}
+
+/// Pure message transition: screen navigation and console `Msg` forwarding.
+pub fn update(mut state: AppState, move msg: TuiMsg) -> tui.Action {
+    match move msg {
+        TuiMsg.Show(next) => {
+            state.screen = next
+            tui.Action.Redraw
+        },
+        TuiMsg.Console(inner) => {
+            mill.console.update(mut state.console, inner)
+            tui.Action.Redraw
+        },
+    }
+}
+
+priv fn first_paused_project(model: mill.console.Model) -> Option<u64> {
+    let n: u64 = model.dashboard.budgets.len()
+    for i in 0u64..n {
+        let row = model.dashboard.budgets[i]
+        if mill.console.budget_state(row.plan) == mill.console.BudgetState.SoftPaused {
+            return Option.Some { value: row.project_id }
+        }
+    }
+    Option.None
+}
+
+/// Resumes the first soft-paused budget, if any, through the console view model.
+priv fn resume_first_paused(mut state: AppState) -> bool {
+    match first_paused_project(state.console) {
+        Option.Some { value: project_id } => {
+            mill.console.update(mut state.console, mill.console.Msg.ResumeBudget(project_id))
+            true
+        },
+        Option.None => false,
+    }
+}
+
+/// Key handling for events not consumed by a focused widget (buttons keep Enter/Space/click).
+/// `q` quits; `1`/`2`/`3` switch screens; `a`/`f`/`c`/`r` act on the view model.
+pub fn on(mut state: AppState, ev: terminal.Event) -> tui.Action {
+    if tui.matches_chord(tui.chord('q', 0u8), ev) { return tui.Action.Quit }
+    if tui.matches_chord(tui.chord('1', 0u8), ev) {
+        state.screen = ScreenKind.Runs
+        return tui.Action.Redraw
+    }
+    if tui.matches_chord(tui.chord('2', 0u8), ev) {
+        state.screen = ScreenKind.Budgets
+        return tui.Action.Redraw
+    }
+    if tui.matches_chord(tui.chord('3', 0u8), ev) {
+        state.screen = ScreenKind.Onboarding
+        return tui.Action.Redraw
+    }
+    if tui.matches_chord(tui.chord('a', 0u8), ev) {
+        mill.console.update(mut state.console, mill.console.Msg.Filter(mill.console.Filter.All))
+        return tui.Action.Redraw
+    }
+    if tui.matches_chord(tui.chord('f', 0u8), ev) {
+        mill.console.update(mut state.console, mill.console.Msg.Filter(mill.console.Filter.State(mill.jobs.JobState.Failed)))
+        return tui.Action.Redraw
+    }
+    if tui.matches_chord(tui.chord('c', 0u8), ev) {
+        mill.console.update(mut state.console, mill.console.Msg.ClearSelection)
+        return tui.Action.Redraw
+    }
+    if tui.matches_chord(tui.chord('r', 0u8), ev) {
+        if resume_first_paused(mut state) { return tui.Action.Redraw }
+        return tui.Action.None
+    }
+    tui.Action.None
+}
+
+priv fn draw_cell<Msg>(mut v: tui.View<Msg>, cell: mill.console.Cell) {
+    if cell.kind == mill.console.CellKind.Untrusted {
+        v.text_untrusted(cell.text)
+    } else {
+        v.text(cell.text)
+    }
+}
+
+priv fn filter_matches(move msg: mill.console.Msg, filter: mill.console.Filter) -> bool {
+    match msg {
+        mill.console.Msg.Filter(next) => next == filter,
+        _ => false,
+    }
+}
+
+priv fn draw_header(mut v: tui.View<TuiMsg>) {
+    let th = v.theme()
+    v.row_keyed("header", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1), background: th.raised) { v =>
+        v.text("Weft Factory console", foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
+        v.spacer(.Fill, .fixed(1))
+        v.text("metadata only", foreground: th.quiet.foreground)
+    }
+}
+
+priv fn draw_nav(mut v: tui.View<TuiMsg>, active: ScreenKind) {
+    v.row_keyed("nav", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1)) { v =>
+        v.button("tab-runs", "Runs", TuiMsg.Show(ScreenKind.Runs),
+            emphasis: if active == ScreenKind.Runs { .Primary } else { .Secondary })
+        v.button("tab-budgets", "Budgets", TuiMsg.Show(ScreenKind.Budgets),
+            emphasis: if active == ScreenKind.Budgets { .Primary } else { .Secondary })
+        v.button("tab-onboarding", "Onboarding/Tokens", TuiMsg.Show(ScreenKind.Onboarding),
+            emphasis: if active == ScreenKind.Onboarding { .Primary } else { .Secondary })
+        v.spacer(.Fill, .fixed(1))
+        v.text("1 Runs  2 Budgets  3 Tokens  f Failed  c Clear  r Resume  q Quit",
+            foreground: v.theme().quiet.foreground)
+    }
+}
+
+priv fn draw_filters(state: AppState, mut v: tui.View<TuiMsg>) {
+    let view = mill.console.screen(state.console)
+    let th = v.theme()
+    v.row_keyed("filters", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1)) { v =>
+        v.text("Filter:", foreground: th.quiet.foreground)
+        let n: u64 = view.filters.len()
+        for i in 0u64..n {
+            let action = view.filters[i]
+            let current: bool = filter_matches(action.msg, state.console.filter)
+            v.row_keyed("filter-${i}", width: .Hug, height: .fixed(1), padding: .x(1),
+                focusable: true, background: if current { th.selected } else { ui.tokens.PackedColor.default() },
+                hover_background: th.selected,
+                selected: current) { v =>
+                v.on_click(TuiMsg.Console(action.msg))
+                if action.label.kind == mill.console.CellKind.Untrusted {
+                    v.text_untrusted(action.label.text)
+                } else {
+                    v.text(action.label.text)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_jobs_section(state: AppState, mut v: tui.View<TuiMsg>) {
+    let view = mill.console.screen(state.console)
+    let section = view.sections[1u64]
+    let th = v.theme()
+    v.col_keyed("jobs-section", width: .Fill, height: .Hug, gap: 0) { v =>
+        v.text(section.title.text, foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
+        if section.rows.len() == 0u64 {
+            v.text("No jobs match this filter.", foreground: th.quiet.foreground)
+            return
+        }
+        v.row_keyed("jobs-header", width: .Fill, height: .fixed(1)) { v =>
+            for i in 0u64..section.header.len() {
+                if i > 0u64 { v.text(" | ", foreground: th.faint.foreground) }
+                draw_cell(mut v, section.header[i])
+            }
+        }
+        let n: u64 = section.rows.len()
+        for i in 0u64..n {
+            let row = section.rows[i]
+            v.row_keyed("job-${i}", width: .Fill, height: .fixed(1), padding: .x(0),
+                focusable: row.action is Option.Some,
+                background: if row.selected { th.selected } else { ui.tokens.PackedColor.default() },
+                hover_background: th.selected, selected: row.selected) { v =>
+                match row.action {
+                    Option.Some { value: action } => v.on_click(TuiMsg.Console(action)),
+                    Option.None => {},
+                }
+                v.text(if row.selected { "> " } else { "  " })
+                for j in 0u64..row.cells.len() {
+                    if j > 0u64 { v.text(" | ", foreground: th.faint.foreground) }
+                    draw_cell(mut v, row.cells[j])
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_summary(state: AppState, mut v: tui.View<TuiMsg>) {
+    let view = mill.console.screen(state.console)
+    let summary = view.sections[4u64]
+    let th = v.theme()
+    v.row_keyed("summary", width: .Fill, height: .fixed(1), gap: 2, padding: .x(1)) { v =>
+        v.text(summary.title.text, foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
+        for i in 0u64..summary.rows.len() {
+            let row = summary.rows[i]
+            v.text("${row.cells[0u64].text}: ${row.cells[1u64].text}", foreground: th.quiet.foreground)
+        }
+        if state.console.selected is Option.Some {
+            v.button("clear-selection", "Clear selection", TuiMsg.Console(mill.console.Msg.ClearSelection))
+        }
+    }
+}
+
+priv fn draw_runs_screen(state: AppState, mut v: tui.View<TuiMsg>) {
+    v.col_keyed("runs", width: .Fill, height: .Fill, gap: 1) { v =>
+        draw_filters(state, mut v)
+        v.scroll("runs-scroll", width: .Fill, height: .Fill) { v =>
+            v.col_keyed("runs-content", width: .Fill, height: .Hug, gap: 1, padding: .x(1)) { v =>
+                draw_jobs_section(state, mut v)
+            }
+        }
+        draw_summary(state, mut v)
+    }
+}
+
+priv fn draw_budgets_screen(state: AppState, mut v: tui.View<TuiMsg>) {
+    let view = mill.console.screen(state.console)
+    let section = view.sections[3u64]
+    let th = v.theme()
+    v.col_keyed("budgets", width: .Fill, height: .Fill, gap: 1) { v =>
+        v.col_keyed("budgets-hint", width: .Fill, height: .Hug, padding: .x(1)) { v =>
+            v.text("Budgets: (est) marks estimated spend. Resume a soft-paused budget to allow dispatch again.",
+                foreground: th.quiet.foreground)
+        }
+        v.scroll("budgets-scroll", width: .Fill, height: .Fill) { v =>
+            v.col_keyed("budgets-content", width: .Fill, height: .Hug, gap: 0, padding: .x(1)) { v =>
+                v.text(section.title.text, foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
+                v.row_keyed("budgets-header", width: .Fill, height: .fixed(1)) { v =>
+                    for i in 0u64..section.header.len() {
+                        if i > 0u64 { v.text(" | ", foreground: th.faint.foreground) }
+                        draw_cell(mut v, section.header[i])
+                    }
+                    v.text(" | Action", foreground: th.faint.foreground)
+                }
+                let n: u64 = section.rows.len()
+                for i in 0u64..n {
+                    let row = section.rows[i]
+                    let project_id: u64 = state.console.dashboard.budgets[i].project_id
+                    let state_label: mill.console.BudgetState = mill.console.budget_state(state.console.dashboard.budgets[i].plan)
+                    v.row_keyed("budget-${i}", width: .Fill, height: .fixed(1), gap: 0) { v =>
+                        for j in 0u64..row.cells.len() {
+                            if j > 0u64 { v.text(" | ", foreground: th.faint.foreground) }
+                            draw_cell(mut v, row.cells[j])
+                        }
+                        v.text(" | ", foreground: th.faint.foreground)
+                        if state_label == mill.console.BudgetState.SoftPaused {
+                            let plan = state.console.dashboard.budgets[i].plan
+                            let label: str = if plan.daily.gate == mill.budget.SoftGate.Clear
+                                && plan.monthly.gate == mill.budget.SoftGate.Paused {
+                                "Resume monthly"
+                            } else {
+                                "Resume budget"
+                            }
+                            v.button("resume-${project_id}", label, TuiMsg.Console(mill.console.Msg.ResumeBudget(project_id)),
+                                emphasis: .Primary)
+                        } else {
+                            v.text("-", foreground: th.faint.foreground)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn token_status_text(status: mill.broker.TokenStatus) -> str {
+    match status {
+        mill.broker.TokenStatus.Configured => "Configured",
+        mill.broker.TokenStatus.NotConfigured => "Not configured",
+    }
+}
+
+priv fn token_status_color<Msg>(v: tui.View<Msg>, status: mill.broker.TokenStatus) -> ui.tokens.PackedColor {
+    let th = v.theme()
+    match status {
+        mill.broker.TokenStatus.Configured => th.ok.foreground,
+        mill.broker.TokenStatus.NotConfigured => th.quiet.foreground,
+    }
+}
+
+priv fn draw_token_row(mut v: tui.View<TuiMsg>, key: str, label: str, status: mill.broker.TokenStatus) {
+    let th = v.theme()
+    v.row_keyed(key, width: .Fill, height: .fixed(1), gap: 2) { v =>
+        v.text(label, foreground: th.text.foreground, bold: true, width: .fixed(18))
+        v.badge(token_status_text(status), foreground: token_status_color(v, status))
+        v.text(if status == mill.broker.TokenStatus.Configured { "value stored on worker" } else { "absent; uses role app identity" },
+            foreground: th.quiet.foreground)
+    }
+}
+
+priv fn draw_onboarding_screen(state: AppState, mut v: tui.View<TuiMsg>) {
+    let th = v.theme()
+    v.scroll("onboarding-scroll", width: .Fill, height: .Fill) { v =>
+        v.col_keyed("onboarding", width: .Fill, height: .Hug, gap: 1, padding: .all(1)) { v =>
+            v.text("Onboarding: optional Review and QA tokens", foreground: th.title.foreground,
+                attributes: th.title.attributes, bold: true)
+            v.text("Optional step. Enter or rotate REVIEW_TOKEN and QA_TOKEN on the worker CLI;",
+                foreground: th.text.foreground)
+            v.text("values live only in the worker secret store. The control plane stores only",
+                foreground: th.text.foreground)
+            v.text("configured status and reference names; it never accepts or reveals token values.",
+                foreground: th.text.foreground)
+            v.spacer(.Fill, .fixed(1))
+            draw_token_row(mut v, "token-review", "REVIEW_TOKEN", state.tokens.review)
+            draw_token_row(mut v, "token-qa", "QA_TOKEN", state.tokens.qa)
+            v.spacer(.Fill, .fixed(1))
+            v.text("Missing token uses the matching review/QA role app identity. Configured tokens are",
+                foreground: th.quiet.foreground)
+            v.text("automation identities: they never merge and never count as human gate approval.",
+                foreground: th.quiet.foreground)
+            v.text("This screen only displays status; add or rotate values later in worker settings/CLI.",
+                foreground: th.quiet.foreground)
+        }
+    }
+}
+
+/// Draws the whole frame from `state`. Safe for repeated retained-frame passes.
+pub fn draw(state: AppState, mut v: tui.View<TuiMsg>) {
+    let th = v.theme()
+    v.col_keyed("root", width: .Fill, height: .Fill, gap: 0, background: th.base) { v =>
+        draw_header(mut v)
+        draw_nav(mut v, state.screen)
+        match state.screen {
+            ScreenKind.Runs => draw_runs_screen(state, mut v),
+            ScreenKind.Budgets => draw_budgets_screen(state, mut v),
+            ScreenKind.Onboarding => draw_onboarding_screen(state, mut v),
+        }
+    }
+}
+
+/// Interactive entry point for a host program: real `pkg/tui` terminal loop over the console.
+/// The production smoke uses `draw`/`update`/`on` headlessly; a binary can call this inside a
+/// `provide` block for `HostSys`, `TermWakeCtlSys`, `Libc`, `ExitCleanup` and `Env`.
+pub fn run(mut state: AppState, cols: u16, rows: u16) -> i32
+    needs {
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        std.sys.Env,
+    }
+{
+    let config = tui.RunConfig { title: "Weft Factory console" }
+    let rt = tui.Runtime.new<TuiMsg>(cols, rows, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<TuiMsg>(16u64)
+    defer std.sync.Channel.release(inbox)
+    let status = tui.run(
+        mut rt, mut state, config, wake, inbox,
+        { mut s, mut v => draw(s, mut v) },
+        { mut s, move msg => update(mut s, msg) },
+        { mut s, ev, _ => on(mut s, ev) },
+    )
+    if status == 0 { 0 } else { 1 }
+}
+
+priv fn smoke_dashboard() -> mill.console.Dashboard {
+    let plan = mill.budget.new_project(
+        mill.budget.new_period(Option.Some { value: 100u64 }, Option.Some { value: 200u64 }),
+        mill.budget.new_period(Option.None, Option.Some { value: 1000u64 }),
+        10u64,
+    )
+    mill.console.Dashboard {
+        projects: [mill.console.ProjectRow { id: 1u64, name: "Weft", repo_count: 1u64 }].to_vec(),
+        jobs: [mill.console.JobRow {
+            id: 1u64,
+            project_id: 1u64,
+            repo: "Weftsh/mill",
+            item_number: 1u64,
+            stage: mill.routing.Stage.Builder,
+            state: mill.jobs.JobState.Running,
+            model: "glm-5",
+            provider: Option.Some { value: mill.routing.Provider.Vercel },
+            tokens: 10u64,
+            cost_micro_usd: 20u64,
+            cost_estimated: true,
+            duration_secs: 5u64,
+            failovers: 1u64,
+        }].to_vec(),
+        servers: [mill.console.ServerRow {
+            id: 1u64,
+            name: "worker-1",
+            status: mill.slots.ServerStatus.Online,
+            slots: 4u64,
+            leased: 1u64,
+        }].to_vec(),
+        budgets: [mill.console.BudgetRow { project_id: 1u64, plan: plan }].to_vec(),
+        failover_count: 1u64,
+    }
+}
+
+/// Small headless production check: renders all three screens through `pkg/tui` without a TTY,
+/// runs a filter/selection transition, and reads only `ControlPlaneTokens` metadata.
+pub fn smoke() -> bool {
+    let store = mill.broker.SecretStore.new()
+    let state = new_state(
+        mill.console.new_model(smoke_dashboard()),
+        mill.broker.control_plane_tokens(store),
+    )
+    let app: tui.TestApp<TuiMsg> = tui.TestApp.new<TuiMsg>(100u16, 24u16)
+    let _ = app.draw() { mut v => draw(state, mut v) }
+    if !app.contains("Weft Factory console") || !app.contains("20 uUSD (est)") { return false }
+    if update(mut state, TuiMsg.Console(mill.console.Msg.Filter(mill.console.Filter.State(mill.jobs.JobState.Failed)))) != tui.Action.Redraw {
+        return false
+    }
+    let key_a = terminal.Event.Key { code: 'a', mods: 0u8, kind: terminal.KEY_PRESS }
+    if on(mut state, key_a) != tui.Action.Redraw { return false }
+    let _ = update(mut state, TuiMsg.Console(mill.console.Msg.SelectJob(1u64)))
+    if state.console.selected != (Option.Some { value: 1u64 }) { return false }
+    let _ = update(mut state, TuiMsg.Show(ScreenKind.Budgets))
+    let _ = app.draw() { mut v => draw(state, mut v) }
+    if !app.contains("Budgets") || !app.contains("Open") { return false }
+    let _ = update(mut state, TuiMsg.Show(ScreenKind.Onboarding))
+    let _ = app.draw() { mut v => draw(state, mut v) }
+    app.contains("REVIEW_TOKEN") && app.contains("Not configured") && !app.contains("worker-only")
+}

@@ -315,7 +315,8 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     }
     let jobs: str = if jobs_smoke() { "" } else { " jobs=broken" }
     let console: str = if console_smoke() { "" } else { " console=broken" }
+    let console_tui: str = if mill.console_tui.smoke() { "" } else { " console-tui=broken" }
     let hook: str = if job_hook_smoke() { "" } else { " job-hook=broken" }
     let broker: str = if broker_smoke() { "" } else { " broker=broken" }
-    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${hook}${broker}\n")?
+    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${console_tui}${hook}${broker}\n")?
 }

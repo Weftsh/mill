@@ -1,0 +1,455 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.console_tui
+
+// Headless `pkg/tui` (`TestApp`) end-to-end journeys for the metadata-only console app:
+// real draw/update/on calls, click/key routing, frame/cell assertions, metadata-only onboarding
+// statuses and hostile-metadata safety. No network or secret values.
+
+priv fn empty_tokens() -> mill.broker.ControlPlaneTokens {
+    let store = mill.broker.SecretStore.new()
+    mill.broker.control_plane_tokens(store)
+}
+
+priv fn journey_dashboard() -> mill.console.Dashboard {
+    let projects: Vec<mill.console.ProjectRow> = [
+        mill.console.ProjectRow { id: 1u64, name: "Weft", repo_count: 2u64 },
+        mill.console.ProjectRow { id: 2u64, name: "Other", repo_count: 1u64 },
+    ].to_vec()
+    let jobs: Vec<mill.console.JobRow> = [
+        mill.console.JobRow {
+            id: 10u64,
+            project_id: 1u64,
+            repo: "Weftsh/mill",
+            item_number: 5u64,
+            stage: mill.routing.Stage.Builder,
+            state: mill.jobs.JobState.Failed,
+            model: "glm-5",
+            provider: Option.Some { value: mill.routing.Provider.Vercel },
+            tokens: 1200u64,
+            cost_micro_usd: 3400u64,
+            cost_estimated: false,
+            duration_secs: 50u64,
+            failovers: 0u64,
+        },
+        mill.console.JobRow {
+            id: 11u64,
+            project_id: 2u64,
+            repo: "Weftsh/other",
+            item_number: 9u64,
+            stage: mill.routing.Stage.Reviewer,
+            state: mill.jobs.JobState.Failed,
+            model: "opus",
+            provider: Option.Some { value: mill.routing.Provider.ClaudeCli },
+            tokens: 800u64,
+            cost_micro_usd: 4200u64,
+            cost_estimated: true,
+            duration_secs: 70u64,
+            failovers: 1u64,
+        },
+        mill.console.JobRow {
+            id: 12u64,
+            project_id: 1u64,
+            repo: "Weftsh/mill",
+            item_number: 6u64,
+            stage: mill.routing.Stage.Fixer,
+            state: mill.jobs.JobState.Running,
+            model: "glm-5",
+            provider: Option.Some { value: mill.routing.Provider.OpenCodeGo },
+            tokens: 300u64,
+            cost_micro_usd: 900u64,
+            cost_estimated: false,
+            duration_secs: 20u64,
+            failovers: 0u64,
+        },
+    ].to_vec()
+    let servers: Vec<mill.console.ServerRow> = [
+        mill.console.ServerRow { id: 1u64, name: "worker-a", status: mill.slots.ServerStatus.Online, slots: 4u64, leased: 1u64 },
+    ].to_vec()
+    let plan = mill.budget.new_project(
+        mill.budget.new_period(Option.Some { value: 10000u64 }, Option.Some { value: 20000u64 }),
+        mill.budget.new_period(Option.Some { value: 50000u64 }, Option.Some { value: 100000u64 }),
+        10u64,
+    )
+    let budgets: Vec<mill.console.BudgetRow> = [
+        mill.console.BudgetRow { project_id: 1u64, plan: plan },
+        mill.console.BudgetRow { project_id: 2u64, plan: plan },
+    ].to_vec()
+    mill.console.Dashboard {
+        projects: projects,
+        jobs: jobs,
+        servers: servers,
+        budgets: budgets,
+        failover_count: 1u64,
+    }
+}
+
+priv fn monthly_soft_paused_plan() -> mill.budget.Project {
+    let base = mill.budget.new_project(
+        mill.budget.new_period(Option.Some { value: 10000u64 }, Option.Some { value: 20000u64 }),
+        mill.budget.new_period(Option.Some { value: 50u64 }, Option.Some { value: 1000u64 }),
+        10u64,
+    )
+    let backstop = mill.budget.Backstop.ProviderCap { cap_ref: "test" }
+    let caps = mill.budget.JobCaps {
+        max_tokens: Option.Some { value: 1000u64 },
+        max_time_secs: Option.Some { value: 60u64 },
+    }
+    let .Some { value: reserved } = mill.budget.reserve(base, backstop, caps, 100u64) else {
+        assert false
+        return base
+    }
+    let .Some { value: recorded } = mill.budget.record(reserved.project, reserved.reservation, 60u64) else {
+        assert false
+        return base
+    }
+    let .Some { value: closed } = mill.budget.close(recorded.project, recorded.reservation) else {
+        assert false
+        return base
+    }
+    closed.project
+}
+
+priv fn hostile_dashboard() -> mill.console.Dashboard {
+    let day = mill.budget.new_period(Option.Some { value: 500u64 }, Option.Some { value: 1000u64 })
+    let month = mill.budget.new_period(Option.None, Option.Some { value: 2000u64 })
+    let plan = mill.budget.new_project(day, month, 10u64)
+    let projects: Vec<mill.console.ProjectRow> = [
+        mill.console.ProjectRow {
+            id: 1u64,
+            name: "\u{1B}[31mRed\u{1B}[0m\n\u{202E}evil",
+            repo_count: 1u64,
+        },
+        mill.console.ProjectRow {
+            id: 2u64,
+            name: "\u{200B}\u{200C}\u{200D}\u{2060}\u{FEFF}".repeat(20u64),
+            repo_count: 2u64,
+        },
+    ].to_vec()
+    let jobs: Vec<mill.console.JobRow> = [
+        mill.console.JobRow {
+            id: 7u64,
+            project_id: 1u64,
+            repo: "\u{1B}]52;c;eA==\u{07}repo\tname",
+            item_number: 3u64,
+            stage: mill.routing.Stage.Builder,
+            state: mill.jobs.JobState.Running,
+            model: "\u{2066}model\nline\u{2069}",
+            provider: Option.Some { value: mill.routing.Provider.OpenCodeGo },
+            tokens: 5u64,
+            cost_micro_usd: 9u64,
+            cost_estimated: true,
+            duration_secs: 4u64,
+            failovers: 0u64,
+        },
+    ].to_vec()
+    let servers: Vec<mill.console.ServerRow> = [
+        mill.console.ServerRow {
+            id: 1u64,
+            name: "\u{1B}[2Jworker\u{202E}\u{FEFF}A\u{200B}B",
+            status: mill.slots.ServerStatus.Online,
+            slots: 2u64,
+            leased: 1u64,
+        },
+    ].to_vec()
+    let budgets: Vec<mill.console.BudgetRow> = [mill.console.BudgetRow { project_id: 1u64, plan: plan }].to_vec()
+    mill.console.Dashboard {
+        projects: projects,
+        jobs: jobs,
+        servers: servers,
+        budgets: budgets,
+        failover_count: 0u64,
+    }
+}
+
+priv fn root_id(key: str) -> tui.Id {
+    tui.Id.root().child("root").child(key)
+}
+
+priv fn runs_id(key: str) -> tui.Id {
+    root_id("runs").child(key)
+}
+
+priv fn budgets_id(key: str) -> tui.Id {
+    root_id("budgets").child(key)
+}
+
+priv fn draw_app(mut app: tui.TestApp<TuiMsg>, state: AppState) -> u64 {
+    app.draw() { mut v => draw(state, mut v) }
+}
+
+/// Clicks the laid-out center of the node with `id`, resolves the emitted TUI message through
+/// `app.rt.view.msgs`, applies `update` and redraws. Returns whether `update` asked to redraw.
+priv fn click_node(mut app: tui.TestApp<TuiMsg>, mut state: AppState, id: tui.Id) -> bool {
+    match app.rt.node_rect(id) {
+        Option.Some { value: rect } => {
+            if rect.w == 0u16 || rect.h == 0u16 { return false }
+            let col: u16 = rect.x + (rect.w / 2u16)
+            let row: u16 = rect.y + (rect.h / 2u16)
+            match app.click(col, row) {
+                Option.Some { value: ix } => {
+                    let msg = app.rt.view.msgs[ix.to_u64()]
+                    let action = update(mut state, msg)
+                    let _ = draw_app(mut app, state)
+                    action == tui.Action.Redraw
+                },
+                Option.None => false,
+            }
+        },
+        Option.None => false,
+    }
+}
+
+priv fn count_input_nodes(app: tui.TestApp<TuiMsg>) -> u64 {
+    let count: u64 = 0u64
+    let n: u64 = app.rt.view.decl.len()
+    for i in 0u64..n {
+        if app.rt.view.decl.kind[i] == tui.engine.NodeKind.Input { count = count + 1u64 }
+    }
+    count
+}
+
+test "tui journey: owner opens console, filters failed, selects job, sees sanitized metadata and estimated marker" {
+    let state = new_state(mill.console.new_model(journey_dashboard()), empty_tokens())
+    let app: tui.TestApp<TuiMsg> = tui.TestApp.new<TuiMsg>(140u16, 30u16)
+    let _ = draw_app(mut app, state)
+    assert app.contains("Weft Factory console")
+    assert app.contains("Runs") && app.contains("Budgets") && app.contains("Onboarding/Tokens")
+    assert app.contains("Weftsh/mill#5") && app.contains("Weftsh/other#9") && app.contains("Weftsh/mill#6")
+    assert app.contains("Failed") && app.contains("Running")
+    assert app.contains("4200 uUSD (est)")
+    assert app.contains("Visible jobs: 3") && app.contains("Selected job: none")
+    assert count_input_nodes(app) == 0u64
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
+
+    // Click the Failed filter chip (All, Weft, Other, Running, Failed -> index 4).
+    let failed_id: tui.Id = runs_id("filters").child("filter-4")
+    assert click_node(mut app, mut state, failed_id)
+    assert state.console.filter == mill.console.Filter.State(mill.jobs.JobState.Failed)
+    assert app.contains("Visible jobs: 2")
+    assert app.contains("Weftsh/mill#5") && app.contains("Weftsh/other#9")
+    assert !app.contains("Weftsh/mill#6")
+    assert app.contains("4200 uUSD (est)")
+
+    // Click the estimated failed job row; selection marker and summary update in the frame.
+    let job11_id: tui.Id = runs_id("runs-scroll").child("runs-content").child("jobs-section").child("job-1")
+    assert click_node(mut app, mut state, job11_id)
+    assert state.console.selected == (Option.Some { value: 11u64 })
+    assert app.contains("> #11")
+    assert app.contains("Selected job: #11")
+    assert app.contains("Weftsh/other#9")
+    assert app.contains("Claude CLI")
+    assert app.contains("4200 uUSD (est)")
+
+    // Clear selection via the real button inside the summary row.
+    let clear_id: tui.Id = runs_id("summary").child("clear-selection")
+    assert click_node(mut app, mut state, clear_id)
+    assert state.console.selected == Option.None
+    assert !app.contains("> #11")
+    assert app.contains("Selected job: none")
+
+    // Project filter chip works too (Weft at index 1).
+    let weft_id: tui.Id = runs_id("filters").child("filter-1")
+    assert click_node(mut app, mut state, weft_id)
+    assert state.console.filter == mill.console.Filter.Project(1u64)
+    assert app.contains("Visible jobs: 2")
+    assert !app.contains("Weftsh/other#9")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
+}
+
+test "tui journey: monthly soft pause blocks dispatch and resume button reopens the budget" {
+    let plan = monthly_soft_paused_plan()
+    assert plan.monthly.gate == mill.budget.SoftGate.Paused
+    assert plan.daily.gate == mill.budget.SoftGate.Clear
+    assert mill.console.budget_state(plan) == mill.console.BudgetState.SoftPaused
+    assert !mill.budget.can_dispatch(plan)
+
+    let projects: Vec<mill.console.ProjectRow> = [
+        mill.console.ProjectRow { id: 1u64, name: "Weft", repo_count: 1u64 },
+    ].to_vec()
+    let budgets: Vec<mill.console.BudgetRow> = [
+        mill.console.BudgetRow { project_id: 1u64, plan: plan },
+    ].to_vec()
+    let dashboard = mill.console.Dashboard {
+        projects: projects,
+        jobs: [],
+        servers: [],
+        budgets: budgets,
+        failover_count: 0u64,
+    }
+    let state = new_state(mill.console.new_model(dashboard), empty_tokens())
+    let app: tui.TestApp<TuiMsg> = tui.TestApp.new<TuiMsg>(140u16, 24u16)
+    let _ = draw_app(mut app, state)
+    assert app.contains("Weft Factory console")
+
+    // Navigate to Budgets by clicking the tab button.
+    assert click_node(mut app, mut state, root_id("nav").child("tab-budgets"))
+    assert state.screen == ScreenKind.Budgets
+    assert app.contains("Soft paused")
+    assert app.contains("60 uUSD")
+    assert app.contains("Resume monthly")
+    assert !mill.budget.can_dispatch(state.console.dashboard.budgets[0u64].plan)
+
+    // Click the per-budget Resume monthly action; it forwards Msg.ResumeBudget via update.
+    let resume_id: tui.Id = budgets_id("budgets-scroll").child("budgets-content").child("budget-0").child("resume-1")
+    assert click_node(mut app, mut state, resume_id)
+    let resumed = state.console.dashboard.budgets[0u64].plan
+    assert resumed == (mill.budget.resume(plan) ?? plan)
+    assert mill.console.budget_state(resumed) == mill.console.BudgetState.Open
+    assert resumed.monthly.gate != mill.budget.SoftGate.Paused
+    assert mill.budget.can_dispatch(resumed)
+    assert app.contains("Open")
+    assert !app.contains("Soft paused")
+    assert !app.contains("Resume monthly")
+
+    // Keyboard 'r' resumes a soft-paused budget too, and '1' switches back to Runs.
+    let paused_again = state
+    paused_again.console.dashboard.budgets = [
+        mill.console.BudgetRow { project_id: 1u64, plan: plan },
+    ].to_vec()
+    let key_r = terminal.Event.Key { code: 'r', mods: 0u8, kind: terminal.KEY_PRESS }
+    assert on(mut paused_again, key_r) == tui.Action.Redraw
+    assert mill.budget.can_dispatch(paused_again.console.dashboard.budgets[0u64].plan)
+    let key_1 = terminal.Event.Key { code: '1', mods: 0u8, kind: terminal.KEY_PRESS }
+    assert on(mut paused_again, key_1) == tui.Action.Redraw
+    assert paused_again.screen == ScreenKind.Runs
+    let key_q = terminal.Event.Key { code: 'q', mods: 0u8, kind: terminal.KEY_PRESS }
+    assert on(mut paused_again, key_q) == tui.Action.Quit
+}
+
+test "tui journey: onboarding tokens show configured/not-configured status and never reveal or accept values" {
+    let sentinel: str = "secret-sentinel-here"
+    let store: mill.broker.SecretStore = mill.broker.SecretStore.new()
+    assert store.set_review(sentinel.clone())
+    let tokens = mill.broker.control_plane_tokens(store)
+    assert tokens.review is mill.broker.TokenStatus.Configured
+    assert tokens.qa is mill.broker.TokenStatus.NotConfigured
+
+    let state = new_state(mill.console.new_model(journey_dashboard()), tokens)
+    let app: tui.TestApp<TuiMsg> = tui.TestApp.new<TuiMsg>(140u16, 26u16)
+    let _ = draw_app(mut app, state)
+
+    // Navigate through the real Onboarding/Tokens tab button.
+    assert click_node(mut app, mut state, root_id("nav").child("tab-onboarding"))
+    assert state.screen == ScreenKind.Onboarding
+    let frame = app.text()
+    assert frame.contains("Onboarding: optional Review and QA tokens")
+    assert frame.contains("REVIEW_TOKEN") && frame.contains("QA_TOKEN")
+    assert frame.contains("Configured") && frame.contains("Not configured")
+    assert frame.contains("worker secret store")
+    assert frame.contains("never accepts or reveals token values")
+    assert !frame.contains(sentinel)
+    assert !frame.contains("worker-only")
+    assert count_input_nodes(app) == 0u64
+
+    // Structural metadata-only check: typing/pasting the sentinel through key handling stores no
+    // value and renders nothing new; screen and token statuses remain metadata-only.
+    let before_filter = state.console.filter
+    let before_selected = state.console.selected
+    let chars: [u8] = sentinel
+    for i in 0u64..chars.len() {
+        let b: u8 = chars[i]
+        let ev = terminal.Event.Key { code: b.to_u32(), mods: 0u8, kind: terminal.KEY_PRESS }
+        let _ = on(mut state, ev)
+    }
+    let _ = draw_app(mut app, state)
+    let after_frame = app.text()
+    assert !after_frame.contains(sentinel)
+    assert count_input_nodes(app) == 0u64
+    assert state.screen == ScreenKind.Onboarding
+    assert state.tokens.review is mill.broker.TokenStatus.Configured
+    assert state.tokens.qa is mill.broker.TokenStatus.NotConfigured
+    assert state.console.filter == before_filter
+    assert state.console.selected == before_selected
+
+    // The other independent combination: QA configured, Review absent.
+    let qa_store: mill.broker.SecretStore = mill.broker.SecretStore.new()
+    assert qa_store.set_qa("qa-secret-sentinel")
+    let qa_tokens = mill.broker.control_plane_tokens(qa_store)
+    assert qa_tokens.review is mill.broker.TokenStatus.NotConfigured
+    assert qa_tokens.qa is mill.broker.TokenStatus.Configured
+    let qa_state = new_state(mill.console.new_model(journey_dashboard()), qa_tokens)
+    qa_state.screen = ScreenKind.Onboarding
+    let qa_app: tui.TestApp<TuiMsg> = tui.TestApp.new<TuiMsg>(140u16, 26u16)
+    let _ = draw_app(mut qa_app, qa_state)
+    assert qa_app.contains("REVIEW_TOKEN") && qa_app.contains("QA_TOKEN")
+    assert qa_app.contains("Not configured") && qa_app.contains("Configured")
+    assert !qa_app.contains("qa-secret-sentinel")
+}
+
+test "tui journey: hostile metadata stays safe through filters, selection and empty project names" {
+    let state = new_state(mill.console.new_model(hostile_dashboard()), empty_tokens())
+    let app: tui.TestApp<TuiMsg> = tui.TestApp.new<TuiMsg>(140u16, 26u16)
+    let _ = draw_app(mut app, state)
+    assert app.contains("Red evil")
+    assert app.contains("repo name#3")
+    assert app.contains("model line")
+    assert app.contains("9 uUSD (est)")
+    let first_frame = app.text()
+    assert !first_frame.contains("\u{1B}")
+    assert !first_frame.contains("\u{202E}")
+    assert !first_frame.contains("\u{200B}")
+    assert !first_frame.contains("\u{2066}")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
+
+    // Filter to the hostile project through its real clickable chip, then select the job row.
+    let hostile_project_id: tui.Id = runs_id("filters").child("filter-1")
+    assert click_node(mut app, mut state, hostile_project_id)
+    assert state.console.filter == mill.console.Filter.Project(1u64)
+    let job_id: tui.Id = runs_id("runs-scroll").child("runs-content").child("jobs-section").child("job-0")
+    assert click_node(mut app, mut state, job_id)
+    assert state.console.selected == (Option.Some { value: 7u64 })
+    let selected_frame = app.text()
+    assert selected_frame.contains("> #7")
+    assert selected_frame.contains("Red evil")
+    assert selected_frame.contains("repo name#3")
+    assert selected_frame.contains("model line")
+    assert selected_frame.contains("9 uUSD (est)")
+    assert !selected_frame.contains("\u{1B}")
+    assert !selected_frame.contains("\u{202E}")
+    assert !selected_frame.contains("\u{200B}")
+
+    // Empty-name project still has a clickable chip and shows no jobs; selection clears safely.
+    let empty_project_id: tui.Id = runs_id("filters").child("filter-2")
+    assert click_node(mut app, mut state, empty_project_id)
+    assert state.console.filter == mill.console.Filter.Project(2u64)
+    assert state.console.selected == Option.None
+    assert app.contains("No jobs match this filter.")
+    assert !app.contains("\u{1B}")
+    assert !app.contains("\u{FFFD}")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
+
+    // Budgets and onboarding frames remain safe too, including hostile project names in budgets.
+    assert click_node(mut app, mut state, root_id("nav").child("tab-budgets"))
+    assert app.contains("Red evil")
+    assert !app.contains("\u{1B}")
+    assert click_node(mut app, mut state, root_id("nav").child("tab-onboarding"))
+    assert app.contains("REVIEW_TOKEN") && app.contains("Not configured")
+    assert !app.contains("\u{1B}")
+}
+
+test "tui key handling: on switches screens, applies Failed/All filters and clears selection" {
+    let state = new_state(mill.console.new_model(journey_dashboard()), empty_tokens())
+    let app: tui.TestApp<TuiMsg> = tui.TestApp.new<TuiMsg>(140u16, 30u16)
+    let _ = draw_app(mut app, state)
+    let click_job_id: tui.Id = runs_id("runs-scroll").child("runs-content").child("jobs-section").child("job-0")
+    assert click_node(mut app, mut state, click_job_id)
+    assert state.console.selected == (Option.Some { value: 10u64 })
+
+    let key_f = terminal.Event.Key { code: 'f', mods: 0u8, kind: terminal.KEY_PRESS }
+    assert on(mut state, key_f) == tui.Action.Redraw
+    assert state.console.filter == mill.console.Filter.State(mill.jobs.JobState.Failed)
+    let key_a = terminal.Event.Key { code: 'a', mods: 0u8, kind: terminal.KEY_PRESS }
+    assert on(mut state, key_a) == tui.Action.Redraw
+    assert state.console.filter == mill.console.Filter.All
+    let key_c = terminal.Event.Key { code: 'c', mods: 0u8, kind: terminal.KEY_PRESS }
+    assert on(mut state, key_c) == tui.Action.Redraw
+    assert state.console.selected == Option.None
+    let key_2 = terminal.Event.Key { code: '2', mods: 0u8, kind: terminal.KEY_PRESS }
+    assert on(mut state, key_2) == tui.Action.Redraw
+    assert state.screen == ScreenKind.Budgets
+    let key_3 = terminal.Event.Key { code: '3', mods: 0u8, kind: terminal.KEY_PRESS }
+    assert on(mut state, key_3) == tui.Action.Redraw
+    assert state.screen == ScreenKind.Onboarding
+    let release = terminal.Event.Key { code: '1', mods: 0u8, kind: terminal.KEY_RELEASE }
+    assert on(mut state, release) == tui.Action.None
+}
