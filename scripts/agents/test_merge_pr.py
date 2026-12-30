@@ -287,6 +287,31 @@ class MergeGuardTests(unittest.TestCase):
             good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
         )
 
+    def test_unsigned_underscore_wrapped_block_blocks_merge(self) -> None:
+        for wrapped in ("__VERDICT: BLOCK__", "_VERDICT: BLOCK_"):
+            with self.subTest(wrapped=wrapped):
+                body = wrapped + "\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
+                comment = {"body": body, "authorAssociation": "MEMBER"}
+                self.assert_blocked(
+                    good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+                )
+
+    def test_unsigned_underscore_wrapped_qa_fail_is_qa_verdict(self) -> None:
+        for wrapped in ("__TEST VERDICT: FAIL__", "_TEST VERDICT: FAIL_"):
+            with self.subTest(wrapped=wrapped):
+                body = wrapped + "\nCommit `" + HEAD + "`\n\nBroken.\n"
+                comment = {"body": body, "authorAssociation": "MEMBER"}
+                self.assert_blocked(
+                    good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+                )
+
+    def test_underscore_wrapped_qa_fail_not_cleared_by_later_review_pass(self) -> None:
+        body = "__TEST VERDICT: FAIL__\nCommit `" + HEAD + "`\n\nBroken.\n"
+        fail = {"body": body, "authorAssociation": "MEMBER"}
+        self.assert_blocked(
+            good_pr(), good_checks(), [qa("PASS"), fail, review("PASS")]
+        )
+
     def test_changed_signature_newer_block_blocks_merge(self) -> None:
         body = (
             "VERDICT: BLOCK\nCommit `" + HEAD + "`\n\nRules impact: issue\n— Reviewer (rerun)"

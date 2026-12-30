@@ -38,8 +38,8 @@ COMMIT_LINE = re.compile(r"(?m)^Commit\s+`([0-9a-f]{40})`\s*$")
 RULES_IMPACT = re.compile(r"(?m)^Rules impact:[ \t]*\S.*$")
 SIG_REVIEWER = "— Reviewer"
 SIG_QA = "— QA"
-QA_SHAPE = re.compile(r"(?i)\bTEST\s+VERDICT\b")
-REVIEW_SHAPE = re.compile(r"(?i)\bVERDICT\b")
+QA_SHAPE = re.compile(r"(?i)(?<![A-Za-z0-9])TEST\s+VERDICT(?![A-Za-z0-9])")
+REVIEW_SHAPE = re.compile(r"(?i)(?<![A-Za-z0-9])VERDICT(?![A-Za-z0-9])")
 PASS_BUCKET = "pass"
 BLOCKING_LABELS = ("needs-fix",)
 
