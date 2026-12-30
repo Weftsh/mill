@@ -1,0 +1,707 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.scheduler
+
+/// The stage table and start conditions are restated here from docs/prd/05 so the model
+/// checks the implementation against an independent statement, not against itself.
+priv fn all_stages() -> Vec<Stage> {
+    [
+        Stage.Coordinator, Stage.Merger, Stage.IssueChecker, Stage.DeployWatcher,
+        Stage.ReleaseWatcher, Stage.Releaser, Stage.Questions, Stage.Scoreboard,
+        Stage.Builder, Stage.Fixer, Stage.ErrorFixer, Stage.Reviewer,
+        Stage.QaTester, Stage.Planner, Stage.DesignExplorer, Stage.Gardener,
+    ]
+}
+
+priv fn all_triggers() -> Vec<Trigger> {
+    let out: Vec<Trigger> = []
+    for label in [
+        Label.ReviewPass, Label.NeedsCheck, Label.Building, Label.NeedsFix, Label.NeedsQa,
+        Label.NeedsReview, Label.Prd, Label.PlanApproved, Label.NeedsPlan, Label.NeedsDesign,
+        Label.NeedsHuman, Label.Hold, Label.Urgent, Label.StopAll, Label.Other,
+    ] {
+        out.push(Trigger.Labeled { label: label })
+    }
+    for t in [Trigger.Hourly, Trigger.Morning, Trigger.Weekly, Trigger.Merged, Trigger.PrOpened, Trigger.PrReady] {
+        out.push(t)
+    }
+    out
+}
+
+priv fn spec_script(stage: Stage) -> bool {
+    let scripts: Vec<Stage> = [
+        Stage.Coordinator, Stage.Merger, Stage.IssueChecker, Stage.DeployWatcher,
+        Stage.ReleaseWatcher, Stage.Questions, Stage.Scoreboard,
+    ]
+    scripts.contains(stage)
+}
+
+priv fn spec_stages(trigger: Trigger) -> Vec<Stage> {
+    match trigger {
+        Trigger.Labeled { label } => match label {
+            Label.ReviewPass => [Stage.Merger],
+            Label.NeedsCheck => [Stage.IssueChecker],
+            Label.Building => [Stage.Builder],
+            Label.NeedsFix => [Stage.Fixer],
+            Label.NeedsQa => [Stage.Reviewer, Stage.QaTester],
+            Label.NeedsReview => [Stage.Reviewer],
+            Label.Prd => [Stage.Planner],
+            Label.PlanApproved => [Stage.Planner],
+            Label.NeedsPlan => [Stage.Planner],
+            Label.NeedsDesign => [Stage.DesignExplorer],
+            _ => [],
+        },
+        Trigger.Hourly => [
+            Stage.Coordinator, Stage.Releaser, Stage.ReleaseWatcher, Stage.Gardener,
+            Stage.Questions, Stage.ErrorFixer,
+        ],
+        Trigger.Morning => [Stage.Scoreboard],
+        Trigger.Weekly => [Stage.Scoreboard],
+        Trigger.Merged => [Stage.Coordinator, Stage.DeployWatcher],
+        Trigger.PrOpened => [Stage.Coordinator],
+        Trigger.PrReady => [Stage.Coordinator],
+    }
+}
+
+/// Job intake model.
+///
+/// `bug == 0`: correct machine.
+/// `bug == 1`: any transition creates a job.
+/// `bug == 2`: a script stage gets a routing row.
+/// `bug == 3`: a model stage is admitted without a non-empty chain.
+/// `bug == 4`: starting a model job loses its chain.
+/// `bug == 5`: a model stage with several routing rows is admitted.
+@derive(Copy)
+struct IntakeModel {
+    pub bug: u8,
+}
+
+@derive(Copy, Eq, Hash)
+struct IntakeState {
+    pub stage: Stage,
+    pub created: bool,
+    pub trigger: Trigger,
+    pub rows: u64,
+    pub entries: u64,
+    pub route: Option<Chain>,
+    pub started: bool,
+}
+
+@derive(Copy, Eq, Hash)
+enum IntakeAct {
+    Intake { trigger: Trigger, rows: u64, entries: u64 },
+    Start,
+}
+
+impl verify.Named<IntakeAct> for IntakeModel {
+    fn action_name(_m: Self, a: IntakeAct) -> str {
+        match (a) {
+            IntakeAct.Intake { trigger, rows, entries } => "intake ${trigger} rows=${rows} entries=${entries}",
+            IntakeAct.Start => "start",
+        }
+    }
+}
+
+priv fn intake_init(stage: Stage) -> IntakeState {
+    IntakeState {
+        stage: stage,
+        created: false,
+        trigger: Trigger.Hourly,
+        rows: 0u64,
+        entries: 0u64,
+        route: Option.None,
+        started: false,
+    }
+}
+
+priv fn model_intake(m: IntakeModel, s: IntakeState, trigger: Trigger, rows: u64, entries: u64) -> Option<IntakeState> {
+    if s.created { return Option.None }
+    if m.bug != 1u8 && !spec_stages(trigger).contains(s.stage) { return Option.None }
+    let route: Option<Chain> = Option.None
+    if spec_script(s.stage) {
+        if m.bug == 2u8 && rows > 0u64 {
+            route = Option.Some { value: Chain { entries: entries } }
+        }
+    } else {
+        if rows > 1u64 && m.bug != 5u8 { return Option.None }
+        if (rows == 0u64 || entries == 0u64) && m.bug != 3u8 { return Option.None }
+        if rows > 0u64 && entries > 0u64 {
+            route = Option.Some { value: Chain { entries: entries } }
+        }
+    }
+    Option.Some { value: IntakeState {
+        stage: s.stage,
+        created: true,
+        trigger: trigger,
+        rows: rows,
+        entries: entries,
+        route: route,
+        started: false,
+    } }
+}
+
+impl verify.Model<IntakeState, IntakeAct> for IntakeModel {
+    fn init(_m: Self, mut out: Vec<IntakeState>) {
+        for stage in all_stages() {
+            out.push(intake_init(stage))
+        }
+    }
+
+    fn actions(m: Self, s: IntakeState, mut out: Vec<IntakeAct>) {
+        if !s.created {
+            for trigger in all_triggers() {
+                for rows: u64 in 0u64..=2u64 {
+                    for entries: u64 in 0u64..=2u64 {
+                        if model_intake(m, s, trigger, rows, entries) is Option.Some {
+                            out.push(IntakeAct.Intake { trigger: trigger, rows: rows, entries: entries })
+                        }
+                    }
+                }
+            }
+        } else if !s.started {
+            if spec_script(s.stage) || s.route is Option.Some || m.bug == 3u8 {
+                out.push(IntakeAct.Start)
+            }
+        }
+    }
+
+    fn step(m: Self, s: IntakeState, a: IntakeAct) -> Option<IntakeState> {
+        match (a) {
+            IntakeAct.Intake { trigger, rows, entries } => model_intake(m, s, trigger, rows, entries),
+            IntakeAct.Start => {
+                if !s.created || s.started {
+                    Option.None
+                } else if !spec_script(s.stage) && s.route is Option.None && m.bug != 3u8 {
+                    Option.None
+                } else {
+                    let route: Option<Chain> = if m.bug == 4u8 { Option.None } else { s.route }
+                    Option.Some { value: IntakeState {
+                        stage: s.stage,
+                        created: true,
+                        trigger: s.trigger,
+                        rows: s.rows,
+                        entries: s.entries,
+                        route: route,
+                        started: true,
+                    } }
+                }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: IntakeState, mut broken: Vec<verify.FailureId>) {
+        if !s.created { return }
+        if !spec_stages(s.trigger).contains(s.stage) {
+            broken.push(verify.FailureId.invariant("INV-JOB-1", verify.FailureKind.Custom("valid-transition-only")))
+        }
+        if spec_script(s.stage) {
+            if s.route is Option.Some {
+                broken.push(verify.FailureId.invariant("INV-JOB-1", verify.FailureKind.Custom("script-no-route")))
+            }
+        } else {
+            let has_chain: bool = match s.route {
+                Option.Some { value } => value.entries > 0u64,
+                Option.None => false,
+            }
+            if !has_chain && !s.started {
+                broken.push(verify.FailureId.invariant("INV-JOB-1", verify.FailureKind.Custom("model-has-chain")))
+            }
+            if !has_chain && s.started {
+                broken.push(verify.FailureId.invariant("INV-JOB-1", verify.FailureKind.Custom("start-with-chain")))
+            }
+            if s.rows != 1u64 {
+                broken.push(verify.FailureId.invariant("INV-JOB-1", verify.FailureKind.Custom("one-chain")))
+            }
+        }
+    }
+}
+
+test "INV-JOB-1: exhaustive intake model is proved with reachable witness states" {
+    let sp = verify.spec<IntakeModel, IntakeState, IntakeAct>(IntakeModel { bug: 0u8 })
+    let found = sp.try_explore(.{ name: "intake" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let space = found.space
+    let saw_script = false
+    let saw_model = false
+    let saw_labeled = false
+    let saw_cron = false
+    for idx: u64 in 0u64..space.states_len() {
+        match space.get_cloned(idx) {
+            Option.Some { value: st } => {
+                if st.started && st.route is Option.None { saw_script = true }
+                if st.started && st.route is Option.Some { saw_model = true }
+                if st.created && st.trigger is Trigger.Labeled { saw_labeled = true }
+                if st.created && st.trigger == Trigger.Hourly { saw_cron = true }
+            }
+            Option.None => {}
+        }
+    }
+    assert saw_script && saw_model && saw_labeled && saw_cron
+}
+
+test "INV-JOB-1 mutations: each broken intake rule is caught" {
+    let invalid = verify.spec<IntakeModel, IntakeState, IntakeAct>(IntakeModel { bug: 1u8 })
+        .try_explore(.{ name: "intake_invalid" }).verdict
+    let script_route = verify.spec<IntakeModel, IntakeState, IntakeAct>(IntakeModel { bug: 2u8 })
+        .try_explore(.{ name: "intake_script_route" }).verdict
+    let no_chain = verify.spec<IntakeModel, IntakeState, IntakeAct>(IntakeModel { bug: 3u8 })
+        .try_explore(.{ name: "intake_no_chain" }).verdict
+    let lost_chain = verify.spec<IntakeModel, IntakeState, IntakeAct>(IntakeModel { bug: 4u8 })
+        .try_explore(.{ name: "intake_lost_chain" }).verdict
+    let two_rows = verify.spec<IntakeModel, IntakeState, IntakeAct>(IntakeModel { bug: 5u8 })
+        .try_explore(.{ name: "intake_two_rows" }).verdict
+    verify.assert_all_break([
+        verify.breaks("invalid-transition-creates-job", invalid, op: .Some("INV-JOB-1"), kind: .Some(verify.FailureKind.Custom("valid-transition-only"))),
+        verify.breaks("script-gets-route", script_route, op: .Some("INV-JOB-1"), kind: .Some(verify.FailureKind.Custom("script-no-route"))),
+        verify.breaks("model-without-chain", no_chain, op: .Some("INV-JOB-1"), kind: .Some(verify.FailureKind.Custom("model-has-chain"))),
+        verify.breaks("start-loses-chain", lost_chain, op: .Some("INV-JOB-1"), kind: .Some(verify.FailureKind.Custom("start-with-chain"))),
+        verify.breaks("two-routing-rows", two_rows, op: .Some("INV-JOB-1"), kind: .Some(verify.FailureKind.Custom("one-chain"))),
+    ])
+}
+
+test "model intake and start transitions match create_job and can_start" {
+    let m = IntakeModel { bug: 0u8 }
+    for stage in all_stages() {
+        assert (stage_kind(stage) == StageKind.Script) == spec_script(stage)
+        let s = intake_init(stage)
+        for trigger in all_triggers() {
+            assert transition_allowed(stage, trigger) == spec_stages(trigger).contains(stage)
+            for rows: u64 in 0u64..=2u64 {
+                for entries: u64 in 0u64..=2u64 {
+                    let next = model_intake(m, s, trigger, rows, entries)
+                    match create_job(stage, trigger, RouteConfig { rows: rows, entries: entries }) {
+                        Result.Ok { value: job } => {
+                            let .Some { value: ns } = next else {
+                                assert false
+                                return
+                            }
+                            assert job.stage == stage && job.route == ns.route
+                            assert can_start(job)
+                            assert verify.Model.step(m, ns, IntakeAct.Start) is Option.Some
+                        }
+                        Result.Err { error: _ } => assert next is Option.None,
+                    }
+                }
+            }
+        }
+        let routes: Vec<Option<Chain>> = [
+            Option.None,
+            Option.Some { value: Chain { entries: 0u64 } },
+            Option.Some { value: Chain { entries: 1u64 } },
+        ]
+        for route in routes {
+            let want: bool = if spec_script(stage) {
+                route is Option.None
+            } else {
+                route == Option.Some { value: Chain { entries: 1u64 } }
+            }
+            assert can_start(Job { stage: stage, route: route }) == want
+        }
+    }
+}
+
+test "create_job reports why intake was rejected" {
+    let one = RouteConfig { rows: 1u64, entries: 1u64 }
+    assert create_job(Stage.Builder, Trigger.Morning, one) == Result.Err { error: Reject.InvalidTransition }
+    assert create_job(Stage.Builder, Trigger.Labeled { label: Label.Building }, RouteConfig { rows: 0u64, entries: 0u64 })
+        == Result.Err { error: Reject.MissingChain }
+    assert create_job(Stage.Builder, Trigger.Labeled { label: Label.Building }, RouteConfig { rows: 2u64, entries: 1u64 })
+        == Result.Err { error: Reject.AmbiguousChain }
+}
+
+priv fn intake_reach_body(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    let stages = all_stages()
+    let triggers = all_triggers()
+    let stage: Stage = stages[t.pick(stages.len())]
+    let allowed: Vec<Trigger> = []
+    for tr in triggers {
+        if spec_stages(tr).contains(stage) { allowed.push(tr) }
+    }
+    let trigger: Trigger = if allowed.len() > 0u64 && t.pick(2u64) == 0u64 {
+        allowed[t.pick(allowed.len())]
+    } else {
+        triggers[t.pick(triggers.len())]
+    }
+    let rows: u64 = t.uint_span(0u64, 2u64)
+    let entries: u64 = t.uint_span(0u64, 4u64)
+    let next = model_intake(IntakeModel { bug: 0u8 }, intake_init(stage), trigger, rows, entries)
+    match create_job(stage, trigger, RouteConfig { rows: rows, entries: entries }) {
+        Result.Ok { value: job } => {
+            let .Some { value: ns } = next else {
+                return verify.Check.fail("intake", verify.FailureKind.Custom("intake-drift"), "model refused an implementation job")
+            }
+            if job.route != ns.route || !can_start(job) {
+                return verify.Check.fail("intake", verify.FailureKind.Custom("route-drift"), "implementation/model route disagree")
+            }
+            rt.sometimes("script_admitted", job.route is Option.None)
+            rt.sometimes("model_admitted", job.route is Option.Some)
+        }
+        Result.Err { error } => {
+            if next is Option.Some {
+                return verify.Check.fail("intake", verify.FailureKind.Custom("intake-drift"), "implementation refused a model job")
+            }
+            rt.sometimes("invalid_rejected", error == Reject.InvalidTransition)
+            rt.sometimes("missing_chain_rejected", error == Reject.MissingChain)
+            rt.sometimes("ambiguous_chain_rejected", error == Reject.AmbiguousChain)
+        }
+    }
+    verify.Check.Pass
+}
+
+test "INV-JOB-1 anti-vacuity: randomized intake matches the model and reaches every outcome" {
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "script_admitted")
+    reach.expect(.Sometimes, "model_admitted")
+    reach.expect(.Sometimes, "invalid_rejected")
+    reach.expect(.Sometimes, "missing_chain_rejected")
+    reach.expect(.Sometimes, "ambiguous_chain_rejected")
+    let proof = verify.simulate_with(
+        "intake_reach",
+        verify.CampaignOptions { seed: 17u64, trials: 1024u64, shrink_replays: 64u64 },
+        mut reach,
+        intake_reach_body,
+    )
+    proof.assert_ok()
+    reach.assert_all()
+}
+
+/// Scheduler model: three queued items with every label combination, a `stop-all` toggle and
+/// a dispatch action. The model uses one ordinary and one exempt stage; the exemption list
+/// over all 16 stages is checked exhaustively against `select_next` below.
+///
+/// `bug == 0`: correct machine.
+/// `bug == 1`: `stop-all` also blocks exempt stages.
+/// `bug == 2`: `stop-all` is ignored.
+/// `bug == 3`: a `hold` item is started.
+/// `bug == 4`: queue order wins over `urgent`.
+/// `bug == 5`: a `needs-human` item is auto-started.
+@derive(Copy)
+struct SchedModel {
+    pub bug: u8,
+}
+
+@derive(Copy, Eq, Hash)
+struct SchedState {
+    pub a: Item,
+    pub b: Item,
+    pub c: Item,
+    pub stop_all: bool,
+    pub bad_stop: bool,
+    pub bad_hold: bool,
+    pub bad_human: bool,
+    pub bad_order: bool,
+}
+
+@derive(Copy, Eq, Hash)
+enum SchedAct {
+    Dispatch,
+    ToggleStop,
+}
+
+impl verify.Named<SchedAct> for SchedModel {
+    fn action_name(_m: Self, a: SchedAct) -> str {
+        match (a) {
+            SchedAct.Dispatch => "dispatch",
+            SchedAct.ToggleStop => "toggle stop-all",
+        }
+    }
+}
+
+priv fn spec_exempt(stage: Stage) -> bool {
+    let exempt: Vec<Stage> = [Stage.DeployWatcher, Stage.Questions, Stage.Scoreboard]
+    exempt.contains(stage)
+}
+
+priv fn spec_may_start(item: Item, stop_all: bool) -> bool {
+    item.queued && !item.hold && !item.needs_human && (!stop_all || spec_exempt(item.stage))
+}
+
+priv fn model_may_start(m: SchedModel, item: Item, stop_all: bool) -> bool {
+    let stopped: bool = stop_all && m.bug != 2u8 && (m.bug == 1u8 || !spec_exempt(item.stage))
+    item.queued && !stopped && (!item.hold || m.bug == 3u8) && (!item.needs_human || m.bug == 5u8)
+}
+
+priv fn model_pick(m: SchedModel, s: SchedState) -> Option<u64> {
+    let items = [s.a, s.b, s.c]
+    if m.bug != 4u8 {
+        for i: u64 in 0u64..3u64 {
+            if items[i].urgent && model_may_start(m, items[i], s.stop_all) {
+                return Option.Some { value: i }
+            }
+        }
+    }
+    for i: u64 in 0u64..3u64 {
+        if model_may_start(m, items[i], s.stop_all) {
+            return Option.Some { value: i }
+        }
+    }
+    Option.None
+}
+
+priv fn started(item: Item) -> Item {
+    Item { stage: item.stage, urgent: item.urgent, hold: item.hold, needs_human: item.needs_human, queued: false }
+}
+
+priv fn sched_state(a: Item, b: Item, c: Item, stop_all: bool) -> SchedState {
+    SchedState {
+        a: a,
+        b: b,
+        c: c,
+        stop_all: stop_all,
+        bad_stop: false,
+        bad_hold: false,
+        bad_human: false,
+        bad_order: false,
+    }
+}
+
+priv fn model_items() -> Vec<Item> {
+    let out: Vec<Item> = []
+    for stage in [Stage.Builder, Stage.Questions] {
+        for urgent in [false, true] {
+            for hold in [false, true] {
+                for human in [false, true] {
+                    out.push(Item { stage: stage, urgent: urgent, hold: hold, needs_human: human, queued: true })
+                }
+            }
+        }
+    }
+    out
+}
+
+impl verify.Model<SchedState, SchedAct> for SchedModel {
+    fn init(_m: Self, mut out: Vec<SchedState>) {
+        let items = model_items()
+        for a in items {
+            for b in items {
+                for c in items {
+                    out.push(sched_state(a, b, c, false))
+                }
+            }
+        }
+    }
+
+    fn actions(m: Self, s: SchedState, mut out: Vec<SchedAct>) {
+        out.push(SchedAct.ToggleStop)
+        if model_pick(m, s) is Option.Some {
+            out.push(SchedAct.Dispatch)
+        }
+    }
+
+    fn step(m: Self, s: SchedState, a: SchedAct) -> Option<SchedState> {
+        match (a) {
+            SchedAct.ToggleStop => Option.Some { value: SchedState {
+                a: s.a,
+                b: s.b,
+                c: s.c,
+                stop_all: !s.stop_all,
+                bad_stop: s.bad_stop,
+                bad_hold: s.bad_hold,
+                bad_human: s.bad_human,
+                bad_order: s.bad_order,
+            } },
+            SchedAct.Dispatch => {
+                let .Some { value: i } = model_pick(m, s) else { return Option.None }
+                let items = [s.a, s.b, s.c]
+                let chosen: Item = items[i]
+                let urgent_waiting: bool = (s.a.urgent && spec_may_start(s.a, s.stop_all))
+                    || (s.b.urgent && spec_may_start(s.b, s.stop_all))
+                    || (s.c.urgent && spec_may_start(s.c, s.stop_all))
+                Option.Some { value: SchedState {
+                    a: if i == 0u64 { started(s.a) } else { s.a },
+                    b: if i == 1u64 { started(s.b) } else { s.b },
+                    c: if i == 2u64 { started(s.c) } else { s.c },
+                    stop_all: s.stop_all,
+                    bad_stop: s.bad_stop || (s.stop_all && !spec_exempt(chosen.stage)),
+                    bad_hold: s.bad_hold || chosen.hold,
+                    bad_human: s.bad_human || chosen.needs_human,
+                    bad_order: s.bad_order || (!chosen.urgent && urgent_waiting),
+                } }
+            }
+        }
+    }
+
+    fn check(m: Self, s: SchedState, mut broken: Vec<verify.FailureId>) {
+        if s.bad_stop {
+            broken.push(verify.FailureId.invariant("INV-JOB-3", verify.FailureKind.Custom("stop-all-blocks")))
+        }
+        if s.bad_hold {
+            broken.push(verify.FailureId.invariant("INV-JOB-3", verify.FailureKind.Custom("hold-skipped")))
+        }
+        if s.bad_human {
+            broken.push(verify.FailureId.invariant("INV-JOB-3", verify.FailureKind.Custom("needs-human-not-started")))
+        }
+        if s.bad_order {
+            broken.push(verify.FailureId.invariant("INV-JOB-3", verify.FailureKind.Custom("urgent-first")))
+        }
+        let allowed: bool = spec_may_start(s.a, s.stop_all) || spec_may_start(s.b, s.stop_all)
+            || spec_may_start(s.c, s.stop_all)
+        if allowed && model_pick(m, s) is Option.None {
+            broken.push(verify.FailureId.invariant("INV-JOB-3", verify.FailureKind.Custom("allowed-work-starts")))
+        }
+    }
+}
+
+test "INV-JOB-3: exhaustive scheduler model is proved and matches select_next in every state" {
+    let m = SchedModel { bug: 0u8 }
+    let sp = verify.spec<SchedModel, SchedState, SchedAct>(m)
+    let found = sp.try_explore(.{ name: "scheduler" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let space = found.space
+    let saw_exempt_under_stop = false
+    let saw_blocked_under_stop = false
+    let checked: u64 = 0u64
+    for idx: u64 in 0u64..space.states_len() {
+        match space.get_cloned(idx) {
+            Option.Some { value: st } => {
+                let got = select_next([st.a, st.b, st.c], st.stop_all)
+                assert got == model_pick(m, st)
+                checked += 1u64
+                if st.stop_all {
+                    match got {
+                        Option.Some { value: _ } => saw_exempt_under_stop = true,
+                        Option.None => saw_blocked_under_stop = true,
+                    }
+                }
+            }
+            Option.None => {}
+        }
+    }
+    assert checked == space.states_len() && checked >= 8192u64
+    assert saw_exempt_under_stop && saw_blocked_under_stop
+}
+
+test "INV-JOB-3 mutations: each broken scheduling rule is caught" {
+    let blocks_exempt = verify.spec<SchedModel, SchedState, SchedAct>(SchedModel { bug: 1u8 })
+        .try_explore(.{ name: "sched_blocks_exempt" }).verdict
+    let ignores_stop = verify.spec<SchedModel, SchedState, SchedAct>(SchedModel { bug: 2u8 })
+        .try_explore(.{ name: "sched_ignores_stop" }).verdict
+    let starts_hold = verify.spec<SchedModel, SchedState, SchedAct>(SchedModel { bug: 3u8 })
+        .try_explore(.{ name: "sched_starts_hold" }).verdict
+    let fifo = verify.spec<SchedModel, SchedState, SchedAct>(SchedModel { bug: 4u8 })
+        .try_explore(.{ name: "sched_fifo" }).verdict
+    let starts_human = verify.spec<SchedModel, SchedState, SchedAct>(SchedModel { bug: 5u8 })
+        .try_explore(.{ name: "sched_starts_human" }).verdict
+    verify.assert_all_break([
+        verify.breaks("stop-all-blocks-exempt", blocks_exempt, op: .Some("INV-JOB-3"), kind: .Some(verify.FailureKind.Custom("allowed-work-starts"))),
+        verify.breaks("stop-all-ignored", ignores_stop, op: .Some("INV-JOB-3"), kind: .Some(verify.FailureKind.Custom("stop-all-blocks"))),
+        verify.breaks("hold-started", starts_hold, op: .Some("INV-JOB-3"), kind: .Some(verify.FailureKind.Custom("hold-skipped"))),
+        verify.breaks("normal-before-urgent", fifo, op: .Some("INV-JOB-3"), kind: .Some(verify.FailureKind.Custom("urgent-first"))),
+        verify.breaks("needs-human-auto-started", starts_human, op: .Some("INV-JOB-3"), kind: .Some(verify.FailureKind.Custom("needs-human-not-started"))),
+    ])
+}
+
+test "select_next matches the spec for every pair of items over all 16 stages" {
+    let items: Vec<Item> = []
+    for stage in all_stages() {
+        assert stop_all_exempt(stage) == spec_exempt(stage)
+        for urgent in [false, true] {
+            for hold in [false, true] {
+                for human in [false, true] {
+                    for queued in [false, true] {
+                        items.push(Item { stage: stage, urgent: urgent, hold: hold, needs_human: human, queued: queued })
+                    }
+                }
+            }
+        }
+    }
+    let idle = Item { stage: Stage.Builder, urgent: false, hold: false, needs_human: false, queued: false }
+    for a in items {
+        for b in items {
+            for stop in [false, true] {
+                assert select_next([a, b], stop) == model_pick(SchedModel { bug: 0u8 }, sched_state(a, b, idle, stop))
+            }
+        }
+    }
+    assert select_next([], false) is Option.None
+}
+
+priv fn random_item(mut t: std.Tape) -> Item {
+    let stages = all_stages()
+    Item {
+        stage: stages[t.pick(stages.len())],
+        urgent: t.pick(2u64) == 1u64,
+        hold: t.pick(4u64) == 0u64,
+        needs_human: t.pick(4u64) == 0u64,
+        queued: t.pick(4u64) != 0u64,
+    }
+}
+
+priv fn sched_reach_body(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    let m = SchedModel { bug: 0u8 }
+    let s = sched_state(random_item(mut t), random_item(mut t), random_item(mut t), t.pick(2u64) == 1u64)
+    for _i: u64 in 0u64..8u64 {
+        let got = select_next([s.a, s.b, s.c], s.stop_all)
+        if got != model_pick(m, s) {
+            return verify.Check.fail("scheduler", verify.FailureKind.Custom("select-drift"), "implementation/model selection disagree")
+        }
+        for item in [s.a, s.b, s.c] {
+            rt.sometimes("stop_all_blocked", item.queued && s.stop_all && !spec_exempt(item.stage))
+            rt.sometimes("hold_skipped", item.queued && item.hold)
+            rt.sometimes("needs_human_skipped", item.queued && item.needs_human)
+        }
+        let act: SchedAct = if got is Option.Some && t.pick(4u64) != 0u64 { SchedAct.Dispatch } else { SchedAct.ToggleStop }
+        match got {
+            Option.Some { value: i } => {
+                let items = [s.a, s.b, s.c]
+                rt.sometimes("urgent_selected", items[i].urgent)
+                rt.sometimes("normal_selected", !items[i].urgent)
+                rt.sometimes("exempt_under_stop_all", s.stop_all && spec_exempt(items[i].stage))
+            }
+            Option.None => {}
+        }
+        let .Some { value: ns } = verify.Model.step(m, s, act) else {
+            return verify.Check.fail("scheduler", verify.FailureKind.Custom("step"), "enabled action refused")
+        }
+        s = ns
+    }
+    verify.Check.Pass
+}
+
+test "INV-JOB-3 anti-vacuity: randomized walk matches select_next and reaches every rule" {
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "stop_all_blocked")
+    reach.expect(.Sometimes, "exempt_under_stop_all")
+    reach.expect(.Sometimes, "urgent_selected")
+    reach.expect(.Sometimes, "normal_selected")
+    reach.expect(.Sometimes, "hold_skipped")
+    reach.expect(.Sometimes, "needs_human_skipped")
+    let proof = verify.simulate_with(
+        "scheduler_reach",
+        verify.CampaignOptions { seed: 23u64, trials: 256u64, shrink_replays: 64u64 },
+        mut reach,
+        sched_reach_body,
+    )
+    proof.assert_ok()
+    reach.assert_all()
+}
+
+test "selection properties hold for longer queues" {
+    verify.property(name: "select_next_rules", seed: 51u64, trials: 512u64, shrink_replays: 64u64) { mut t =>
+        let items: Vec<Item> = []
+        let n: u64 = t.uint_span(0u64, 12u64)
+        for _i: u64 in 0u64..n {
+            items.push(random_item(mut t))
+        }
+        let stop: bool = t.pick(2u64) == 1u64
+        match select_next(items, stop) {
+            Option.Some { value: i } => {
+                let ok: bool = i < n && spec_may_start(items[i], stop)
+                for j: u64 in 0u64..n {
+                    let other: Item = items[j]
+                    if spec_may_start(other, stop) {
+                        if other.urgent && (!items[i].urgent || j < i) { ok = false }
+                        if !items[i].urgent && j < i { ok = false }
+                    }
+                }
+                ok
+            }
+            Option.None => {
+                let none: bool = true
+                for item in items {
+                    if spec_may_start(item, stop) { none = false }
+                }
+                none
+            }
+        }
+    }
+}

@@ -10,9 +10,9 @@ depends_on: [TRD-03, TRD-10, TRD-11]
 
 | ID | Invariant | Kind | Target | Status |
 |---|---|---|---|---|
-| INV-JOB-1 | A job is created only for a valid label/cron transition; a deterministic script stage creates no model-routing row and a model stage always has a chain. | M | job intake model | planned |
+| INV-JOB-1 | A job is created only for a valid label/cron transition; a deterministic script stage creates no model-routing row and a model stage always has a chain. | M | job intake model | core model `.Proved` + implementation equivalence (`src/scheduler_verify.blood`); webhook/cron wiring, Postgres persistence, label does-not-have filters and PostHog triggers pending |
 | INV-JOB-2 | For a fixed `job_key`, at most one job is queued/leased/running; duplicate deliveries are idempotent and an expired lease requeues once, then is caught by the coordinator sweep. | M | job lifecycle + dedupe model | planned |
-| INV-JOB-3 | `stop-all` blocks new work except Deploy watcher, Questions and Scoreboard; `hold` items are skipped; `urgent` is selected before normal; `needs-human` is not auto-started. | M | stop/hold scheduler model | planned |
+| INV-JOB-3 | `stop-all` blocks new work except Deploy watcher, Questions and Scoreboard; `hold` items are skipped; `urgent` is selected before normal; `needs-human` is not auto-started. | M | stop/hold scheduler model | core model `.Proved` + implementation equivalence (`src/scheduler_verify.blood`); queue persistence, label ingestion and dispatch wiring pending |
 | INV-META-1 | No API response, Postgres row, log or analytics event contains transcript, diff, log-tail or session-content fields; source proxy responses are `no-store`, bounded to the request and never persisted. | T | DB/API/log acceptance scan | planned |
 | INV-META-2 | When the owning worker is offline or removed, source-view requests return metadata plus “source unavailable” and never fall back to cached content. | T | console proxy test | planned |
 | INV-PH-1 | PostHog webhook with invalid/missing signature, timestamp older than 5 minutes, wrong project or oversized body is rejected before creating a job or mapping row; valid delivery returns 202 without a model call. | T | receiver contract test with test vectors | planned |
