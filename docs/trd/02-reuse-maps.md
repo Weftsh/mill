@@ -33,8 +33,9 @@ Checked against `anomalyco/opencode` v2.7.0 and OpenCode docs; `sst/opencode` re
 | Plugin (MIT, pin by commit) | Reuse | Do not rebuild |
 |---|---|---|
 | `Weftsh/opencode-github-triggers` v0.1.0 (`96ec78aa547519729383f52a5c99c7351a672f78`) | GitHub label/`without`/stop rules, polling, optional signed webhook wake, run bookkeeping, worktree concurrency | GitHub label poller, label-rule engine, stop-label/bookkeeping, webhook wake listener (`ADR-0013`) |
+| `Weftsh/opencode-slack-notify` v0.1.0 (`cf178e14a61a62fe3f9bbee6f8e8be7498df5612`) | Slack incoming-webhook session notifications, project/source filtering, per-webhook queue with spacing, bounded retry, URL redaction, Slack escaping/truncation | Slack session notifier queue/formatting/retry/redaction (`ADR-0013`) |
 
-Weft Factory wraps the plugin with a thin job hook: matched rules emit metadata-only triggers that create/reuse a Postgres job instead of starting a session directly, so leases/budgets/slots/sandbox still apply. Outbound Slack waits for the owner-provided notifier; `zenibako/opencode-webhooks` is V1-only and not adopted.
+Weft Factory wraps the plugin with a thin job hook: matched rules emit metadata-only triggers that create/reuse a Postgres job instead of starting a session directly, so leases/budgets/slots/sandbox still apply. Outbound Slack session notifications use `opencode-slack-notify`; it is one-way and does not send control-plane digests. `zenibako/opencode-webhooks` is V1-only and not adopted.
 
 ## software-factory reuse map
 

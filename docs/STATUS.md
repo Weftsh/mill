@@ -37,7 +37,7 @@ summary: Current state of the Weft Factory plan and implementation.
 - First-party logic in Blood; formal verification via `pkg/verify`; SDK bridges stateless (`ADR-0010`).
 - Environment profiles provide `prepare`/`start`/`healthcheck`, env injection and secret references (`ADR-0011`).
 - Repository is `Weftsh/mill`, licensed `FSL-1.1-ALv2`; describe it as source-available, not open source (`ADR-0012`).
-- Glue first: use MIT `Weftsh/opencode-github-triggers` (pinned) with a thin job hook for GitHub label/webhook triggers, so leases/budgets/slots/Postgres/sandbox apply; do not rebuild its poller, label rules or webhook wake. Outbound Slack waits for the owner-provided notifier; `zenibako/opencode-webhooks` is V1-only and not adopted (`R-15`, `ADR-0013`).
+- Glue first: use MIT `Weftsh/opencode-github-triggers` (pinned) with a thin job hook for GitHub label/webhook triggers, so leases/budgets/slots/Postgres/sandbox apply; do not rebuild its poller, label rules or webhook wake. Outbound Slack session notifications use MIT `Weftsh/opencode-slack-notify` (pinned, one-way incoming webhook from env, project/source scoped); it cannot send control-plane digests or interactive replies, and `zenibako/opencode-webhooks` is V1-only and not adopted (`R-15`, `ADR-0013`).
 
 ## Open questions
 
@@ -57,4 +57,4 @@ summary: Current state of the Weft Factory plan and implementation.
 - Prototype the control-plane Postgres schema and service layer; confirm the SDK bridge and AWS-LC crypto path.
 - Confirm open questions 4–6.
 - Resolve the remaining PostHog webhook-signing capability question (ADR-0007).
-- Integrate the owner-provided Slack notifier when shared; build the thin `opencode-github-triggers` job hook and contract tests for matched-label-to-Postgres-job handoff (`ADR-0013`).
+- Build the thin `opencode-github-triggers` job hook contract for matched-label-to-Postgres-job handoff and wire the pinned `opencode-slack-notify` plugin into factory config/contract tests; Scoreboard digest and interactive Slack paths remain pending (`ADR-0013`).

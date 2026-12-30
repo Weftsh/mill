@@ -694,8 +694,9 @@ def check_agent_flow(root: Path) -> list[Violation]:
         if read_text(root, rel) is None:
             out.append(Violation("R-12", rel, 1, "rules/workflow/lessons document is required"))
     notices = read_text(root, "THIRD-PARTY-NOTICES.md") or ""
-    if "Weftsh/opencode-github-triggers" not in notices:
-        out.append(Violation("R-15", "THIRD-PARTY-NOTICES.md", 1, "must record MIT plugin `Weftsh/opencode-github-triggers` for reuse (R-15)"))
+    for plugin in ("Weftsh/opencode-github-triggers", "Weftsh/opencode-slack-notify"):
+        if plugin not in notices:
+            out.append(Violation("R-15", "THIRD-PARTY-NOTICES.md", 1, f"must record MIT plugin `{plugin}` for reuse (R-15)"))
     return out
 
 

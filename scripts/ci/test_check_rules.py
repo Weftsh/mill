@@ -154,6 +154,7 @@ MINIMAL_FILES = {
     "THIRD-PARTY-NOTICES.md": (
         "# Third-Party Notices\n\n"
         "| `Weftsh/opencode-github-triggers` | MIT | GitHub label triggers |\n"
+        "| `Weftsh/opencode-slack-notify` | MIT | Slack notifications |\n"
     ),
 }
 
@@ -734,11 +735,16 @@ class CheckRulesTests(unittest.TestCase):
     def test_r12_rules_doc_must_define_all_rule_ids(self) -> None:
         self.assertIn("R-12", rule_ids({"RULES.md": "# Rules\n"}))
 
-    def test_r15_notices_must_name_reused_github_trigger_plugin(self) -> None:
-        bad = MINIMAL_FILES["THIRD-PARTY-NOTICES.md"].replace(
-            "`Weftsh/opencode-github-triggers`", "removed-plugin"
-        )
-        self.assertIn("R-15", rule_ids({"THIRD-PARTY-NOTICES.md": bad}))
+    def test_r15_notices_must_name_reused_webhook_plugins(self) -> None:
+        for plugin in (
+            "`Weftsh/opencode-github-triggers`",
+            "`Weftsh/opencode-slack-notify`",
+        ):
+            with self.subTest(plugin=plugin):
+                bad = MINIMAL_FILES["THIRD-PARTY-NOTICES.md"].replace(
+                    plugin, "removed-plugin"
+                )
+                self.assertIn("R-15", rule_ids({"THIRD-PARTY-NOTICES.md": bad}))
 
     def test_r15_rules_row_deleted_but_mentioned_in_prose_is_rejected(self) -> None:
         bad = RULES_MD.replace("| R-15 | rule | checker |", "R-15 is mentioned in prose.")
