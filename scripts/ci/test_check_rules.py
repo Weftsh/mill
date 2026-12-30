@@ -70,7 +70,7 @@ REVIEWER = (
     '    resource: "*"\n'
     "    effect: deny\n"
     "---\n"
-    "You may post at most three rounds per PR, then escalate.\n"
+    "You may post at most three rounds per PR, then escalate. Use scripts/agents/agent_gh.sh.\n"
 )
 
 QA = (
@@ -95,7 +95,7 @@ QA = (
     '    resource: "*"\n'
     "    effect: deny\n"
     "---\n"
-    "You may post at most three rounds per PR, then escalate.\n"
+    "You may post at most three rounds per PR, then escalate. Use scripts/agents/agent_gh.sh.\n"
 )
 
 MINIMAL_FILES = {
@@ -125,6 +125,7 @@ MINIMAL_FILES = {
     "scripts/gates.sh": repo_file("scripts/gates.sh"),
     "scripts/gates-blood.sh": repo_file("scripts/gates-blood.sh"),
     "scripts/gates-rules.sh": repo_file("scripts/gates-rules.sh"),
+    "scripts/agents/agent_gh.sh": "#!/usr/bin/env bash\n# SPDX-License-Identifier: FSL-1.1-ALv2\n",
     "scripts/agents/merge_pr.py": (
         "# SPDX-License-Identifier: FSL-1.1-ALv2\n"
         'REQUIRED_CHECKS = ("blood", "rules")\n'
@@ -132,6 +133,7 @@ MINIMAL_FILES = {
         'RULES_IMPACT = "Rules impact:"\n'
         'ASSOCIATION = "authorAssociation"\n'
         'MALFORMED = "MALFORMED"\n'
+        'REVIEW_LOGIN_ENV = "WEFT_REVIEW_LOGIN"\n'
     ),
     "scripts/agents/test_merge_pr.py": (
         "# SPDX-License-Identifier: FSL-1.1-ALv2\n"
@@ -145,6 +147,9 @@ MINIMAL_FILES = {
         "def test_empty_rules_impact_line_blocks_merge(): pass\n"
         "def test_unsigned_newer_block_blocks_merge(): pass\n"
         "def test_changed_signature_newer_block_blocks_merge(): pass\n"
+        "def test_reviewer_verdict_from_other_login_blocks_merge(): pass\n"
+        "def test_qa_verdict_from_other_login_blocks_merge(): pass\n"
+        "def test_verdict_with_no_author_login_blocks_when_account_enforced(): pass\n"
     ),
     ".opencode/agents/reviewer.md": REVIEWER,
     ".opencode/agents/qa.md": QA,
@@ -673,6 +678,12 @@ class CheckRulesTests(unittest.TestCase):
             "console-anthropic/claude-sonnet-5-6", "opencode/free"
         )
         self.assertIn("R-10", rule_ids({".opencode/agents/reviewer.md": wrong}))
+
+    def test_r10_agents_must_use_dedicated_gh_wrapper(self) -> None:
+        for rel in (".opencode/agents/reviewer.md", ".opencode/agents/qa.md"):
+            with self.subTest(rel=rel):
+                bad = MINIMAL_FILES[rel].replace("scripts/agents/agent_gh.sh", "plain-gh")
+                self.assertIn("R-10", rule_ids({rel: bad}))
 
     def test_r10_agents_must_cap_rounds_at_three(self) -> None:
         for rel in (".opencode/agents/reviewer.md", ".opencode/agents/qa.md"):

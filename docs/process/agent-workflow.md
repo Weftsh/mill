@@ -14,15 +14,24 @@ lands it only after CI is green and the guard script allows it.
 
 ## Roles
 
-| Agent | Model | File | May edit | Output |
-|---|---|---|---|---|
-| Author | primary session | — | branch files | commits pushed to the PR branch |
-| Reviewer | `console-anthropic/claude-sonnet-5-6` | `.opencode/agents/reviewer.md` | nothing | `VERDICT: PASS` or `VERDICT: BLOCK` comment + labels |
-| QA | `console-anthropic/claude-sonnet-5-6` | `.opencode/agents/qa.md` | `scripts/testing/*`, `src/*_verify.blood` | `TEST VERDICT: PASS` or `TEST VERDICT: FAIL` comment + labels + reusable scripts |
-| Merger | `console-anthropic/claude-sonnet-5-6` | `.opencode/agents/merger.md` | nothing | runs `merge_pr.py --merge`; merges or reports blockers |
+| Agent | Model | File | GitHub account | May edit | Output |
+|---|---|---|---|---|---|
+| Author | primary session | — | main/owner account | branch files | commits pushed to the PR branch |
+| Reviewer | `console-anthropic/claude-sonnet-5-6` | `.opencode/agents/reviewer.md` | dedicated reviewer/QA agent account (`WEFT_REVIEW_GH_TOKEN`) | nothing | `VERDICT: PASS` or `VERDICT: BLOCK` comment + labels |
+| QA | `console-anthropic/claude-sonnet-5-6` | `.opencode/agents/qa.md` | dedicated reviewer/QA agent account (`WEFT_REVIEW_GH_TOKEN`) | `scripts/testing/*`, `src/*_verify.blood` | `TEST VERDICT: PASS` or `TEST VERDICT: FAIL` comment + labels + reusable scripts |
+| Merger | `console-anthropic/claude-sonnet-5-6` | `.opencode/agents/merger.md` | main/owner account (normal `gh` auth) | nothing | runs `merge_pr.py --merge`; merges or reports blockers |
 
 In a session where custom agent IDs are not selectable, launch `general` subagents with
 `model: console-anthropic/claude-sonnet-5-6` and the matching agent file as the prompt.
+
+## GitHub account separation
+
+Keep review/QA activity separate from the owner account that merges:
+
+- Reviewer and QA run with a dedicated agent GitHub account and its own token in the environment variable `WEFT_REVIEW_GH_TOKEN`. They use `scripts/agents/agent_gh.sh` for every `gh` command; it refuses to run without that token and sets `GH_TOKEN` only for the wrapper command. Never put the token in git, prompts, logs or comments.
+- The merger (and owner) runs under the main/owner account with normal `gh` auth and never uses `WEFT_REVIEW_GH_TOKEN`.
+- Set `WEFT_REVIEW_LOGIN` to the dedicated agent account login. `scripts/agents/merge_pr.py` requires it and blocks unless the newest reviewer and QA verdict comments are authored by that exact login (in addition to trusted author association, signature, verdict and head SHA checks). Verdicts posted from the owner/main account do not merge.
+- The dedicated agent account needs comment/label permissions on the repository (collaborator with write access or GitHub App installation user as configured). The main owner account remains the only merge identity.
 
 ## PR flow
 
@@ -32,7 +41,7 @@ In a session where custom agent IDs are not selectable, launch `general` subagen
    and the relevant `docs/context/` packet. Reviewer checks correctness, invariants, proof
    strength and rules; QA builds/runs the real binary and writes reusable checks under
    `scripts/testing/` when a needed check is missing.
-3. Reviewer posts one comment on the PR:
+3. Reviewer posts one comment on the PR (via `scripts/agents/agent_gh.sh`):
 
    ```text
    VERDICT: PASS
@@ -42,8 +51,8 @@ In a session where custom agent IDs are not selectable, launch `general` subagen
    — Reviewer
    ```
 
-   On pass: `gh pr edit <n> --add-label review-pass --remove-label needs-fix`.
-   On block: `gh pr edit <n> --remove-label review-pass --add-label needs-fix`.
+   On pass: `scripts/agents/agent_gh.sh pr edit <n> --add-label review-pass --remove-label needs-fix`.
+   On block: `scripts/agents/agent_gh.sh pr edit <n> --remove-label needs-fix --add-label needs-fix`.
 4. QA posts one comment:
 
    ```text

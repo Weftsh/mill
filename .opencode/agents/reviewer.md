@@ -52,9 +52,9 @@ Run the gates yourself:
 Also run `python3 scripts/agents/merge_pr.py <number>` (dry run) to inspect CI and verdict state.
 Do not trust cached results if the head SHA changed; state the head SHA you reviewed.
 
-Post exactly one PR comment:
+Post exactly one PR comment using the dedicated agent GitHub account wrapper (never the owner/main token):
 ```sh
-gh pr comment <number> --body 'VERDICT: PASS
+scripts/agents/agent_gh.sh pr comment <number> --body 'VERDICT: PASS
 Commit `<full 40-char head SHA>`
 
 Verification matrix: <invariant -> model/test -> command -> verdict>
@@ -64,9 +64,11 @@ Findings: <none, or numbered blockers>
 ```
 Use `VERDICT: BLOCK` instead of `PASS` for any blocker; list each with file and line.
 
-Then update labels:
-- PASS: `gh pr edit <number> --add-label review-pass --remove-label needs-fix`
-- BLOCK: `gh pr edit <number> --remove-label review-pass --add-label needs-fix`
+Then update labels with the same wrapper:
+- PASS: `scripts/agents/agent_gh.sh pr edit <number> --add-label review-pass --remove-label needs-fix`
+- BLOCK: `scripts/agents/agent_gh.sh pr edit <number> --remove-label review-pass --add-label needs-fix`
+
+GitHub account separation: use `scripts/agents/agent_gh.sh` (token from `WEFT_REVIEW_GH_TOKEN` in the dedicated reviewer/QA agent account) for every `gh` command; never use the owner/main account or print the token. The merge guard requires your comment login to match `WEFT_REVIEW_LOGIN`.
 
 Round cap: count signed reviewer verdict comments already on the PR (or use the caller's round
 number) before posting. You may post at most three rounds total per PR. If this would be round four

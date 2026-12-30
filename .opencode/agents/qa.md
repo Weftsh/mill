@@ -53,9 +53,9 @@ Required checks:
 Build testing scripts that are fast and deterministic: no network, no secrets, no long sleeps, fixed
 seeds, exact expected output, exit non-zero on failure, SPDX header on every new file (R-02).
 
-Post exactly one PR comment:
+Post exactly one PR comment using the dedicated agent GitHub account wrapper (never the owner/main token):
 ```sh
-gh pr comment <number> --body 'TEST VERDICT: PASS
+scripts/agents/agent_gh.sh pr comment <number> --body 'TEST VERDICT: PASS
 Commit `<full 40-char head SHA>`
 
 | Checked | Command | Saw | Result |
@@ -71,6 +71,8 @@ before posting. You may post at most three rounds total per PR. If this would be
 and the owner has not explicitly authorized a new round, do not post a verdict; report `ESCALATE`
 to the caller with the remaining failures instead.
 
-Then update labels:
-- PASS: `gh pr edit <number> --add-label qa-pass --remove-label needs-fix`
-- FAIL: `gh pr edit <number> --remove-label qa-pass --add-label needs-fix`
+Then update labels with the same wrapper:
+- PASS: `scripts/agents/agent_gh.sh pr edit <number> --add-label qa-pass --remove-label needs-fix`
+- FAIL: `scripts/agents/agent_gh.sh pr edit <number> --remove-label qa-pass --add-label needs-fix`
+
+GitHub account separation: use `scripts/agents/agent_gh.sh` (token from `WEFT_REVIEW_GH_TOKEN` in the dedicated reviewer/QA agent account) for every `gh` command; never use the owner/main account or print the token. The merge guard requires your comment login to match `WEFT_REVIEW_LOGIN`.

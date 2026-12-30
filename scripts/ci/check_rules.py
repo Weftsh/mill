@@ -620,6 +620,8 @@ def check_agent_flow(root: Path) -> list[Violation]:
             out.append(Violation("R-10", rel, 1, "must start with front matter"))
         if name in ("reviewer", "qa") and "at most three rounds" not in text:
             out.append(Violation("R-10", rel, 1, "must cap review/QA rounds at three and escalate after a third block/fail"))
+        if name in ("reviewer", "qa") and "scripts/agents/agent_gh.sh" not in text:
+            out.append(Violation("R-10", rel, 1, "must use scripts/agents/agent_gh.sh for dedicated review account gh calls"))
         rules = _front_matter_permissions(text)
         if name == "merger":
             expectations = (
@@ -654,6 +656,8 @@ def check_agent_flow(root: Path) -> list[Violation]:
                         f"permission for {action} {resource!r} is {got}, expected {want} (last matching rule wins)",
                     )
                 )
+    if read_text(root, "scripts/agents/agent_gh.sh") is None:
+        out.append(Violation("R-10", "scripts/agents/agent_gh.sh", 1, "dedicated agent gh wrapper is required for R-10"))
     guard_rel = "scripts/agents/merge_pr.py"
     guard = read_text(root, guard_rel)
     if guard is None:
@@ -662,7 +666,7 @@ def check_agent_flow(root: Path) -> list[Violation]:
         for check_name in REQUIRED_CHECK_NAMES:
             if f'"{check_name}"' not in guard:
                 out.append(Violation("R-10", guard_rel, 1, f"must require check `{check_name}`"))
-        for marker in ('"needs-fix"', "authorAssociation", "Rules impact:", "MALFORMED"):
+        for marker in ('"needs-fix"', "authorAssociation", "Rules impact:", "MALFORMED", "WEFT_REVIEW_LOGIN"):
             if marker not in guard:
                 out.append(Violation("R-10", guard_rel, 1, f"must enforce `{marker}`"))
     guard_tests_rel = "scripts/agents/test_merge_pr.py"
@@ -681,6 +685,9 @@ def check_agent_flow(root: Path) -> list[Violation]:
             "test_empty_rules_impact_line_blocks_merge",
             "test_unsigned_newer_block_blocks_merge",
             "test_changed_signature_newer_block_blocks_merge",
+            "test_reviewer_verdict_from_other_login_blocks_merge",
+            "test_qa_verdict_from_other_login_blocks_merge",
+            "test_verdict_with_no_author_login_blocks_when_account_enforced",
         ):
             if required_test not in guard_tests:
                 out.append(

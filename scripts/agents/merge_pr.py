@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -84,10 +85,10 @@ def _latest_verdict(
     signature: str,
     other_signature: str,
     other_verdict_re: re.Pattern[str],
-) -> tuple[str, str | None, str, bool, bool] | None:
+) -> tuple[str, str | None, str, bool, bool, str | None] | None:
     """Return the newest verdict-shaped or signed comment for this role.
 
-    Tuple: (verdict, commit sha, body, has_exact_signature, trusted_author).
+    Tuple: (verdict, commit sha, body, has_exact_signature, trusted_author, login).
     Unsigned or wrongly-signed verdict-shaped comments, and verdicts from
     untrusted authors, are returned flagged so evaluation fails closed.
     """
@@ -108,15 +109,22 @@ def _latest_verdict(
             continue
         association = comment.get("authorAssociation")
         trusted = association in TRUSTED_ASSOCIATIONS
+        author = comment.get("author")
+        login = author.get("login") if isinstance(author, dict) else None
         commit = COMMIT_LINE.search(body)
         sha = commit.group(1) if commit else None
         parsed = verdict_re.match(first)
         verdict = parsed.group(1) if parsed else "MALFORMED"
-        latest = (verdict, sha, body, signed, trusted)
+        latest = (verdict, sha, body, signed, trusted, login)
     return latest
 
 
-def evaluate(pr: dict[str, Any], checks: list[dict[str, Any]], comments: list[Any]) -> list[str]:
+def evaluate(
+    pr: dict[str, Any],
+    checks: list[dict[str, Any]],
+    comments: list[Any],
+    review_login: str | None = None,
+) -> list[str]:
     reasons: list[str] = []
     if pr.get("state") != "OPEN":
         reasons.append(f"PR state is {pr.get('state')!r}, expected OPEN")
@@ -162,11 +170,15 @@ def evaluate(pr: dict[str, Any], checks: list[dict[str, Any]], comments: list[An
     if review is None:
         reasons.append("missing trusted reviewer verdict signed — Reviewer")
     else:
-        verdict, sha, body, signed, trusted = review
+        verdict, sha, body, signed, trusted, login = review
         if not signed:
             reasons.append("newest reviewer verdict is not signed — Reviewer")
         if not trusted:
             reasons.append("newest reviewer verdict author is not OWNER/MEMBER/COLLABORATOR")
+        if review_login is not None and login != review_login:
+            reasons.append(
+                f"newest reviewer verdict author login is {login!r}, expected dedicated review account {review_login!r}"
+            )
         if verdict == "MALFORMED":
             reasons.append("newest reviewer verdict is malformed (first line is not VERDICT: PASS|BLOCK)")
         elif verdict != "PASS":
@@ -188,11 +200,15 @@ def evaluate(pr: dict[str, Any], checks: list[dict[str, Any]], comments: list[An
     if qa is None:
         reasons.append("missing trusted QA verdict signed — QA")
     else:
-        verdict, sha, _body, signed, trusted = qa
+        verdict, sha, _body, signed, trusted, login = qa
         if not signed:
             reasons.append("newest QA verdict is not signed — QA")
         if not trusted:
             reasons.append("newest QA verdict author is not OWNER/MEMBER/COLLABORATOR")
+        if review_login is not None and login != review_login:
+            reasons.append(
+                f"newest QA verdict author login is {login!r}, expected dedicated review account {review_login!r}"
+            )
         if verdict == "MALFORMED":
             reasons.append("newest QA verdict is malformed (first line is not TEST VERDICT: PASS|FAIL)")
         elif verdict != "PASS":
@@ -247,7 +263,14 @@ def main(argv: list[str]) -> int:
         print(f"blocked: cannot read PR #{args.number}: {exc}", file=sys.stderr)
         return 1
 
-    reasons = evaluate(pr, checks, pr.get("comments", []))
+    review_login = os.environ.get("WEFT_REVIEW_LOGIN", "").strip()
+    if not review_login:
+        print(
+            "blocked: WEFT_REVIEW_LOGIN is not set; configure the dedicated reviewer/QA GitHub account login",
+            file=sys.stderr,
+        )
+        return 1
+    reasons = evaluate(pr, checks, pr.get("comments", []), review_login=review_login)
     if reasons:
         for reason in reasons:
             print(f"blocked: {reason}", file=sys.stderr)

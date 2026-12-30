@@ -21,6 +21,7 @@ def review(
     signed: bool = True,
     association: str = "MEMBER",
     rules_impact: bool = True,
+    login: str | None = "review-agent",
 ) -> dict[str, str]:
     rules = "Rules impact: sound\n" if rules_impact else ""
     body = (
@@ -28,7 +29,10 @@ def review(
         + rules
         + ("— Reviewer" if signed else "")
     )
-    return {"body": body, "authorAssociation": association}
+    out = {"body": body, "authorAssociation": association}
+    if login is not None:
+        out["author"] = {"login": login}
+    return out
 
 
 def qa(
@@ -36,9 +40,13 @@ def qa(
     sha: str = HEAD,
     signed: bool = True,
     association: str = "MEMBER",
+    login: str | None = "review-agent",
 ) -> dict[str, str]:
     body = f"TEST VERDICT: {verdict}\nCommit `{sha}`\n\nTested.\n" + ("— QA" if signed else "")
-    return {"body": body, "authorAssociation": association}
+    out = {"body": body, "authorAssociation": association}
+    if login is not None:
+        out["author"] = {"login": login}
+    return out
 
 
 def good_pr(**overrides: object) -> dict[str, object]:
@@ -391,6 +399,41 @@ class MergeGuardTests(unittest.TestCase):
         self.assert_blocked(
             good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment, review("PASS")]
         )
+
+    def test_matching_review_login_allows_merge(self) -> None:
+        self.assertEqual(
+            [],
+            merge_pr.evaluate(
+                good_pr(), good_checks(), good_comments(), review_login="review-agent"
+            ),
+        )
+
+    def test_reviewer_verdict_from_other_login_blocks_merge(self) -> None:
+        reasons = merge_pr.evaluate(
+            good_pr(),
+            good_checks(),
+            [review("PASS", login="main-owner"), qa("PASS")],
+            review_login="review-agent",
+        )
+        self.assertTrue(any("reviewer verdict author login" in r for r in reasons))
+
+    def test_qa_verdict_from_other_login_blocks_merge(self) -> None:
+        reasons = merge_pr.evaluate(
+            good_pr(),
+            good_checks(),
+            [review("PASS"), qa("PASS", login="main-owner")],
+            review_login="review-agent",
+        )
+        self.assertTrue(any("QA verdict author login" in r for r in reasons))
+
+    def test_verdict_with_no_author_login_blocks_when_account_enforced(self) -> None:
+        reasons = merge_pr.evaluate(
+            good_pr(),
+            good_checks(),
+            [review("PASS", login=None), qa("PASS")],
+            review_login="review-agent",
+        )
+        self.assertTrue(any("reviewer verdict author login" in r for r in reasons))
 
     def test_changed_signature_newer_block_blocks_merge(self) -> None:
         body = (
