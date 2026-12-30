@@ -38,8 +38,7 @@ COMMIT_LINE = re.compile(r"(?m)^Commit\s+`([0-9a-f]{40})`\s*$")
 RULES_IMPACT = re.compile(r"(?m)^Rules impact:[ \t]*\S.*$")
 SIG_REVIEWER = "— Reviewer"
 SIG_QA = "— QA"
-QA_SHAPE = re.compile(r"(?i)(?<![A-Za-z0-9])TEST\s+VERDICT(?![A-Za-z0-9])")
-REVIEW_SHAPE = re.compile(r"(?i)(?<![A-Za-z0-9])VERDICT(?![A-Za-z0-9])")
+VERDICT_SHAPE = re.compile(r"(?i)(?<![A-Za-z0-9])VERDICT(?![A-Za-z0-9])")
 PASS_BUCKET = "pass"
 BLOCKING_LABELS = ("needs-fix",)
 
@@ -74,10 +73,8 @@ def _signed_by(body: str, signature: str) -> bool:
     return any(line.strip() == signature for line in body.splitlines())
 
 
-def _verdict_shaped(first_line: str, *, is_qa: bool) -> bool:
-    if is_qa:
-        return bool(QA_SHAPE.search(first_line))
-    return bool(REVIEW_SHAPE.search(QA_SHAPE.sub("", first_line)))
+def _verdict_shaped(text: str) -> bool:
+    return bool(VERDICT_SHAPE.search(text))
 
 
 def _latest_verdict(
@@ -85,7 +82,8 @@ def _latest_verdict(
     *,
     verdict_re: re.Pattern[str],
     signature: str,
-    is_qa: bool,
+    other_signature: str,
+    other_verdict_re: re.Pattern[str],
 ) -> tuple[str, str | None, str, bool, bool] | None:
     """Return the newest verdict-shaped or signed comment for this role.
 
@@ -100,7 +98,13 @@ def _latest_verdict(
         body = comment.get("body", "")
         first = next((line.strip() for line in body.splitlines() if line.strip()), "")
         signed = _signed_by(body, signature)
-        if not signed and not _verdict_shaped(first, is_qa=is_qa):
+        if (
+            not signed
+            and _signed_by(body, other_signature)
+            and other_verdict_re.match(first) is not None
+        ):
+            continue
+        if not signed and not _verdict_shaped(body):
             continue
         association = comment.get("authorAssociation")
         trusted = association in TRUSTED_ASSOCIATIONS
@@ -152,7 +156,8 @@ def evaluate(pr: dict[str, Any], checks: list[dict[str, Any]], comments: list[An
         comments,
         verdict_re=REVIEW_VERDICT,
         signature=SIG_REVIEWER,
-        is_qa=False,
+        other_signature=SIG_QA,
+        other_verdict_re=QA_VERDICT,
     )
     if review is None:
         reasons.append("missing trusted reviewer verdict signed — Reviewer")
@@ -177,7 +182,8 @@ def evaluate(pr: dict[str, Any], checks: list[dict[str, Any]], comments: list[An
         comments,
         verdict_re=QA_VERDICT,
         signature=SIG_QA,
-        is_qa=True,
+        other_signature=SIG_REVIEWER,
+        other_verdict_re=REVIEW_VERDICT,
     )
     if qa is None:
         reasons.append("missing trusted QA verdict signed — QA")

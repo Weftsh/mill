@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.scheduler
+
+/// The 16 stages (docs/prd/05-stages-and-routing.md).
+@derive(Copy, Eq, Hash, Show)
+pub enum Stage {
+    Coordinator,
+    Merger,
+    IssueChecker,
+    DeployWatcher,
+    ReleaseWatcher,
+    Releaser,
+    Questions,
+    Scoreboard,
+    Builder,
+    Fixer,
+    ErrorFixer,
+    Reviewer,
+    QaTester,
+    Planner,
+    DesignExplorer,
+    Gardener,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum StageKind {
+    Script,
+    Model,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Label {
+    ReviewPass,
+    NeedsCheck,
+    Building,
+    NeedsFix,
+    NeedsQa,
+    NeedsReview,
+    Prd,
+    PlanApproved,
+    NeedsPlan,
+    NeedsDesign,
+    NeedsHuman,
+    Hold,
+    Urgent,
+    StopAll,
+    Other,
+}
+
+/// What asked for a job: a `labeled` event (the label just added), a control-plane cron
+/// tick, or a merge / pull-request event. PostHog webhooks have their own verified receiver
+/// (INV-PH-1) and are not admitted here.
+@derive(Copy, Eq, Hash, Show)
+pub enum Trigger {
+    Labeled { label: Label },
+    Hourly,
+    Morning,
+    Weekly,
+    Merged,
+    PrOpened,
+    PrReady,
+}
+
+/// The routing configuration found for a stage: how many routing rows exist and how many
+/// provider/model entries the row's chain holds.
+@derive(Copy, Eq, Hash, Show)
+pub struct RouteConfig {
+    pub rows: u64,
+    pub entries: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Chain {
+    pub entries: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Job {
+    pub stage: Stage,
+    pub route: Option<Chain>,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Reject {
+    InvalidTransition,
+    MissingChain,
+    AmbiguousChain,
+}
+
+pub fn stage_kind(stage: Stage) -> StageKind {
+    match stage {
+        Stage.Coordinator => StageKind.Script,
+        Stage.Merger => StageKind.Script,
+        Stage.IssueChecker => StageKind.Script,
+        Stage.DeployWatcher => StageKind.Script,
+        Stage.ReleaseWatcher => StageKind.Script,
+        Stage.Questions => StageKind.Script,
+        Stage.Scoreboard => StageKind.Script,
+        Stage.Releaser => StageKind.Model,
+        Stage.Builder => StageKind.Model,
+        Stage.Fixer => StageKind.Model,
+        Stage.ErrorFixer => StageKind.Model,
+        Stage.Reviewer => StageKind.Model,
+        Stage.QaTester => StageKind.Model,
+        Stage.Planner => StageKind.Model,
+        Stage.DesignExplorer => StageKind.Model,
+        Stage.Gardener => StageKind.Model,
+    }
+}
+
+priv fn label_starts(stage: Stage, label: Label) -> bool {
+    match label {
+        Label.ReviewPass => stage == Stage.Merger,
+        Label.NeedsCheck => stage == Stage.IssueChecker,
+        Label.Building => stage == Stage.Builder,
+        Label.NeedsFix => stage == Stage.Fixer,
+        Label.NeedsQa => stage == Stage.Reviewer || stage == Stage.QaTester,
+        Label.NeedsReview => stage == Stage.Reviewer,
+        Label.Prd => stage == Stage.Planner,
+        Label.PlanApproved => stage == Stage.Planner,
+        Label.NeedsPlan => stage == Stage.Planner,
+        Label.NeedsDesign => stage == Stage.DesignExplorer,
+        Label.NeedsHuman => false,
+        Label.Hold => false,
+        Label.Urgent => false,
+        Label.StopAll => false,
+        Label.Other => false,
+    }
+}
+
+priv fn hourly_stage(stage: Stage) -> bool {
+    match stage {
+        Stage.Coordinator => true,
+        Stage.Releaser => true,
+        Stage.ReleaseWatcher => true,
+        Stage.Gardener => true,
+        Stage.Questions => true,
+        Stage.ErrorFixer => true,
+        _ => false,
+    }
+}
+
+/// Whether `trigger` is a documented start condition for `stage`.
+pub fn transition_allowed(stage: Stage, trigger: Trigger) -> bool {
+    match trigger {
+        Trigger.Labeled { label } => label_starts(stage, label),
+        Trigger.Hourly => hourly_stage(stage),
+        Trigger.Morning => stage == Stage.Scoreboard,
+        Trigger.Weekly => stage == Stage.Scoreboard,
+        Trigger.Merged => stage == Stage.Coordinator || stage == Stage.DeployWatcher,
+        Trigger.PrOpened => stage == Stage.Coordinator,
+        Trigger.PrReady => stage == Stage.Coordinator,
+    }
+}
+
+/// Admits a job. Script stages never carry a routing row, whatever is configured; model
+/// stages need exactly one row with a non-empty chain.
+pub fn create_job(stage: Stage, trigger: Trigger, config: RouteConfig) -> Result<Job, Reject> {
+    if !transition_allowed(stage, trigger) {
+        return Result.Err { error: Reject.InvalidTransition }
+    }
+    let route: Option<Chain> = match stage_kind(stage) {
+        StageKind.Script => Option.None,
+        StageKind.Model => {
+            if config.rows > 1u64 {
+                return Result.Err { error: Reject.AmbiguousChain }
+            }
+            if config.rows == 0u64 || config.entries == 0u64 {
+                return Result.Err { error: Reject.MissingChain }
+            }
+            Option.Some { value: Chain { entries: config.entries } }
+        }
+    }
+    Result.Ok { value: Job { stage: stage, route: route } }
+}
+
+/// Re-checked before a start: the job's routing must still match its stage kind.
+pub fn can_start(job: Job) -> bool {
+    match stage_kind(job.stage) {
+        StageKind.Script => job.route is Option.None,
+        StageKind.Model => match job.route {
+            Option.Some { value } => value.entries > 0u64,
+            Option.None => false,
+        },
+    }
+}
+
+/// A queue entry as the scheduler sees it. `urgent`, `hold` and `needs_human` mirror the
+/// item's labels.
+@derive(Copy, Eq, Hash, Show)
+pub struct Item {
+    pub stage: Stage,
+    pub urgent: bool,
+    pub hold: bool,
+    pub needs_human: bool,
+    pub queued: bool,
+}
+
+pub fn stop_all_exempt(stage: Stage) -> bool {
+    stage == Stage.DeployWatcher || stage == Stage.Questions || stage == Stage.Scoreboard
+}
+
+/// Whether an item may be auto-started now. `hold` and `needs-human` apply to every stage,
+/// including the `stop-all` exempt ones.
+pub fn eligible(item: Item, stop_all: bool) -> bool {
+    item.queued && !item.hold && !item.needs_human && (!stop_all || stop_all_exempt(item.stage))
+}
+
+/// Index of the next item to start: the first eligible `urgent` item in queue order,
+/// otherwise the first eligible item. None when nothing may start.
+pub fn select_next(items: [Item], stop_all: bool) -> Option<u64> {
+    let first_normal: Option<u64> = Option.None
+    for i: u64 in 0u64..items.len() {
+        let item: Item = items[i]
+        if !eligible(item, stop_all) { continue }
+        if item.urgent { return Option.Some { value: i } }
+        if first_normal is Option.None {
+            first_normal = Option.Some { value: i }
+        }
+    }
+    first_normal
+}

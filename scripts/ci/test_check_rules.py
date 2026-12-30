@@ -28,7 +28,7 @@ def repo_file(rel: str) -> str:
 
 WORKFLOW = repo_file(".github/workflows/ci.yml")
 
-RULES_MD = "# Rules\n\n" + "\n".join(f"| R-{i:02d} | rule | checker |" for i in range(1, 15)) + "\n"
+RULES_MD = "# Rules\n\n" + "\n".join(f"| R-{i:02d} | rule | checker |" for i in range(1, 16)) + "\n"
 
 MERGER = (
     "---\n"
@@ -149,6 +149,10 @@ MINIMAL_FILES = {
     ".opencode/agents/merger.md": MERGER,
     "docs/process/agent-workflow.md": "# Agent workflow\n",
     "docs/process/lessons.md": "# Lessons\n",
+    "THIRD-PARTY-NOTICES.md": (
+        "# Third-Party Notices\n\n"
+        "| `Weftsh/opencode-github-triggers` | MIT | GitHub label triggers |\n"
+    ),
 }
 
 
@@ -395,11 +399,37 @@ class CheckRulesTests(unittest.TestCase):
         bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace("set -euo pipefail\n", "")
         self.assertIn("R-06", rule_ids({"scripts/gates-blood.sh": bad}))
 
+    def test_r06_unrun_test_file_is_rejected(self) -> None:
+        self.assertIn(
+            "R-06",
+            rule_ids(
+                {"scripts/ci/test_extra.py": "# SPDX-License-Identifier: FSL-1.1-ALv2\npass\n"}
+            ),
+        )
+
     def test_r06_missing_gate_self_tests_are_rejected(self) -> None:
         bad = MINIMAL_FILES["scripts/gates-rules.sh"].replace(
-            "python3 -m unittest discover -s scripts/agents -p 'test_*.py'\n", ""
+            "python3 scripts/agents/test_merge_pr.py\n", ""
         )
         self.assertIn("R-06", rule_ids({"scripts/gates-rules.sh": bad}))
+
+    def test_r06_root_unittest_shadow_is_rejected(self) -> None:
+        self.assertIn(
+            "R-06",
+            rule_ids({"unittest.py": "# SPDX-License-Identifier: FSL-1.1-ALv2\n"}),
+        )
+
+    def test_r06_root_unittest_package_shadow_is_rejected(self) -> None:
+        self.assertIn(
+            "R-06",
+            rule_ids(
+                {
+                    "unittest/__init__.py": (
+                        "# SPDX-License-Identifier: FSL-1.1-ALv2\n"
+                    )
+                }
+            ),
+        )
 
     def test_r06_or_operator_is_rejected(self) -> None:
         bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace(
@@ -695,6 +725,16 @@ class CheckRulesTests(unittest.TestCase):
 
     def test_r12_rules_doc_must_define_all_rule_ids(self) -> None:
         self.assertIn("R-12", rule_ids({"RULES.md": "# Rules\n"}))
+
+    def test_r15_notices_must_name_reused_github_trigger_plugin(self) -> None:
+        bad = MINIMAL_FILES["THIRD-PARTY-NOTICES.md"].replace(
+            "`Weftsh/opencode-github-triggers`", "removed-plugin"
+        )
+        self.assertIn("R-15", rule_ids({"THIRD-PARTY-NOTICES.md": bad}))
+
+    def test_r15_rules_row_deleted_but_mentioned_in_prose_is_rejected(self) -> None:
+        bad = RULES_MD.replace("| R-15 | rule | checker |", "R-15 is mentioned in prose.")
+        self.assertIn("R-12", rule_ids({"RULES.md": bad}))
 
 
 if __name__ == "__main__":

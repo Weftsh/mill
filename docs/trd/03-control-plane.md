@@ -12,7 +12,7 @@ The control plane is first-party Blood code with a Postgres database (`ADR-0009`
 
 ## Intake and scheduling
 
-- Verify GitHub webhooks with `X-Hub-Signature-256`; verify PostHog webhooks per `trd/10-posthog.md`; verify Slack callbacks per Slack signing secret.
+- GitHub label/webhook triggers use `Weftsh/opencode-github-triggers` (`ADR-0013`) wrapped by a thin job hook: the plugin polls labels, applies label/stop rules and its optional signed webhook listener only wakes the poller (`X-Hub-Signature-256` raw-body verification, 401 on bad signature, 5 MB cap 413, `ping` 200, `issues`/`pull_request` 202, other events/repos 202 ignored). A matched rule calls the job hook, which idempotently creates a metadata-only Postgres job for the normal lease/budget/slot/sandbox path instead of starting an OpenCode session directly; a worker is started only from a leased job. Webhook content is never trusted beyond signature and repository; polling recovers missed deliveries. Do not build a second GitHub label poller, label-rule engine or webhook wake path. Verify PostHog webhooks per `trd/10-posthog.md`; verify Slack callbacks per Slack signing secret when the owner-provided Slack notifier is integrated.
 - Map `labeled` events to stage jobs using the rules in `docs/setup.md` from `software-factory`.
 - Cron: Coordinator hourly and after merges; Releaser, Release watcher, Gardener and Questions hourly; Error fixer hourly or by PostHog webhook; Scoreboard each morning. Cron lives in the control plane.
 - A labeled filter sees all labels on the item, so the old state comes off first and the new one goes on last; filters keep their does-not-have parts.

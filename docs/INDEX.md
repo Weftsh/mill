@@ -6,7 +6,7 @@ Read [`AGENTS.md`](../AGENTS.md) first. Then load only the context packet and ca
 
 | Doc | Summary |
 |---|---|
-| [`../RULES.md`](../RULES.md) | Deterministic rules R-01..R-14 and enforcement map |
+| [`../RULES.md`](../RULES.md) | Deterministic rules R-01..R-15 and enforcement map |
 | [`STATUS.md`](STATUS.md) | Current state, milestone, open questions |
 | [`GLOSSARY.md`](GLOSSARY.md) | Shared terms |
 | [`TRACEABILITY.md`](TRACEABILITY.md) | Requirements → design → invariants |
@@ -64,6 +64,7 @@ Read [`AGENTS.md`](../AGENTS.md) first. Then load only the context packet and ca
 | [`adr/0010-blood-and-formal-verification.md`](adr/0010-blood-and-formal-verification.md) | Blood first-party code and verification standard |
 | [`adr/0011-environment-profiles.md`](adr/0011-environment-profiles.md) | Environment profiles for scripts and env injection |
 | [`adr/0012-repo-name-and-fsl-license.md`](adr/0012-repo-name-and-fsl-license.md) | Repo `Weftsh/mill`, license `FSL-1.1-ALv2` |
+| [`adr/0013-reuse-opencode-webhook-plugins.md`](adr/0013-reuse-opencode-webhook-plugins.md) | Reuse MIT opencode-github-triggers with a job hook; do not rebuild GitHub triggers |
 
 ## Invariants and context packets
 

@@ -1,6 +1,97 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 namespace mill
 
+/// Admits one sample `building` job and asks the scheduler whether it may start.
+priv fn sample_builder_starts() -> bool {
+    let admitted = mill.scheduler.create_job(
+        mill.scheduler.Stage.Builder,
+        mill.scheduler.Trigger.Labeled { label: mill.scheduler.Label.Building },
+        mill.scheduler.RouteConfig { rows: 1u64, entries: 1u64 },
+    )
+    let item = mill.scheduler.Item {
+        stage: mill.scheduler.Stage.Builder,
+        urgent: false,
+        hold: false,
+        needs_human: false,
+        queued: true,
+    }
+    match admitted {
+        Result.Ok { value: job } => mill.scheduler.can_start(job) && mill.scheduler.select_next([item], false) is Option.Some,
+        Result.Err { error: _ } => false,
+    }
+}
+
+// No dispatcher exists yet, so startup runs one budget lifecycle through the ledger and traps
+// if it misbehaves.
+priv fn budget_self_check() -> bool {
+    let cap = Option.Some { value: 100u64 }
+    let project = mill.budget.new_project(
+        mill.budget.new_period(Option.Some { value: 1u64 }, cap),
+        mill.budget.new_period(Option.None, cap),
+        10u64,
+    )
+    let backstop = mill.budget.Backstop.ProviderCap { cap_ref: "self-check" }
+    let caps = mill.budget.JobCaps { max_tokens: Option.Some { value: 1u64 }, max_time_secs: Option.Some { value: 1u64 } }
+    let .Some { value: first } = mill.budget.reserve(project, backstop, caps, 90u64) else { return false }
+    let .Some { value: used } = mill.budget.record(first.project, first.reservation, 90u64) else { return false }
+    if !mill.budget.should_interrupt(used.project, used.reservation) { return false }
+    let .Some { value: done } = mill.budget.settle_estimated(used.project, used.reservation) else { return false }
+    let .Some { value: resumed } = mill.budget.resume(done.project) else { return false }
+    let .Some { value: raised } = mill.budget.raise_hard(resumed, mill.budget.Window.Daily, 200u64) else { return false }
+    let next = mill.budget.reset(mill.budget.reset(raised, mill.budget.Window.Daily), mill.budget.Window.Monthly)
+    mill.budget.can_dispatch(next) && next.daily.reserved == 0u64 && next.monthly.spent == 0u64
+}
+
+/// With no provider selected, no model caller may start and script stages still do.
+priv fn routing_closed_without_providers() -> bool {
+    let inputs = mill.routing.Inputs {
+        providers: [],
+        catalog: [],
+        presets: [],
+        overrides: mill.routing.reset([], mill.routing.Stage.Builder),
+        codex_first: false,
+    }
+    let closed: bool = !mill.routing.cli_ready(mill.routing.CliStatus { installed: false, signed_in: false })
+    for row in mill.routing.assign(inputs) {
+        if mill.routing.can_start(row) == mill.routing.is_model_caller(row.stage) || mill.routing.can_escalate(row) {
+            closed = false
+        }
+    }
+    let paused = mill.routing.Attempt {
+        stage: mill.routing.Stage.Builder,
+        kind: mill.routing.AttemptKind.Failover,
+        billing: mill.routing.Billing.Unknown,
+        price: mill.routing.PriceClass.Unknown,
+        pause: mill.routing.BudgetPause.HardPaused,
+        allow_payg_frontier_spillover: false,
+    }
+    closed && mill.routing.admit(paused) == mill.routing.Admission.BudgetPaused
+}
+
+/// Runs one limit, failover and recovery path so the built binary links the failover core.
+/// Times are seconds; the second job stands for another worker sharing the credential.
+priv fn failover_smoke() -> bool {
+    let key = mill.failover.CooldownKey { workspace: 1u64, provider: 1u64, credential: 1u64, model: Option.None }
+    if !mill.failover.applies_to(key, key) { return false }
+    let ready = mill.failover.healthy_key()
+    if !mill.failover.entry_eligible(ready, 0u64, true, 0u64) { return false }
+    let .Some { value: first } = mill.failover.start(mill.failover.new_job(), 2u64, 3u64, false) else { return false }
+    let limit = mill.failover.classify(mill.failover.Signal.Http429)
+    let .Some { value: stopping } = mill.failover.report(first.job, first.job.attempt, limit) else { return false }
+    let until: u64 = mill.failover.cooldown_end(0u64, Option.None, 0u64, 0u64)
+    let cooling = mill.failover.on_limit(ready, 1u64, until)
+    let .Some { value: stopped } = mill.failover.confirm_stopped(stopping) else { return false }
+    let .Some { value: saved } = mill.failover.checkpoint(stopped) else { return false }
+    let .Some { value: second } = mill.failover.start(saved, 2u64, 2u64, false) else { return false }
+    let probing = mill.failover.claim_on_start(cooling, 2u64, until)
+    let released = mill.failover.release_probe(probing, 2u64, until)
+    let denied = mill.failover.on_permission(released, 2u64)
+    let .Some { value: lost } = mill.failover.lose(second.job) else { return false }
+    second.decision == mill.failover.Decision.Started { entry: 1u64 }
+        && denied.unhealthy
+        && (lost.phase is mill.failover.Phase.Stopping)
+}
+
 // One delivery through requeue, completion and skip; the built binary's smoke check fails if not.
 priv fn jobs_smoke() -> bool {
     let .Some { value: key } = mill.jobs.job_key("Weftsh/mill", mill.jobs.JobKind.Issue, 1u64, "code", "abc") else { return false }
@@ -14,6 +105,10 @@ priv fn jobs_smoke() -> bool {
 }
 
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    assert budget_self_check()
+    if !sample_builder_starts() {
+        std.sys.Stdio.write_out("scheduler smoke failed\n")?
+    }
     // Smoke self-check: an unapproved gate-file change must be refused. The extra line breaks the
     // exact-output smoke in `scripts/gates-blood.sh`.
     let head = mill.gate.push(mill.gate.Head { sha: "", since: 0u64 }, "head", 1u64)
@@ -24,8 +119,19 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
         std.sys.Stdio.write_out("gate self-check failed\n")?
     }
     let cap: u64 = mill.slots.compute_slots(4u64, 7u64, 60u64, Option.None)
-    let leased: u64 = mill.slots.lease(cap, 0u64, 3u64) ?? 0u64
-    let released: u64 = mill.slots.release(leased, 3u64) ?? 0u64
+    let limits = mill.slots.cli_limits(Option.None, Option.None)
+    let claude = Option.Some { value: mill.slots.Cli.Claude }
+    let online = mill.slots.ServerStatus.Online
+    let leased = mill.slots.lease_job(online, cap, limits, mill.slots.idle_occupancy(), 3u64, claude) ?? mill.slots.idle_occupancy()
+    let draining = mill.slots.set_status(online, mill.slots.ServerStatus.Draining, leased) ?? online
+    let held = mill.slots.lease_job(draining, cap, limits, leased, 1u64, Option.None) ?? leased
+    let released = mill.slots.release_job(held, 3u64, claude) ?? mill.slots.Occupancy { slots: cap, claude: 0u64, codex: 0u64 }
+    if !routing_closed_without_providers() {
+        std.sys.Stdio.write_out("routing smoke failed\n")?
+    }
+    if !failover_smoke() {
+        std.sys.Stdio.write_out("failover smoke failed\n")?
+    }
     let jobs: str = if jobs_smoke() { "" } else { " jobs=broken" }
-    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released)}${jobs}\n")?
+    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}\n")?
 }
