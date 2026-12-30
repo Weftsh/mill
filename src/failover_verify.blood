@@ -20,6 +20,7 @@ namespace mill.failover
 /// 9 cooldown expiry stops running fallback jobs
 /// 10 the probe is not claimed, so a second job probes too
 /// 11 a failed probe leaves the key clear
+/// 12 another job's limit overwrites an active probe claim (ProbeModel)
 @derive(Copy)
 struct FailoverModel {
     pub bug: u8,
@@ -27,6 +28,20 @@ struct FailoverModel {
 }
 
 const COOL_TICKS: u64 = 2u64
+
+priv fn probe_owner(k: KeyState) -> Option<u64> {
+    match (k.cooldown) {
+        Cooldown.Probing { job: owner, until: _ } => Option.Some { value: owner },
+        _ => Option.None,
+    }
+}
+
+priv fn has_pending_probe(k: KeyState) -> bool {
+    match (k.cooldown) {
+        Cooldown.Probing { job: _, until: _ } => true,
+        _ => false,
+    }
+}
 
 @derive(Copy, Eq, Hash)
 struct World {
@@ -148,7 +163,7 @@ priv fn start_step(m: FailoverModel, s: World, id: u64) -> Option<World> {
             let key: KeyState = key_of(s, entry)
             let claimed: KeyState = if m.bug == 10u8 { key } else { claim_on_start(key, id, 0u64) }
             // An expired or probing key may only be used by the job that owns the probe.
-            if !(key.cooldown is Cooldown.Clear) && claimed.cooldown != (Cooldown.Probing { job: id }) {
+            if !(key.cooldown is Cooldown.Clear) && probe_owner(claimed) != (Option.Some { value: id }) {
                 next = flag(next, BAD_PROBE)
             }
             next = with_key(next, entry, claimed)
@@ -178,10 +193,10 @@ priv fn report_step(m: FailoverModel, s: World, id: u64, class: Class) -> Option
         } else if m.bug == 11u8 && (key.cooldown is Cooldown.Probing) {
             on_response(key, id)
         } else {
-            on_limit(key, COOL_TICKS)
+            on_limit(key, id, COOL_TICKS)
         },
         Class.Permission => if m.bug == 5u8 {
-            on_limit(on_permission(key, id), COOL_TICKS)
+            on_limit(on_permission(key, id), id, COOL_TICKS)
         } else {
             on_permission(key, id)
         },
@@ -189,7 +204,11 @@ priv fn report_step(m: FailoverModel, s: World, id: u64, class: Class) -> Option
     next = with_key(next, before.entry, updated)
     match (class) {
         Class.UsageLimit => {
-            if !(updated.cooldown is Cooldown.Until) || availability(updated, 0u64) != Availability.Blocked {
+            let preserved_probe: bool = match (updated.cooldown) {
+                Cooldown.Probing { job: owner, until: pending } => owner != id && pending >= COOL_TICKS,
+                _ => false,
+            }
+            if (!(updated.cooldown is Cooldown.Until) && !preserved_probe) || availability(updated, 0u64) != Availability.Blocked {
                 next = flag(next, BAD_QUOTA)
             }
         }
@@ -237,7 +256,7 @@ priv fn interrupt_fallback(j: Job) -> Job {
 priv fn guard(before: World, after: World, actor: Option<u64>, may_strike: bool) -> World {
     let out: World = after
     for id: u64 in 0u64..2u64 {
-        let acting: bool = actor == Option.Some { value: id }
+        let acting: bool = actor == (Option.Some { value: id })
         if !acting && job_of(before, id) != job_of(after, id) {
             out.bad = out.bad | BAD_INTERRUPT
         }
@@ -252,18 +271,18 @@ priv fn world_step(m: FailoverModel, s: World, a: Act) -> Option<World> {
     match (a) {
         Act.Start { job } => {
             let .Some { value: next } = start_step(m, s, job) else { return Option.None }
-            Option.Some { value: guard(s, next, Option.Some { value: job }, false) }
+            Option.Some { value: guard(s, next, (Option.Some { value: job }), false) }
         }
         Act.Report { job, class } => {
             let .Some { value: next } = report_step(m, s, job, class) else { return Option.None }
-            Option.Some { value: guard(s, next, Option.Some { value: job }, class == Class.QualityFailure) }
+            Option.Some { value: guard(s, next, (Option.Some { value: job }), class == Class.QualityFailure) }
         }
         Act.Lose { job } => {
             let before: Job = job_of(s, job)
             let .Some { value: after } = lose(before) else { return Option.None }
             let key: KeyState = release_probe(key_of(s, before.entry), job, 0u64)
             let next: World = with_key(with_job(s, job, after), before.entry, key)
-            Option.Some { value: guard(s, next, Option.Some { value: job }, false) }
+            Option.Some { value: guard(s, next, (Option.Some { value: job }), false) }
         }
         Act.Confirm { job } => {
             let before: Job = job_of(s, job)
@@ -271,13 +290,13 @@ priv fn world_step(m: FailoverModel, s: World, a: Act) -> Option<World> {
             if m.bug == 3u8 { after.writer = before.writer }
             let next: World = with_job(s, job, after)
             if write_allowed(after, before.attempt) { next = flag(next, BAD_WRITE) }
-            Option.Some { value: guard(s, next, Option.Some { value: job }, false) }
+            Option.Some { value: guard(s, next, (Option.Some { value: job }), false) }
         }
         Act.Checkpoint { job } => {
             let .Some { value: after } = checkpoint(job_of(s, job)) else { return Option.None }
             let next: World = with_job(s, job, after)
             if after.writer != 0u64 { next = flag(next, BAD_ORDER) }
-            Option.Some { value: guard(s, next, Option.Some { value: job }, false) }
+            Option.Some { value: guard(s, next, (Option.Some { value: job }), false) }
         }
         Act.StaleWrite { job, attempt } => {
             // Enabled only when accepted: a live writer is the running or stopping latest attempt.
@@ -437,7 +456,7 @@ test "INV-ROUTE-3: exhaustive single-job failover model is proved with reachable
                 reach.sometimes("paused_queued", s.paused && (j.phase is Phase.Queued) && j.tried != 0u64)
                 reach.sometimes("escalation_after_failover", j.strikes == ESCALATION_STRIKES && j.attempt == 3u64)
                 reach.sometimes("needs_human", j.phase is Phase.NeedsHuman)
-                reach.sometimes("probing", s.k0.cooldown is Cooldown.Probing)
+                reach.sometimes("probing", has_pending_probe(s.k0))
                 reach.sometimes("shared_key_blocks_fallback", s.shared && cooling0 && (j.phase is Phase.Queued) && j.attempt == 1u64)
             }
             Option.None => {}
@@ -461,7 +480,7 @@ test "INV-ROUTE-3: exhaustive two-job recovery model is proved with reachable wi
         match space.get_cloned(idx) {
             Option.Some { value: s } => {
                 let fallback_b: bool = (s.b.phase is Phase.Running) && s.b.entry == 1u64
-                reach.sometimes("probe_with_running_fallback", s.k0.cooldown == (Cooldown.Probing { job: 0u64 }) && fallback_b)
+                reach.sometimes("probe_with_running_fallback", probe_owner(s.k0) == (Option.Some { value: 0u64 }) && fallback_b)
                 reach.sometimes("cooldown_restored_with_running_fallback", s.a.attempt == 2u64 && s.a.entry == 0u64 && (s.a.phase is Phase.Stopping) && (s.k0.cooldown is Cooldown.Until) && fallback_b)
                 reach.sometimes("expired_waits_for_new_job", s.k0.cooldown == (Cooldown.Until { at: 0u64 }) && (s.a.phase is Phase.Checkpointed))
                 reach.sometimes("primary_recovered", s.a.attempt == 2u64 && s.a.entry == 0u64 && (s.a.phase is Phase.Done) && (s.k0.cooldown is Cooldown.Clear))
@@ -598,19 +617,179 @@ test "job transitions match the transition table over every small job" {
     }
 }
 
+/// Small exhaustive model for recovery probe ownership. `ghost` is the job that must own the
+/// active probe (0 = none, 1 = job 0, 2 = job 1); `other_limited` marks that another job
+/// reported a limit while the probe was active.
+@derive(Copy)
+struct ProbeModel {
+    pub bug: u8,
+}
+
+@derive(Copy, Eq, Hash)
+struct ProbeState {
+    pub key: KeyState,
+    pub ghost: u64,
+    pub other_limited: bool,
+}
+
+@derive(Copy, Eq, Hash)
+enum ProbeAct {
+    Claim { job: u64 },
+    Limit { job: u64 },
+    Respond { job: u64 },
+    Lose { job: u64 },
+    Tick,
+}
+
+priv fn old_on_limit(k: KeyState, until: u64) -> KeyState {
+    let at: u64 = match (k.cooldown) {
+        Cooldown.Until { at } => if at > until { at } else { until },
+        _ => until,
+    }
+    KeyState { cooldown: Cooldown.Until { at: at }, unhealthy: k.unhealthy }
+}
+
+impl verify.Named<ProbeAct> for ProbeModel {
+    fn action_name(_m: Self, a: ProbeAct) -> str {
+        match (a) {
+            ProbeAct.Claim { job } => "claim ${job}",
+            ProbeAct.Limit { job } => "limit ${job}",
+            ProbeAct.Respond { job } => "respond ${job}",
+            ProbeAct.Lose { job } => "lose ${job}",
+            ProbeAct.Tick => "tick",
+        }
+    }
+}
+
+impl verify.Model<ProbeState, ProbeAct> for ProbeModel {
+    fn init(_m: Self, mut out: Vec<ProbeState>) {
+        out.push(ProbeState { key: healthy_key(), ghost: 0u64, other_limited: false })
+        out.push(ProbeState { key: KeyState { cooldown: Cooldown.Until { at: 0u64 }, unhealthy: false }, ghost: 0u64, other_limited: false })
+        out.push(ProbeState { key: KeyState { cooldown: Cooldown.Until { at: 1u64 }, unhealthy: false }, ghost: 0u64, other_limited: false })
+    }
+
+    fn actions(m: Self, s: ProbeState, mut out: Vec<ProbeAct>) {
+        for job: u64 in 0u64..2u64 {
+            if s.ghost == 0u64 && availability(s.key, 0u64) == Availability.ProbeRequired {
+                let claimed = claim_on_start(s.key, job, 0u64)
+                if probe_owner(claimed) == (Option.Some { value: job }) {
+                    out.push(ProbeAct.Claim { job: job })
+                }
+            }
+            if !s.key.unhealthy {
+                let updated: KeyState = if m.bug == 12u8 && has_pending_probe(s.key) && s.ghost != job + 1u64 {
+                    old_on_limit(s.key, COOL_TICKS)
+                } else {
+                    on_limit(s.key, job, COOL_TICKS)
+                }
+                if updated != s.key || (s.ghost != 0u64 && s.ghost != job + 1u64 && !s.other_limited) {
+                    out.push(ProbeAct.Limit { job: job })
+                }
+            }
+            if s.ghost == job + 1u64 {
+                out.push(ProbeAct.Respond { job: job })
+                out.push(ProbeAct.Lose { job: job })
+            }
+        }
+        if age(s.key) != s.key { out.push(ProbeAct.Tick) }
+    }
+
+    fn step(m: Self, s: ProbeState, a: ProbeAct) -> Option<ProbeState> {
+        match (a) {
+            ProbeAct.Claim { job } => {
+                if s.ghost != 0u64 || availability(s.key, 0u64) != Availability.ProbeRequired { return Option.None }
+                let claimed = claim_on_start(s.key, job, 0u64)
+                if probe_owner(claimed) != (Option.Some { value: job }) { return Option.None }
+                Option.Some { value: ProbeState { key: claimed, ghost: job + 1u64, other_limited: false } }
+            }
+            ProbeAct.Limit { job } => {
+                if s.key.unhealthy { return Option.None }
+                let updated: KeyState = if m.bug == 12u8 && has_pending_probe(s.key) && s.ghost != job + 1u64 {
+                    old_on_limit(s.key, COOL_TICKS)
+                } else {
+                    on_limit(s.key, job, COOL_TICKS)
+                }
+                let owner: bool = s.ghost == job + 1u64
+                let next_ghost: u64 = if owner { 0u64 } else { s.ghost }
+                let other: bool = s.other_limited || (s.ghost != 0u64 && !owner)
+                Option.Some { value: ProbeState { key: updated, ghost: next_ghost, other_limited: other } }
+            }
+            ProbeAct.Respond { job } => {
+                if s.ghost != job + 1u64 { return Option.None }
+                let updated = on_response(s.key, job)
+                Option.Some { value: ProbeState { key: updated, ghost: 0u64, other_limited: s.other_limited } }
+            }
+            ProbeAct.Lose { job } => {
+                if s.ghost != job + 1u64 { return Option.None }
+                let updated = release_probe(s.key, job, 0u64)
+                Option.Some { value: ProbeState { key: updated, ghost: 0u64, other_limited: s.other_limited } }
+            }
+            ProbeAct.Tick => {
+                let aged = age(s.key)
+                if aged == s.key { return Option.None }
+                Option.Some { value: ProbeState { key: aged, ghost: s.ghost, other_limited: s.other_limited } }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: ProbeState, mut broken: Vec<verify.FailureId>) {
+        if s.ghost != 0u64 && probe_owner(s.key) != (Option.Some { value: s.ghost - 1u64 }) {
+            broken.push(route3("single-probe"))
+        }
+        if s.ghost == 0u64 && has_pending_probe(s.key) {
+            broken.push(route3("single-probe"))
+        }
+        if s.other_limited && s.ghost != 0u64 {
+            match (s.key.cooldown) {
+                Cooldown.Probing { job: _, until: pending } => if pending < COOL_TICKS {
+                    broken.push(route3("probe-keeps-cooldown"))
+                },
+                _ => {}
+            }
+        }
+    }
+}
+
+test "INV-ROUTE-3: exhaustive probe ownership model catches another job's limit overwriting a probe" {
+    let found = verify.spec<ProbeModel, ProbeState, ProbeAct>(ProbeModel { bug: 0u8 })
+        .try_explore(.{ name: "failover_probe_owner" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let space = found.space
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "probe_owned")
+    reach.expect(.Sometimes, "other_limit_keeps_probe")
+    reach.expect(.Sometimes, "owner_limit_replaces_probe")
+    for idx: u64 in 0u64..space.states_len() {
+        match space.get_cloned(idx) {
+            Option.Some { value: s } => {
+                reach.sometimes("probe_owned", s.ghost == 1u64 && probe_owner(s.key) == Option.Some { value: 0u64 })
+                reach.sometimes("other_limit_keeps_probe", s.other_limited && s.ghost == 1u64 && probe_owner(s.key) == Option.Some { value: 0u64 })
+                reach.sometimes("owner_limit_replaces_probe", s.ghost == 0u64 && (s.key.cooldown is Cooldown.Until) && s.other_limited)
+            }
+            Option.None => {}
+        }
+    }
+    reach.assert_all()
+    let mutant = verify.spec<ProbeModel, ProbeState, ProbeAct>(ProbeModel { bug: 12u8 })
+        .try_explore(.{ name: "failover_probe_owner_bug" }).verdict
+    verify.assert_all_break([
+        verify.breaks("other-job-limit-keeps-probe", mutant, op: .Some("INV-ROUTE-3"), kind: .Some(verify.FailureKind.Custom("single-probe"))),
+    ])
+}
+
 test "key transitions match the transition table over every small key state" {
     let cooldowns = [
         Cooldown.Clear,
         Cooldown.Until { at: 0u64 },
         Cooldown.Until { at: 5u64 },
-        Cooldown.Probing { job: 0u64 },
-        Cooldown.Probing { job: 1u64 },
+        Cooldown.Probing { job: 0u64, until: 0u64 },
+        Cooldown.Probing { job: 1u64, until: 0u64 },
     ]
     for c in cooldowns {
         for unhealthy in [false, true] {
             let k = KeyState { cooldown: c, unhealthy: unhealthy }
             let av: Availability = availability(k, 1u64)
-            if unhealthy || (c is Cooldown.Probing) || c == (Cooldown.Until { at: 5u64 }) {
+            if unhealthy || probe_owner(KeyState { cooldown: c, unhealthy: false }) == (Option.Some { value: 0u64 }) || probe_owner(KeyState { cooldown: c, unhealthy: false }) == (Option.Some { value: 1u64 }) || c == (Cooldown.Until { at: 5u64 }) {
                 assert av == Availability.Blocked
             } else if c == Cooldown.Clear {
                 assert av == Availability.Ready
@@ -622,11 +801,28 @@ test "key transitions match the transition table over every small key state" {
             assert entry_eligible(k, 1u64, false, 1u64) == (av != Availability.Blocked)
             let claimed = claim_on_start(k, 0u64, 1u64)
             assert claimed.unhealthy == unhealthy
-            assert claimed.cooldown == if av == Availability.ProbeRequired { Cooldown.Probing { job: 0u64 } } else { c }
-            let limited = on_limit(k, 3u64)
+            assert claimed.cooldown == if av == Availability.ProbeRequired { Cooldown.Probing { job: 0u64, until: 0u64 } } else { c }
+            let limited = on_limit(k, 0u64, 3u64)
             assert limited.unhealthy == unhealthy
-            assert limited.cooldown == Cooldown.Until { at: if c == (Cooldown.Until { at: 5u64 }) { 5u64 } else { 3u64 } }
-            let mine: bool = c == Cooldown.Probing { job: 0u64 }
+            match (c) {
+                Cooldown.Probing { job: owner, until: pending } => if owner == 0u64 {
+                    let at: u64 = if pending > 3u64 { pending } else { 3u64 }
+                    assert limited.cooldown == Cooldown.Until { at: at }
+                } else {
+                    let at: u64 = if pending > 3u64 { pending } else { 3u64 }
+                    assert limited.cooldown == Cooldown.Probing { job: owner, until: at }
+                },
+                Cooldown.Until { at } => assert limited.cooldown == Cooldown.Until { at: if at > 3u64 { at } else { 3u64 } },
+                Cooldown.Clear => assert limited.cooldown == Cooldown.Until { at: 3u64 },
+            }
+            let pending = on_limit(KeyState { cooldown: Cooldown.Probing { job: 1u64, until: 5u64 }, unhealthy: false }, 0u64, 3u64)
+            assert pending.cooldown == Cooldown.Probing { job: 1u64, until: 5u64 }
+            let later = on_limit(KeyState { cooldown: Cooldown.Probing { job: 1u64, until: 5u64 }, unhealthy: false }, 0u64, 9u64)
+            assert later.cooldown == Cooldown.Probing { job: 1u64, until: 9u64 }
+            assert release_probe(later, 1u64, 1u64).cooldown == Cooldown.Until { at: 9u64 }
+            let own = on_limit(KeyState { cooldown: Cooldown.Probing { job: 1u64, until: 5u64 }, unhealthy: false }, 1u64, 3u64)
+            assert own.cooldown == Cooldown.Until { at: 5u64 }
+            let mine: bool = c == Cooldown.Probing { job: 0u64, until: 0u64 }
             assert on_response(k, 0u64).cooldown == if mine { Cooldown.Clear } else { c }
             assert on_response(k, 0u64).unhealthy == unhealthy
             assert on_permission(k, 0u64).unhealthy

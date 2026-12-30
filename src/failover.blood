@@ -87,7 +87,7 @@ pub fn cooldown_end(now: u64, reset_at: Option<u64>, hits: u64, jitter: u64) -> 
 pub enum Cooldown {
     Clear,
     Until { at: u64 },
-    Probing { job: u64 },
+    Probing { job: u64, until: u64 },
 }
 
 @derive(Copy, Eq, Hash)
@@ -114,7 +114,7 @@ pub fn availability(k: KeyState, now: u64) -> Availability {
     match (k.cooldown) {
         Cooldown.Clear => Availability.Ready,
         Cooldown.Until { at } => if now >= at { Availability.ProbeRequired } else { Availability.Blocked },
-        Cooldown.Probing { job: _ } => Availability.Blocked,
+        Cooldown.Probing { job: _, until: _ } => Availability.Blocked,
     }
 }
 
@@ -131,24 +131,36 @@ pub fn entry_eligible(k: KeyState, index: u64, from_queue: bool, now: u64) -> bo
 /// Applied to the key of the entry a job just started on.
 pub fn claim_on_start(k: KeyState, job: u64, now: u64) -> KeyState {
     match (availability(k, now)) {
-        Availability.ProbeRequired => KeyState { cooldown: Cooldown.Probing { job: job }, unhealthy: k.unhealthy },
+        Availability.ProbeRequired => KeyState { cooldown: Cooldown.Probing { job: job, until: 0u64 }, unhealthy: k.unhealthy },
         _ => k,
     }
 }
 
-/// A usage limit (re)starts the cooldown. A later end time is never shortened.
-pub fn on_limit(k: KeyState, until: u64) -> KeyState {
-    let at: u64 = match (k.cooldown) {
-        Cooldown.Until { at } => if at > until { at } else { until },
-        _ => until,
+/// A usage limit (re)starts the cooldown. A later end time is never shortened. A limit
+/// reported by another job while a probe is in flight keeps that probe claimed; only the
+/// probing job's own limit replaces the claim.
+pub fn on_limit(k: KeyState, job: u64, until: u64) -> KeyState {
+    match (k.cooldown) {
+        Cooldown.Probing { job: owner, until: pending } => {
+            let end: u64 = if pending > until { pending } else { until }
+            if owner != job {
+                KeyState { cooldown: Cooldown.Probing { job: owner, until: end }, unhealthy: k.unhealthy }
+            } else {
+                KeyState { cooldown: Cooldown.Until { at: end }, unhealthy: k.unhealthy }
+            }
+        },
+        Cooldown.Until { at } => {
+            let end: u64 = if at > until { at } else { until }
+            KeyState { cooldown: Cooldown.Until { at: end }, unhealthy: k.unhealthy }
+        },
+        Cooldown.Clear => KeyState { cooldown: Cooldown.Until { at: until }, unhealthy: k.unhealthy },
     }
-    KeyState { cooldown: Cooldown.Until { at: at }, unhealthy: k.unhealthy }
 }
 
 /// The provider answered (success or a quality failure). Only the probe clears a cooldown.
 pub fn on_response(k: KeyState, job: u64) -> KeyState {
     match (k.cooldown) {
-        Cooldown.Probing { job: owner } => if owner == job {
+        Cooldown.Probing { job: owner, until: _ } => if owner == job {
             KeyState { cooldown: Cooldown.Clear, unhealthy: k.unhealthy }
         } else {
             k
@@ -166,8 +178,9 @@ pub fn on_permission(k: KeyState, job: u64) -> KeyState {
 /// The probing attempt was lost without an answer: the next job may probe.
 pub fn release_probe(k: KeyState, job: u64, now: u64) -> KeyState {
     match (k.cooldown) {
-        Cooldown.Probing { job: owner } => if owner == job {
-            KeyState { cooldown: Cooldown.Until { at: now }, unhealthy: k.unhealthy }
+        Cooldown.Probing { job: owner, until: pending } => if owner == job {
+            let at: u64 = if pending > now { pending } else { now }
+            KeyState { cooldown: Cooldown.Until { at: at }, unhealthy: k.unhealthy }
         } else {
             k
         },

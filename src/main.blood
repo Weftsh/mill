@@ -12,7 +12,7 @@ priv fn failover_smoke() -> bool {
     let limit = mill.failover.classify(mill.failover.Signal.Http429)
     let .Some { value: stopping } = mill.failover.report(first.job, first.job.attempt, limit) else { return false }
     let until: u64 = mill.failover.cooldown_end(0u64, Option.None, 0u64, 0u64)
-    let cooling = mill.failover.on_limit(ready, until)
+    let cooling = mill.failover.on_limit(ready, 1u64, until)
     let .Some { value: stopped } = mill.failover.confirm_stopped(stopping) else { return false }
     let .Some { value: saved } = mill.failover.checkpoint(stopped) else { return false }
     let .Some { value: second } = mill.failover.start(saved, 2u64, 2u64, false) else { return false }
