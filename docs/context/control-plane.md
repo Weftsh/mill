@@ -32,9 +32,7 @@ depends_on: [TRD-03, INV-CONTROL-PLANE]
 ## Commands
 
 ```sh
-blood check
-blood lint
-blood test --frozen
+./scripts/gates.sh   # runs blood check, blood lint, blood test --frozen and the rule checks
 ```
 
 ## Done when

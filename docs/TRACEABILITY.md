@@ -48,3 +48,10 @@ Legend: `M` model check (`pkg/verify`, must reach `.Proved`), `P` property-based
 | PRD-4, PRD-9 | `trd/05-environment-profiles.md` (startup services) | INV-ENV-1 |
 
 Detailed invariant → model/test mapping lives in each `docs/invariants/*.md` file and is filled in as `pkg/verify` specs land.
+
+## Implemented verification evidence
+
+| Invariant | Model / test | Command | Status |
+|---|---|---|---|
+| INV-SLOT-1 | `src/slots_verify.blood`: exhaustive `SlotModel` (`Proof.Proved`), mutants `bug=1`/`bug=5`, `ReachTracker` walk over implementation `lease`/`release`, exhaustive transition-equivalence test, capacity/lease properties; implementation `src/slots.blood` | `./scripts/gates.sh` | core model proved + implementation transition equivalence; local CLI concurrency pending |
+| INV-SLOT-2 | `src/slots_verify.blood`: exhaustive `SlotModel` (`Proof.Proved`), mutants `bug=2`/`bug=3`/`bug=4`/`bug=5`/`bug=6`, exhaustive `lease`/`release` transition equivalence against `src/slots.blood`, randomized implementation walk, `ReachTracker`; drop/status transitions and lease survival checked in the model + walk (no implementation drop/status functions yet) | `./scripts/gates.sh` | core model proved + implementation `lease`/`release` transition equivalence; local CLI concurrency pending |

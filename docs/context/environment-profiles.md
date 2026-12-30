@@ -36,9 +36,7 @@ depends_on: [TRD-05, ADR-0011, INV-UPDATES-ENVIRONMENTS]
 ## Commands
 
 ```sh
-blood check
-blood lint
-blood test --frozen
+./scripts/gates.sh   # runs blood check, blood lint, blood test --frozen and the rule checks
 ```
 
 ## Done when
