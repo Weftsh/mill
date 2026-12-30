@@ -3,5 +3,5 @@
 set -euo pipefail
 
 python3 scripts/ci/check_rules.py
-python3 -m unittest discover -s scripts/ci -p 'test_*.py'
-python3 -m unittest discover -s scripts/agents -p 'test_*.py'
+python3 scripts/ci/test_check_rules.py
+python3 scripts/agents/test_merge_pr.py
