@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import hashlib
 import os
 import re
 import sys
@@ -71,6 +72,12 @@ WEAKENING_TOKENS = (
     "@ignore",
     "#[ignore]",
 )
+EXPECTED_GATE_DIGESTS = {
+    ".github/workflows/ci.yml": "bcd41b2de9ef4b46dc33b5eeadaad8aed585c54b336de023323bba7d75ba5e8c",
+    "scripts/gates.sh": "4081adc996a043f232b647c654677f29a87e7ce78551d5a3b71d396d2fe88384",
+    "scripts/gates-blood.sh": "376af8a3562451a230d4a73bd74d5aee9d7b7eec5f460e589c15ebc4dcb2c921",
+    "scripts/gates-rules.sh": "667ed17a45d0a3f8ed427e42bbf1f32fa58d253b97c152dcc50f7f272dacc513",
+}
 GATE_ACTIVE_COMMANDS = {
     "scripts/gates-blood.sh": (
         "blood check",
@@ -143,6 +150,38 @@ def active_lines(text: str) -> list[tuple[int, str]]:
             continue
         out.append((lineno, stripped))
     return out
+
+
+def exact_digest(root: Path, rel: str) -> str | None:
+    path = root / rel
+    if not path.is_file():
+        return None
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def allowed_text_bytes(raw: bytes) -> bool:
+    """True when bytes are printable ASCII plus LF and tab only."""
+    return all(b in (0x09, 0x0A) or 0x20 <= b <= 0x7E for b in raw)
+
+
+def strip_shell_comment(line: str) -> str:
+    quote = ""
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if quote:
+            if ch == "\\" and quote == '"':
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        else:
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch == "#" and (i == 0 or line[i - 1].isspace()):
+                return line[:i]
+        i += 1
+    return line
 
 
 def top_level_active(text: str) -> list[tuple[int, str]]:
@@ -287,6 +326,40 @@ def check_gates(root: Path, files: list[tuple[str, str]]) -> list[Violation]:
         out.append(Violation("R-06", workflow_rel, 1, "CI workflow is required"))
         return out
 
+    for rel, expected_digest in EXPECTED_GATE_DIGESTS.items():
+        path = root / rel
+        if not path.is_file():
+            continue
+        raw = path.read_bytes()
+        if not allowed_text_bytes(raw):
+            out.append(
+                Violation(
+                    "R-06",
+                    rel,
+                    1,
+                    "gate/CI file must use printable ASCII with LF line endings only",
+                )
+            )
+        if rel.endswith(".sh") and not raw.startswith(b"#!/usr/bin/env bash\n"):
+            out.append(
+                Violation(
+                    "R-06",
+                    rel,
+                    1,
+                    "gate script must start with `#!/usr/bin/env bash`",
+                )
+            )
+        if hashlib.sha256(raw).hexdigest() != expected_digest:
+            out.append(
+                Violation(
+                    "R-06",
+                    rel,
+                    1,
+                    "exact gate/CI bytes differ from the pinned reviewed file "
+                    "(update the pinned digest in the same reviewed PR for any edit)",
+                )
+            )
+
     for rel, commands in GATE_ACTIVE_COMMANDS.items():
         text = read_text(root, rel)
         if text is None:
@@ -307,7 +380,7 @@ def check_gates(root: Path, files: list[tuple[str, str]]) -> list[Violation]:
         ):
             out.append(Violation("R-06", rel, 1, "gate script must actively run `blood build` at top level"))
         for lineno, line in lines:
-            code = re.sub(r"\s+#.*$", "", line)
+            code = strip_shell_comment(line).rstrip()
             if re.search(r"\bexit\b", code) and not re.search(r"\bexit\s+1\b", code):
                 out.append(Violation("R-06", rel, lineno, "gate script must not exit early"))
             if "||" in code:
@@ -318,6 +391,12 @@ def check_gates(root: Path, files: list[tuple[str, str]]) -> list[Violation]:
                 out.append(Violation("R-06", rel, lineno, "gate script must not use heredocs"))
             if "{" in code or "}" in code:
                 out.append(Violation("R-06", rel, lineno, "gate script must not use brace blocks"))
+            if code.endswith("\\"):
+                out.append(Violation("R-06", rel, lineno, "gate script must not continue lines with backslash"))
+            if re.search(r"(?:^|[;&|]\s*)exec\b", code):
+                out.append(Violation("R-06", rel, lineno, "gate script must not use `exec`"))
+            if re.search(r"(?:^|[;&|]\s*)\(", code) or re.match(r"^\s*\)\s*$", code):
+                out.append(Violation("R-06", rel, lineno, "gate script must not use subshells"))
             for token in WEAKENING_TOKENS:
                 if token in line:
                     out.append(Violation("R-06", rel, lineno, f"weakening token `{token}`"))
