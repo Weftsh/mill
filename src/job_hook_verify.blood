@@ -43,7 +43,6 @@ struct HookState {
     pub bad_active: bool,
     pub bad_response: bool,
     pub bad_overwrite: bool,
-    pub leaked_content: bool,
 }
 
 @derive(Copy, Eq, Hash)
@@ -91,7 +90,6 @@ priv fn model_init() -> HookState {
         bad_active: false,
         bad_response: false,
         bad_overwrite: false,
-        leaked_content: false,
     }
 }
 
@@ -193,7 +191,8 @@ priv fn spec_response(s: HookState, a: HookAct) -> Option<ModelResp> {
 /// `bug == 5`: a new delivery while the same key is active creates a second active job.
 /// `bug == 6`: a created response is misclassified as Existing/200.
 /// `bug == 7`: a repeated delivery overwrites its recorded job ID with the latest job.
-/// `bug == 8`: accepted content (payload) is retained in state.
+/// Metadata-only storage is enforced by the Payload/JobHookReceiver field types and direct
+/// implementation tests; it is not claimed as a model-proved invariant.
 priv fn model_step(m: HookModel, s: HookState, a: HookAct) -> Option<HookState> {
     match a {
         HookAct.Finish { key } => {
@@ -212,16 +211,22 @@ priv fn model_step(m: HookModel, s: HookState, a: HookAct) -> Option<HookState> 
             let resp: ModelResp = spec
             let auth_ok: bool = authorized || m.bug == 4u8
             let valid_ok: bool = valid || m.bug == 3u8
+            let old_delivery: Option<ModelDelivery> = delivery_rec(s, delivery)
+            let had_existing: bool = old_delivery.is_some()
+            let existing: Option<ModelDelivery> = old_delivery
             if !auth_ok {
                 resp = ModelResp { kind: RespKind.Rejected, status: 401u16, job_id: 0u64, key: 0u64 }
             } else if !valid_ok {
                 resp = ModelResp { kind: RespKind.Rejected, status: 400u16, job_id: 0u64, key: 0u64 }
             } else {
-                let existing: Option<ModelDelivery> = delivery_rec(s, delivery)
                 if existing.is_some() && m.bug == 1u8 {
-                    next.bad_idempotent = true
-                }
-                if existing.is_some() && m.bug != 1u8 {
+                    if next.next_id > MAX_JOBS { return Option.None }
+                    let new_id: u64 = next.next_id
+                    next.next_id = new_id + 1u64
+                    let dup = ModelJob { id: new_id, key: key, state: mill.jobs.JobState.Queued }
+                    next = set_key_job(next, key, Option.Some { value: dup })
+                    resp = spec
+                } else if existing.is_some() {
                     let .Some { value: rec } = existing else { return Option.None }
                     if m.bug == 2u8 {
                         let prior: Option<ModelJob> = key_job(s, rec.key)
@@ -234,7 +239,6 @@ priv fn model_step(m: HookModel, s: HookState, a: HookAct) -> Option<HookState> 
                             next.next_id = new_id + 1u64
                             let dup = ModelJob { id: new_id, key: rec.key, state: mill.jobs.JobState.Queued }
                             next = set_key_job(next, rec.key, Option.Some { value: dup })
-                            next.bad_idempotent = true
                         }
                         resp = ModelResp { kind: RespKind.Existing, status: 200u16, job_id: rec.job_id, key: rec.key }
                     } else if m.bug == 7u8 {
@@ -242,7 +246,6 @@ priv fn model_step(m: HookModel, s: HookState, a: HookAct) -> Option<HookState> 
                             Option.Some { value: latest } => {
                                 if latest.id != rec.job_id {
                                     next = set_delivery(next, delivery, Option.Some { value: ModelDelivery { job_id: latest.id, key: rec.key } })
-                                    next.bad_overwrite = true
                                 }
                                 resp = spec
                             }
@@ -277,7 +280,6 @@ priv fn model_step(m: HookModel, s: HookState, a: HookAct) -> Option<HookState> 
                         let job = ModelJob { id: new_id, key: key, state: mill.jobs.JobState.Queued }
                         next = set_key_job(next, key, Option.Some { value: job })
                         next = set_delivery(next, delivery, Option.Some { value: ModelDelivery { job_id: new_id, key: key } })
-                        if m.bug == 8u8 { next.leaked_content = true }
                         resp = ModelResp { kind: RespKind.Created, status: 201u16, job_id: new_id, key: key }
                     }
                 }
@@ -293,6 +295,10 @@ priv fn model_step(m: HookModel, s: HookState, a: HookAct) -> Option<HookState> 
                 if !same_core(s, next) || response_diff { next.bad_validation = true }
             }
             if authorized && valid {
+                if had_existing && (s.next_id != next.next_id || s.k0 != next.k0 || s.k1 != next.k1 || s.extra != next.extra) {
+                    next.bad_idempotent = true
+                }
+                if had_existing && delivery_rec(next, delivery) != old_delivery { next.bad_overwrite = true }
                 if response_diff { next.bad_response = true }
             }
             Option.Some { value: next }
@@ -347,9 +353,6 @@ impl verify.Model<HookState, HookAct> for HookModel {
         }
         if s.bad_overwrite {
             broken.push(verify.FailureId.invariant("INV-JOB-4", verify.FailureKind.Custom("delivery-record-preserved")))
-        }
-        if s.leaked_content {
-            broken.push(verify.FailureId.invariant("INV-JOB-4", verify.FailureKind.Custom("metadata-only")))
         }
     }
 }
@@ -426,7 +429,7 @@ test "INV-JOB-4: exhaustive job-hook receiver model is proved and every behavior
     for idx: u64 in 0u64..space.states_len() {
         let .Some { value: st } = space.get_cloned(idx) else { continue }
         assert st.extra.is_none()
-        assert !st.leaked_content && !st.bad_auth && !st.bad_validation && !st.bad_idempotent
+        assert !st.bad_auth && !st.bad_validation && !st.bad_idempotent
             && !st.bad_active && !st.bad_response && !st.bad_overwrite
         let acts: Vec<HookAct> = []
         verify.Model.actions(m, st, mut acts)
@@ -458,7 +461,6 @@ test "INV-JOB-4 mutations: every critical hook invariant has a caught mutant" {
         caught("active-key-second-active", 5u8, "one-active-job"),
         caught("response-classification-wrong", 6u8, "response-classification"),
         caught("delivery-state-overwritten", 7u8, "delivery-record-preserved"),
-        caught("metadata-content-stored", 8u8, "metadata-only"),
     ])
 }
 
