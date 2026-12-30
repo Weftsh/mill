@@ -125,6 +125,67 @@ priv fn job_hook_smoke() -> bool {
     receiver.record_terminal(1u64, mill.jobs.JobState.Succeeded)
 }
 
+/// Runs one profile, lifecycle, trust and cache path through the environment core.
+priv fn env_smoke() -> bool {
+    let layers: Vec<Vec<mill.env.EnvEntry>> = [
+        [mill.env.literal_entry("NODE_ENV", "test")],
+        [mill.env.secret_entry("DATABASE_URL", "DATABASE_URL")],
+    ]
+    let merged = mill.env.resolve_env(layers)
+    let masked = mill.env.mask_env(merged)
+    let rendered = mill.env.render_masked(merged)
+    if masked.len() != 2u64 || rendered.len() != 2u64 { return false }
+    let profile = mill.env.empty_profile()
+    profile.env.push(mill.env.secret_entry("DATABASE_URL", "DATABASE_URL"))
+    let available: Vec<str> = ["DATABASE_URL"]
+    let plan: Vec<str> = ["DATABASE_URL"]
+    let resolved = mill.env.resolve_for_job(profile, available, plan)
+    let .Ready { profile: ready } = resolved else { return false }
+    let initial_state = mill.env.initial_resolution_state()
+    let resolved_state = mill.env.resolve_state(profile, available, plan)
+    let leased_state = mill.env.lease_resolution(resolved_state) ?? resolved_state
+    let run_state = mill.env.run_resolution(leased_state) ?? leased_state
+    let values: Vec<mill.env.SecretValue> = [
+        mill.env.SecretValue { name: "DATABASE_URL", value: "smoke-secret" },
+    ]
+    let .Some { value: injected } = mill.env.inject_resolved(ready, values) else { return false }
+    let redacted = mill.env.redact_resolved(injected)
+    let diff = mill.env.masked_diff(redacted, redacted)
+
+    let life = mill.env.new_lifecycle()
+    let prepared = mill.env.advance(life, mill.env.LifecycleAction.PrepareOk) ?? life
+    let started = mill.env.advance(prepared, mill.env.LifecycleAction.StartOk) ?? life
+    let running = mill.env.advance(started, mill.env.LifecycleAction.HealthcheckOk) ?? life
+    let cleaned = mill.env.advance(running, mill.env.LifecycleAction.Cleanup) ?? life
+
+    let fresh = mill.env.new_trust_head(false, true, "head-a")
+    let approved = mill.env.review_trust(fresh, true, "head-a")
+    let policy = mill.env.trust_policy(approved)
+    let withdrawn = mill.env.withdraw_trust(approved)
+    let pushed = mill.env.push_trust(withdrawn, "head-b", false, true)
+
+    let inputs = mill.env.cache_inputs(
+        "Weftsh/mill", "tenant-a", "profile-a", "lock-a", "base-a", "x86_64", "image-a",
+    )
+    let key = mill.env.cache_key(inputs)
+    let .Some { value: entry } = mill.env.seed_cache(inputs, mill.env.CacheSource.Prepare) else { return false }
+    mill.env.environment_ready(running)
+        && mill.env.model_call_allowed(running)
+        && !mill.env.environment_failed(running)
+        && !mill.env.environment_ready(cleaned)
+        && mill.env.approval_on_current_head(approved)
+        && !mill.env.approval_on_current_head(pushed)
+        && policy.effective == mill.env.ProfileSource.PrHead
+        && key.len() > 0u64
+        && mill.env.cache_hit(inputs, entry)
+        && diff.len() == 0u64
+        && redacted.len() == 1u64
+        && !initial_state.resolved
+        && resolved_state.ready
+        && leased_state.leased
+        && run_state.running
+}
+
 /// Runs one mint, one scoped Review broker grant and one metadata-only control-plane view.
 priv fn broker_smoke() -> bool {
     let apps = mill.broker.RoleApps { build: 11u64, qa: 22u64, review: 33u64, merge: 44u64, ops: 55u64 }
@@ -316,6 +377,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let jobs: str = if jobs_smoke() { "" } else { " jobs=broken" }
     let console: str = if console_smoke() { "" } else { " console=broken" }
     let hook: str = if job_hook_smoke() { "" } else { " job-hook=broken" }
+    let env: str = if env_smoke() { "" } else { " env=broken" }
     let broker: str = if broker_smoke() { "" } else { " broker=broken" }
-    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${hook}${broker}\n")?
+    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${hook}${env}${broker}\n")?
 }
