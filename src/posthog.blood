@@ -1,0 +1,522 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.posthog
+
+// PostHog webhook intake, deduplicated mapping state and deploy-watcher decision core
+// (docs/trd/10-posthog.md, docs/adr/0007-posthog-signing.md, INV-PH-1, INV-PH-2, INV-PH-3).
+//
+// Pure contract/state logic only. The HTTP server, Postgres store and GitHub/PostHog adapters are
+// not built yet. Signature verification is an injected result from the audited crypto.awslc
+// adapter: this module never computes HMAC, does not store secrets or raw payloads, and stores
+// only accepted delivery metadata. The control plane stores mapping metadata and deploy decisions;
+// creating GitHub issues/PRs and starting runs is downstream of these decisions.
+
+// ---------------------------------------------------------------------------------------------
+// INV-PH-1: webhook receiver contract
+// ---------------------------------------------------------------------------------------------
+
+/// Maximum accepted age of `X-Weft-Timestamp` in seconds (5 minutes).
+pub const TIMESTAMP_MAX_AGE_SECS: u64 = 300u64;
+/// Maximum accepted webhook body size in bytes (1 MiB).
+pub const MAX_BODY_BYTES: u64 = 1048576u64;
+
+/// Result supplied by the audited crypto.awslc adapter over the exact timestamp and body bytes.
+/// Missing, Invalid and Verified are the only inputs; no signature value is retained here.
+@derive(Copy, Eq, Hash, Show)
+pub enum Signature {
+    Verified,
+    Missing,
+    Invalid,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EventKind {
+    Error,
+    Feedback,
+    Survey,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Reject {
+    MissingSignature,
+    InvalidSignature,
+    StaleTimestamp,
+    WrongProject,
+    OversizedBody,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Response {
+    Accepted,
+    Rejected { reject: Reject },
+}
+
+@derive(Eq, Show)
+pub struct Webhook {
+    pub event_id: str,
+    pub mapping_key: str,
+    pub kind: EventKind,
+    pub repo_id: u64,
+    pub repo_project_id: u64,
+    pub project_id: u64,
+    pub timestamp: u64,
+    pub received_at: u64,
+    pub body_bytes: u64,
+    pub signature: Signature,
+}
+
+@derive(Eq, Show)
+pub struct AcceptedEvent {
+    pub event_id: str,
+    pub mapping_key: str,
+    pub kind: EventKind,
+    pub repo_id: u64,
+    pub project_id: u64,
+    pub timestamp: u64,
+    pub received_at: u64,
+}
+
+/// A timestamp older than five minutes is stale. Exact five-minute age is accepted; future
+/// timestamps (clock skew) are not rejected by this check.
+pub fn timestamp_stale(timestamp: u64, received_at: u64) -> bool {
+    received_at > timestamp && received_at - timestamp > TIMESTAMP_MAX_AGE_SECS
+}
+
+/// Validation order is fixed: signature, timestamp, project, body size. The signature result is
+/// injected by the audited crypto adapter so no hand-written HMAC exists in first-party code.
+pub fn check_webhook(w: Webhook) -> Option<Reject> {
+    match w.signature {
+        Signature.Missing => return Option.Some { value: Reject.MissingSignature },
+        Signature.Invalid => return Option.Some { value: Reject.InvalidSignature },
+        Signature.Verified => {}
+    }
+    if timestamp_stale(w.timestamp, w.received_at) {
+        return Option.Some { value: Reject.StaleTimestamp }
+    }
+    if w.project_id != w.repo_project_id {
+        return Option.Some { value: Reject.WrongProject }
+    }
+    if w.body_bytes > MAX_BODY_BYTES {
+        return Option.Some { value: Reject.OversizedBody }
+    }
+    Option.None
+}
+
+pub fn webhook_response(w: Webhook) -> Response {
+    match check_webhook(w) {
+        Option.Some { value: reject } => Response.Rejected { reject: reject },
+        Option.None => Response.Accepted,
+    }
+}
+
+pub fn response_status(response: Response) -> u16 {
+    match response {
+        Response.Accepted => 202u16,
+        Response.Rejected { reject } => match reject {
+            Reject.MissingSignature | Reject.InvalidSignature | Reject.StaleTimestamp => 401u16,
+            Reject.WrongProject => 403u16,
+            Reject.OversizedBody => 413u16,
+        },
+    }
+}
+
+/// Stores accepted event metadata only. Raw payload bytes, signature headers and secrets are not
+/// retained. Rejected deliveries do not mutate the receiver and valid deliveries return 202
+/// without any model call or job/mapping side effect here.
+pub struct PostHogReceiver {
+    priv accepted: std.Map<str, AcceptedEvent>,
+}
+
+pub fn PostHogReceiver.new() -> PostHogReceiver {
+    PostHogReceiver { accepted: std.Map.new<str, AcceptedEvent>() }
+}
+
+pub fn PostHogReceiver.accepted_count(receiver: PostHogReceiver) -> u64 {
+    receiver.accepted.len()
+}
+
+pub fn PostHogReceiver.event(receiver: PostHogReceiver, event_id: str) -> Option<AcceptedEvent> {
+    receiver.accepted.lookup(event_id)
+}
+
+pub fn PostHogReceiver.receive(mut receiver: PostHogReceiver, w: Webhook) -> Response {
+    match check_webhook(w) {
+        Option.Some { value: reject } => Response.Rejected { reject: reject },
+        Option.None => {
+            receiver.accepted.insert(w.event_id.clone(), AcceptedEvent {
+                event_id: w.event_id.clone(),
+                mapping_key: w.mapping_key.clone(),
+                kind: w.kind,
+                repo_id: w.repo_id,
+                project_id: w.project_id,
+                timestamp: w.timestamp,
+                received_at: w.received_at,
+            })
+            Response.Accepted
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// INV-PH-2: mapping dedupe, crash recovery and 5-minute update batching
+// ---------------------------------------------------------------------------------------------
+
+/// GitHub occurrence-count updates for one issue are batched to at most one every 5 minutes.
+pub const BATCH_WINDOW_SECS: u64 = 300u64;
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MappingKind {
+    Error,
+    Feedback,
+    Deploy,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MappingPhase {
+    Reserved,
+    Open,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum OccurrenceOutcome {
+    Reserved,
+    Recorded,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum UpdateOutcome {
+    NoMapping,
+    NothingPending,
+    Deferred,
+    Issued { pending: u64 },
+}
+
+@derive(Eq, Show)
+pub enum IssueOutcome {
+    NoMapping,
+    AlreadyLinked { issue_number: u64 },
+    Created { issue_number: u64, marker: str },
+    Recovered { issue_number: u64 },
+}
+
+@derive(Eq, Show)
+pub struct IssueMapping {
+    pub key: str,
+    pub kind: MappingKind,
+    pub occurrences: u64,
+    pub phase: MappingPhase,
+    pub issue_number: u64,
+    pub runs: u64,
+    pub pending_updates: u64,
+    pub last_update_secs: Option<u64>,
+}
+
+/// Hidden marker stored in a created GitHub issue so a crash between the DB reserve and the
+/// GitHub create/link can find the existing issue instead of opening a second one.
+pub fn hidden_marker(key: str) -> str {
+    "<!-- weft-posthog-mapping:${key} -->"
+}
+
+/// In-memory, metadata-only model of the PostHog mapping table operations. The DB transaction
+/// must reserve the row before GitHub side effects; `ensure_issue` accepts the result of the
+/// GitHub marker lookup (`Some(issue_number)` when a previous create left a marked issue).
+pub struct PostHogMappingStore {
+    priv mappings: std.Map<str, IssueMapping>,
+    priv next_issue: u64,
+}
+
+pub fn PostHogMappingStore.new() -> PostHogMappingStore {
+    PostHogMappingStore {
+        mappings: std.Map.new<str, IssueMapping>(),
+        next_issue: 1u64,
+    }
+}
+
+pub fn PostHogMappingStore.mapping(store: PostHogMappingStore, key: str) -> Option<IssueMapping> {
+    store.mappings.lookup(key)
+}
+
+pub fn PostHogMappingStore.mapping_count(store: PostHogMappingStore) -> u64 {
+    store.mappings.len()
+}
+
+pub fn PostHogMappingStore.record_occurrence(mut store: PostHogMappingStore, key: str, kind: MappingKind) -> OccurrenceOutcome {
+    match store.mappings.lookup(key.clone()) {
+        Option.Some { value: existing } => {
+            store.mappings.insert(key.clone(), IssueMapping {
+                key: existing.key.clone(),
+                kind: existing.kind,
+                occurrences: existing.occurrences + 1u64,
+                phase: existing.phase,
+                issue_number: existing.issue_number,
+                runs: existing.runs,
+                pending_updates: match existing.phase {
+                    MappingPhase.Open => existing.pending_updates + 1u64,
+                    MappingPhase.Reserved => existing.pending_updates,
+                },
+                last_update_secs: existing.last_update_secs,
+            })
+            match existing.phase {
+                MappingPhase.Open => OccurrenceOutcome.Recorded,
+                MappingPhase.Reserved => OccurrenceOutcome.Reserved,
+            }
+        }
+        Option.None => {
+            store.mappings.insert(key.clone(), IssueMapping {
+                key: key.clone(),
+                kind: kind,
+                occurrences: 1u64,
+                phase: MappingPhase.Reserved,
+                issue_number: 0u64,
+                runs: 0u64,
+                pending_updates: 0u64,
+                last_update_secs: Option.None,
+            })
+            OccurrenceOutcome.Reserved
+        }
+    }
+}
+
+/// Links an existing issue found by its hidden marker or creates exactly one issue (with the
+/// marker returned to the caller) and starts its first run. Repeats are no-ops.
+pub fn PostHogMappingStore.ensure_issue(mut store: PostHogMappingStore, key: str, marker_found: Option<u64>) -> IssueOutcome {
+    let .Some { value: existing } = store.mappings.lookup(key.clone()) else {
+        return IssueOutcome.NoMapping
+    }
+    match existing.phase {
+        MappingPhase.Open => return IssueOutcome.AlreadyLinked { issue_number: existing.issue_number },
+        MappingPhase.Reserved => {}
+    }
+    match marker_found {
+        Option.Some { value: number } => {
+            store.mappings.insert(key.clone(), IssueMapping {
+                key: existing.key.clone(),
+                kind: existing.kind,
+                occurrences: existing.occurrences,
+                phase: MappingPhase.Open,
+                issue_number: number,
+                runs: if existing.runs == 0u64 { 1u64 } else { existing.runs },
+                pending_updates: existing.pending_updates,
+                last_update_secs: existing.last_update_secs,
+            })
+            IssueOutcome.Recovered { issue_number: number }
+        }
+        Option.None => {
+            let number: u64 = store.next_issue
+            store.next_issue = number + 1u64
+            let marker: str = hidden_marker(key)
+            store.mappings.insert(key.clone(), IssueMapping {
+                key: existing.key.clone(),
+                kind: existing.kind,
+                occurrences: existing.occurrences,
+                phase: MappingPhase.Open,
+                issue_number: number,
+                runs: if existing.runs == 0u64 { 1u64 } else { existing.runs },
+                pending_updates: existing.pending_updates,
+                last_update_secs: existing.last_update_secs,
+            })
+            IssueOutcome.Created { issue_number: number, marker: marker }
+        }
+    }
+}
+
+/// Returns whether one batched occurrence-count update may be issued now. A successful issue
+/// clears the pending count and records the update time, so one issue is updated at most once
+/// per five-minute window.
+pub fn PostHogMappingStore.issue_update(mut store: PostHogMappingStore, key: str, now_secs: u64) -> UpdateOutcome {
+    let .Some { value: existing } = store.mappings.lookup(key.clone()) else {
+        return UpdateOutcome.NoMapping
+    }
+    if existing.phase != MappingPhase.Open || existing.pending_updates == 0u64 {
+        return UpdateOutcome.NothingPending
+    }
+    let due: bool = match existing.last_update_secs {
+        Option.None => true,
+        Option.Some { value: last } => now_secs >= last + BATCH_WINDOW_SECS,
+    }
+    if !due { return UpdateOutcome.Deferred }
+    let pending: u64 = existing.pending_updates
+    store.mappings.insert(key.clone(), IssueMapping {
+        key: existing.key.clone(),
+        kind: existing.kind,
+        occurrences: existing.occurrences,
+        phase: existing.phase,
+        issue_number: existing.issue_number,
+        runs: existing.runs,
+        pending_updates: 0u64,
+        last_update_secs: Option.Some { value: now_secs },
+    })
+    UpdateOutcome.Issued { pending: pending }
+}
+
+// ---------------------------------------------------------------------------------------------
+// INV-PH-3: deploy comparison and human-approved revert pull requests
+// ---------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ReadState {
+    Clean,
+    Missing,
+    Unavailable,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Thresholds {
+    pub min_errors_per_min: u64,
+    pub spike_multiplier: u64,
+    pub sustained_min: u64,
+    pub min_absolute_increase: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Read {
+    pub state: ReadState,
+    pub baseline_per_min: u64,
+    pub post_per_min: u64,
+    pub sustained_min: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DeployDecision {
+    OpenRevert,
+    Observe,
+    AlertNoData,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum OpenOutcome {
+    Opened { pr_number: u64 },
+    AlreadyOpen { pr_number: u64 },
+    Rejected,
+}
+
+@derive(Eq, Show)
+pub struct DeployWatch {
+    pub deploy_sha: str,
+    pub read: Read,
+    pub revert_pr: Option<u64>,
+    pub human_approved: bool,
+    pub merged: bool,
+}
+
+/// Clean read required; post-deploy rate must be strictly above the absolute minimum, strictly
+/// above the configured multiple of the baseline, sustained for the configured minutes, and
+/// above the baseline by at least the minimum absolute increase.
+pub fn spike_confirmed(read: Read, thresholds: Thresholds) -> bool {
+    if read.state != ReadState.Clean { return false }
+    if read.post_per_min <= thresholds.min_errors_per_min { return false }
+    if read.post_per_min <= read.baseline_per_min * thresholds.spike_multiplier { return false }
+    if read.sustained_min < thresholds.sustained_min { return false }
+    if read.post_per_min < read.baseline_per_min { return false }
+    if read.post_per_min - read.baseline_per_min < thresholds.min_absolute_increase { return false }
+    true
+}
+
+/// Missing or unavailable PostHog data produces an alert and never a revert.
+pub fn deploy_decision(read: Read, thresholds: Thresholds) -> DeployDecision {
+    if read.state != ReadState.Clean { return DeployDecision.AlertNoData }
+    if spike_confirmed(read, thresholds) {
+        DeployDecision.OpenRevert
+    } else {
+        DeployDecision.Observe
+    }
+}
+
+/// Metadata-only deploy watcher state. A confirmed spike opens at most one revert PR per deploy
+/// SHA; merging requires explicit human approval in v1.
+pub struct DeployWatcher {
+    priv watches: std.Map<str, DeployWatch>,
+    priv next_pr: u64,
+}
+
+pub fn DeployWatcher.new() -> DeployWatcher {
+    DeployWatcher {
+        watches: std.Map.new<str, DeployWatch>(),
+        next_pr: 1u64,
+    }
+}
+
+pub fn DeployWatcher.watch(watcher: DeployWatcher, deploy_sha: str) -> Option<DeployWatch> {
+    watcher.watches.lookup(deploy_sha)
+}
+
+pub fn DeployWatcher.observe(mut watcher: DeployWatcher, deploy_sha: str, read: Read) -> bool {
+    match watcher.watches.lookup(deploy_sha.clone()) {
+        Option.Some { value: existing } => {
+            watcher.watches.insert(deploy_sha.clone(), DeployWatch {
+                deploy_sha: existing.deploy_sha.clone(),
+                read: read,
+                revert_pr: existing.revert_pr,
+                human_approved: existing.human_approved,
+                merged: existing.merged,
+            })
+        }
+        Option.None => {
+            watcher.watches.insert(deploy_sha.clone(), DeployWatch {
+                deploy_sha: deploy_sha.clone(),
+                read: read,
+                revert_pr: Option.None,
+                human_approved: false,
+                merged: false,
+            })
+        }
+    }
+    true
+}
+
+pub fn DeployWatcher.open_revert(mut watcher: DeployWatcher, deploy_sha: str, thresholds: Thresholds) -> OpenOutcome {
+    let .Some { value: existing } = watcher.watches.lookup(deploy_sha.clone()) else {
+        return OpenOutcome.Rejected
+    }
+    match existing.revert_pr {
+        Option.Some { value: number } => return OpenOutcome.AlreadyOpen { pr_number: number },
+        Option.None => {}
+    }
+    if deploy_decision(existing.read, thresholds) != DeployDecision.OpenRevert {
+        return OpenOutcome.Rejected
+    }
+    let number: u64 = watcher.next_pr
+    watcher.next_pr = number + 1u64
+    watcher.watches.insert(deploy_sha.clone(), DeployWatch {
+        deploy_sha: existing.deploy_sha.clone(),
+        read: existing.read,
+        revert_pr: Option.Some { value: number },
+        human_approved: false,
+        merged: false,
+    })
+    OpenOutcome.Opened { pr_number: number }
+}
+
+/// Only an explicit human approval is recorded; automation approvals are ignored.
+pub fn DeployWatcher.approve(mut watcher: DeployWatcher, deploy_sha: str, human: bool) -> bool {
+    if !human { return false }
+    let .Some { value: existing } = watcher.watches.lookup(deploy_sha.clone()) else {
+        return false
+    }
+    if existing.revert_pr.is_none() || existing.merged { return false }
+    watcher.watches.insert(deploy_sha.clone(), DeployWatch {
+        deploy_sha: existing.deploy_sha.clone(),
+        read: existing.read,
+        revert_pr: existing.revert_pr,
+        human_approved: true,
+        merged: existing.merged,
+    })
+    true
+}
+
+/// Merging a revert PR requires an open revert PR and recorded human approval.
+pub fn DeployWatcher.merge_revert(mut watcher: DeployWatcher, deploy_sha: str) -> bool {
+    let .Some { value: existing } = watcher.watches.lookup(deploy_sha.clone()) else {
+        return false
+    }
+    if existing.revert_pr.is_none() || !existing.human_approved || existing.merged {
+        return false
+    }
+    watcher.watches.insert(deploy_sha.clone(), DeployWatch {
+        deploy_sha: existing.deploy_sha.clone(),
+        read: existing.read,
+        revert_pr: existing.revert_pr,
+        human_approved: existing.human_approved,
+        merged: true,
+    })
+    true
+}

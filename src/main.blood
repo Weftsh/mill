@@ -125,6 +125,85 @@ priv fn job_hook_smoke() -> bool {
     receiver.record_terminal(1u64, mill.jobs.JobState.Succeeded)
 }
 
+/// Runs one PostHog delivery, mapping occurrence and deploy-watch decision through the core.
+priv fn posthog_smoke() -> bool {
+    if mill.posthog.timestamp_stale(1000u64, 1300u64) {
+        return false
+    }
+    let webhook = mill.posthog.Webhook {
+        event_id: "smoke-event",
+        mapping_key: "error:7:smoke",
+        kind: mill.posthog.EventKind.Error,
+        repo_id: 7u64,
+        repo_project_id: 55u64,
+        project_id: 55u64,
+        timestamp: 1000u64,
+        received_at: 1300u64,
+        body_bytes: 128u64,
+        signature: mill.posthog.Signature.Verified,
+    }
+    if mill.posthog.check_webhook(webhook).is_some() {
+        return false
+    }
+    let response = mill.posthog.webhook_response(webhook)
+    if mill.posthog.response_status(response) != 202u16 {
+        return false
+    }
+    let receiver: mill.posthog.PostHogReceiver = mill.posthog.PostHogReceiver.new()
+    let accepted = receiver.receive(webhook)
+    if accepted != mill.posthog.Response.Accepted
+        || receiver.accepted_count() != 1u64
+        || receiver.event("smoke-event").is_none() {
+        return false
+    }
+    let store: mill.posthog.PostHogMappingStore = mill.posthog.PostHogMappingStore.new()
+    let _ = store.record_occurrence("error:7:smoke", mill.posthog.MappingKind.Error)
+    let _ = store.record_occurrence("error:7:smoke", mill.posthog.MappingKind.Error)
+    let issue = store.ensure_issue("error:7:smoke", Option.None)
+    let issue_ok: bool = match issue {
+        mill.posthog.IssueOutcome.Created { issue_number, marker: _ } => issue_number == 1u64,
+        _ => false,
+    }
+    if !issue_ok || store.mapping_count() != 1u64 || store.mapping("error:7:smoke").is_none() {
+        return false
+    }
+    let _ = store.record_occurrence("error:7:smoke", mill.posthog.MappingKind.Error)
+    if store.issue_update("error:7:smoke", 100u64) != (mill.posthog.UpdateOutcome.Issued { pending: 1u64 }) {
+        return false
+    }
+    let thresholds = mill.posthog.Thresholds {
+        min_errors_per_min: 5u64,
+        spike_multiplier: 3u64,
+        sustained_min: 3u64,
+        min_absolute_increase: 6u64,
+    }
+    let read = mill.posthog.Read {
+        state: mill.posthog.ReadState.Clean,
+        baseline_per_min: 0u64,
+        post_per_min: 6u64,
+        sustained_min: 3u64,
+    }
+    if !mill.posthog.spike_confirmed(read, thresholds)
+        || mill.posthog.deploy_decision(read, thresholds) != mill.posthog.DeployDecision.OpenRevert {
+        return false
+    }
+    let watcher: mill.posthog.DeployWatcher = mill.posthog.DeployWatcher.new()
+    if !watcher.observe("smoke-sha", read) {
+        return false
+    }
+    if watcher.watch("smoke-sha").is_none() {
+        return false
+    }
+    let opened: bool = match watcher.open_revert("smoke-sha", thresholds) {
+        mill.posthog.OpenOutcome.Opened { pr_number } => pr_number == 1u64,
+        _ => false,
+    }
+    if !opened || watcher.approve("smoke-sha", false) || watcher.merge_revert("smoke-sha") {
+        return false
+    }
+    watcher.approve("smoke-sha", true) && watcher.merge_revert("smoke-sha")
+}
+
 /// Runs one mint, one scoped Review broker grant and one metadata-only control-plane view.
 priv fn broker_smoke() -> bool {
     let apps = mill.broker.RoleApps { build: 11u64, qa: 22u64, review: 33u64, merge: 44u64, ops: 55u64 }
@@ -317,5 +396,6 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let console: str = if console_smoke() { "" } else { " console=broken" }
     let hook: str = if job_hook_smoke() { "" } else { " job-hook=broken" }
     let broker: str = if broker_smoke() { "" } else { " broker=broken" }
-    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${hook}${broker}\n")?
+    let posthog: str = if posthog_smoke() { "" } else { " posthog=broken" }
+    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${hook}${broker}${posthog}\n")?
 }
