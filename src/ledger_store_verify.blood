@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.ledger_store
+
+// Offline verification for the budget/usage Postgres store slice: pure pricing and
+// sequence/pinned-price/placeholder decisions matching TRD-11/usage semantics, SQL plan
+// parameterization/scoping/locking checks, and request validation. Live Postgres behavior is
+// exercised by scripts/testing/postgres_budget_usage.py.
+
+priv fn price_v1() -> UsagePrice {
+    UsagePrice {
+        model: "model-a",
+        version: "price-v1",
+        effective_from: 10u64,
+        effective_until: Option.Some { value: 100u64 },
+        input_rate: 1_000_000u64,
+        cached_rate: 100_000u64,
+        output_rate: 2_000_000u64,
+    }
+}
+
+priv fn price_v2() -> UsagePrice {
+    UsagePrice {
+        model: "model-a",
+        version: "price-v2",
+        effective_from: 0u64,
+        effective_until: Option.None,
+        input_rate: 4_000_000u64,
+        cached_rate: 100_000u64,
+        output_rate: 8_000_000u64,
+    }
+}
+
+priv fn ctx_original() -> UsageRunContext {
+    UsageRunContext {
+        workspace_id: "ws_a",
+        project_id: "proj_a",
+        repo_id: "repo_a",
+        stage: "builder",
+    }
+}
+
+priv fn ctx_moved() -> UsageRunContext {
+    UsageRunContext {
+        workspace_id: "ws_other",
+        project_id: "proj_other",
+        repo_id: "repo_other",
+        stage: "reviewer",
+    }
+}
+
+priv fn report(seq: u64, input: u64, cached: u64, output: u64, estimated: bool) -> UsageReport {
+    UsageReport {
+        seq: seq,
+        input_tokens: input,
+        cached_tokens: cached,
+        output_tokens: output,
+        billing: BillingKind.Api,
+        estimated: estimated,
+    }
+}
+
+priv fn rec_with(
+    seq: u64,
+    input: u64,
+    cached: u64,
+    output: u64,
+    estimated: bool,
+    move price: UsagePrice,
+    at_secs: u64,
+) -> UsageRecordRequest {
+    UsageRecordRequest {
+        run_id: "run_1",
+        attempt: 1u64,
+        model: "model-a",
+        context: ctx_original(),
+        report: report(seq, input, cached, output, estimated),
+        price: price,
+        at_secs: at_secs,
+    }
+}
+
+priv fn close_req(reserved: u64, move price_version: str, at_secs: u64) -> UsageCloseRequest {
+    UsageCloseRequest {
+        run_id: "run_1",
+        attempt: 1u64,
+        model: "model-a",
+        context: ctx_original(),
+        reserved_micro_usd: reserved,
+        billing: BillingKind.Api,
+        price_version: price_version,
+        at_secs: at_secs,
+    }
+}
+
+priv fn empty_row() -> UsageStoredRow {
+    UsageStoredRow {
+        run_id: "",
+        attempt: 0u64,
+        workspace_id: "",
+        project_id: "",
+        repo_id: "",
+        stage: "",
+        model: "",
+        report_seq: 0u64,
+        input_tokens: 0u64,
+        cached_tokens: 0u64,
+        output_tokens: 0u64,
+        cost_micro_usd: 0u64,
+        billing: BillingKind.Unknown,
+        price_table_version: "",
+        input_rate: 0u64,
+        cached_rate: 0u64,
+        output_rate: 0u64,
+        estimated: false,
+        recorded_at_secs: 0u64,
+    }
+}
+
+priv fn must_row(move d: UsageDecision) -> UsageStoredRow {
+    match d.row {
+        Option.Some { value: r } => r,
+        Option.None => {
+            assert false
+            empty_row()
+        }
+    }
+}
+
+test "usage pricing uses exact integer micro-USD and effective price windows" {
+    assert token_cost(0u64, 1_000_000u64) == 0u64
+    assert token_cost(1u64, 1_000_000u64) == 1u64
+    assert token_cost(1u64, 500_000u64) == 1u64
+    assert token_cost(1_000_000u64, 1_000_000u64) == 1_000_000u64
+    assert token_cost(MAX_TOKENS + 1u64, 1_000_000u64) == u64.MAX
+    assert token_cost(1u64, MAX_RATE_PER_MILLION + 1u64) == u64.MAX
+
+    let p = price_v1()
+    // 1000 input at $1/M = 1000 micro-USD; 200 cached at $0.10/M = 20; 500 output at $2/M = 1000.
+    assert usage_cost(p.input_rate, p.cached_rate, p.output_rate, report(1u64, 1000u64, 200u64, 500u64, false)) == 2020u64
+    assert price_in_effect(p, 10u64)
+    assert price_in_effect(p, 99u64)
+    assert !price_in_effect(p, 9u64)
+    assert !price_in_effect(p, 100u64)
+    assert price_valid_for("model-a", p, 10u64)
+    assert !price_valid_for("model-b", p, 10u64)
+    assert !price_valid_for("model-a", p, 100u64)
+}
+
+test "usage decisions enforce sequence ordering, stale rejection and price pinning" {
+    let d1 = decide_usage_write(Option.None, rec_with(1u64, 1000u64, 200u64, 500u64, false, price_v1(), 20u64))
+    assert d1.kind == UsageWriteKind.Recorded
+    assert d1.write && d1.cost_micro_usd == 2020u64
+    let row1 = must_row(d1)
+    assert row1.report_seq == 1u64
+    assert row1.cost_micro_usd == 2020u64
+    assert row1.price_table_version == "price-v1"
+    assert row1.input_rate == 1_000_000u64
+    assert row1.estimated == false
+    assert row1.workspace_id == "ws_a" && row1.project_id == "proj_a" && row1.stage == "builder"
+
+    // Exact retry with a newer price table is a no-op and keeps the stored price/cost.
+    let dup = decide_usage_write(
+        Option.Some { value: row1 },
+        rec_with(1u64, 1000u64, 200u64, 500u64, false, price_v2(), 30u64),
+    )
+    assert dup.kind == UsageWriteKind.Duplicate
+    assert !dup.write && dup.cost_micro_usd == 2020u64
+    let row_dup = must_row(dup)
+    assert row_dup.price_table_version == "price-v1"
+    assert row_dup.cost_micro_usd == 2020u64
+
+    // Higher sequence uses the pinned v1 rates even though v2 is supplied.
+    let d2 = decide_usage_write(
+        Option.Some { value: row_dup },
+        rec_with(2u64, 2000u64, 400u64, 1000u64, false, price_v2(), 40u64),
+    )
+    assert d2.kind == UsageWriteKind.Recorded
+    assert d2.write && d2.cost_micro_usd == 4040u64
+    let row2 = must_row(d2)
+    assert row2.report_seq == 2u64
+    assert row2.price_table_version == "price-v1"
+    assert row2.input_rate == 1_000_000u64
+    assert row2.cached_rate == 100_000u64
+    assert row2.output_rate == 2_000_000u64
+    assert row2.cost_micro_usd == 4040u64
+
+    // Lower sequence and conflicting reuse of the same sequence are stale.
+    let stale_low = decide_usage_write(
+        Option.Some { value: row2 },
+        rec_with(1u64, 9999u64, 0u64, 0u64, false, price_v2(), 50u64),
+    )
+    assert stale_low.kind == UsageWriteKind.Stale
+    assert !stale_low.write && stale_low.cost_micro_usd == 4040u64
+    let row2b = must_row(stale_low)
+    assert row2b.report_seq == 2u64 && row2b.cost_micro_usd == 4040u64
+
+    let stale_conflict = decide_usage_write(
+        Option.Some { value: row2b },
+        rec_with(2u64, 2000u64, 400u64, 1001u64, false, price_v2(), 50u64),
+    )
+    assert stale_conflict.kind == UsageWriteKind.Stale
+    assert !stale_conflict.write && stale_conflict.cost_micro_usd == 4040u64
+
+    // Estimated report cannot replace a real row.
+    let row2c = must_row(stale_conflict)
+    let stale_est = decide_usage_write(
+        Option.Some { value: row2c },
+        rec_with(3u64, 3000u64, 0u64, 0u64, true, price_v2(), 60u64),
+    )
+    assert stale_est.kind == UsageWriteKind.Stale
+    assert !stale_est.write && stale_est.cost_micro_usd == 4040u64
+
+    // Newer sequence with identical totals advances report_seq and keeps pinned price/cost.
+    let row2d = must_row(stale_est)
+    let advance = decide_usage_write(
+        Option.Some { value: row2d },
+        rec_with(3u64, 2000u64, 400u64, 1000u64, false, price_v2(), 70u64),
+    )
+    assert advance.kind == UsageWriteKind.Duplicate
+    assert advance.write && advance.cost_micro_usd == 4040u64
+    let row3 = must_row(advance)
+    assert row3.report_seq == 3u64
+    assert row3.cost_micro_usd == 4040u64
+    assert row3.price_table_version == "price-v1"
+    assert row3.recorded_at_secs == 70u64
+
+    // Invalid reports/prices are rejected without writing.
+    let bad_seq = decide_usage_write(
+        Option.Some { value: row3 },
+        rec_with(0u64, 10u64, 0u64, 0u64, false, price_v2(), 80u64),
+    )
+    assert bad_seq.kind == UsageWriteKind.Rejected && !bad_seq.write && bad_seq.cost_micro_usd == 0u64
+    let bad_window = decide_usage_write(
+        Option.None,
+        rec_with(1u64, 10u64, 0u64, 0u64, false, price_v1(), 100u64),
+    )
+    assert bad_window.kind == UsageWriteKind.Rejected
+    let bad_tokens = decide_usage_write(
+        Option.None,
+        rec_with(1u64, MAX_TOKENS + 1u64, 0u64, 0u64, false, price_v1(), 20u64),
+    )
+    assert bad_tokens.kind == UsageWriteKind.Rejected
+    let price_bad = price_v1()
+    price_bad.model = "model-b"
+    assert decide_usage_write(Option.None, rec_with(1u64, 10u64, 0u64, 0u64, false, price_bad, 20u64)).kind == UsageWriteKind.Rejected
+}
+
+test "placeholder estimates keep attribution and are replaced by the first real report" {
+    let placeholder = close_attempt_decision(
+        false,
+        Option.None,
+        close_req(5000u64, "reserved-v1", 100u64),
+    )
+    assert placeholder.kind == UsageWriteKind.Recorded
+    assert placeholder.write && placeholder.cost_micro_usd == 5000u64
+    let prow = must_row(placeholder)
+    assert prow.report_seq == 0u64 && prow.estimated
+    assert prow.input_tokens == 0u64 && prow.output_tokens == 0u64
+    assert prow.cost_micro_usd == 5000u64
+    assert prow.price_table_version == "reserved-v1"
+    assert prow.stage == "builder"
+
+    // Estimated report never erases the reservation estimate.
+    let est = decide_usage_write(
+        Option.Some { value: prow },
+        rec_with(1u64, 100u64, 0u64, 0u64, true, price_v2(), 110u64),
+    )
+    assert est.kind == UsageWriteKind.Stale
+    assert !est.write && est.cost_micro_usd == 5000u64
+    let prow2 = must_row(est)
+    assert prow2.report_seq == 0u64 && prow2.estimated && prow2.cost_micro_usd == 5000u64
+
+    // Real report replaces placeholder and pins its price, preserving original attribution.
+    let req = rec_with(1u64, 1000u64, 0u64, 0u64, false, price_v2(), 120u64)
+    req.context = ctx_moved()
+    let real = decide_usage_write(Option.Some { value: prow2 }, req)
+    assert real.kind == UsageWriteKind.Recorded
+    assert real.write && real.cost_micro_usd == 4000u64
+    let rrow = must_row(real)
+    assert rrow.report_seq == 1u64 && !rrow.estimated
+    assert rrow.price_table_version == "price-v2"
+    assert rrow.input_rate == 4_000_000u64 && rrow.cost_micro_usd == 4000u64
+    assert rrow.workspace_id == "ws_a" && rrow.project_id == "proj_a"
+    assert rrow.repo_id == "repo_a" && rrow.stage == "builder"
+    assert rrow.recorded_at_secs == 120u64
+
+    // Zero-token estimates are ignored so close_attempt can still write the placeholder.
+    let zero_none = decide_usage_write(
+        Option.None,
+        rec_with(1u64, 0u64, 0u64, 0u64, true, price_v2(), 130u64),
+    )
+    assert zero_none.kind == UsageWriteKind.Stale
+    assert !zero_none.write && zero_none.cost_micro_usd == 0u64 && zero_none.row.is_none()
+    let zero_existing = decide_usage_write(
+        Option.Some { value: rrow },
+        rec_with(2u64, 0u64, 0u64, 0u64, true, price_v2(), 130u64),
+    )
+    assert zero_existing.kind == UsageWriteKind.Stale
+    assert !zero_existing.write && zero_existing.cost_micro_usd == 4000u64
+
+    // Closing an attributed attempt is an idempotent no-op.
+    let row_none = decide_usage_write(Option.None, rec_with(1u64, 10u64, 0u64, 0u64, false, price_v2(), 140u64))
+    let rn = must_row(row_none)
+    let close_dup = close_attempt_decision(true, Option.Some { value: rn }, close_req(5000u64, "reserved-v1", 150u64))
+    assert close_dup.kind == UsageWriteKind.Duplicate
+    assert !close_dup.write && close_dup.cost_micro_usd == 40u64
+    let close_other = close_attempt_decision(true, Option.None, close_req(5000u64, "reserved-v1", 150u64))
+    assert close_other.kind == UsageWriteKind.Duplicate
+    assert !close_other.write && close_other.cost_micro_usd == 0u64
+}
+
+test "store SQL plans are parameterized, scoped by workspace/project and lock rows" {
+    let queries: Vec<str> = [
+        SQL_READ_PROJECT,
+        SQL_LOCK_PROJECT,
+        SQL_CHECK_JOB,
+        SQL_GET_PERIOD,
+        SQL_READ_PERIOD,
+        SQL_INSERT_PERIOD,
+        SQL_UPDATE_PERIOD,
+        SQL_SET_DAILY_HARD,
+        SQL_SET_MONTHLY_HARD,
+        SQL_INSERT_RESERVATION,
+        SQL_GET_RESERVATION,
+        SQL_READ_RESERVATION,
+        SQL_UPDATE_RESERVATION,
+        SQL_GET_USAGE,
+        SQL_READ_USAGE,
+        SQL_USAGE_ATTEMPT_ATTRIBUTED,
+        SQL_INSERT_USAGE,
+        SQL_UPDATE_USAGE,
+    ].to_vec()
+    for sql in queries {
+        assert sql.contains("workspace_id")
+        assert sql.contains("$1")
+        assert !sql.contains(";")
+        assert !sql.contains("transcript") && !sql.contains("prompt") && !sql.contains("secret")
+    }
+    assert SQL_LOCK_PROJECT.contains("FOR UPDATE")
+    assert SQL_GET_PERIOD.contains("FOR UPDATE")
+    assert SQL_GET_RESERVATION.contains("FOR UPDATE")
+    assert SQL_GET_USAGE.contains("FOR UPDATE")
+    assert SQL_UPDATE_PERIOD.contains("window_kind = $3")
+    assert SQL_INSERT_PERIOD.contains("budget_period")
+    assert SQL_INSERT_RESERVATION.contains("RETURNING id")
+    assert SQL_UPDATE_RESERVATION.contains("closed_at = CASE WHEN $6 = 'open' THEN NULL ELSE now() END")
+    assert SQL_GET_USAGE.contains("report_seq")
+    assert SQL_GET_USAGE.contains("input_rate_per_million")
+    assert SQL_GET_USAGE.contains("cached_rate_per_million")
+    assert SQL_GET_USAGE.contains("output_rate_per_million")
+    assert SQL_GET_USAGE.contains("EXTRACT(EPOCH FROM recorded_at)")
+    assert SQL_INSERT_USAGE.contains("to_timestamp($19)")
+    assert SQL_UPDATE_USAGE.contains("SET report_seq = $6")
+    assert !SQL_UPDATE_USAGE.contains("stage =")
+    assert !SQL_UPDATE_USAGE.contains("repo_id =")
+    assert SQL_LOCK_USAGE_ATTEMPT.contains("pg_advisory_xact_lock")
+    assert SQL_LOCK_USAGE_ATTEMPT.contains("$1") && SQL_LOCK_USAGE_ATTEMPT.contains("$2")
+        && SQL_LOCK_USAGE_ATTEMPT.contains("$3")
+}
+
+test "request validation bounds ids, amounts, attempts and versions" {
+    let ok_reserve = BudgetReserveRequest {
+        workspace_id: "ws_a",
+        project_id: "proj_a",
+        job_id: Option.Some { value: "job_1" },
+        max_tokens: Option.Some { value: 1000u64 },
+        max_time_secs: Option.Some { value: 60u64 },
+        amount_micro_usd: 100u64,
+    }
+    assert budget_reserve_request_ok(ok_reserve)
+    let zero_amount = BudgetReserveRequest {
+        workspace_id: "ws_a",
+        project_id: "proj_a",
+        job_id: Option.None,
+        max_tokens: Option.None,
+        max_time_secs: Option.None,
+        amount_micro_usd: 0u64,
+    }
+    assert !budget_reserve_request_ok(zero_amount)
+    let bad_charge = BudgetChargeRequest {
+        workspace_id: "ws_a",
+        project_id: "proj_a",
+        reservation_id: 0i64,
+        cost_micro_usd: 10u64,
+    }
+    assert !budget_charge_request_ok(bad_charge)
+    assert budget_charge_request_ok(BudgetChargeRequest {
+        workspace_id: "ws_a",
+        project_id: "proj_a",
+        reservation_id: 1i64,
+        cost_micro_usd: 10u64,
+    })
+    assert !budget_reservation_ref_ok(BudgetReservationRef {
+        workspace_id: "ws_a",
+        project_id: "proj_a",
+        reservation_id: -1i64,
+    })
+
+    let req = rec_with(1u64, 10u64, 0u64, 0u64, false, price_v1(), 20u64)
+    assert usage_record_request_ok(req.clone())
+    let bad_attempt = rec_with(1u64, 10u64, 0u64, 0u64, false, price_v1(), 20u64)
+    bad_attempt.attempt = 0u64
+    assert !usage_record_request_ok(bad_attempt)
+    let bad_stage = rec_with(1u64, 10u64, 0u64, 0u64, false, price_v1(), 20u64)
+    bad_stage.context.stage = "bad\nstage"
+    assert !usage_record_request_ok(bad_stage)
+    assert usage_close_request_ok(close_req(10u64, "price-v1", 20u64))
+    let bad_close = close_req(10u64, "price-v1", 20u64)
+    bad_close.price_version = ""
+    assert !usage_close_request_ok(bad_close)
+
+    assert billing_name(BillingKind.Api) == "api"
+    assert billing_name(BillingKind.Subscription) == "subscription"
+    assert billing_name(BillingKind.LocalCli) == "local_cli"
+    assert billing_name(BillingKind.Unknown) == "unknown"
+    assert parse_billing("api") == BillingKind.Api
+    assert parse_billing("local_cli") == BillingKind.LocalCli
+    assert parse_billing("free") == BillingKind.Unknown
+    assert mill.store.schema_ident_ok("weft_test_1")
+    assert !mill.store.schema_ident_ok("bad schema")
+}
