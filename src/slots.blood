@@ -64,3 +64,120 @@ pub fn release(leased: u64, weight: u64) -> Option<u64> {
     if weight == 0u64 || weight > leased { return Option.None }
     Option.Some { value: leased - weight }
 }
+
+/// Local CLIs that run on the server under their own concurrency limit (TRD-06).
+@derive(Copy, Eq, Hash, Show)
+pub enum Cli {
+    Claude,
+    Codex,
+}
+
+pub const DEFAULT_CLI_LIMIT: u64 = 1u64
+
+/// Per-server limit on concurrent jobs for each local CLI. 0 disables that CLI.
+@derive(Copy, Eq, Show)
+pub struct CliLimits {
+    pub claude: u64,
+    pub codex: u64,
+}
+
+/// Builds limits from the owner's configuration; an unset CLI gets `DEFAULT_CLI_LIMIT`.
+pub fn cli_limits(claude: Option<u64>, codex: Option<u64>) -> CliLimits {
+    CliLimits { claude: claude ?? DEFAULT_CLI_LIMIT, codex: codex ?? DEFAULT_CLI_LIMIT }
+}
+
+/// Occupancy of one server: leased slot weight and the number of leases held by each local CLI.
+/// A local-CLI job is counted in both.
+@derive(Copy, Eq, Show)
+pub struct Occupancy {
+    pub slots: u64,
+    pub claude: u64,
+    pub codex: u64,
+}
+
+pub fn idle_occupancy() -> Occupancy {
+    Occupancy { slots: 0u64, claude: 0u64, codex: 0u64 }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ServerStatus {
+    Online,
+    Draining,
+    Paused,
+    Offline,
+    Removed,
+}
+
+/// Only an online server takes new leases.
+pub fn status_accepts_leases(status: ServerStatus) -> bool {
+    status is ServerStatus.Online
+}
+
+/// A status change never touches occupancy, so running leases survive draining, paused and
+/// offline. Removed is final and is refused while any lease is held.
+pub fn set_status(current: ServerStatus, next: ServerStatus, occupied: Occupancy) -> Option<ServerStatus> {
+    if current == ServerStatus.Removed || next == current { return Option.None }
+    if next == ServerStatus.Removed && occupied != idle_occupancy() { return Option.None }
+    Option.Some { value: next }
+}
+
+/// Whether the job's CLI is under its limit. A job without a local CLI is never limited here.
+pub fn cli_available(limits: CliLimits, occupied: Occupancy, cli: Option<Cli>) -> bool {
+    match cli {
+        Option.Some { value } => match value {
+            Cli.Claude => occupied.claude < limits.claude,
+            Cli.Codex => occupied.codex < limits.codex,
+        },
+        Option.None => true,
+    }
+}
+
+/// A job is leased only when the server is online, its whole weight fits in free slots and,
+/// for a local-CLI job, that CLI is under its limit.
+pub fn can_lease_job(status: ServerStatus, slots: u64, limits: CliLimits, occupied: Occupancy, weight: u64, cli: Option<Cli>) -> bool {
+    status_accepts_leases(status) && can_lease(slots, occupied.slots, weight) && cli_available(limits, occupied, cli)
+}
+
+/// Occupancy after leasing the job, or None when it must wait.
+pub fn lease_job(status: ServerStatus, slots: u64, limits: CliLimits, occupied: Occupancy, weight: u64, cli: Option<Cli>) -> Option<Occupancy> {
+    if !can_lease_job(status, slots, limits, occupied, weight, cli) { return Option.None }
+    let next: Occupancy = occupied
+    match lease(slots, occupied.slots, weight) {
+        Option.Some { value } => { next.slots = value }
+        Option.None => return Option.None,
+    }
+    match cli {
+        Option.Some { value } => match value {
+            Cli.Claude => { next.claude = occupied.claude + 1u64 }
+            Cli.Codex => { next.codex = occupied.codex + 1u64 }
+        },
+        Option.None => {}
+    }
+    Option.Some { value: next }
+}
+
+/// Releases a completed, failed or expired lease, freeing its slot weight and CLI count together.
+/// `weight` and `cli` must be those of the lease: occupancy holds totals, not lease identities.
+/// Returns None if occupancy does not cover them, or if fewer slots would remain than CLI leases.
+pub fn release_job(occupied: Occupancy, weight: u64, cli: Option<Cli>) -> Option<Occupancy> {
+    let next: Occupancy = occupied
+    match release(occupied.slots, weight) {
+        Option.Some { value } => { next.slots = value }
+        Option.None => return Option.None,
+    }
+    match cli {
+        Option.Some { value } => match value {
+            Cli.Claude => {
+                if occupied.claude == 0u64 { return Option.None }
+                next.claude = occupied.claude - 1u64
+            }
+            Cli.Codex => {
+                if occupied.codex == 0u64 { return Option.None }
+                next.codex = occupied.codex - 1u64
+            }
+        },
+        Option.None => {}
+    }
+    if next.claude > next.slots || next.codex > next.slots - next.claude { return Option.None }
+    Option.Some { value: next }
+}

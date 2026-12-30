@@ -312,6 +312,86 @@ class MergeGuardTests(unittest.TestCase):
             good_pr(), good_checks(), [qa("PASS"), fail, review("PASS")]
         )
 
+    def test_unsigned_test_underscore_verdict_is_qa_not_reviewer(self) -> None:
+        body = "TEST_VERDICT: FAIL\nCommit `" + HEAD + "`\n\nBroken.\n"
+        comment = {"body": body, "authorAssociation": "MEMBER"}
+        self.assert_blocked(
+            good_pr(), good_checks(), [qa("PASS"), comment, review("PASS")]
+        )
+
+    def test_unsigned_markup_test_verdict_is_qa_not_reviewer(self) -> None:
+        body = "**TEST** VERDICT: FAIL\nCommit `" + HEAD + "`\n\nBroken.\n"
+        comment = {"body": body, "authorAssociation": "MEMBER"}
+        self.assert_blocked(
+            good_pr(), good_checks(), [qa("PASS"), comment, review("PASS")]
+        )
+
+    def test_unsigned_verdict_after_html_comment_blocks_merge(self) -> None:
+        body = "<!-- hidden -->\nVERDICT: BLOCK\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
+        comment = {"body": body, "authorAssociation": "MEMBER"}
+        self.assert_blocked(
+            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+        )
+
+    def test_unsigned_word_before_verdict_is_reviewer_not_qa(self) -> None:
+        for body_start in ("Unit test - VERDICT: BLOCK", "After re-test, VERDICT: BLOCK"):
+            with self.subTest(body_start=body_start):
+                body = body_start + "\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
+                comment = {"body": body, "authorAssociation": "MEMBER"}
+                self.assert_blocked(
+                    good_pr(),
+                    good_checks(),
+                    [review("PASS"), qa("PASS"), comment, qa("PASS")],
+                )
+
+    def test_unsigned_prefixed_qa_fail_blocks_both_roles(self) -> None:
+        for first in (
+            "Final TEST VERDICT: FAIL",
+            "<b>TEST VERDICT: FAIL</b>",
+            "- [x] TEST VERDICT: FAIL",
+            "TEST_VERDICT: FAIL",
+            "**TEST** VERDICT: FAIL",
+        ):
+            with self.subTest(first=first):
+                body = first + "\nCommit `" + HEAD + "`\n\nBroken.\n"
+                comment = {"body": body, "authorAssociation": "MEMBER"}
+                self.assert_blocked(
+                    good_pr(),
+                    good_checks(),
+                    [qa("PASS"), comment, review("PASS")],
+                )
+
+    def test_test_prefixed_reviewer_block_blocks_both_roles(self) -> None:
+        for first in ("Test - VERDICT: BLOCK", "Test: VERDICT: BLOCK", "test_VERDICT: BLOCK"):
+            with self.subTest(first=first):
+                body = first + "\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
+                comment = {"body": body, "authorAssociation": "MEMBER"}
+                self.assert_blocked(
+                    good_pr(),
+                    good_checks(),
+                    [review("PASS"), qa("PASS"), comment, qa("PASS")],
+                )
+
+    def test_reviewer_block_quoting_qa_signature_blocks(self) -> None:
+        body = (
+            "VERDICT: BLOCK\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
+            "Quoted footer: `— QA`"
+        )
+        comment = {"body": body, "authorAssociation": "MEMBER"}
+        self.assert_blocked(
+            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment, qa("PASS")]
+        )
+
+    def test_qa_fail_quoting_reviewer_signature_blocks(self) -> None:
+        body = (
+            "TEST VERDICT: FAIL\nCommit `" + HEAD + "`\n\nBroken.\n"
+            "Quoted footer: `— Reviewer`"
+        )
+        comment = {"body": body, "authorAssociation": "MEMBER"}
+        self.assert_blocked(
+            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment, review("PASS")]
+        )
+
     def test_changed_signature_newer_block_blocks_merge(self) -> None:
         body = (
             "VERDICT: BLOCK\nCommit `" + HEAD + "`\n\nRules impact: issue\n— Reviewer (rerun)"

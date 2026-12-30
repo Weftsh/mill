@@ -41,11 +41,16 @@ priv fn jobs_smoke() -> bool {
 
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let cap: u64 = mill.slots.compute_slots(4u64, 7u64, 60u64, Option.None)
-    let leased: u64 = mill.slots.lease(cap, 0u64, 3u64) ?? 0u64
-    let released: u64 = mill.slots.release(leased, 3u64) ?? 0u64
+    let limits = mill.slots.cli_limits(Option.None, Option.None)
+    let claude = Option.Some { value: mill.slots.Cli.Claude }
+    let online = mill.slots.ServerStatus.Online
+    let leased = mill.slots.lease_job(online, cap, limits, mill.slots.idle_occupancy(), 3u64, claude) ?? mill.slots.idle_occupancy()
+    let draining = mill.slots.set_status(online, mill.slots.ServerStatus.Draining, leased) ?? online
+    let held = mill.slots.lease_job(draining, cap, limits, leased, 1u64, Option.None) ?? leased
+    let released = mill.slots.release_job(held, 3u64, claude) ?? mill.slots.Occupancy { slots: cap, claude: 0u64, codex: 0u64 }
     if !routing_closed_without_providers() {
         std.sys.Stdio.write_out("routing smoke failed\n")?
     }
     let jobs: str = if jobs_smoke() { "" } else { " jobs=broken" }
-    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released)}${jobs}\n")?
+    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}\n")?
 }
