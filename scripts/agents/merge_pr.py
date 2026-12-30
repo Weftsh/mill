@@ -35,7 +35,7 @@ TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 REVIEW_VERDICT = re.compile(r"^VERDICT:\s*(PASS|BLOCK)\s*$")
 QA_VERDICT = re.compile(r"^TEST VERDICT:\s*(PASS|FAIL)\s*$")
 COMMIT_LINE = re.compile(r"(?m)^Commit\s+`([0-9a-f]{40})`\s*$")
-RULES_IMPACT = re.compile(r"(?m)^Rules impact:\s*\S.*$")
+RULES_IMPACT = re.compile(r"(?m)^Rules impact:[ \t]*\S.*$")
 SIG_REVIEWER = "— Reviewer"
 SIG_QA = "— QA"
 PASS_BUCKET = "pass"
@@ -73,24 +73,34 @@ def _signed_by(body: str, signature: str) -> bool:
 
 
 def _latest_verdict(
-    comments: list[Any], *, verdict_re: re.Pattern[str], signature: str
-) -> tuple[str, str | None, str] | None:
-    latest: tuple[str, str | None, str] | None = None
+    comments: list[Any],
+    *,
+    shape_re: re.Pattern[str],
+    verdict_re: re.Pattern[str],
+    signature: str,
+) -> tuple[str, str | None, str, bool, bool] | None:
+    """Return the newest verdict-shaped or signed comment for this role.
+
+    Tuple: (verdict, commit sha, body, has_exact_signature, trusted_author).
+    Unsigned or wrongly-signed verdict-shaped comments, and verdicts from
+    untrusted authors, are returned flagged so evaluation fails closed.
+    """
+    latest: tuple[str, str | None, str, bool, bool] | None = None
     for comment in comments:
         if not isinstance(comment, dict):
             continue
         body = comment.get("body", "")
-        if not _signed_by(body, signature):
+        first = next((line.strip() for line in body.splitlines() if line.strip()), "")
+        signed = _signed_by(body, signature)
+        if not signed and not shape_re.match(first):
             continue
         association = comment.get("authorAssociation")
-        if association not in TRUSTED_ASSOCIATIONS:
-            continue
+        trusted = association in TRUSTED_ASSOCIATIONS
         commit = COMMIT_LINE.search(body)
         sha = commit.group(1) if commit else None
-        first = next((line.strip() for line in body.splitlines() if line.strip()), "")
         parsed = verdict_re.match(first)
         verdict = parsed.group(1) if parsed else "MALFORMED"
-        latest = (verdict, sha, body)
+        latest = (verdict, sha, body, signed, trusted)
     return latest
 
 
@@ -130,11 +140,20 @@ def evaluate(pr: dict[str, Any], checks: list[dict[str, Any]], comments: list[An
         if name not in by_name:
             reasons.append(f"missing required check `{name}`")
 
-    review = _latest_verdict(comments, verdict_re=REVIEW_VERDICT, signature=SIG_REVIEWER)
+    review = _latest_verdict(
+        comments,
+        shape_re=re.compile(r"^VERDICT\b"),
+        verdict_re=REVIEW_VERDICT,
+        signature=SIG_REVIEWER,
+    )
     if review is None:
         reasons.append("missing trusted reviewer verdict signed — Reviewer")
     else:
-        verdict, sha, body = review
+        verdict, sha, body, signed, trusted = review
+        if not signed:
+            reasons.append("newest reviewer verdict is not signed — Reviewer")
+        if not trusted:
+            reasons.append("newest reviewer verdict author is not OWNER/MEMBER/COLLABORATOR")
         if verdict == "MALFORMED":
             reasons.append("newest reviewer verdict is malformed (first line is not VERDICT: PASS|BLOCK)")
         elif verdict != "PASS":
@@ -144,13 +163,22 @@ def evaluate(pr: dict[str, Any], checks: list[dict[str, Any]], comments: list[An
         elif sha != head:
             reasons.append(f"newest reviewer verdict is for {sha}, current head is {head}")
         if not RULES_IMPACT.search(body):
-            reasons.append("newest reviewer verdict has no `Rules impact:` line")
+            reasons.append("newest reviewer verdict has no non-empty `Rules impact:` line")
 
-    qa = _latest_verdict(comments, verdict_re=QA_VERDICT, signature=SIG_QA)
+    qa = _latest_verdict(
+        comments,
+        shape_re=re.compile(r"^TEST\s+VERDICT\b"),
+        verdict_re=QA_VERDICT,
+        signature=SIG_QA,
+    )
     if qa is None:
         reasons.append("missing trusted QA verdict signed — QA")
     else:
-        verdict, sha, _body = qa
+        verdict, sha, _body, signed, trusted = qa
+        if not signed:
+            reasons.append("newest QA verdict is not signed — QA")
+        if not trusted:
+            reasons.append("newest QA verdict author is not OWNER/MEMBER/COLLABORATOR")
         if verdict == "MALFORMED":
             reasons.append("newest QA verdict is malformed (first line is not TEST VERDICT: PASS|FAIL)")
         elif verdict != "PASS":

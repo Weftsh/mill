@@ -187,6 +187,9 @@ MINIMAL_FILES = {
         "def test_malformed_newer_qa_verdict_is_blocked(): pass\n"
         "def test_needs_fix_label_blocks_merge(): pass\n"
         "def test_missing_rules_impact_blocks_merge(): pass\n"
+        "def test_empty_rules_impact_line_blocks_merge(): pass\n"
+        "def test_unsigned_newer_block_blocks_merge(): pass\n"
+        "def test_changed_signature_newer_block_blocks_merge(): pass\n"
     ),
     ".opencode/agents/reviewer.md": REVIEWER,
     ".opencode/agents/qa.md": QA,
@@ -301,6 +304,13 @@ class CheckRulesTests(unittest.TestCase):
         bad = WORKFLOW.replace('echo "$BLOOD_INSTALLER_SHA256  $installer" | sha256sum -c -\n', "")
         self.assertIn("R-04", rule_ids({".github/workflows/ci.yml": bad}))
 
+    def test_r04_commented_out_checksum_is_rejected(self) -> None:
+        bad = WORKFLOW.replace(
+            '          echo "$BLOOD_INSTALLER_SHA256  $installer" | sha256sum -c -\n',
+            '          # echo "$BLOOD_INSTALLER_SHA256  $installer" | sha256sum -c -\n',
+        )
+        self.assertIn("R-04", rule_ids({".github/workflows/ci.yml": bad}))
+
     def test_r04_piped_installer_is_rejected(self) -> None:
         bad = (
             WORKFLOW.replace(
@@ -337,6 +347,53 @@ class CheckRulesTests(unittest.TestCase):
                 }
             ),
         )
+
+    def test_r06_or_exit_zero_is_rejected(self) -> None:
+        bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace(
+            "blood check\n", "blood check || exit 0\n"
+        )
+        self.assertIn("R-06", rule_ids({"scripts/gates-blood.sh": bad}))
+
+    def test_r06_build_or_exit_zero_is_rejected(self) -> None:
+        bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace(
+            'blood build -o "$tmp/mill"\n', 'blood build -o "$tmp/mill" || exit 0\n'
+        )
+        self.assertIn("R-06", rule_ids({"scripts/gates-blood.sh": bad}))
+
+    def test_r06_missing_pipefail_is_rejected(self) -> None:
+        bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace("set -euo pipefail\n", "")
+        self.assertIn("R-06", rule_ids({"scripts/gates-blood.sh": bad}))
+
+    def test_r06_missing_gate_self_tests_are_rejected(self) -> None:
+        bad = MINIMAL_FILES["scripts/gates-rules.sh"].replace(
+            "python3 -m unittest discover -s scripts/agents -p 'test_*.py'\n", ""
+        )
+        self.assertIn("R-06", rule_ids({"scripts/gates-rules.sh": bad}))
+
+    def test_r06_set_plus_o_errexit_is_rejected(self) -> None:
+        bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace(
+            "blood check\n", "set +o errexit\nblood check\n"
+        )
+        self.assertIn("R-06", rule_ids({"scripts/gates-blood.sh": bad}))
+
+    def test_r06_true_and_exit_zero_is_rejected(self) -> None:
+        bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace(
+            "blood check\n", "true && exit 0\nblood check\n"
+        )
+        self.assertIn("R-06", rule_ids({"scripts/gates-blood.sh": bad}))
+
+    def test_r06_gate_command_inside_if_false_is_rejected(self) -> None:
+        bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace(
+            "blood test --frozen\n",
+            "if false; then\n    blood test --frozen\nfi\n",
+        )
+        self.assertIn("R-06", rule_ids({"scripts/gates-blood.sh": bad}))
+
+    def test_r06_workflow_if_false_expression_is_rejected(self) -> None:
+        bad = WORKFLOW.replace(
+            "  rules:\n", "  rules:\n    if: ${{ false }}\n"
+        )
+        self.assertIn("R-06", rule_ids({".github/workflows/ci.yml": bad}))
 
     def test_r06_commented_out_gate_command_is_rejected(self) -> None:
         bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace(
@@ -382,6 +439,28 @@ class CheckRulesTests(unittest.TestCase):
             "    runs-on: ubuntu-latest\n",
             "    runs-on: ubuntu-latest\n    permissions: write-all\n",
             1,
+        )
+        self.assertIn("R-07", rule_ids({".github/workflows/ci.yml": bad}))
+
+    def test_r07_tojson_secrets_is_rejected(self) -> None:
+        bad = WORKFLOW.replace(
+            "./scripts/gates-rules.sh", "./scripts/gates-rules.sh ${{ toJSON(secrets) }}"
+        )
+        self.assertIn("R-07", rule_ids({".github/workflows/ci.yml": bad}))
+
+    def test_r07_secrets_inherit_is_rejected(self) -> None:
+        bad = WORKFLOW.replace(
+            "  rules:\n", "  rules:\n    secrets: inherit\n"
+        )
+        self.assertIn("R-07", rule_ids({".github/workflows/ci.yml": bad}))
+
+    def test_r07_quoted_write_permission_is_rejected(self) -> None:
+        bad = WORKFLOW.replace("  contents: read\n", '  contents: read\n  actions: "write"\n')
+        self.assertIn("R-07", rule_ids({".github/workflows/ci.yml": bad}))
+
+    def test_r07_quoted_unpinned_checkout_is_rejected(self) -> None:
+        bad = WORKFLOW.replace(
+            f"actions/checkout@{CHECKOUT_SHA}", '\"actions/checkout@v7\"'
         )
         self.assertIn("R-07", rule_ids({".github/workflows/ci.yml": bad}))
 

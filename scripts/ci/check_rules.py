@@ -62,8 +62,12 @@ WEAKENING_TOKENS = (
     "continue-on-error",
     "|| true",
     "set +e",
+    "set +o errexit",
+    "set +o pipefail",
+    "set +o nounset",
     "--skip",
     "if: false",
+    "if: ${{ false",
     "@ignore",
     "#[ignore]",
 )
@@ -138,6 +142,29 @@ def active_lines(text: str) -> list[tuple[int, str]]:
         if not stripped or stripped.startswith("#"):
             continue
         out.append((lineno, stripped))
+    return out
+
+
+def top_level_active(text: str) -> list[tuple[int, str]]:
+    """Active shell lines outside any conditional loop, case or function body."""
+    out: list[tuple[int, str]] = []
+    depth = 0
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        clean = re.sub(r"'[^']*'|\"[^\"]*\"", " ", stripped)
+        tokens = re.findall(r"\b(?:if|fi|for|done|while|until|case|esac)\b", clean)
+        opens = sum(1 for token in tokens if token in ("if", "for", "while", "until", "case"))
+        closes = sum(1 for token in tokens if token in ("fi", "done", "esac"))
+        if re.match(r"^(?:function\s+\w+|[A-Za-z_]\w*\s*\(\)\s*\{)", clean):
+            opens += 1
+        if re.match(r"^\}\s*$", clean):
+            closes += 1
+        depth_before = depth
+        depth = max(0, depth + opens - closes)
+        if depth_before == 0:
+            out.append((lineno, stripped))
     return out
 
 
@@ -223,9 +250,10 @@ def check_blood_pin(root: Path, files: list[tuple[str, str]]) -> list[Violation]
         out.append(
             Violation("R-04", workflow_rel, 1, "must pin the Blood installer with BLOOD_INSTALLER_SHA256")
         )
-    if "sha256sum -c" not in workflow:
+    workflow_active = [line for _lineno, line in active_lines(workflow)]
+    if not any("sha256sum -c" in line for line in workflow_active):
         out.append(
-            Violation("R-04", workflow_rel, 1, "must verify the Blood installer checksum before running it")
+            Violation("R-04", workflow_rel, 1, "must actively verify the Blood installer checksum before running it")
         )
     if re.search(r"curl[^\n|]*\|\s*(?:sh|bash)", workflow):
         out.append(
@@ -266,20 +294,25 @@ def check_gates(root: Path, files: list[tuple[str, str]]) -> list[Violation]:
             continue
         lines = active_lines(text)
         active = [line for _lineno, line in lines]
+        top = [line for _lineno, line in top_level_active(text)]
         if "set -euo pipefail" not in active:
             out.append(Violation("R-06", rel, 1, "gate script must enable `set -euo pipefail`"))
         for command in commands:
-            if command not in active:
+            if command not in top:
                 out.append(
-                    Violation("R-06", rel, 1, f"gate script must actively run `{command}`")
+                    Violation("R-06", rel, 1, f"gate script must actively run `{command}` at top level")
                 )
         if rel == "scripts/gates-blood.sh" and not any(
-            line.startswith("blood build ") for line in active
+            line.startswith("blood build ") for line in top
         ):
-            out.append(Violation("R-06", rel, 1, "gate script must actively run `blood build`"))
+            out.append(Violation("R-06", rel, 1, "gate script must actively run `blood build` at top level"))
         for lineno, line in lines:
-            if re.fullmatch(r"exit(?:\s+0)?", line):
+            if re.search(r"\bexit\b", line) and not re.search(r"\bexit\s+1\b", line):
                 out.append(Violation("R-06", rel, lineno, "gate script must not exit early"))
+            if "||" in line:
+                out.append(Violation("R-06", rel, lineno, "gate script must not swallow failures with `||`"))
+            if re.match(r"^set\s+\+", line):
+                out.append(Violation("R-06", rel, lineno, "gate script must not disable shell safety"))
             for token in WEAKENING_TOKENS:
                 if token in line:
                     out.append(Violation("R-06", rel, lineno, f"weakening token `{token}`"))
@@ -289,6 +322,11 @@ def check_gates(root: Path, files: list[tuple[str, str]]) -> list[Violation]:
         pattern = re.compile(r"^(?:-\s*)?run:\s*\./" + re.escape(rel) + r"\s*$")
         if not any(pattern.match(line) for line in workflow_active):
             out.append(Violation("R-06", workflow_rel, 1, f"CI must actively run `./{rel}`"))
+    for lineno, line in enumerate(workflow.splitlines(), start=1):
+        if line.strip().startswith("#"):
+            continue
+        if re.search(r"(?i)\bif\s*:", line):
+            out.append(Violation("R-06", workflow_rel, lineno, "CI workflow must not use conditional `if:`"))
     for token in ("pull_request", "push:"):
         if not any(token in line for line in workflow_active):
             out.append(Violation("R-06", workflow_rel, 1, f"CI must run on `{token}`"))
@@ -330,18 +368,22 @@ def check_ci_permissions(root: Path, files: list[tuple[str, str]]) -> list[Viola
                 out.append(
                     Violation("R-07", rel, lineno, "job-level permissions are forbidden")
                 )
-            if re.search(r"\bwrite-all\b", line) or re.search(r":\s*write\b", line):
+        for lineno, line in active_lines(text):
+            if re.search(r"(?i)\bwrite-all\b", line) or re.search(
+                r"(?i):\s*['\"]?write['\"]?\b", line
+            ):
                 out.append(Violation("R-07", rel, lineno, "workflow must not request write"))
             if "pull_request_target" in line:
                 out.append(
                     Violation("R-07", rel, lineno, "pull_request_target is forbidden")
                 )
-            if re.search(r"\bsecrets\s*(?:\.|\[)", line):
+            if re.search(r"\bsecrets\b", line):
                 out.append(
                     Violation("R-07", rel, lineno, "workflow must not reference secrets")
                 )
         checkouts = re.findall(
-            r"(?m)^\s*(?:-\s*)?uses:\s*(actions/checkout@\S+)", text
+            r"(?m)^\s*(?:-\s*)?uses:\s*['\"]?(actions/checkout@[^'\"\s#]+)['\"]?",
+            text,
         )
         for target in checkouts:
             if not re.fullmatch(r"actions/checkout@[0-9a-f]{40}", target):
@@ -526,6 +568,9 @@ def check_agent_flow(root: Path) -> list[Violation]:
             "test_malformed_newer_qa_verdict_is_blocked",
             "test_needs_fix_label_blocks_merge",
             "test_missing_rules_impact_blocks_merge",
+            "test_empty_rules_impact_line_blocks_merge",
+            "test_unsigned_newer_block_blocks_merge",
+            "test_changed_signature_newer_block_blocks_merge",
         ):
             if required_test not in guard_tests:
                 out.append(

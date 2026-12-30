@@ -182,6 +182,49 @@ class MergeGuardTests(unittest.TestCase):
             good_pr(), good_checks(), [review("PASS", rules_impact=False), qa("PASS")]
         )
 
+    def test_empty_rules_impact_line_blocks_merge(self) -> None:
+        body = (
+            "VERDICT: PASS\nCommit `" + HEAD + "`\n\nRules impact:\n\n— Reviewer"
+        )
+        comment = {"body": body, "authorAssociation": "MEMBER"}
+        self.assert_blocked(good_pr(), good_checks(), [comment, qa("PASS")])
+
+    def test_rules_impact_blank_line_then_text_blocks_merge(self) -> None:
+        body = (
+            "VERDICT: PASS\nCommit `" + HEAD + "`\n\nRules impact:\n\nSound.\n— Reviewer"
+        )
+        comment = {"body": body, "authorAssociation": "MEMBER"}
+        self.assert_blocked(good_pr(), good_checks(), [comment, qa("PASS")])
+
+    def test_unsigned_newer_block_blocks_merge(self) -> None:
+        body = "VERDICT: BLOCK\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
+        comment = {"body": body, "authorAssociation": "MEMBER"}
+        self.assert_blocked(
+            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+        )
+
+    def test_changed_signature_newer_block_blocks_merge(self) -> None:
+        body = (
+            "VERDICT: BLOCK\nCommit `" + HEAD + "`\n\nRules impact: issue\n— Reviewer (rerun)"
+        )
+        comment = {"body": body, "authorAssociation": "MEMBER"}
+        self.assert_blocked(
+            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+        )
+
+    def test_untrusted_newer_pass_blocks_merge(self) -> None:
+        forged = review("PASS", association="NONE")
+        self.assert_blocked(
+            good_pr(), good_checks(), [review("PASS"), qa("PASS"), forged]
+        )
+
+    def test_unsigned_newer_qa_fail_blocks_merge(self) -> None:
+        body = "TEST VERDICT: FAIL\nCommit `" + HEAD + "`\n\nBroken.\n"
+        comment = {"body": body, "authorAssociation": "MEMBER"}
+        self.assert_blocked(
+            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+        )
+
     def test_new_pass_after_block_on_new_head_is_allowed(self) -> None:
         comments = [review("BLOCK", OLD), qa("FAIL", OLD), review("PASS"), qa("PASS")]
         self.assertEqual([], merge_pr.evaluate(good_pr(), good_checks(), comments))

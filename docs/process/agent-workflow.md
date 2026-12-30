@@ -73,8 +73,10 @@ In a session where custom agent IDs are not selectable, launch `general` subagen
    `— QA` by an `OWNER`, `MEMBER` or `COLLABORATOR`, start on their first non-empty line with an
    exact verdict, parse as PASS, and carry the current head SHA; and the reviewer comment has a
    non-empty `Rules impact:` line. A malformed newest verdict blocks, later quoted PASS lines are
-   ignored, and untrusted authors cannot approve. QA pushing new commits clears the guarantee
-   because the SHA changes.
+   ignored, and untrusted authors cannot approve. Verdict-shaped comments fail closed even when
+   unsigned, signed with a changed signature, or from an untrusted author; they block instead of
+   falling back to an older PASS. QA pushing new commits clears the guarantee because the SHA
+   changes.
 7. `main` branch protection requires the `blood` and `rules` checks, a pull request, and no force
    pushes; changes land only through the guard.
 
