@@ -1,0 +1,820 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.jobs
+
+/// Exhaustive model of one `job_key`: three delivery IDs, repeated at will, and the leases of the
+/// jobs they create. Slot `a` is the job; slot `b` is only ever filled by a duplicate-job bug.
+///
+/// `bug == 0`: correct machine.
+/// `bug == 1`: a delivery creates a second job while one is active.
+/// `bug == 2`: delivery IDs are not checked.
+/// `bug == 3`: only deliveries that created a job are recorded.
+/// `bug == 4`: an expired lease requeues every time.
+/// `bug == 5`: the first expiry times out instead of requeueing.
+/// `bug == 6`: a second expiry leaves the lease in place.
+/// `bug == 7`: an expiry for an old lease expires the current one.
+/// `bug == 8`: an old lease holder can complete.
+/// `bug == 9`: completion does not require a live lease.
+/// `bug == 10`: a new job restarts the lease token at zero.
+/// `bug == 11`: an old lease holder can start.
+/// `bug == 12`: a held job can be leased again.
+@derive(Copy)
+struct JobModel {
+    pub bug: u8,
+}
+
+priv const DELIVERY_IDS: u64 = 3u64
+// Bounds the mutants that would otherwise lease forever; the correct machine never reaches it.
+priv const MAX_EPOCH: u64 = 8u64
+
+@derive(Copy, Eq, Hash)
+enum Slot {
+    A,
+    B,
+}
+
+@derive(Copy, Eq, Hash)
+enum Violation {
+    Clean,
+    Redelivery,
+    NoRequeue,
+    RequeueLoop,
+    NotSwept,
+    StaleExpiry,
+    StaleStart,
+    StaleComplete,
+    NoLease,
+    TokenReused,
+    GrantNotQueued,
+}
+
+@derive(Copy, Eq, Hash)
+struct JobModelState {
+    pub a: Option<Job>,
+    pub b: Option<Job>,
+    pub arrived: u64,
+    pub recorded: u64,
+    pub issued: u64,
+    pub requeues_a: u64,
+    pub requeues_b: u64,
+    pub violation: Violation,
+}
+
+@derive(Copy, Eq, Hash)
+enum JobAct {
+    Deliver { id: u64 },
+    Grant { slot: Slot },
+    Start { slot: Slot, epoch: u64 },
+    Expire { slot: Slot, epoch: u64 },
+    Complete { slot: Slot, epoch: u64, outcome: JobState },
+    CloseQueued { slot: Slot, outcome: JobState },
+}
+
+impl verify.Named<JobAct> for JobModel {
+    fn action_name(_m: Self, a: JobAct) -> str {
+        match (a) {
+            JobAct.Deliver { id } => "deliver ${id}",
+            JobAct.Grant { slot } => "grant ${slot_name(slot)}",
+            JobAct.Start { slot, epoch } => "start ${slot_name(slot)} ${epoch}",
+            JobAct.Expire { slot, epoch } => "expire ${slot_name(slot)} ${epoch}",
+            JobAct.Complete { slot, epoch, outcome } => "complete ${slot_name(slot)} ${epoch} ${state_name(outcome)}",
+            JobAct.CloseQueued { slot, outcome } => "close ${slot_name(slot)} ${state_name(outcome)}",
+        }
+    }
+}
+
+priv fn slot_name(slot: Slot) -> str {
+    match slot {
+        Slot.A => "a",
+        Slot.B => "b",
+    }
+}
+
+priv fn state_name(state: JobState) -> str {
+    match state {
+        JobState.Queued => "queued",
+        JobState.Leased => "leased",
+        JobState.Running => "running",
+        JobState.Succeeded => "succeeded",
+        JobState.Failed => "failed",
+        JobState.TimedOut => "timed_out",
+        JobState.Cancelled => "cancelled",
+        JobState.Skipped => "skipped",
+        JobState.EnvironmentFailed => "environment_failed",
+    }
+}
+
+priv fn model_init() -> JobModelState {
+    JobModelState {
+        a: Option.None,
+        b: Option.None,
+        arrived: 0u64,
+        recorded: 0u64,
+        issued: 0u64,
+        requeues_a: 0u64,
+        requeues_b: 0u64,
+        violation: Violation.Clean,
+    }
+}
+
+priv fn all_states() -> Vec<JobState> {
+    [
+        JobState.Queued,
+        JobState.Leased,
+        JobState.Running,
+        JobState.Succeeded,
+        JobState.Failed,
+        JobState.TimedOut,
+        JobState.Cancelled,
+        JobState.Skipped,
+        JobState.EnvironmentFailed,
+    ]
+}
+
+priv fn slot_job(s: JobModelState, slot: Slot) -> Option<Job> {
+    match slot {
+        Slot.A => s.a,
+        Slot.B => s.b,
+    }
+}
+
+priv fn slot_requeues(s: JobModelState, slot: Slot) -> u64 {
+    match slot {
+        Slot.A => s.requeues_a,
+        Slot.B => s.requeues_b,
+    }
+}
+
+priv fn put(s: JobModelState, slot: Slot, job: Job, requeues: u64, violation: Violation) -> JobModelState {
+    let next: JobModelState = s
+    match slot {
+        Slot.A => {
+            next.a = Option.Some { value: job }
+            next.requeues_a = requeues
+        }
+        Slot.B => {
+            next.b = Option.Some { value: job }
+            next.requeues_b = requeues
+        }
+    }
+    next.violation = violation
+    next
+}
+
+priv fn model_active(job: Option<Job>) -> bool {
+    match job {
+        Option.Some { value } => (value.state is JobState.Queued) || (value.state is JobState.Leased) || (value.state is JobState.Running),
+        Option.None => false,
+    }
+}
+
+// The model's own notion of a live lease, kept separate from `holds_lease`.
+priv fn model_held(job: Job) -> bool {
+    (job.state is JobState.Leased) || (job.state is JobState.Running)
+}
+
+priv fn deliver_step(m: JobModel, s: JobModelState, id: u64) -> JobModelState {
+    let bit: u64 = 1u64 << id
+    let next: JobModelState = s
+    let repeat: bool = (s.arrived & bit) != 0u64
+    next.arrived = s.arrived | bit
+    if m.bug != 2u8 && (s.recorded & bit) != 0u64 { return next }
+    if m.bug != 3u8 { next.recorded = s.recorded | bit }
+    let active: bool = model_active(s.a) || model_active(s.b)
+    if active && m.bug != 1u8 { return next }
+    if m.bug == 3u8 { next.recorded = s.recorded | bit }
+    let prior: u64 = match s.a {
+        Option.Some { value } => if m.bug == 10u8 { 0u64 } else { value.lease_epoch },
+        Option.None => 0u64,
+    }
+    let fresh: Job = Job { state: JobState.Queued, lease_epoch: prior, requeued: false }
+    if model_active(s.a) {
+        next.b = Option.Some { value: fresh }
+        next.requeues_b = 0u64
+    } else {
+        next.a = Option.Some { value: fresh }
+        next.requeues_a = 0u64
+    }
+    if repeat { next.violation = Violation.Redelivery }
+    next
+}
+
+priv fn grant_step(m: JobModel, s: JobModelState, slot: Slot) -> Option<JobModelState> {
+    let .Some { value: job } = slot_job(s, slot) else { return Option.None }
+    let queued: bool = job.state is JobState.Queued
+    let steals: bool = m.bug == 12u8 && model_held(job)
+    if !(queued || steals) || job.lease_epoch >= MAX_EPOCH { return Option.None }
+    let epoch: u64 = job.lease_epoch + 1u64
+    let bit: u64 = 1u64 << epoch
+    let violation: Violation = if !queued {
+        Violation.GrantNotQueued
+    } else if (s.issued & bit) != 0u64 {
+        Violation.TokenReused
+    } else {
+        Violation.Clean
+    }
+    let next: JobModelState = put(s, slot, Job { state: JobState.Leased, lease_epoch: epoch, requeued: job.requeued }, slot_requeues(s, slot), violation)
+    next.issued = s.issued | bit
+    Option.Some { value: next }
+}
+
+priv fn start_step(m: JobModel, s: JobModelState, slot: Slot, epoch: u64) -> Option<JobModelState> {
+    let .Some { value: job } = slot_job(s, slot) else { return Option.None }
+    if !(job.state is JobState.Leased) || (job.lease_epoch != epoch && m.bug != 11u8) { return Option.None }
+    let violation: Violation = if job.lease_epoch != epoch { Violation.StaleStart } else { Violation.Clean }
+    let next: Job = Job { state: JobState.Running, lease_epoch: job.lease_epoch, requeued: job.requeued }
+    Option.Some { value: put(s, slot, next, slot_requeues(s, slot), violation) }
+}
+
+priv fn expire_step(m: JobModel, s: JobModelState, slot: Slot, epoch: u64) -> Option<JobModelState> {
+    let .Some { value: job } = slot_job(s, slot) else { return Option.None }
+    let current: bool = job.lease_epoch == epoch
+    if !model_held(job) || (!current && m.bug != 7u8) { return Option.None }
+    let requeues: u64 = slot_requeues(s, slot)
+    let state: JobState = if m.bug == 4u8 {
+        JobState.Queued
+    } else if m.bug == 5u8 {
+        JobState.TimedOut
+    } else if job.requeued {
+        if m.bug == 6u8 { job.state } else { JobState.TimedOut }
+    } else {
+        JobState.Queued
+    }
+    let violation: Violation = if !current {
+        Violation.StaleExpiry
+    } else if requeues == 0u64 && !(state is JobState.Queued) {
+        Violation.NoRequeue
+    } else if requeues > 0u64 && (state is JobState.Queued) {
+        Violation.RequeueLoop
+    } else if requeues > 0u64 && !(state is JobState.TimedOut) {
+        Violation.NotSwept
+    } else {
+        Violation.Clean
+    }
+    let count: u64 = if (state is JobState.Queued) && requeues == 0u64 { 1u64 } else { requeues }
+    let next: Job = Job { state: state, lease_epoch: job.lease_epoch, requeued: true }
+    Option.Some { value: put(s, slot, next, count, violation) }
+}
+
+priv fn complete_step(m: JobModel, s: JobModelState, slot: Slot, epoch: u64, outcome: JobState) -> Option<JobModelState> {
+    let .Some { value: job } = slot_job(s, slot) else { return Option.None }
+    let held: bool = model_held(job)
+    let current: bool = job.lease_epoch == epoch
+    if !held && m.bug != 9u8 { return Option.None }
+    if !current && m.bug != 8u8 { return Option.None }
+    let terminal: bool = (outcome is JobState.Failed) || (outcome is JobState.TimedOut)
+        || (outcome is JobState.Cancelled) || (outcome is JobState.EnvironmentFailed)
+    let success: bool = (outcome is JobState.Succeeded) && ((job.state is JobState.Running) || !held)
+    if !(terminal || success) { return Option.None }
+    let violation: Violation = if !held {
+        Violation.NoLease
+    } else if !current {
+        Violation.StaleComplete
+    } else {
+        Violation.Clean
+    }
+    let next: Job = Job { state: outcome, lease_epoch: job.lease_epoch, requeued: job.requeued }
+    Option.Some { value: put(s, slot, next, slot_requeues(s, slot), violation) }
+}
+
+priv fn close_step(s: JobModelState, slot: Slot, outcome: JobState) -> Option<JobModelState> {
+    let .Some { value: job } = slot_job(s, slot) else { return Option.None }
+    if !(job.state is JobState.Queued) { return Option.None }
+    if !((outcome is JobState.Cancelled) || (outcome is JobState.Skipped)) { return Option.None }
+    let next: Job = Job { state: outcome, lease_epoch: job.lease_epoch, requeued: job.requeued }
+    Option.Some { value: put(s, slot, next, slot_requeues(s, slot), Violation.Clean) }
+}
+
+impl verify.Model<JobModelState, JobAct> for JobModel {
+    fn init(_m: Self, mut out: Vec<JobModelState>) {
+        out.push(model_init())
+    }
+
+    // Offers every lease token issued so far, so stale holders and late expiries are attempted.
+    fn actions(_m: Self, s: JobModelState, mut out: Vec<JobAct>) {
+        for id: u64 in 0u64..DELIVERY_IDS {
+            out.push(JobAct.Deliver { id: id })
+        }
+        for slot in [Slot.A, Slot.B] {
+            match slot_job(s, slot) {
+                Option.Some { value: job } => {
+                    out.push(JobAct.Grant { slot: slot })
+                    for epoch: u64 in 1u64..=job.lease_epoch {
+                        out.push(JobAct.Start { slot: slot, epoch: epoch })
+                        out.push(JobAct.Expire { slot: slot, epoch: epoch })
+                        for outcome in all_states() {
+                            out.push(JobAct.Complete { slot: slot, epoch: epoch, outcome: outcome })
+                        }
+                    }
+                    for outcome in all_states() {
+                        out.push(JobAct.CloseQueued { slot: slot, outcome: outcome })
+                    }
+                }
+                Option.None => {}
+            }
+        }
+    }
+
+    fn step(m: Self, s: JobModelState, a: JobAct) -> Option<JobModelState> {
+        match (a) {
+            JobAct.Deliver { id } => Option.Some { value: deliver_step(m, s, id) },
+            JobAct.Grant { slot } => grant_step(m, s, slot),
+            JobAct.Start { slot, epoch } => start_step(m, s, slot, epoch),
+            JobAct.Expire { slot, epoch } => expire_step(m, s, slot, epoch),
+            JobAct.Complete { slot, epoch, outcome } => complete_step(m, s, slot, epoch, outcome),
+            JobAct.CloseQueued { slot, outcome } => close_step(s, slot, outcome),
+        }
+    }
+
+    fn check(_m: Self, s: JobModelState, mut broken: Vec<verify.FailureId>) {
+        if model_active(s.a) && model_active(s.b) {
+            broken.push(verify.FailureId.invariant("INV-JOB-2", verify.FailureKind.Custom("one-active-job")))
+        }
+        let kind: Option<str> = match s.violation {
+            Violation.Clean => Option.None,
+            Violation.Redelivery => Option.Some { value: "redelivery-idempotent" },
+            Violation.NoRequeue => Option.Some { value: "first-expiry-requeues" },
+            Violation.RequeueLoop => Option.Some { value: "requeue-at-most-once" },
+            Violation.NotSwept => Option.Some { value: "second-expiry-swept" },
+            Violation.StaleExpiry => Option.Some { value: "stale-expiry-ignored" },
+            Violation.StaleStart => Option.Some { value: "stale-holder-start" },
+            Violation.StaleComplete => Option.Some { value: "stale-holder-complete" },
+            Violation.NoLease => Option.Some { value: "complete-needs-lease" },
+            Violation.TokenReused => Option.Some { value: "lease-token-unique" },
+            Violation.GrantNotQueued => Option.Some { value: "grant-only-queued" },
+        }
+        match kind {
+            Option.Some { value } => broken.push(verify.FailureId.invariant("INV-JOB-2", verify.FailureKind.Custom(value))),
+            Option.None => {}
+        }
+    }
+}
+
+priv fn observe(mut rt: verify.ReachTracker, s: JobModelState, a: JobAct, next: Option<JobModelState>) {
+    match (a) {
+        JobAct.Deliver { id } => {
+            let .Some { value: ns } = next else { return }
+            if (s.arrived & (1u64 << id)) != 0u64 {
+                if ns.a == s.a { rt.reachable("redelivery_ignored") }
+            } else if ns.a == s.a {
+                if model_active(s.a) { rt.reachable("active_job_drops_delivery") }
+            } else {
+                rt.reachable("job_created")
+                if s.a.is_some() { rt.reachable("job_created_after_terminal") }
+            }
+        }
+        JobAct.Grant { .. } => {
+            if next.is_some() { rt.reachable("grant_accepted") } else { rt.reachable("grant_refused") }
+        }
+        JobAct.Start { epoch, .. } => {
+            if next.is_some() {
+                rt.reachable("start_accepted")
+            } else if is_stale(s, epoch) {
+                rt.reachable("stale_start_refused")
+            }
+        }
+        JobAct.Expire { epoch, .. } => {
+            match next {
+                Option.Some { value: ns } => {
+                    if model_active(ns.a) { rt.reachable("expiry_requeued") } else { rt.reachable("expiry_swept") }
+                }
+                Option.None => {
+                    if is_stale(s, epoch) { rt.reachable("stale_expiry_refused") }
+                }
+            }
+        }
+        JobAct.Complete { epoch, .. } => {
+            if next.is_some() {
+                rt.reachable("complete_accepted")
+            } else if is_stale(s, epoch) {
+                rt.reachable("stale_complete_refused")
+            }
+        }
+        JobAct.CloseQueued { .. } => {
+            if next.is_some() { rt.reachable("close_accepted") } else { rt.reachable("close_refused") }
+        }
+    }
+}
+
+// A newer lease is live while the caller presents an older token.
+priv fn is_stale(s: JobModelState, epoch: u64) -> bool {
+    match s.a {
+        Option.Some { value } => model_held(value) && epoch < value.lease_epoch,
+        Option.None => false,
+    }
+}
+
+test "INV-JOB-2: exhaustive job lifecycle model is proved and every state and behavior is reachable" {
+    let m = JobModel { bug: 0u8 }
+    let sp = verify.spec<JobModel, JobModelState, JobAct>(m)
+    let found = sp.try_explore(.{ name: "jobs" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let space = found.space
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    for state in all_states() {
+        rt.expect(.Reachable, state_name(state))
+    }
+    for name in [
+        "job_created", "job_created_after_terminal", "redelivery_ignored", "active_job_drops_delivery",
+        "grant_accepted", "grant_refused", "start_accepted", "stale_start_refused",
+        "expiry_requeued", "expiry_swept", "stale_expiry_refused",
+        "complete_accepted", "stale_complete_refused", "close_accepted", "close_refused",
+    ] {
+        rt.expect(.Reachable, name)
+    }
+    for idx: u64 in 0u64..space.states_len() {
+        let .Some { value: s } = space.get_cloned(idx) else { continue }
+        assert s.b.is_none()
+        match s.a {
+            Option.Some { value: job } => {
+                assert job.lease_epoch < MAX_EPOCH
+                rt.reachable(state_name(job.state))
+            }
+            Option.None => {}
+        }
+        let acts: Vec<JobAct> = []
+        verify.Model.actions(m, s, mut acts)
+        for i: u64 in 0u64..acts.len() {
+            let .Some { value: a } = acts.get_cloned(i) else { continue }
+            observe(mut rt, s, a, verify.Model.step(m, s, a))
+        }
+    }
+    rt.assert_all()
+}
+
+priv fn mutant_verdict(bug: u8, name: str) -> verify.Proof<JobAct> {
+    verify.spec<JobModel, JobModelState, JobAct>(JobModel { bug: bug }).try_explore(.{ name: name.clone() }).verdict
+}
+
+priv fn caught(mutant: str, bug: u8, kind: str) -> verify.BreakVerdict {
+    verify.breaks(mutant, mutant_verdict(bug, mutant), op: .Some("INV-JOB-2"), kind: .Some(verify.FailureKind.Custom(kind.clone())))
+}
+
+test "INV-JOB-2 mutations: duplicate jobs and non-idempotent deliveries are caught" {
+    verify.assert_all_break([
+        caught("duplicate-active-job", 1u8, "one-active-job"),
+        caught("delivery-not-checked", 2u8, "redelivery-idempotent"),
+        caught("dropped-delivery-not-recorded", 3u8, "redelivery-idempotent"),
+    ])
+}
+
+test "INV-JOB-2 mutations: broken expiry handling is caught" {
+    verify.assert_all_break([
+        caught("requeue-forever", 4u8, "requeue-at-most-once"),
+        caught("never-requeue", 5u8, "first-expiry-requeues"),
+        caught("second-expiry-ignored", 6u8, "second-expiry-swept"),
+        caught("stale-expiry-applies", 7u8, "stale-expiry-ignored"),
+    ])
+}
+
+test "INV-JOB-2 mutations: broken lease ownership is caught" {
+    verify.assert_all_break([
+        caught("stale-holder-completes", 8u8, "stale-holder-complete"),
+        caught("complete-without-lease", 9u8, "complete-needs-lease"),
+        caught("lease-token-reset", 10u8, "lease-token-unique"),
+        caught("stale-holder-starts", 11u8, "stale-holder-start"),
+        caught("held-job-leased-again", 12u8, "grant-only-queued"),
+    ])
+}
+
+priv fn job_of(s: JobModelState) -> Option<Job> {
+    s.a
+}
+
+priv fn same_transition(model: Option<JobModelState>, implementation: Option<Job>) -> bool {
+    match implementation {
+        Option.Some { value: job } => match model {
+            Option.Some { value: ms } => ms.violation == Violation.Clean && job_of(ms) == Option.Some { value: job },
+            Option.None => false,
+        },
+        Option.None => model.is_none(),
+    }
+}
+
+test "INV-JOB-2: model grant, start, expire, complete and close match the implementation exhaustively" {
+    let m = JobModel { bug: 0u8 }
+    let accepted: u64 = 0u64
+    for state in all_states() {
+        for epoch: u64 in 0u64..=3u64 {
+            for requeued in [false, true] {
+                let job = Job { state: state, lease_epoch: epoch, requeued: requeued }
+                let s: JobModelState = model_init()
+                s.a = Option.Some { value: job }
+                s.requeues_a = if requeued { 1u64 } else { 0u64 }
+                assert same_transition(verify.Model.step(m, s, JobAct.Grant { slot: Slot.A }), grant(job))
+                for held: u64 in 0u64..=4u64 {
+                    assert same_transition(verify.Model.step(m, s, JobAct.Start { slot: Slot.A, epoch: held }), start(job, held))
+                    let expired: Option<Job> = expire(job, held)
+                    assert same_transition(verify.Model.step(m, s, JobAct.Expire { slot: Slot.A, epoch: held }), expired)
+                    if expired.is_some() { accepted = accepted + 1u64 }
+                    for outcome in all_states() {
+                        assert same_transition(
+                            verify.Model.step(m, s, JobAct.Complete { slot: Slot.A, epoch: held, outcome: outcome }),
+                            complete(job, held, outcome),
+                        )
+                    }
+                }
+                for outcome in all_states() {
+                    assert same_transition(verify.Model.step(m, s, JobAct.CloseQueued { slot: Slot.A, outcome: outcome }), close_queued(job, outcome))
+                }
+                assert is_active(state) == model_active(s.a)
+            }
+        }
+    }
+    // Leased and running, four tokens, both requeue flags.
+    assert accepted == 16u64
+}
+
+test "INV-JOB-2: model delivery intake matches JobQueue.deliver for every job state" {
+    let m = JobModel { bug: 0u8 }
+    let jobs: Vec<Option<Job>> = [Option.None]
+    for state in all_states() {
+        jobs.push(Option.Some { value: Job { state: state, lease_epoch: 2u64, requeued: true } })
+    }
+    let checked: u64 = 0u64
+    for i: u64 in 0u64..jobs.len() {
+        let .Some { value: job } = jobs.get_cloned(i) else { continue }
+        for repeat in [false, true] {
+            let s: JobModelState = model_init()
+            s.a = job
+            let q: JobQueue = JobQueue.new()
+            if job is .Some(value) { q.jobs.insert("k", value) }
+            if repeat {
+                s.arrived = 1u64
+                s.recorded = 1u64
+                q.deliveries.insert("delivery-0")
+            }
+            let got: Intake = q.deliver("delivery-0", "k")
+            let want: Intake = if repeat {
+                Intake.DuplicateDelivery
+            } else if model_active(job) {
+                Intake.ActiveJobExists
+            } else {
+                Intake.Created
+            }
+            assert got == want
+            let .Some { value: ns } = verify.Model.step(m, s, JobAct.Deliver { id: 0u64 }) else {
+                assert false
+                continue
+            }
+            assert ns.violation == Violation.Clean && queue_matches(q, ns)
+            checked = checked + 1u64
+        }
+    }
+    // No job or any of the nine states, fresh and repeated delivery.
+    assert checked == 20u64
+}
+
+priv fn queue_matches(q: JobQueue, s: JobModelState) -> bool {
+    q.job("k") == job_of(s)
+}
+
+priv fn queue_apply(mut q: JobQueue, a: JobAct) -> bool {
+    match (a) {
+        JobAct.Deliver { id } => {
+            let _ = q.deliver("delivery-${id}", "k")
+            true
+        }
+        JobAct.Grant { .. } => q.grant("k").is_some(),
+        JobAct.Start { epoch, .. } => q.start("k", epoch),
+        JobAct.Expire { epoch, .. } => q.expire("k", epoch),
+        JobAct.Complete { epoch, outcome, .. } => q.complete("k", epoch, outcome),
+        JobAct.CloseQueued { outcome, .. } => q.close_queued("k", outcome),
+    }
+}
+
+priv fn uses_old_token(s: JobModelState, a: JobAct) -> bool {
+    match (a) {
+        JobAct.Start { epoch, .. } => is_stale(s, epoch),
+        JobAct.Expire { epoch, .. } => is_stale(s, epoch),
+        JobAct.Complete { epoch, .. } => is_stale(s, epoch),
+        JobAct.Deliver { .. } | JobAct.Grant { .. } | JobAct.CloseQueued { .. } => false,
+    }
+}
+
+priv fn job_walk_body(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    let m = JobModel { bug: 0u8 }
+    let q: JobQueue = JobQueue.new()
+    let s: JobModelState = model_init()
+    for _i: u64 in 0u64..64u64 {
+        let acts: Vec<JobAct> = []
+        verify.Model.actions(m, s, mut acts)
+        // Favor enabled actions so long lifecycles are reached, and old lease tokens so that
+        // stale holders are tried while a newer lease is live.
+        let enabled: Vec<JobAct> = []
+        let stale: Vec<JobAct> = []
+        for i: u64 in 0u64..acts.len() {
+            let .Some { value: a } = acts.get_cloned(i) else { continue }
+            if verify.Model.step(m, s, a).is_some() { enabled.push(a) }
+            if uses_old_token(s, a) { stale.push(a) }
+        }
+        let mode: u64 = t.pick(8u64)
+        let pool: Vec<JobAct> = if mode == 0u64 {
+            acts
+        } else if mode == 1u64 && !stale.is_empty() {
+            stale
+        } else {
+            enabled
+        }
+        let .Some { value: act } = pool.get_cloned(t.pick(pool.len())) else {
+            return verify.Check.fail("jobs", verify.FailureKind.Custom("action-get"), "missing action")
+        }
+        let next: Option<JobModelState> = verify.Model.step(m, s, act)
+        if queue_apply(mut q, act) != next.is_some() {
+            return verify.Check.fail("jobs", verify.FailureKind.Custom("accept-drift"), "implementation and model disagree on acceptance")
+        }
+        observe(mut rt, s, act, next)
+        match next {
+            Option.Some { value: ns } => { s = ns }
+            Option.None => {}
+        }
+        if !queue_matches(q, s) {
+            return verify.Check.fail("jobs", verify.FailureKind.Custom("job-drift"), "implementation and model jobs differ")
+        }
+    }
+    verify.Check.Pass
+}
+
+test "INV-JOB-2 anti-vacuity: randomized walk of the JobQueue matches the model and reaches key behaviors" {
+    let walk: verify.ReachTracker = verify.ReachTracker.new()
+    for name in [
+        "job_created", "job_created_after_terminal", "redelivery_ignored", "active_job_drops_delivery",
+        "grant_accepted", "grant_refused", "start_accepted", "stale_start_refused",
+        "expiry_requeued", "expiry_swept", "stale_expiry_refused",
+        "complete_accepted", "stale_complete_refused", "close_accepted", "close_refused",
+    ] {
+        walk.expect(.Reachable, name)
+    }
+    let proof = verify.simulate_with(
+        "jobs_walk",
+        verify.CampaignOptions { seed: 17u64, trials: 1024u64, shrink_replays: 64u64 },
+        mut walk,
+        job_walk_body,
+    )
+    proof.assert_ok()
+    walk.assert_all()
+}
+
+priv fn pick_part(mut t: std.Tape) -> str {
+    let parts: Vec<str> = ["", "a", "b", "1", "a:b", "b:1"]
+    parts.get_cloned(t.pick(parts.len())) ?? ""
+}
+
+priv struct KeyInput {
+    priv repo: str,
+    priv kind: JobKind,
+    priv number: u64,
+    priv stage: str,
+    priv head: str,
+}
+
+priv fn pick_key_input(mut t: std.Tape) -> KeyInput {
+    let repo: str = pick_part(mut t)
+    let kind: JobKind = match t.pick(3u64) {
+        0u64 => JobKind.Issue,
+        1u64 => JobKind.Pr,
+        _ => JobKind.Schedule,
+    }
+    let number: u64 = t.pick(2u64)
+    let stage: str = pick_part(mut t)
+    let head: str = pick_part(mut t)
+    KeyInput { repo: repo, kind: kind, number: number, stage: stage, head: head }
+}
+
+// `drop_head` is the mutant: a key that ignores the head SHA / schedule slot.
+priv fn key_of(i: KeyInput, drop_head: bool) -> Option<str> {
+    let head: str = if drop_head && !i.head.is_empty() { "x" } else { i.head.clone() }
+    job_key(i.repo, i.kind, i.number, i.stage, head)
+}
+
+priv fn key_property(mut t: std.Tape, drop_head: bool) -> bool {
+    let x: KeyInput = pick_key_input(mut t)
+    let y: KeyInput = pick_key_input(mut t)
+    // Bias towards near-equal inputs so the injectivity side is exercised.
+    if t.pick(2u64) == 0u64 {
+        y.repo = x.repo.clone()
+        y.kind = x.kind
+        y.number = x.number
+        y.stage = x.stage.clone()
+    }
+    let same_input: bool = x.repo == y.repo && x.kind == y.kind && x.number == y.number && x.stage == y.stage && x.head == y.head
+    match key_of(x, drop_head) {
+        Option.Some { value: kx } => match key_of(y, drop_head) {
+            Option.Some { value: ky } => (kx == ky) == same_input && key_of(x, drop_head) == Option.Some { value: kx.clone() },
+            Option.None => true,
+        },
+        Option.None => true,
+    }
+}
+
+// `forgets` is the mutant: every delivery reaches the queue under a fresh ID. Every trial draws
+// the same number of choices, so a failing token replays strictly against the correct code.
+priv fn dedupe_property(mut t: std.Tape, forgets: bool) -> bool {
+    let q: JobQueue = JobQueue.new()
+    let seen: std.Set<u64> = std.Set.new<u64>()
+    let holds: bool = true
+    for i: u64 in 0u64..12u64 {
+        let id: u64 = t.pick(4u64)
+        let key: str = if t.pick(2u64) == 0u64 { "k0" } else { "k1" }
+        let finish: bool = t.pick(2u64) == 0u64
+        let before: Option<Job> = q.job(key)
+        let active: bool = match before {
+            Option.Some { value } => is_active(value.state),
+            Option.None => false,
+        }
+        let repeat: bool = !seen.insert(id)
+        let wire_id: str = if forgets { "wire-${i}" } else { "delivery-${id}" }
+        let got: Intake = q.deliver(wire_id, key)
+        let want: Intake = if repeat {
+            Intake.DuplicateDelivery
+        } else if active {
+            Intake.ActiveJobExists
+        } else {
+            Intake.Created
+        }
+        if got != want || (got != Intake.Created && q.job(key) != before) { holds = false }
+        if finish {
+            match q.grant(key) {
+                Option.Some { value: epoch } => {
+                    if !q.start(key, epoch) || !q.complete(key, epoch, JobState.Succeeded) { holds = false }
+                }
+                Option.None => {}
+            }
+        }
+    }
+    holds
+}
+
+// Shrunk counterexamples found against the mutants below; replayed against the real code.
+priv const KEY_REGRESS: str = "bt1_14_job_key_mutant_16258673777760128884_1_z2_1_1_z4_2_0"
+priv const DEDUPE_REGRESS: str = "bt1_17_job_dedupe_mutant_5410939724481926817_z36"
+
+test "INV-JOB-2 property: job_key is deterministic and injective" {
+    verify.property(name: "job_key", seed: 51u64, trials: 512u64, shrink_replays: 128u64, regress: [KEY_REGRESS.clone()]) { mut t =>
+        key_property(mut t, false)
+    }
+    let replayed = verify.check(replay: KEY_REGRESS.clone()) { mut t => key_property(mut t, true) }
+    assert replayed is verify.Proof.Violated { .. }
+}
+
+test "INV-JOB-2 property: repeated deliveries are ignored and only one job per key is active" {
+    verify.property(name: "job_dedupe", seed: 52u64, trials: 256u64, shrink_replays: 128u64, regress: [DEDUPE_REGRESS.clone()]) { mut t =>
+        dedupe_property(mut t, false)
+    }
+    let replayed = verify.check(replay: DEDUPE_REGRESS.clone()) { mut t => dedupe_property(mut t, true) }
+    assert replayed is verify.Proof.Violated { .. }
+}
+
+test "job_key format and rejected ambiguous parts" {
+    assert job_key("Weftsh/mill", JobKind.Pr, 7u64, "review", "abc123") == Option.Some { value: "Weftsh/mill:pr:7:review:abc123" }
+    assert job_key("Weftsh/mill", JobKind.Schedule, 0u64, "gardener", "2026-12-30T10:00Z") == Option.Some { value: "Weftsh/mill:schedule:0:gardener:2026-12-30T10:00Z" }
+    assert job_key("Weftsh/mill", JobKind.Issue, 3u64, "code", "def") == Option.Some { value: "Weftsh/mill:issue:3:code:def" }
+    assert job_key("", JobKind.Pr, 7u64, "review", "abc") is Option.None
+    assert job_key("a:b", JobKind.Pr, 7u64, "review", "abc") is Option.None
+    assert job_key("a", JobKind.Pr, 7u64, "", "abc") is Option.None
+    assert job_key("a", JobKind.Pr, 7u64, "x:y", "abc") is Option.None
+    assert job_key("a", JobKind.Pr, 7u64, "review", "") is Option.None
+}
+
+test "INV-JOB-2 implementation: delivery, requeue once, sweep, stale holder and fresh job" {
+    let q: JobQueue = JobQueue.new()
+    let key: str = job_key("Weftsh/mill", JobKind.Issue, 1u64, "code", "abc") ?? ""
+    assert q.grant(key) is Option.None
+    assert q.deliver("d1", key) == Intake.Created
+    assert q.deliver("d1", key) == Intake.DuplicateDelivery
+    assert q.deliver("d2", key) == Intake.ActiveJobExists
+
+    let first: u64 = q.grant(key) ?? 0u64
+    assert first == 1u64
+    assert q.grant(key) is Option.None
+    assert q.start(key, first)
+    assert q.expire(key, first)
+    assert q.job(key) == Option.Some { value: Job { state: JobState.Queued, lease_epoch: 1u64, requeued: true } }
+    assert !q.complete(key, first, JobState.Failed)
+
+    let second: u64 = q.grant(key) ?? 0u64
+    assert second == 2u64
+    assert !q.expire(key, first)
+    assert !q.start(key, first)
+    assert !q.complete(key, first, JobState.Failed)
+    assert !q.complete(key, second, JobState.Succeeded)
+    assert q.expire(key, second)
+    assert q.job(key) == Option.Some { value: Job { state: JobState.TimedOut, lease_epoch: 2u64, requeued: true } }
+    assert q.grant(key) is Option.None
+    assert !q.expire(key, second)
+    assert q.deliver("d2", key) == Intake.DuplicateDelivery
+
+    assert q.deliver("d3", key) == Intake.Created
+    let third: u64 = q.grant(key) ?? 0u64
+    assert third == 3u64
+    assert !q.complete(key, second, JobState.Failed)
+    assert q.start(key, third)
+    assert !q.complete(key, third, JobState.Queued)
+    assert !q.complete(key, third, JobState.Skipped)
+    assert q.complete(key, third, JobState.Succeeded)
+    assert !q.complete(key, third, JobState.Failed)
+
+    assert q.deliver("d4", key) == Intake.Created
+    assert !q.close_queued(key, JobState.Succeeded)
+    assert q.close_queued(key, JobState.Skipped)
+    assert !q.close_queued(key, JobState.Cancelled)
+}

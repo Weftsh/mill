@@ -13,10 +13,12 @@ summary: Current state of the Weft Factory plan and implementation.
 ## Implemented
 
 - Blood `0.0.28` pinned in `.blood-version`, `package.blood` and `package.lock` (with `pkg/verify`).
+- Job lifecycle and delivery dedupe core in `src/jobs.blood`; verification in `src/jobs_verify.blood`: deterministic `job_key`, one active job per key, idempotent delivery IDs, first lease expiry requeues once, second expiry leaves the job `timed_out` for the coordinator sweep, and stale lease holders cannot start/complete/expire. Exhaustive `JobModel` reaches `.Proved`, 12 mutants are caught by `verify.breaks`, transition-equivalence tests tie the model to the implementation, and randomized walk plus seeded properties pass. Postgres persistence, heartbeat timing and the coordinator sweep are still pending.
 - Slot capacity and lease core in `src/slots.blood`; verification in `src/slots_verify.blood`: exhaustive slot/lease/status model reaches `.Proved`, six mutants are caught by `verify.breaks` (`INV-SLOT-1` overflow/old-peak; `INV-SLOT-2` drop-kills, inactive-leases, release-all, status-kills), exhaustive transition-equivalence tests tie the model to `lease`/`release`, status changes preserve running leases with an expected-lease check plus a randomized walk that rejects drift using `ReachTracker`, and capacity/lease property tests run with fixed seeds. 12 Blood tests pass. Local CLI concurrency accounting is still pending.
+- Budget reservation, reconciliation and pause control in `src/budget.blood`; verification in `src/budget_verify.blood`: atomic daily+monthly reserve, exact-once release of remainder, no over-cap beyond the bounded in-flight response, soft/hard pause blocks dispatch and retries/failover/classification cannot bypass, other projects continue, interrupt trigger near hard cap, resume/raise/reset transitions, hard-cap backstop and job max-token/max-time validation. Exhaustive `MoneyModel` and `PauseModel` reach `.Proved`, all 15 mutants are caught by `verify.breaks`, transition-equivalence and seeded money properties pass; 33 Blood tests total. Transactional Postgres persistence, dispatcher/worker interrupt and provider-cap/config contract tests are still pending.
 - Required gates in `scripts/gates.sh` (Blood check/lint/test/build smoke plus rule checks) and CI jobs `blood` and `rules`.
-- Deterministic rules in `RULES.md` enforced by `scripts/ci/check_rules.py` with 61 self-tests in `scripts/ci/test_check_rules.py`, including bypass fixtures for commented/wrapped/early-exit/`||`/`set +o` gates, workflow conditionals/permissions/secrets, quoted unpinned actions, commented installer checksums, weak proofs, and agent permission ordering.
-- Review/QA/merge flow in `docs/process/agent-workflow.md`, Sonnet 5.6 configs in `.opencode/agents/`, and a deterministic merge guard in `scripts/agents/merge_pr.py` with 31 tests (fail-closed on untrusted/unsigned/changed-signature verdict-shaped comments, first-line-only verdict parsing, malformed verdict blocking, `needs-fix` blocking, required non-empty `Rules impact:`, decorated/unsigned verdict-shaped comments failing closed, exact head SHA). 33 tests. Lessons log: `docs/process/lessons.md`.
+- Deterministic rules in `RULES.md` enforced by `scripts/ci/check_rules.py` with 74 self-tests in `scripts/ci/test_check_rules.py`, including bypass fixtures for commented/wrapped/early-exit/`||`/`set +o` gates, workflow conditionals/permissions/secrets, quoted unpinned actions, commented installer checksums, weak proofs, and agent permission ordering.
+- Review/QA/merge flow in `docs/process/agent-workflow.md`, Sonnet 5.6 configs in `.opencode/agents/`, and a deterministic merge guard in `scripts/agents/merge_pr.py` with 45 tests (fail-closed on untrusted/unsigned/changed-signature verdict-shaped comments including decorated, list-, emoji- and case-prefixed forms, first-line-only verdict parsing, malformed verdict blocking, `needs-fix` blocking, required non-empty `Rules impact:`, exact head SHA). Lessons log: `docs/process/lessons.md`.
 
 ## Agreed decisions
 
@@ -44,8 +46,8 @@ summary: Current state of the Weft Factory plan and implementation.
 
 ## Next actions
 
-- Add local CLI concurrency accounting to the slot model; start the job/lease lifecycle and dedupe models (`INV-JOB-*`, `INV-META-*`).
-- Prove budget reservation/reconcile and failover/cooldown guardrails (`INV-BUDGET-*`, `INV-ROUTE-*`).
+- Add local CLI concurrency accounting to the slot model; prototype the Postgres transaction for job/lease lifecycle, delivery dedupe and budget reservation/reconcile (`INV-JOB-2`, `INV-BUDGET-*`, `INV-META-*`).
+
 - Prototype the control-plane Postgres schema and service layer; confirm the SDK bridge and AWS-LC crypto path.
 - Confirm open questions 4–6.
 - Resolve the remaining PostHog webhook-signing capability question (ADR-0007).
