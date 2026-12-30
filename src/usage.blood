@@ -3,8 +3,15 @@ namespace mill.usage
 
 // Usage ledger, pricing and attribution contracts (TRD-11, INV-USAGE-1, INV-USAGE-2).
 //
-// Pure transitions only. The persistent store must make each ledger write atomic and must
-// never overwrite an existing `(run, attempt, model)` row. All money is integer micro-USD.
+// Pure transitions only. Usage reports carry cumulative totals for an attempt/model. The
+// persistent store must make each ledger write atomic and apply replacement semantics:
+// exactly one row exists per `(run, attempt, model)`, later cumulative reports replace that
+// row (adjusting spend by the delta), exact retries are no-ops, and a real report for the
+// same model replaces an estimated row. All money is integer micro-USD.
+//
+// The ledger key is `(run_id, attempt, model)` exactly as TRD-11 requires; the Postgres store
+// must therefore guarantee `run_id` is globally unique across workspaces (for example a UUID),
+// otherwise two workspaces sharing a run id would collide on the same row.
 
 @derive(Copy, Eq, Hash, Show)
 pub struct WorkspaceId {
@@ -130,8 +137,11 @@ pub fn start_run(
 
 // ---- Pricing ----
 
-/// Rate card for one model. Rates are integer micro-USD per 1,000,000 tokens, so a table is
-/// plain release data and no binary floating point is involved. `effective_until` is exclusive.
+/// Rates are micro-USD per 1,000,000 tokens; bounds keep integer cost arithmetic overflow-free.
+pub const MAX_TOKENS: u64 = 1_000_000_000u64;
+pub const MAX_RATE_PER_MILLION: u64 = 1_000_000_000u64;
+
+/// Rate card for one model. `effective_until` is exclusive.
 @derive(Eq, Show)
 pub struct PriceTable {
     pub model: str,
@@ -165,21 +175,39 @@ pub fn select_price(tables: Vec<PriceTable>, model: str, at: u64) -> Option<Pric
     if matches == 1u64 { chosen } else { Option.None }
 }
 
-priv fn round_up_micro(num: u64, den: u64) -> u64 {
-    (num + den - 1u64) / den
+priv fn rate_ok(rate: u64) -> bool {
+    rate <= MAX_RATE_PER_MILLION
 }
 
-/// Exact integer micro-USD for one token class; rounds up so metering never underbills.
+/// True when this table can price `model` at `at` without overflow.
+pub fn price_valid_for(model: str, price: PriceTable, at: u64) -> bool {
+    price.model == model
+        && price_in_effect(price, at)
+        && rate_ok(price.input_rate)
+        && rate_ok(price.cached_rate)
+        && rate_ok(price.output_rate)
+}
+
+priv fn add_sat(a: u64, b: u64) -> u64 {
+    if a >= u64.MAX - b { u64.MAX } else { a + b }
+}
+
+/// Exact integer micro-USD for one token class, rounded up. Out-of-bound inputs saturate to
+/// `u64.MAX`; callers that store usage reject them before charging.
 pub fn token_cost(tokens: u64, rate_per_million: u64) -> u64 {
-    round_up_micro(tokens * rate_per_million, 1_000_000u64)
+    if tokens > MAX_TOKENS || rate_per_million > MAX_RATE_PER_MILLION { return u64.MAX }
+    let num: u64 = tokens * rate_per_million
+    if num >= u64.MAX - 999_999u64 { return u64.MAX }
+    (num + 999_999u64) / 1_000_000u64
 }
 
 /// `input_tokens` excludes cached tokens. Input, cached input and output are priced from
 /// their own rates and summed as integer micro-USD.
 pub fn cost_micro_usd(table: PriceTable, input_tokens: u64, cached_tokens: u64, output_tokens: u64) -> u64 {
-    token_cost(input_tokens, table.input_rate)
-        + token_cost(cached_tokens, table.cached_rate)
-        + token_cost(output_tokens, table.output_rate)
+    let a: u64 = token_cost(input_tokens, table.input_rate)
+    let b: u64 = token_cost(cached_tokens, table.cached_rate)
+    let c: u64 = token_cost(output_tokens, table.output_rate)
+    add_sat(add_sat(a, b), c)
 }
 
 // ---- Usage ledger ----
@@ -237,12 +265,13 @@ pub struct UsageRow {
 pub enum WriteKind {
     Recorded,
     Duplicate,
+    Rejected,
 }
 
 @derive(Copy, Eq, Show)
 pub struct WriteOutcome {
     pub kind: WriteKind,
-    /// Cost of the keyed row after the write (the existing row on a duplicate).
+    /// Cost of the keyed row after the write (existing row on duplicate; 0 on reject).
     pub cost_micro_usd: u64,
 }
 
@@ -278,8 +307,25 @@ pub fn UsageLedger.attempt_attributed(l: UsageLedger, run: RunId, attempt: u64) 
     l.attributed.contains(AttemptKey { run: run, attempt: attempt })
 }
 
-/// Records one reported usage row. A duplicate `(run, attempt, model)` write is a no-op and
-/// never double-counts or overwrites the original row.
+priv fn report_bounds_ok(r: UsageReport) -> bool {
+    r.input_tokens <= MAX_TOKENS && r.cached_tokens <= MAX_TOKENS && r.output_tokens <= MAX_TOKENS
+}
+
+priv fn same_usage(existing: UsageRow, report: UsageReport, cost: u64, price_version: str) -> bool {
+    existing.input_tokens == report.input_tokens
+        && existing.cached_tokens == report.cached_tokens
+        && existing.output_tokens == report.output_tokens
+        && existing.cost_micro_usd == cost
+        && existing.billing == report.billing
+        && existing.price_version == price_version
+        && existing.estimated == report.estimated
+}
+
+/// Records a cumulative usage report for `(run, attempt, model)`. The first report inserts a
+/// row; a later cumulative report replaces that same key (adjusting spend by the delta, never
+/// adding on top); an exact retry with the same totals and flags is an idempotent no-op. A
+/// real report for the same model replaces an estimated row and clears `estimated`. Invalid
+/// price tables, out-of-window timestamps and out-of-bound token counts are rejected uncharged.
 pub fn UsageLedger.record(
     mut l: UsageLedger,
     ctx: RunContext,
@@ -289,38 +335,72 @@ pub fn UsageLedger.record(
     price: PriceTable,
     at: u64,
 ) -> WriteOutcome {
+    if !report_bounds_ok(report) || !price_valid_for(model, price, at) {
+        return WriteOutcome { kind: WriteKind.Rejected, cost_micro_usd: 0u64 }
+    }
+    let cost: u64 = cost_micro_usd(price, report.input_tokens, report.cached_tokens, report.output_tokens)
     let key = UsageKey { run: ctx.run, attempt: attempt, model: model.clone() }
     match l.rows.lookup(key.clone()) {
         Option.Some { value: existing } => {
-            return WriteOutcome { kind: WriteKind.Duplicate, cost_micro_usd: existing.cost_micro_usd }
+            if same_usage(existing, report, cost, price.version) {
+                return WriteOutcome { kind: WriteKind.Duplicate, cost_micro_usd: existing.cost_micro_usd }
+            }
+            let base: u64 = l.charged_micro_usd - existing.cost_micro_usd
+            if cost > u64.MAX - base {
+                return WriteOutcome { kind: WriteKind.Rejected, cost_micro_usd: 0u64 }
+            }
+            l.rows.insert(key, UsageRow {
+                run: existing.run,
+                attempt: existing.attempt,
+                workspace: existing.workspace,
+                project: existing.project,
+                repo: existing.repo,
+                stage: existing.stage.clone(),
+                model: existing.model.clone(),
+                input_tokens: report.input_tokens,
+                cached_tokens: report.cached_tokens,
+                output_tokens: report.output_tokens,
+                cost_micro_usd: cost,
+                billing: report.billing,
+                price_version: price.version.clone(),
+                estimated: report.estimated,
+                recorded_at: at,
+            })
+            l.attributed.insert(AttemptKey { run: ctx.run, attempt: attempt })
+            l.charged_micro_usd = base + cost
+            WriteOutcome { kind: WriteKind.Recorded, cost_micro_usd: cost }
         }
-        Option.None => {}
+        Option.None => {
+            if cost > u64.MAX - l.charged_micro_usd {
+                return WriteOutcome { kind: WriteKind.Rejected, cost_micro_usd: 0u64 }
+            }
+            l.rows.insert(key, UsageRow {
+                run: ctx.run,
+                attempt: attempt,
+                workspace: ctx.workspace,
+                project: ctx.project,
+                repo: ctx.repo,
+                stage: ctx.stage.clone(),
+                model: model.clone(),
+                input_tokens: report.input_tokens,
+                cached_tokens: report.cached_tokens,
+                output_tokens: report.output_tokens,
+                cost_micro_usd: cost,
+                billing: report.billing,
+                price_version: price.version.clone(),
+                estimated: report.estimated,
+                recorded_at: at,
+            })
+            l.attributed.insert(AttemptKey { run: ctx.run, attempt: attempt })
+            l.charged_micro_usd = l.charged_micro_usd + cost
+            WriteOutcome { kind: WriteKind.Recorded, cost_micro_usd: cost }
+        }
     }
-    let cost: u64 = cost_micro_usd(price, report.input_tokens, report.cached_tokens, report.output_tokens)
-    l.rows.insert(key, UsageRow {
-        run: ctx.run,
-        attempt: attempt,
-        workspace: ctx.workspace,
-        project: ctx.project,
-        repo: ctx.repo,
-        stage: ctx.stage.clone(),
-        model: model.clone(),
-        input_tokens: report.input_tokens,
-        cached_tokens: report.cached_tokens,
-        output_tokens: report.output_tokens,
-        cost_micro_usd: cost,
-        billing: report.billing,
-        price_version: price.version.clone(),
-        estimated: report.estimated,
-        recorded_at: at,
-    })
-    l.attributed.insert(AttemptKey { run: ctx.run, attempt: attempt })
-    l.charged_micro_usd = l.charged_micro_usd + cost
-    WriteOutcome { kind: WriteKind.Recorded, cost_micro_usd: cost }
 }
 
 /// Ends an attempt with no reported usage row by writing one estimated row at the reserved
 /// amount. If any model row already exists for the attempt, this is an idempotent no-op.
+/// A later real report for the same model replaces the estimated row through `record`.
 pub fn UsageLedger.close_attempt(
     mut l: UsageLedger,
     ctx: RunContext,
@@ -338,6 +418,9 @@ pub fn UsageLedger.close_attempt(
             Option.None => 0u64,
         }
         return WriteOutcome { kind: WriteKind.Duplicate, cost_micro_usd: existing_cost }
+    }
+    if reserved_micro_usd > u64.MAX - l.charged_micro_usd {
+        return WriteOutcome { kind: WriteKind.Rejected, cost_micro_usd: 0u64 }
     }
     let key = UsageKey { run: ctx.run, attempt: attempt, model: model.clone() }
     l.rows.insert(key, UsageRow {
