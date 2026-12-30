@@ -1,10 +1,12 @@
 -- SPDX-License-Identifier: FSL-1.1-ALv2
 -- Control-plane Postgres schema (ADR-0009, ADR-0001, TRD-03, TRD-08, TRD-11).
 --
--- Metadata only: no transcripts, diffs, logs, prompts, session content, raw
--- webhook bodies or secret values. Credentials are represented only by names,
--- references and configured booleans. Money is bigint micro-USD; timestamps are
--- timestamptz. Future changes use expand/contract migrations (TRD-09).
+-- Metadata only by schema contract: no transcript, diff, log, prompt or
+-- session-content columns and no secret-value columns. Names, references and
+-- configured booleans only. Column-name checks are not a proof about values;
+-- the store layer must validate JSONB metadata and reject secret values.
+-- Money is bigint micro-USD; timestamps are timestamptz. Future changes use
+-- expand/contract migrations (TRD-09).
 
 BEGIN;
 
@@ -121,8 +123,7 @@ CREATE TABLE server (
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now(),
     UNIQUE (workspace_id, id),
-    UNIQUE (workspace_id, name),
-    CHECK (leased_slots <= total_slots)
+    UNIQUE (workspace_id, name)
 );
 
 CREATE TABLE server_release (
@@ -178,7 +179,11 @@ CREATE TABLE job (
     queued_at timestamptz NOT NULL DEFAULT now(),
     started_at timestamptz,
     finished_at timestamptz,
-    FOREIGN KEY (workspace_id, project_id, repo_id) REFERENCES project_repo (workspace_id, project_id, repo_id) ON DELETE RESTRICT,
+    UNIQUE (workspace_id, id),
+    UNIQUE (workspace_id, project_id, id),
+    UNIQUE (workspace_id, project_id, repo_id, id),
+    FOREIGN KEY (workspace_id, project_id) REFERENCES project (workspace_id, id) ON DELETE RESTRICT,
+    FOREIGN KEY (workspace_id, repo_id) REFERENCES repository (workspace_id, id) ON DELETE RESTRICT,
     CHECK (
         (kind IN ('issue', 'pr') AND number IS NOT NULL)
         OR (kind = 'schedule' AND number IS NULL AND schedule_slot IS NOT NULL)
@@ -186,14 +191,37 @@ CREATE TABLE job (
     CHECK (kind <> 'pr' OR head_sha IS NOT NULL)
 );
 
-CREATE UNIQUE INDEX job_one_active_per_key_idx ON job (job_key) WHERE state IN ('queued', 'leased', 'running');
+CREATE UNIQUE INDEX job_one_active_per_key_idx ON job (workspace_id, job_key) WHERE state IN ('queued', 'leased', 'running');
 CREATE INDEX job_workspace_project_state_idx ON job (workspace_id, project_id, state);
 CREATE INDEX job_issue_order_idx ON job (workspace_id, repo_id, kind, number, created_at, id) WHERE kind IN ('issue', 'pr');
-CREATE INDEX job_delivery_idx ON job (delivery_id) WHERE delivery_id IS NOT NULL;
+CREATE INDEX job_delivery_idx ON job (workspace_id, delivery_id) WHERE delivery_id IS NOT NULL;
 CREATE INDEX job_repo_state_idx ON job (workspace_id, repo_id, state);
 
+-- New jobs must capture the repository's current project mapping. Existing
+-- historical jobs keep their captured project_id when project_repo is updated.
+CREATE FUNCTION job_require_current_project_repo() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM project_repo pr
+        WHERE pr.workspace_id = NEW.workspace_id
+          AND pr.project_id = NEW.project_id
+          AND pr.repo_id = NEW.repo_id
+    ) THEN
+        RAISE EXCEPTION 'job project_repo mapping does not exist for workspace %, project %, repo %',
+            NEW.workspace_id, NEW.project_id, NEW.repo_id
+            USING ERRCODE = 'foreign_key_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER job_require_current_project_repo_trg
+BEFORE INSERT OR UPDATE OF workspace_id, project_id, repo_id ON job
+FOR EACH ROW EXECUTE FUNCTION job_require_current_project_repo();
+
 CREATE TABLE delivery (
-    delivery_id text PRIMARY KEY CHECK (length(delivery_id) BETWEEN 1 AND 512),
+    delivery_id text NOT NULL CHECK (length(delivery_id) BETWEEN 1 AND 512),
     workspace_id text NOT NULL REFERENCES workspace (id) ON DELETE CASCADE,
     project_id text,
     repository_id text,
@@ -203,11 +231,16 @@ CREATE TABLE delivery (
     payload_sha256 text CHECK (payload_sha256 IS NULL OR payload_sha256 ~ '^[0-9a-f]{64}$'),
     status text NOT NULL DEFAULT 'received'
         CHECK (status IN ('received', 'processed', 'ignored', 'rejected')),
-    job_id text REFERENCES job (id) ON DELETE SET NULL,
+    job_id text,
     received_at timestamptz NOT NULL DEFAULT now(),
     processed_at timestamptz,
+    PRIMARY KEY (workspace_id, delivery_id),
+    CHECK (job_id IS NULL OR (project_id IS NOT NULL AND repository_id IS NOT NULL)),
     FOREIGN KEY (workspace_id, project_id) REFERENCES project (workspace_id, id) ON DELETE CASCADE,
-    FOREIGN KEY (workspace_id, repository_id) REFERENCES repository (workspace_id, id) ON DELETE CASCADE
+    FOREIGN KEY (workspace_id, repository_id) REFERENCES repository (workspace_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (workspace_id, project_id, repository_id, job_id)
+        REFERENCES job (workspace_id, project_id, repo_id, id)
+        ON DELETE SET NULL (job_id)
 );
 
 CREATE INDEX delivery_workspace_received_idx ON delivery (workspace_id, received_at DESC);
@@ -218,7 +251,7 @@ CREATE TABLE job_attempt (
     workspace_id text NOT NULL,
     project_id text NOT NULL,
     repo_id text NOT NULL,
-    job_id text NOT NULL REFERENCES job (id) ON DELETE RESTRICT,
+    job_id text NOT NULL,
     attempt integer NOT NULL CHECK (attempt >= 1),
     state text NOT NULL
         CHECK (state IN ('leased', 'running', 'succeeded', 'failed', 'timed_out', 'cancelled', 'skipped', 'environment_failed')),
@@ -233,6 +266,8 @@ CREATE TABLE job_attempt (
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now(),
     UNIQUE (job_id, attempt),
+    FOREIGN KEY (workspace_id, project_id, repo_id, job_id)
+        REFERENCES job (workspace_id, project_id, repo_id, id) ON DELETE RESTRICT,
     FOREIGN KEY (workspace_id, project_id) REFERENCES project (workspace_id, id) ON DELETE RESTRICT,
     FOREIGN KEY (workspace_id, repo_id) REFERENCES repository (workspace_id, id) ON DELETE RESTRICT,
     FOREIGN KEY (workspace_id, server_id) REFERENCES server (workspace_id, id) ON DELETE RESTRICT
@@ -243,7 +278,7 @@ CREATE INDEX job_attempt_workspace_state_idx ON job_attempt (workspace_id, state
 
 CREATE TABLE job_usage (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    run_id text NOT NULL REFERENCES job (id) ON DELETE RESTRICT,
+    run_id text NOT NULL,
     attempt integer NOT NULL CHECK (attempt >= 1),
     workspace_id text NOT NULL,
     project_id text NOT NULL,
@@ -259,6 +294,8 @@ CREATE TABLE job_usage (
     estimated boolean NOT NULL DEFAULT false,
     recorded_at timestamptz NOT NULL DEFAULT now(),
     UNIQUE (run_id, attempt, model),
+    FOREIGN KEY (workspace_id, project_id, repo_id, run_id)
+        REFERENCES job (workspace_id, project_id, repo_id, id) ON DELETE RESTRICT,
     FOREIGN KEY (workspace_id, project_id) REFERENCES project (workspace_id, id) ON DELETE RESTRICT,
     FOREIGN KEY (workspace_id, repo_id) REFERENCES repository (workspace_id, id) ON DELETE RESTRICT
 );
@@ -269,7 +306,7 @@ CREATE TABLE lease (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     workspace_id text NOT NULL,
     project_id text NOT NULL,
-    job_id text NOT NULL REFERENCES job (id) ON DELETE CASCADE,
+    job_id text NOT NULL,
     attempt integer NOT NULL CHECK (attempt >= 1),
     server_id text NOT NULL,
     worker_id text,
@@ -286,11 +323,13 @@ CREATE TABLE lease (
         OR (state = 'released' AND released_at IS NOT NULL AND expired_at IS NULL)
         OR (state = 'expired' AND expired_at IS NOT NULL AND released_at IS NULL)
     ),
+    FOREIGN KEY (workspace_id, project_id, job_id)
+        REFERENCES job (workspace_id, project_id, id) ON DELETE CASCADE,
     FOREIGN KEY (workspace_id, project_id) REFERENCES project (workspace_id, id) ON DELETE CASCADE,
     FOREIGN KEY (workspace_id, server_id) REFERENCES server (workspace_id, id) ON DELETE RESTRICT
 );
 
-CREATE UNIQUE INDEX lease_one_active_per_job_idx ON lease (job_id) WHERE state = 'active';
+CREATE UNIQUE INDEX lease_one_active_per_job_idx ON lease (workspace_id, job_id) WHERE state = 'active';
 CREATE INDEX lease_server_active_idx ON lease (workspace_id, server_id, state);
 CREATE INDEX lease_expiry_idx ON lease (state, expires_at) WHERE state = 'active';
 
@@ -318,7 +357,7 @@ CREATE TABLE failover_event (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     workspace_id text NOT NULL,
     project_id text NOT NULL,
-    job_id text NOT NULL REFERENCES job (id) ON DELETE CASCADE,
+    job_id text NOT NULL,
     attempt integer NOT NULL CHECK (attempt >= 1),
     from_provider text,
     from_model text,
@@ -326,6 +365,8 @@ CREATE TABLE failover_event (
     to_model text,
     reason_class text NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now(),
+    FOREIGN KEY (workspace_id, project_id, job_id)
+        REFERENCES job (workspace_id, project_id, id) ON DELETE CASCADE,
     FOREIGN KEY (workspace_id, project_id) REFERENCES project (workspace_id, id) ON DELETE CASCADE
 );
 
@@ -354,7 +395,7 @@ CREATE TABLE job_checkpoint_meta (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     workspace_id text NOT NULL,
     project_id text NOT NULL,
-    job_id text NOT NULL REFERENCES job (id) ON DELETE CASCADE,
+    job_id text NOT NULL,
     attempt integer NOT NULL CHECK (attempt >= 1),
     checkpoint_seq integer NOT NULL DEFAULT 1 CHECK (checkpoint_seq >= 1),
     server_id text,
@@ -363,6 +404,8 @@ CREATE TABLE job_checkpoint_meta (
     sha256 text NOT NULL CHECK (sha256 ~ '^[0-9a-f]{64}$'),
     created_at timestamptz NOT NULL DEFAULT now(),
     UNIQUE (job_id, attempt, checkpoint_seq),
+    FOREIGN KEY (workspace_id, project_id, job_id)
+        REFERENCES job (workspace_id, project_id, id) ON DELETE CASCADE,
     FOREIGN KEY (workspace_id, project_id) REFERENCES project (workspace_id, id) ON DELETE CASCADE,
     FOREIGN KEY (workspace_id, server_id) REFERENCES server (workspace_id, id) ON DELETE RESTRICT
 );
@@ -396,7 +439,8 @@ CREATE TABLE posthog_issue_mapping (
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now(),
     UNIQUE (workspace_id, project_id, mapping_key),
-    FOREIGN KEY (workspace_id, project_id, repo_id) REFERENCES project_repo (workspace_id, project_id, repo_id) ON DELETE CASCADE
+    FOREIGN KEY (workspace_id, project_id) REFERENCES project (workspace_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (workspace_id, repo_id) REFERENCES repository (workspace_id, id) ON DELETE CASCADE
 );
 
 CREATE INDEX posthog_issue_mapping_issue_idx
@@ -416,7 +460,8 @@ CREATE TABLE repo_environment_meta (
     metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
     updated_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (workspace_id, repo_id),
-    FOREIGN KEY (workspace_id, project_id, repo_id) REFERENCES project_repo (workspace_id, project_id, repo_id) ON DELETE CASCADE
+    FOREIGN KEY (workspace_id, project_id) REFERENCES project (workspace_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (workspace_id, repo_id) REFERENCES repository (workspace_id, id) ON DELETE CASCADE
 );
 
 CREATE TABLE setup_run_meta (
@@ -424,7 +469,7 @@ CREATE TABLE setup_run_meta (
     workspace_id text NOT NULL,
     project_id text NOT NULL,
     repo_id text NOT NULL,
-    job_id text REFERENCES job (id) ON DELETE SET NULL,
+    job_id text,
     server_id text,
     attempt integer CHECK (attempt IS NULL OR attempt >= 1),
     purpose text NOT NULL DEFAULT 'setup'
@@ -438,7 +483,11 @@ CREATE TABLE setup_run_meta (
     started_at timestamptz,
     finished_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT now(),
-    FOREIGN KEY (workspace_id, project_id, repo_id) REFERENCES project_repo (workspace_id, project_id, repo_id) ON DELETE CASCADE,
+    FOREIGN KEY (workspace_id, project_id, repo_id, job_id)
+        REFERENCES job (workspace_id, project_id, repo_id, id)
+        ON DELETE SET NULL (job_id),
+    FOREIGN KEY (workspace_id, project_id) REFERENCES project (workspace_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (workspace_id, repo_id) REFERENCES repository (workspace_id, id) ON DELETE CASCADE,
     FOREIGN KEY (workspace_id, server_id) REFERENCES server (workspace_id, id) ON DELETE RESTRICT
 );
 
