@@ -175,6 +175,78 @@ priv fn mutant_assign(bug: u8, inputs: Inputs) -> Vec<RouteRow> {
             }
         }
     }
+    if bug == 10u8 {
+        // Marks resolved model rows with a flag, so they cannot start.
+        for i: u64 in 0u64..rows.len() {
+            if is_model_caller(rows[i].stage) && rows[i].chain.len() > 0u64 {
+                rows[i].flag = Flag.ModelUnavailable
+            }
+        }
+    }
+    if bug == 11u8 {
+        // Duplicates the first chain entry.
+        for i: u64 in 0u64..rows.len() {
+            if is_model_caller(rows[i].stage) && rows[i].chain.len() > 0u64 {
+                let dup = model_target(rows[i].chain[0u64].provider, rows[i].chain[0u64].model)
+                rows[i].chain.push(dup)
+            }
+        }
+    }
+    if bug == 12u8 {
+        // Leaves an available auto row unresolved.
+        for i: u64 in 0u64..rows.len() {
+            if rows[i].source == Source.Auto && is_model_caller(rows[i].stage) {
+                rows[i].chain = []
+            }
+        }
+    }
+    if bug == 13u8 {
+        // Clears the conflict flag on conflicting overrides.
+        for i: u64 in 0u64..rows.len() {
+            if rows[i].source == Source.Override && rows[i].flag == Flag.ConflictingOverrides {
+                rows[i].flag = Flag.Clear
+            }
+        }
+    }
+    if bug == 14u8 {
+        // Keeps the override pin but does not put the pinned target first.
+        for i: u64 in 0u64..rows.len() {
+            if rows[i].source == Source.Override && rows[i].flag == Flag.Clear && rows[i].chain.len() > 0u64 {
+                if rows[i].chain.len() > 1u64 {
+                    let first = model_target(rows[i].chain[0u64].provider, rows[i].chain[0u64].model)
+                    let second = model_target(rows[i].chain[1u64].provider, rows[i].chain[1u64].model)
+                    rows[i].chain[0u64] = second
+                    rows[i].chain[1u64] = first
+                } else {
+                    rows[i].chain = []
+                }
+            }
+        }
+    }
+    if bug == 15u8 {
+        // Keeps the override source and pin, clears the flag and substitutes the auto chain.
+        let auto = assign(copy_inputs(inputs, 0u64, false, false))
+        for i: u64 in 0u64..rows.len() {
+            if rows[i].source == Source.Override && rows[i].flag != Flag.Clear
+                && rows[i].flag != Flag.ConflictingOverrides {
+                let j: u64 = row_index(auto, rows[i].stage)
+                let chain: Vec<Target> = []
+                for k: u64 in 0u64..auto[j].chain.len() {
+                    chain.push(model_target(auto[j].chain[k].provider, auto[j].chain[k].model))
+                }
+                rows[i].flag = Flag.Clear
+                rows[i].chain = chain
+            }
+        }
+    }
+    if bug == 16u8 {
+        // Drops the override's escalation target.
+        for i: u64 in 0u64..rows.len() {
+            if rows[i].source == Source.Override && (rows[i].pinned is .Some(_)) {
+                rows[i].escalation = Option.None
+            }
+        }
+    }
     rows
 }
 
@@ -312,7 +384,11 @@ priv fn spec_violations(bug: u8, inputs: Inputs, mut broken: Vec<verify.FailureI
 /// `bug == 0`: the implementation. `1` order-dependent primary, `2` script stage gets a chain,
 /// `3` unresolved stage starts, `4` two rows for a stage, `5` text-only model for QA,
 /// `6` CLI readiness ignored, `7` removed-provider override silently replaced,
-/// `8` provider change drops overrides, `9` reset keeps the override.
+/// `8` provider change drops overrides, `9` reset keeps the override,
+/// `10` resolved row flagged and cannot start, `11` duplicate chain entry,
+/// `12` available auto row left unresolved, `13` conflicting override unflagged,
+/// `14` available override pin not applied first, `15` flagged override silently replaced by
+/// the auto chain, `16` override escalation target dropped.
 @derive(Copy)
 struct RouteModel {
     pub bug: u8,
@@ -534,6 +610,23 @@ test "INV-ROUTE-2 mutation: silent replacement, dropped override and broken rese
         route_mutant(7u8, "route_silent_replace", "INV-ROUTE-2", "override-survives"),
         route_mutant(8u8, "route_drop_override", "INV-ROUTE-2", "override-survives"),
         route_mutant(9u8, "route_bad_reset", "INV-ROUTE-2", "reset-restores-auto"),
+    ])
+}
+
+test "INV-ROUTE-1 mutation: resolved-start, duplicate-chain and availability checks are caught" {
+    verify.assert_all_break([
+        route_mutant(10u8, "route_resolved_flagged", "INV-ROUTE-1", "resolved-starts"),
+        route_mutant(11u8, "route_duplicate_chain", "INV-ROUTE-1", "distinct-entries"),
+        route_mutant(12u8, "route_available_unresolved", "INV-ROUTE-1", "resolved-iff-available"),
+    ])
+}
+
+test "INV-ROUTE-2 mutation: conflict, applied override, flagged replacement and escalation are caught" {
+    verify.assert_all_break([
+        route_mutant(13u8, "route_conflict_unflagged", "INV-ROUTE-2", "conflict-flagged"),
+        route_mutant(14u8, "route_override_not_first", "INV-ROUTE-2", "override-applied"),
+        route_mutant(15u8, "route_flagged_replaced", "INV-ROUTE-2", "flagged-never-replaced"),
+        route_mutant(16u8, "route_escalation_dropped", "INV-ROUTE-2", "escalation-override"),
     ])
 }
 
@@ -765,7 +858,7 @@ priv fn pause_at(i: u64) -> BudgetPause {
 /// `bug == 0`: the implementation. `1` failover skips the budget pause, `2` escalation skips the
 /// spillover rule, `3` unknown billing treated as included, `4` classification skips the budget
 /// pause, `5` soft pause ignored, `6` unknown price treated as open-weight, `7` Releaser not
-/// treated as a cheap stage.
+/// treated as a cheap stage, `8` script stage attempts a model, `9` permitted attempt denied.
 @derive(Copy)
 struct GuardModel {
     pub bug: u8,
@@ -817,6 +910,10 @@ priv fn mutant_admit(bug: u8, a: Attempt) -> Admission {
     if bug == 5u8 && a.pause == BudgetPause.SoftPaused { x.pause = BudgetPause.Open }
     if bug == 6u8 && a.price == PriceClass.Unknown { x.price = PriceClass.OpenWeight }
     if bug == 7u8 && a.stage == Stage.Releaser { x.allow_payg_frontier_spillover = true }
+    if bug == 8u8 && spec_script_stage(a.stage) { x.stage = Stage.Planner }
+    if bug == 9u8 && !spec_script_stage(a.stage) && a.pause == BudgetPause.Open && !spec_spillover(a) {
+        x.pause = BudgetPause.SoftPaused
+    }
     admit(x)
 }
 
@@ -932,5 +1029,12 @@ test "INV-ROUTE-4 mutation: budget and spillover bypasses are caught" {
         guard_mutant(5u8, "guard_soft_pause", "budget-pause"),
         guard_mutant(6u8, "guard_unknown_price", "spillover-opt-in"),
         guard_mutant(7u8, "guard_releaser_cheap", "spillover-opt-in"),
+    ])
+}
+
+test "INV-ROUTE-4 mutation: script attempts and wrongly denied permitted attempts are caught" {
+    verify.assert_all_break([
+        guard_mutant(8u8, "guard_script_attempts", "script-never-attempts"),
+        guard_mutant(9u8, "guard_permitted_denied", "permitted-runs"),
     ])
 }
