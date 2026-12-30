@@ -10,6 +10,11 @@ namespace mill.console
 /// Width budget for untrusted display cells; `ui.tokens.fit` enforces it.
 pub const TEXT_COLS: u64 = 48u64
 
+/// Hard limits for untrusted text before width fitting: 100 invisible scalars cannot hide
+/// behind zero terminal width, and huge inputs cannot force unbounded allocation or scanning.
+const UNTRUSTED_MAX_SCALARS: u64 = 96u64
+const UNTRUSTED_MAX_SCAN_BYTES: u64 = 2048u64
+
 @derive(Copy, Eq, Show)
 pub enum Filter {
     All,
@@ -182,6 +187,7 @@ pub fn budget_state(plan: mill.budget.Project) -> BudgetState {
     if paused { BudgetState.SoftPaused } else { BudgetState.Open }
 }
 
+/// Formats micro-USD for the console; estimated totals carry an explicit marker (TRD-12).
 pub fn format_cost(cost_micro_usd: u64, estimated: bool) -> str {
     if estimated { "${cost_micro_usd} uUSD (est)" } else { "${cost_micro_usd} uUSD" }
 }
@@ -272,11 +278,91 @@ priv fn meta_cell(text: str) -> Cell {
     Cell { kind: CellKind.Metadata, text: text.clone() }
 }
 
-/// Untrusted text is marked as such and width-clamped with `ui.tokens`; never markup.
+/// End of an OSC/DCS/SOS/PM/APC string sequence (terminated by BEL or ST), bounded to `n`.
+/// Unterminated sequences consume the rest of the scan so no payload leaks into the cell.
+priv fn ansi_string_end(bytes: [u8], from: u64, n: u64) -> u64 {
+    let i: u64 = from
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == 0x07u8 { return i + 1u64 }
+        if b == 0x1Bu8 && i + 1u64 < n && bytes[i + 1u64] == 0x5Cu8 { return i + 2u64 }
+        i = i + 1u64
+    }
+    n
+}
+
+/// End of a CSI sequence: parameter/intermediate bytes until the 0x40..=0x7E final byte.
+priv fn ansi_csi_end(bytes: [u8], from: u64, n: u64) -> u64 {
+    let i: u64 = from
+    while i < n {
+        let b: u8 = bytes[i]
+        if b >= 0x40u8 && b <= 0x7Eu8 { return i + 1u64 }
+        if b < 0x20u8 || b > 0x3Fu8 { return i }
+        i = i + 1u64
+    }
+    n
+}
+
+/// Byte offset after a complete ESC sequence starting at `from`; two-byte escapes skip one scalar.
+priv fn escape_end(s: str, from: u64, n: u64) -> u64 {
+    if from >= n { return n }
+    let bytes: [u8] = s
+    let b: u8 = bytes[from]
+    if b == 0x5Bu8 { return ansi_csi_end(bytes, from + 1u64, n) }
+    if b == 0x5Du8 || b == 0x50u8 || b == 0x58u8 || b == 0x5Eu8 || b == 0x5Fu8 {
+        return ansi_string_end(bytes, from + 1u64, n)
+    }
+    let d: std.text.Decoded = std.text.decode_char_bounded(s, from, n)
+    if d.len == 0u64 { return from + 1u64 }
+    from + d.len
+}
+
+/// Strips terminal escapes/OSC payloads, controls, bidi formatters and invisible format scalars
+/// from untrusted text; collapses line breaks and tabs to single spaces; hard-caps the scanned
+/// bytes and output scalar count. Callers then width-clamp with `ui.tokens.fit`.
+priv fn sanitize_untrusted(s: str) -> str {
+    let total: u64 = s.len()
+    let n: u64 = if total > UNTRUSTED_MAX_SCAN_BYTES { UNTRUSTED_MAX_SCAN_BYTES } else { total }
+    let bytes: [u8] = s
+    let cap: u64 = if n < 128u64 { n } else { 128u64 }
+    let out: str = std.text.with_capacity(cap)
+    let i: u64 = 0u64
+    let emitted: u64 = 0u64
+    let pending_space: bool = false
+    while i < n && emitted < UNTRUSTED_MAX_SCALARS {
+        let d: std.text.Decoded = std.text.decode_char_bounded(s, i, n)
+        let cp: u32 = d.c
+        let step: u64 = if d.len == 0u64 { 1u64 } else { d.len }
+        if cp == 0x1Bu32 {
+            i = escape_end(s, i + step, n)
+        } else if cp == 0x9Bu32 {
+            i = ansi_csi_end(bytes, i + step, n)
+        } else if cp == 0x90u32 || cp == 0x98u32 || cp == 0x9Du32 || cp == 0x9Eu32 || cp == 0x9Fu32 {
+            i = ansi_string_end(bytes, i + step, n)
+        } else if cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Bu32 || cp == 0x0Cu32
+            || cp == 0x0Du32 || cp == 0x85u32 || cp == 0x2028u32 || cp == 0x2029u32 {
+            pending_space = true
+            i = i + step
+        } else if std.text.is_term_hazard(cp) || ui.tokens.is_hidden_or_control(cp) {
+            i = i + step
+        } else {
+            if pending_space && emitted > 0u64 { out.push(" ") }
+            pending_space = false
+            std.text.push_scalar(mut out, cp)
+            emitted = emitted + 1u64
+            i = i + step
+        }
+    }
+    out
+}
+
+/// Untrusted text is marked as such, sanitized (no terminal escapes, controls, bidi or invisible
+/// format scalars), and width-clamped with `ui.tokens`; never markup.
 priv fn untrusted_cell(text: str) -> Cell {
+    let clean: str = sanitize_untrusted(text)
     Cell {
         kind: CellKind.Untrusted,
-        text: ui.tokens.fit(text, TEXT_COLS, ui.tokens.Cut.Middle),
+        text: ui.tokens.fit(clean, TEXT_COLS, ui.tokens.Cut.Middle),
     }
 }
 
@@ -405,9 +491,9 @@ priv fn budgets_section(dashboard: Dashboard) -> Section {
         let cells: Vec<Cell> = [
             project,
             meta_cell(budget_state_label(state)),
-            meta_cell(format_cost(row.plan.daily.spent, false)),
+            meta_cell(format_cost(row.plan.daily.spent, row.plan.daily.has_estimated)),
             meta_cell(cap_label(row.plan.daily.hard)),
-            meta_cell(format_cost(row.plan.monthly.spent, false)),
+            meta_cell(format_cost(row.plan.monthly.spent, row.plan.monthly.has_estimated)),
             meta_cell(cap_label(row.plan.monthly.hard)),
         ].to_vec()
         rows.push(ScreenRow { cells: cells, action: Option.None, selected: false })
