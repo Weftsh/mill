@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.jobs
+
+// Job identity, delivery dedupe and lease lifecycle (docs/trd/03-control-plane.md, INV-JOB-2).
+// In-memory and pure; the Postgres store must apply each operation in one transaction.
+
+@derive(Copy, Eq, Show)
+pub enum JobKind {
+    Issue,
+    Pr,
+    Schedule,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum JobState {
+    Queued,
+    Leased,
+    Running,
+    Succeeded,
+    Failed,
+    TimedOut,
+    Cancelled,
+    Skipped,
+    EnvironmentFailed,
+}
+
+/// `lease_epoch` is the fencing token of the latest lease. It only grows for a `job_key`, also
+/// across successive jobs, so a holder of an older lease can never act on a newer one.
+@derive(Copy, Eq, Hash, Show)
+pub struct Job {
+    pub state: JobState,
+    pub lease_epoch: u64,
+    pub requeued: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Intake {
+    Created,
+    DuplicateDelivery,
+    ActiveJobExists,
+}
+
+priv fn key_part_ok(part: str) -> bool {
+    !part.is_empty() && !part.contains(":")
+}
+
+/// `repo:kind:number:stage:head_sha_or_schedule_slot`. Returns None for input that would make two
+/// different jobs share a key: an empty part, or `:` in the repo or stage. The last part may
+/// contain `:` (schedule timestamps). The caller passes the repo name in one canonical casing.
+pub fn job_key(repo: str, kind: JobKind, number: u64, stage: str, head_sha_or_slot: str) -> Option<str> {
+    if !key_part_ok(repo) || !key_part_ok(stage) || head_sha_or_slot.is_empty() { return Option.None }
+    let kind_name: str = match kind {
+        JobKind.Issue => "issue",
+        JobKind.Pr => "pr",
+        JobKind.Schedule => "schedule",
+    }
+    Option.Some { value: "${repo}:${kind_name}:${number}:${stage}:${head_sha_or_slot}" }
+}
+
+pub fn is_active(state: JobState) -> bool {
+    state is JobState.Queued | JobState.Leased | JobState.Running
+}
+
+/// True only while `epoch` names the job's live lease.
+pub fn holds_lease(job: Job, epoch: u64) -> bool {
+    (job.state is JobState.Leased | JobState.Running) && job.lease_epoch == epoch
+}
+
+pub fn new_job(prior_epoch: u64) -> Job {
+    Job { state: JobState.Queued, lease_epoch: prior_epoch, requeued: false }
+}
+
+pub fn grant(job: Job) -> Option<Job> {
+    if !(job.state is JobState.Queued) { return Option.None }
+    Option.Some { value: Job { state: JobState.Leased, lease_epoch: job.lease_epoch + 1u64, requeued: job.requeued } }
+}
+
+pub fn start(job: Job, epoch: u64) -> Option<Job> {
+    if !holds_lease(job, epoch) || !(job.state is JobState.Leased) { return Option.None }
+    Option.Some { value: Job { state: JobState.Running, lease_epoch: job.lease_epoch, requeued: job.requeued } }
+}
+
+/// The first expiry requeues the job. The second ends it as `TimedOut`, which the coordinator
+/// sweep picks up. An expiry for an older lease is ignored.
+pub fn expire(job: Job, epoch: u64) -> Option<Job> {
+    if !holds_lease(job, epoch) { return Option.None }
+    let next: JobState = if job.requeued { JobState.TimedOut } else { JobState.Queued }
+    Option.Some { value: Job { state: next, lease_epoch: job.lease_epoch, requeued: true } }
+}
+
+/// Ends a leased or running job on behalf of the live lease holder. `Succeeded` requires
+/// `Running`; non-terminal outcomes and `Skipped` are refused.
+pub fn complete(job: Job, epoch: u64, outcome: JobState) -> Option<Job> {
+    if !holds_lease(job, epoch) { return Option.None }
+    let allowed: bool = match outcome {
+        JobState.Succeeded => job.state is JobState.Running,
+        JobState.Failed | JobState.TimedOut | JobState.Cancelled | JobState.EnvironmentFailed => true,
+        JobState.Queued | JobState.Leased | JobState.Running | JobState.Skipped => false,
+    }
+    if !allowed { return Option.None }
+    Option.Some { value: Job { state: outcome, lease_epoch: job.lease_epoch, requeued: job.requeued } }
+}
+
+/// Cancels or skips a job that no worker holds.
+pub fn close_queued(job: Job, outcome: JobState) -> Option<Job> {
+    if !(job.state is JobState.Queued) || !(outcome is JobState.Cancelled | JobState.Skipped) { return Option.None }
+    Option.Some { value: Job { state: outcome, lease_epoch: job.lease_epoch, requeued: job.requeued } }
+}
+
+/// Seen delivery IDs and the latest job per `job_key`.
+pub struct JobQueue {
+    priv deliveries: std.Set<str>,
+    priv jobs: std.Map<str, Job>,
+}
+
+pub fn JobQueue.new() -> JobQueue {
+    JobQueue { deliveries: std.Set.new<str>(), jobs: std.Map.new<str, Job>() }
+}
+
+pub fn JobQueue.job(q: JobQueue, key: str) -> Option<Job> {
+    q.jobs.lookup(key.clone())
+}
+
+/// Every delivery ID is recorded, including one dropped because a job was already active, so its
+/// redelivery after that job ends still does nothing.
+pub fn JobQueue.deliver(mut q: JobQueue, delivery_id: str, key: str) -> Intake {
+    if !q.deliveries.insert(delivery_id.clone()) { return Intake.DuplicateDelivery }
+    let prior_epoch: u64 = match q.job(key) {
+        Option.Some { value } => {
+            if is_active(value.state) { return Intake.ActiveJobExists }
+            value.lease_epoch
+        }
+        Option.None => 0u64,
+    }
+    q.jobs.insert(key.clone(), new_job(prior_epoch))
+    Intake.Created
+}
+
+priv fn JobQueue.store(mut q: JobQueue, key: str, next: Option<Job>) -> bool {
+    match next {
+        Option.Some { value } => {
+            q.jobs.insert(key.clone(), value)
+            true
+        }
+        Option.None => false,
+    }
+}
+
+/// Leases the queued job and returns the fencing token the worker must present afterwards.
+pub fn JobQueue.grant(mut q: JobQueue, key: str) -> Option<u64> {
+    let .Some { value: job } = q.job(key) else { return Option.None }
+    let .Some { value: leased } = grant(job) else { return Option.None }
+    q.jobs.insert(key.clone(), leased)
+    Option.Some { value: leased.lease_epoch }
+}
+
+pub fn JobQueue.start(mut q: JobQueue, key: str, epoch: u64) -> bool {
+    let .Some { value: job } = q.job(key) else { return false }
+    q.store(key, start(job, epoch))
+}
+
+pub fn JobQueue.expire(mut q: JobQueue, key: str, epoch: u64) -> bool {
+    let .Some { value: job } = q.job(key) else { return false }
+    q.store(key, expire(job, epoch))
+}
+
+pub fn JobQueue.complete(mut q: JobQueue, key: str, epoch: u64, outcome: JobState) -> bool {
+    let .Some { value: job } = q.job(key) else { return false }
+    q.store(key, complete(job, epoch, outcome))
+}
+
+pub fn JobQueue.close_queued(mut q: JobQueue, key: str, outcome: JobState) -> bool {
+    let .Some { value: job } = q.job(key) else { return false }
+    q.store(key, close_queued(job, outcome))
+}

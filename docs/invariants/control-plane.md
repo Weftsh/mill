@@ -11,7 +11,7 @@ depends_on: [TRD-03, TRD-10, TRD-11]
 | ID | Invariant | Kind | Target | Status |
 |---|---|---|---|---|
 | INV-JOB-1 | A job is created only for a valid label/cron transition; a deterministic script stage creates no model-routing row and a model stage always has a chain. | M | job intake model | planned |
-| INV-JOB-2 | For a fixed `job_key`, at most one job is queued/leased/running; duplicate deliveries are idempotent and an expired lease requeues once, then is caught by the coordinator sweep. | M | job lifecycle + dedupe model | planned |
+| INV-JOB-2 | For a fixed `job_key`, at most one job is queued/leased/running; duplicate deliveries are idempotent and an expired lease requeues once, then is caught by the coordinator sweep. | M | `src/jobs_verify.blood` (job lifecycle + dedupe model) | core model proved + implementation transition equivalence; Postgres store and coordinator sweep pending |
 | INV-JOB-3 | `stop-all` blocks new work except Deploy watcher, Questions and Scoreboard; `hold` items are skipped; `urgent` is selected before normal; `needs-human` is not auto-started. | M | stop/hold scheduler model | planned |
 | INV-META-1 | No API response, Postgres row, log or analytics event contains transcript, diff, log-tail or session-content fields; source proxy responses are `no-store`, bounded to the request and never persisted. | T | DB/API/log acceptance scan | planned |
 | INV-META-2 | When the owning worker is offline or removed, source-view requests return metadata plus “source unavailable” and never fall back to cached content. | T | console proxy test | planned |
