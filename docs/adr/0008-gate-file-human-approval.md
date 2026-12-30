@@ -16,6 +16,6 @@ Merger refuses to merge a PR that changes any protected gate path without an app
 ## Consequences
 
 - Humans must review gate changes; routine Builder PRs merge unchanged.
-- `merge.py` needs a machine-checkable list of protected paths and an approval parser that excludes bots, configured review/QA automation identities and stale approvals.
+- `merge.py` needs a machine-checkable list of protected paths and an approval parser that excludes bots, configured review/QA automation identities and stale approvals. The control plane keeps a non-secret registry of current and rotated Review/QA identity IDs; if the registry or identity lookup is unavailable, the gate fails closed.
 - Invariant `INV-GATE-1` is model-checked: no merge of protected-path change without a valid human approval on current head.
 - Branch rules requiring CI and the factory check plus CODEOWNERS are still recommended defense in depth.
