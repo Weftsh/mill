@@ -20,6 +20,7 @@ pub enum ScreenKind {
 @derive(Copy, Eq, Show)
 pub enum TuiMsg {
     Show(ScreenKind),
+    SelectBudget(u64),
     Console(mill.console.Msg),
 }
 
@@ -28,17 +29,37 @@ pub struct AppState {
     pub console: mill.console.Model,
     pub tokens: mill.broker.ControlPlaneTokens,
     pub screen: ScreenKind,
+    pub selected_budget: Option<u64>,
 }
 
 pub fn new_state(move console: mill.console.Model, move tokens: mill.broker.ControlPlaneTokens) -> AppState {
-    AppState { console: console, tokens: tokens, screen: ScreenKind.Runs }
+    AppState {
+        console: console,
+        tokens: tokens,
+        screen: ScreenKind.Runs,
+        selected_budget: Option.None,
+    }
 }
 
-/// Pure message transition: screen navigation and console `Msg` forwarding.
+priv fn has_budget(model: mill.console.Model, project_id: u64) -> bool {
+    let n: u64 = model.dashboard.budgets.len()
+    for i in 0u64..n {
+        if model.dashboard.budgets[i].project_id == project_id { return true }
+    }
+    false
+}
+
+/// Pure message transition: screen navigation, budget targeting and console `Msg` forwarding.
 pub fn update(mut state: AppState, move msg: TuiMsg) -> tui.Action {
     match move msg {
         TuiMsg.Show(next) => {
             state.screen = next
+            tui.Action.Redraw
+        },
+        TuiMsg.SelectBudget(project_id) => {
+            if has_budget(state.console, project_id) {
+                state.selected_budget = Option.Some { value: project_id }
+            }
             tui.Action.Redraw
         },
         TuiMsg.Console(inner) => {
@@ -48,30 +69,38 @@ pub fn update(mut state: AppState, move msg: TuiMsg) -> tui.Action {
     }
 }
 
-priv fn first_paused_project(model: mill.console.Model) -> Option<u64> {
-    let n: u64 = model.dashboard.budgets.len()
-    for i in 0u64..n {
-        let row = model.dashboard.budgets[i]
-        if mill.console.budget_state(row.plan) == mill.console.BudgetState.SoftPaused {
-            return Option.Some { value: row.project_id }
-        }
-    }
-    Option.None
-}
-
-/// Resumes the first soft-paused budget, if any, through the console view model.
-priv fn resume_first_paused(mut state: AppState) -> bool {
-    match first_paused_project(state.console) {
-        Option.Some { value: project_id } => {
-            mill.console.update(mut state.console, mill.console.Msg.ResumeBudget(project_id))
-            true
-        },
+priv fn is_selected_budget(selected: Option<u64>, project_id: u64) -> bool {
+    match selected {
+        Option.Some { value: id } => id == project_id,
         Option.None => false,
     }
 }
 
+/// Returns the visibly selected budget's project id only when it is soft paused, so `r` targets
+/// one known row on the Budgets screen instead of sweeping paused projects from other screens.
+priv fn selected_paused_project(model: mill.console.Model, selected: Option<u64>) -> Option<u64> {
+    match selected {
+        Option.Some { value: project_id } => {
+            let n: u64 = model.dashboard.budgets.len()
+            for i in 0u64..n {
+                let row = model.dashboard.budgets[i]
+                if row.project_id == project_id {
+                    if mill.console.budget_state(row.plan) == mill.console.BudgetState.SoftPaused {
+                        return Option.Some { value: project_id }
+                    }
+                    return Option.None
+                }
+            }
+            Option.None
+        },
+        Option.None => Option.None,
+    }
+}
+
 /// Key handling for events not consumed by a focused widget (buttons keep Enter/Space/click).
-/// `q` quits; `1`/`2`/`3` switch screens; `a`/`f`/`c`/`r` act on the view model.
+/// Navigation (`q`, `1`/`2`/`3`) is global; Runs actions (`a`/`f`/`c`) and the Budgets resume
+/// hotkey (`r`, selected soft-paused budget only) are scoped to their screen so stray typing on
+/// Onboarding cannot mutate console state or dispatch.
 pub fn on(mut state: AppState, ev: terminal.Event) -> tui.Action {
     if tui.matches_chord(tui.chord('q', 0u8), ev) { return tui.Action.Quit }
     if tui.matches_chord(tui.chord('1', 0u8), ev) {
@@ -86,25 +115,39 @@ pub fn on(mut state: AppState, ev: terminal.Event) -> tui.Action {
         state.screen = ScreenKind.Onboarding
         return tui.Action.Redraw
     }
-    if tui.matches_chord(tui.chord('a', 0u8), ev) {
-        mill.console.update(mut state.console, mill.console.Msg.Filter(mill.console.Filter.All))
-        return tui.Action.Redraw
-    }
-    if tui.matches_chord(tui.chord('f', 0u8), ev) {
-        mill.console.update(mut state.console, mill.console.Msg.Filter(mill.console.Filter.State(mill.jobs.JobState.Failed)))
-        return tui.Action.Redraw
-    }
-    if tui.matches_chord(tui.chord('c', 0u8), ev) {
-        mill.console.update(mut state.console, mill.console.Msg.ClearSelection)
-        return tui.Action.Redraw
-    }
-    if tui.matches_chord(tui.chord('r', 0u8), ev) {
-        if resume_first_paused(mut state) { return tui.Action.Redraw }
-        return tui.Action.None
+    match state.screen {
+        ScreenKind.Runs => {
+            if tui.matches_chord(tui.chord('a', 0u8), ev) {
+                mill.console.update(mut state.console, mill.console.Msg.Filter(mill.console.Filter.All))
+                return tui.Action.Redraw
+            }
+            if tui.matches_chord(tui.chord('f', 0u8), ev) {
+                mill.console.update(mut state.console, mill.console.Msg.Filter(mill.console.Filter.State(mill.jobs.JobState.Failed)))
+                return tui.Action.Redraw
+            }
+            if tui.matches_chord(tui.chord('c', 0u8), ev) {
+                mill.console.update(mut state.console, mill.console.Msg.ClearSelection)
+                return tui.Action.Redraw
+            }
+        },
+        ScreenKind.Budgets => {
+            if tui.matches_chord(tui.chord('r', 0u8), ev) {
+                match selected_paused_project(state.console, state.selected_budget) {
+                    Option.Some { value: project_id } => {
+                        mill.console.update(mut state.console, mill.console.Msg.ResumeBudget(project_id))
+                        return tui.Action.Redraw
+                    },
+                    Option.None => return tui.Action.None,
+                }
+            }
+        },
+        ScreenKind.Onboarding => {},
     }
     tui.Action.None
 }
 
+/// Safe text leaf for all console cells: `Untrusted` cells always go through `text_untrusted`,
+/// including a second sanitization pass if a caller supplies raw text.
 priv fn draw_cell<Msg>(mut v: tui.View<Msg>, cell: mill.console.Cell) {
     if cell.kind == mill.console.CellKind.Untrusted {
         v.text_untrusted(cell.text)
@@ -130,6 +173,8 @@ priv fn draw_header(mut v: tui.View<TuiMsg>) {
 }
 
 priv fn draw_nav(mut v: tui.View<TuiMsg>, active: ScreenKind) {
+    let th = v.theme()
+    let wide: bool = v.width() >= 120u16
     v.row_keyed("nav", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1)) { v =>
         v.button("tab-runs", "Runs", TuiMsg.Show(ScreenKind.Runs),
             emphasis: if active == ScreenKind.Runs { .Primary } else { .Secondary })
@@ -137,31 +182,129 @@ priv fn draw_nav(mut v: tui.View<TuiMsg>, active: ScreenKind) {
             emphasis: if active == ScreenKind.Budgets { .Primary } else { .Secondary })
         v.button("tab-onboarding", "Onboarding/Tokens", TuiMsg.Show(ScreenKind.Onboarding),
             emphasis: if active == ScreenKind.Onboarding { .Primary } else { .Secondary })
-        v.spacer(.Fill, .fixed(1))
-        v.text("1 Runs  2 Budgets  3 Tokens  f Failed  c Clear  r Resume  q Quit",
-            foreground: v.theme().quiet.foreground)
+        if wide {
+            v.spacer(.Fill, .fixed(1))
+            v.text("1 Runs  2 Budgets  3 Tokens  f Failed  c Clear  r Resume  q Quit",
+                foreground: th.quiet.foreground)
+        }
+    }
+}
+
+priv fn draw_filter_chip(mut v: tui.View<TuiMsg>, action: mill.console.Action, index: u64, current: bool) {
+    let th = v.theme()
+    v.row_keyed("filter-${index}", width: .Hug, height: .fixed(1), padding: .x(1),
+        focusable: true, background: if current { th.selected } else { ui.tokens.PackedColor.default() },
+        hover_background: th.selected,
+        selected: current) { v =>
+        v.on_click(TuiMsg.Console(action.msg))
+        draw_cell(mut v, action.label)
     }
 }
 
 priv fn draw_filters(state: AppState, mut v: tui.View<TuiMsg>) {
     let view = mill.console.screen(state.console)
-    let th = v.theme()
-    v.row_keyed("filters", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1)) { v =>
-        v.text("Filter:", foreground: th.quiet.foreground)
-        let n: u64 = view.filters.len()
-        for i in 0u64..n {
-            let action = view.filters[i]
-            let current: bool = filter_matches(action.msg, state.console.filter)
-            v.row_keyed("filter-${i}", width: .Hug, height: .fixed(1), padding: .x(1),
-                focusable: true, background: if current { th.selected } else { ui.tokens.PackedColor.default() },
-                hover_background: th.selected,
-                selected: current) { v =>
-                v.on_click(TuiMsg.Console(action.msg))
-                if action.label.kind == mill.console.CellKind.Untrusted {
-                    v.text_untrusted(action.label.text)
-                } else {
-                    v.text(action.label.text)
+    let n: u64 = view.filters.len()
+    let cols: u64 = v.width().to_u64()
+    let available: u64 = if cols > 2u64 { cols - 2u64 } else { 1u64 }
+    let row_for: Vec<u64> = Vec.with_capacity<u64>(if n == 0u64 { 1u64 } else { n })
+    let row: u64 = 0u64
+    let used: u64 = 0u64
+    for i in 0u64..n {
+        let chip_w: u64 = std.text.str_width(view.filters[i].label.text) + 2u64
+        if used > 0u64 && used + 1u64 + chip_w > available {
+            row = row + 1u64
+            used = 0u64
+        }
+        row_for.push(row)
+        used = if used == 0u64 { chip_w } else { used + 1u64 + chip_w }
+    }
+    let row_count: u64 = if n == 0u64 { 0u64 } else { row + 1u64 }
+    // Unkeyed wrapping rows keep each chip id directly under `filters` while stacking chips that
+    // would otherwise be clipped in narrow terminals, so every project name stays readable.
+    v.col_keyed("filters", width: .Fill, height: .Hug, gap: 0, padding: .x(1)) { v =>
+        for r in 0u64..row_count {
+            v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                for i in 0u64..n {
+                    if row_for[i] == r {
+                        let action = view.filters[i]
+                        let current: bool = filter_matches(action.msg, state.console.filter)
+                        draw_filter_chip(mut v, action, i, current)
+                    }
                 }
+            }
+        }
+    }
+}
+
+priv fn draw_wide_jobs(section: mill.console.Section, mut v: tui.View<TuiMsg>) {
+    let th = v.theme()
+    v.row_keyed("jobs-header", width: .Fill, height: .fixed(1)) { v =>
+        for i in 0u64..section.header.len() {
+            if i > 0u64 { v.text(" | ", foreground: th.faint.foreground) }
+            draw_cell(mut v, section.header[i])
+        }
+    }
+    let n: u64 = section.rows.len()
+    for i in 0u64..n {
+        let row = section.rows[i]
+        v.row_keyed("job-${i}", width: .Fill, height: .fixed(1), padding: .x(0),
+            focusable: row.action is Option.Some,
+            background: if row.selected { th.selected } else { ui.tokens.PackedColor.default() },
+            hover_background: th.selected, selected: row.selected) { v =>
+            match row.action {
+                Option.Some { value: action } => v.on_click(TuiMsg.Console(action)),
+                Option.None => {},
+            }
+            v.text(if row.selected { "> " } else { "  " })
+            for j in 0u64..row.cells.len() {
+                if j > 0u64 { v.text(" | ", foreground: th.faint.foreground) }
+                draw_cell(mut v, row.cells[j])
+            }
+        }
+    }
+}
+
+priv fn draw_compact_jobs(section: mill.console.Section, mut v: tui.View<TuiMsg>) {
+    let th = v.theme()
+    let n: u64 = section.rows.len()
+    for i in 0u64..n {
+        let row = section.rows[i]
+        v.col_keyed("job-${i}", width: .Fill, height: .Hug, gap: 0,
+            focusable: row.action is Option.Some,
+            background: if row.selected { th.selected } else { ui.tokens.PackedColor.default() },
+            hover_background: th.selected, selected: row.selected) { v =>
+            match row.action {
+                Option.Some { value: action } => v.on_click(TuiMsg.Console(action)),
+                Option.None => {},
+            }
+            // Priority line keeps cost/estimated marker near the start so narrow columns never cut it.
+            v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                v.text(if row.selected { "> " } else { "  " })
+                draw_cell(mut v, row.cells[0u64])
+                draw_cell(mut v, row.cells[8u64])
+                draw_cell(mut v, row.cells[3u64])
+                draw_cell(mut v, row.cells[4u64])
+                draw_cell(mut v, row.cells[9u64])
+                v.text("f", foreground: th.faint.foreground)
+                draw_cell(mut v, row.cells[10u64])
+            }
+            v.row(width: .Fill, height: .fixed(1)) { v =>
+                v.text("  Project: ", foreground: th.quiet.foreground)
+                draw_cell(mut v, row.cells[1u64])
+            }
+            v.row(width: .Fill, height: .fixed(1)) { v =>
+                v.text("  Run: ", foreground: th.quiet.foreground)
+                draw_cell(mut v, row.cells[2u64])
+            }
+            v.row(width: .Fill, height: .fixed(1)) { v =>
+                v.text("  Model: ", foreground: th.quiet.foreground)
+                draw_cell(mut v, row.cells[5u64])
+            }
+            v.row(width: .Fill, height: .fixed(1)) { v =>
+                v.text("  Provider: ", foreground: th.quiet.foreground)
+                draw_cell(mut v, row.cells[6u64])
+                v.text("  Tokens: ", foreground: th.quiet.foreground)
+                draw_cell(mut v, row.cells[7u64])
             }
         }
     }
@@ -171,35 +314,17 @@ priv fn draw_jobs_section(state: AppState, mut v: tui.View<TuiMsg>) {
     let view = mill.console.screen(state.console)
     let section = view.sections[1u64]
     let th = v.theme()
+    let compact: bool = v.width() < 130u16
     v.col_keyed("jobs-section", width: .Fill, height: .Hug, gap: 0) { v =>
         v.text(section.title.text, foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
         if section.rows.len() == 0u64 {
             v.text("No jobs match this filter.", foreground: th.quiet.foreground)
             return
         }
-        v.row_keyed("jobs-header", width: .Fill, height: .fixed(1)) { v =>
-            for i in 0u64..section.header.len() {
-                if i > 0u64 { v.text(" | ", foreground: th.faint.foreground) }
-                draw_cell(mut v, section.header[i])
-            }
-        }
-        let n: u64 = section.rows.len()
-        for i in 0u64..n {
-            let row = section.rows[i]
-            v.row_keyed("job-${i}", width: .Fill, height: .fixed(1), padding: .x(0),
-                focusable: row.action is Option.Some,
-                background: if row.selected { th.selected } else { ui.tokens.PackedColor.default() },
-                hover_background: th.selected, selected: row.selected) { v =>
-                match row.action {
-                    Option.Some { value: action } => v.on_click(TuiMsg.Console(action)),
-                    Option.None => {},
-                }
-                v.text(if row.selected { "> " } else { "  " })
-                for j in 0u64..row.cells.len() {
-                    if j > 0u64 { v.text(" | ", foreground: th.faint.foreground) }
-                    draw_cell(mut v, row.cells[j])
-                }
-            }
+        if compact {
+            draw_compact_jobs(section, mut v)
+        } else {
+            draw_wide_jobs(section, mut v)
         }
     }
 }
@@ -208,14 +333,18 @@ priv fn draw_summary(state: AppState, mut v: tui.View<TuiMsg>) {
     let view = mill.console.screen(state.console)
     let summary = view.sections[4u64]
     let th = v.theme()
-    v.row_keyed("summary", width: .Fill, height: .fixed(1), gap: 2, padding: .x(1)) { v =>
-        v.text(summary.title.text, foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
-        for i in 0u64..summary.rows.len() {
-            let row = summary.rows[i]
-            v.text("${row.cells[0u64].text}: ${row.cells[1u64].text}", foreground: th.quiet.foreground)
+    v.col_keyed("summary", width: .Fill, height: .Hug, gap: 0, padding: .x(1)) { v =>
+        v.row(width: .Fill, height: .fixed(1), gap: 2) { v =>
+            v.text(summary.title.text, foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
+            for i in 0u64..summary.rows.len() {
+                let row = summary.rows[i]
+                v.text("${row.cells[0u64].text}: ${row.cells[1u64].text}", foreground: th.quiet.foreground)
+            }
         }
         if state.console.selected is Option.Some {
-            v.button("clear-selection", "Clear selection", TuiMsg.Console(mill.console.Msg.ClearSelection))
+            v.row(width: .Fill, height: .fixed(1)) { v =>
+                v.button("clear-selection", "Clear selection", TuiMsg.Console(mill.console.Msg.ClearSelection))
+            }
         }
     }
 }
@@ -232,48 +361,105 @@ priv fn draw_runs_screen(state: AppState, mut v: tui.View<TuiMsg>) {
     }
 }
 
+priv fn budget_resume_label(plan: mill.budget.Project) -> str {
+    if plan.daily.gate == mill.budget.SoftGate.Clear
+        && plan.monthly.gate == mill.budget.SoftGate.Paused {
+        "Resume monthly"
+    } else {
+        "Resume budget"
+    }
+}
+
 priv fn draw_budgets_screen(state: AppState, mut v: tui.View<TuiMsg>) {
     let view = mill.console.screen(state.console)
     let section = view.sections[3u64]
     let th = v.theme()
+    let compact: bool = v.width() < 130u16
     v.col_keyed("budgets", width: .Fill, height: .Fill, gap: 1) { v =>
         v.col_keyed("budgets-hint", width: .Fill, height: .Hug, padding: .x(1)) { v =>
-            v.text("Budgets: (est) marks estimated spend. Resume a soft-paused budget to allow dispatch again.",
+            v.text("Budgets: (est) = estimated. Select a paused budget, then r resumes it.",
                 foreground: th.quiet.foreground)
         }
         v.scroll("budgets-scroll", width: .Fill, height: .Fill) { v =>
             v.col_keyed("budgets-content", width: .Fill, height: .Hug, gap: 0, padding: .x(1)) { v =>
                 v.text(section.title.text, foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
-                v.row_keyed("budgets-header", width: .Fill, height: .fixed(1)) { v =>
-                    for i in 0u64..section.header.len() {
-                        if i > 0u64 { v.text(" | ", foreground: th.faint.foreground) }
-                        draw_cell(mut v, section.header[i])
-                    }
-                    v.text(" | Action", foreground: th.faint.foreground)
-                }
                 let n: u64 = section.rows.len()
-                for i in 0u64..n {
-                    let row = section.rows[i]
-                    let project_id: u64 = state.console.dashboard.budgets[i].project_id
-                    let state_label: mill.console.BudgetState = mill.console.budget_state(state.console.dashboard.budgets[i].plan)
-                    v.row_keyed("budget-${i}", width: .Fill, height: .fixed(1), gap: 0) { v =>
-                        for j in 0u64..row.cells.len() {
-                            if j > 0u64 { v.text(" | ", foreground: th.faint.foreground) }
-                            draw_cell(mut v, row.cells[j])
-                        }
-                        v.text(" | ", foreground: th.faint.foreground)
-                        if state_label == mill.console.BudgetState.SoftPaused {
-                            let plan = state.console.dashboard.budgets[i].plan
-                            let label: str = if plan.daily.gate == mill.budget.SoftGate.Clear
-                                && plan.monthly.gate == mill.budget.SoftGate.Paused {
-                                "Resume monthly"
-                            } else {
-                                "Resume budget"
+                if compact {
+                    for i in 0u64..n {
+                        let row = section.rows[i]
+                        let budget_row = state.console.dashboard.budgets[i]
+                        let project_id: u64 = budget_row.project_id
+                        let plan = budget_row.plan
+                        let state_label: mill.console.BudgetState = mill.console.budget_state(plan)
+                        let selected: bool = is_selected_budget(state.selected_budget, project_id)
+                        v.col_keyed("budget-${i}", width: .Fill, height: .Hug, gap: 0,
+                            focusable: true,
+                            background: if selected { th.selected } else { ui.tokens.PackedColor.default() },
+                            hover_background: th.selected, selected: selected) { v =>
+                            v.on_click(TuiMsg.SelectBudget(project_id))
+                            v.row(width: .Fill, height: .fixed(1)) { v =>
+                                v.text(if selected { "> " } else { "  " })
+                                v.text("Project: ", foreground: th.quiet.foreground)
+                                draw_cell(mut v, row.cells[0u64])
                             }
-                            v.button("resume-${project_id}", label, TuiMsg.Console(mill.console.Msg.ResumeBudget(project_id)),
-                                emphasis: .Primary)
-                        } else {
-                            v.text("-", foreground: th.faint.foreground)
+                            v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                                v.text("  State: ", foreground: th.quiet.foreground)
+                                draw_cell(mut v, row.cells[1u64])
+                                if state_label == mill.console.BudgetState.SoftPaused {
+                                    v.button("resume-${project_id}", budget_resume_label(plan),
+                                        TuiMsg.Console(mill.console.Msg.ResumeBudget(project_id)),
+                                        emphasis: .Primary)
+                                } else {
+                                    v.text("-", foreground: th.faint.foreground)
+                                }
+                            }
+                            v.row(width: .Fill, height: .fixed(1)) { v =>
+                                v.text("  Daily spent: ", foreground: th.quiet.foreground)
+                                draw_cell(mut v, row.cells[2u64])
+                                v.text("  cap: ", foreground: th.quiet.foreground)
+                                draw_cell(mut v, row.cells[3u64])
+                            }
+                            v.row(width: .Fill, height: .fixed(1)) { v =>
+                                v.text("  Monthly spent: ", foreground: th.quiet.foreground)
+                                draw_cell(mut v, row.cells[4u64])
+                                v.text("  cap: ", foreground: th.quiet.foreground)
+                                draw_cell(mut v, row.cells[5u64])
+                            }
+                        }
+                    }
+                } else {
+                    v.row_keyed("budgets-header", width: .Fill, height: .fixed(1)) { v =>
+                        for i in 0u64..section.header.len() {
+                            if i > 0u64 { v.text(" | ", foreground: th.faint.foreground) }
+                            draw_cell(mut v, section.header[i])
+                        }
+                        v.text(" | Action", foreground: th.faint.foreground)
+                    }
+                    for i in 0u64..n {
+                        let row = section.rows[i]
+                        let budget_row = state.console.dashboard.budgets[i]
+                        let project_id: u64 = budget_row.project_id
+                        let plan = budget_row.plan
+                        let state_label: mill.console.BudgetState = mill.console.budget_state(plan)
+                        let selected: bool = is_selected_budget(state.selected_budget, project_id)
+                        v.row_keyed("budget-${i}", width: .Fill, height: .fixed(1), gap: 0,
+                            focusable: true,
+                            background: if selected { th.selected } else { ui.tokens.PackedColor.default() },
+                            hover_background: th.selected, selected: selected) { v =>
+                            v.on_click(TuiMsg.SelectBudget(project_id))
+                            v.text(if selected { "> " } else { "  " })
+                            for j in 0u64..row.cells.len() {
+                                if j > 0u64 { v.text(" | ", foreground: th.faint.foreground) }
+                                draw_cell(mut v, row.cells[j])
+                            }
+                            v.text(" | ", foreground: th.faint.foreground)
+                            if state_label == mill.console.BudgetState.SoftPaused {
+                                v.button("resume-${project_id}", budget_resume_label(plan),
+                                    TuiMsg.Console(mill.console.Msg.ResumeBudget(project_id)),
+                                    emphasis: .Primary)
+                            } else {
+                                v.text("-", foreground: th.faint.foreground)
+                            }
                         }
                     }
                 }
