@@ -43,6 +43,41 @@ priv fn model_price(model: u8) -> PriceTable {
     }
 }
 
+priv fn v2_input_rate_per_million(model: u8) -> u64 {
+    if model == 0u8 { 1_000_000u64 } else { 2_000_000u64 }
+}
+
+priv fn v2_cached_rate_per_million(_model: u8) -> u64 {
+    1_000_000u64
+}
+
+priv fn v2_output_rate_per_million(model: u8) -> u64 {
+    if model == 0u8 { 2_000_000u64 } else { 3_000_000u64 }
+}
+
+priv fn model_price_v2(model: u8) -> PriceTable {
+    PriceTable {
+        model: model_name(model),
+        version: "v2",
+        effective_from: 0u64,
+        effective_until: Option.None,
+        input_rate: v2_input_rate_per_million(model),
+        cached_rate: v2_cached_rate_per_million(model),
+        output_rate: v2_output_rate_per_million(model),
+    }
+}
+
+priv fn model_price_version(model: u8, price_v: u8) -> PriceTable {
+    if price_v == 2u8 { model_price_v2(model) } else { model_price(model) }
+}
+
+priv fn model_price_window(model: u8, price_v: u8, from: u64, until: Option<u64>) -> PriceTable {
+    let t: PriceTable = model_price_version(model, price_v)
+    t.effective_from = from
+    t.effective_until = until
+    t
+}
+
 priv fn model_ctx() -> RunContext {
     RunContext {
         run: RunId { raw: 1u64 },
@@ -67,6 +102,9 @@ priv fn model_ctx() -> RunContext {
 /// `bug == 8`: usage key ignores the attempt.
 /// `bug == 9`: finishing a reported attempt adds an extra estimated charge.
 /// `bug == 10`: actual report replacing an estimate keeps the estimated flag.
+/// `bug == 11`: a stale older report is applied instead of ignored.
+/// `bug == 12`: a retry/later report is repriced with the incoming price table.
+/// `bug == 13`: an estimated report replaces a real row.
 @derive(Copy)
 struct UsageModel {
     pub bug: u8,
@@ -79,12 +117,16 @@ struct ModelRow {
     pub output: u64,
     pub cost: u64,
     pub estimated: bool,
+    pub seq: u64,
+    pub price_v: u8,
 }
 
-/// Ghost report code per key: 1 standard, 2 alternate, 3 estimated at reservation.
-priv const G_STD: u8 = 1u8;
-priv const G_ALT: u8 = 2u8;
-priv const G_EST: u8 = 3u8;
+/// Ghost expected-row codes per key.
+priv const G_LOW: u8 = 1u8;
+priv const G_HIGH_V1: u8 = 2u8;
+priv const G_HIGH_V2: u8 = 3u8;
+priv const G_EST_PLACEHOLDER: u8 = 4u8;
+priv const G_EST_REPORT: u8 = 5u8;
 
 @derive(Copy, Eq, Hash)
 struct UsageState {
@@ -109,16 +151,35 @@ enum ReportKind {
 }
 
 @derive(Copy, Eq, Hash)
+enum ModelReport {
+    Low,
+    HighV1,
+    HighV2,
+    EstReport,
+}
+
+@derive(Copy, Eq, Hash)
 enum UsageAct {
-    Write { attempt: u8, model: u8, kind: ReportKind },
+    Write { attempt: u8, model: u8, kind: ModelReport },
     Finish { attempt: u8, model: u8 },
+}
+
+@derive(Copy, Eq, Hash)
+struct GhostResult {
+    pub code: Option<u8>,
+    pub outcome: WriteKind,
 }
 
 impl verify.Named<UsageAct> for UsageModel {
     fn action_name(_m: Self, a: UsageAct) -> str {
         match (a) {
             UsageAct.Write { attempt, model, kind } => {
-                let k: str = match kind { ReportKind.Standard => "standard", ReportKind.Alt => "alt" }
+                let k: str = match kind {
+                    ModelReport.Low => "low",
+                    ModelReport.HighV1 => "high-v1",
+                    ModelReport.HighV2 => "high-v2",
+                    ModelReport.EstReport => "est-report",
+                }
                 "write a=${attempt} m=${model} ${k}"
             }
             UsageAct.Finish { attempt, model } => "finish a=${attempt} m=${model}",
@@ -198,113 +259,253 @@ priv fn usage_has_estimated(s: UsageState, attempt: u8) -> bool {
     found
 }
 
+priv fn exact_model_cost_v(model: u8, price_v: u8, input: u64, cached: u64, output: u64) -> u64 {
+    let table: PriceTable = model_price_version(model, price_v)
+    input * (table.input_rate / 1_000_000u64)
+        + cached * (table.cached_rate / 1_000_000u64)
+        + output * (table.output_rate / 1_000_000u64)
+}
+
 priv fn usage_report(kind: ReportKind) -> UsageReport {
     match kind {
         ReportKind.Standard => UsageReport {
+            seq: 1u64,
             input_tokens: 2u64, cached_tokens: 1u64, output_tokens: 1u64,
             billing: BillingKind.Api, estimated: false,
         },
         ReportKind.Alt => UsageReport {
+            seq: 2u64,
             input_tokens: 1u64, cached_tokens: 2u64, output_tokens: 1u64,
             billing: BillingKind.Api, estimated: false,
         },
     }
 }
 
-priv fn report_code(kind: ReportKind) -> u8 {
-    match kind {
-        ReportKind.Standard => G_STD,
-        ReportKind.Alt => G_ALT,
+priv fn report_of(seq: u64, input: u64, cached: u64, output: u64, estimated: bool) -> UsageReport {
+    UsageReport {
+        seq: seq,
+        input_tokens: input,
+        cached_tokens: cached,
+        output_tokens: output,
+        billing: BillingKind.Api,
+        estimated: estimated,
     }
 }
 
-priv fn expected_model_row(model: u8, code: u8) -> ModelRow {
-    if code == G_EST {
-        ModelRow { input: 0u64, cached: 0u64, output: 0u64, cost: RESERVED_COST, estimated: true }
+priv fn mr_input(kind: ModelReport) -> u64 {
+    if kind == ModelReport.HighV1 || kind == ModelReport.HighV2 { 2u64 } else { 1u64 }
+}
+
+priv fn mr_cached(kind: ModelReport) -> u64 {
+    if kind == ModelReport.HighV1 || kind == ModelReport.HighV2 { 1u64 } else { 0u64 }
+}
+
+priv fn mr_output(kind: ModelReport) -> u64 {
+    if kind == ModelReport.HighV1 || kind == ModelReport.HighV2 { 1u64 } else { 0u64 }
+}
+
+priv fn mr_estimated(kind: ModelReport) -> bool {
+    kind == ModelReport.EstReport
+}
+
+priv fn mr_seq(kind: ModelReport) -> u64 {
+    if kind == ModelReport.Low { 1u64 } else if kind == ModelReport.EstReport { 3u64 } else { 2u64 }
+}
+
+priv fn mr_price_v(kind: ModelReport) -> u8 {
+    if kind == ModelReport.HighV2 { 2u8 } else { 1u8 }
+}
+
+priv fn model_report(kind: ModelReport) -> UsageReport {
+    report_of(mr_seq(kind), mr_input(kind), mr_cached(kind), mr_output(kind), mr_estimated(kind))
+}
+
+priv fn expected_from_code(model: u8, code: u8) -> ModelRow {
+    if code == G_LOW {
+        ModelRow { input: 1u64, cached: 0u64, output: 0u64, cost: exact_model_cost_v(model, 1u8, 1u64, 0u64, 0u64), estimated: false, seq: 1u64, price_v: 1u8 }
+    } else if code == G_HIGH_V1 {
+        ModelRow { input: 2u64, cached: 1u64, output: 1u64, cost: exact_model_cost_v(model, 1u8, 2u64, 1u64, 1u64), estimated: false, seq: 2u64, price_v: 1u8 }
+    } else if code == G_HIGH_V2 {
+        ModelRow { input: 2u64, cached: 1u64, output: 1u64, cost: exact_model_cost_v(model, 2u8, 2u64, 1u64, 1u64), estimated: false, seq: 2u64, price_v: 2u8 }
+    } else if code == G_EST_PLACEHOLDER {
+        ModelRow { input: 0u64, cached: 0u64, output: 0u64, cost: RESERVED_COST, estimated: true, seq: 0u64, price_v: 1u8 }
     } else {
-        let report: UsageReport = usage_report(if code == G_STD { ReportKind.Standard } else { ReportKind.Alt })
-        ModelRow {
-            input: report.input_tokens,
-            cached: report.cached_tokens,
-            output: report.output_tokens,
-            cost: exact_model_cost(model, report.input_tokens, report.cached_tokens, report.output_tokens),
-            estimated: false,
+        ModelRow { input: 1u64, cached: 0u64, output: 0u64, cost: exact_model_cost_v(model, 1u8, 1u64, 0u64, 0u64), estimated: true, seq: 3u64, price_v: 1u8 }
+    }
+}
+
+/// Expected row for a report priced with the supplied pinned price version.
+priv fn report_row(model: u8, kind: ModelReport, price_v: u8) -> ModelRow {
+    ModelRow {
+        input: mr_input(kind),
+        cached: mr_cached(kind),
+        output: mr_output(kind),
+        cost: exact_model_cost_v(model, price_v, mr_input(kind), mr_cached(kind), mr_output(kind)),
+        estimated: mr_estimated(kind),
+        seq: mr_seq(kind),
+        price_v: price_v,
+    }
+}
+
+priv fn ghost_code_for(kind: ModelReport, price_v: u8) -> u8 {
+    if kind == ModelReport.Low { G_LOW }
+    else if kind == ModelReport.EstReport { G_EST_REPORT }
+    else if price_v == 2u8 { G_HIGH_V2 }
+    else { G_HIGH_V1 }
+}
+
+priv fn same_content(old: ModelRow, kind: ModelReport) -> bool {
+    old.input == mr_input(kind)
+        && old.cached == mr_cached(kind)
+        && old.output == mr_output(kind)
+        && old.estimated == mr_estimated(kind)
+}
+
+priv fn ghost_apply(old: Option<u8>, model: u8, kind: ModelReport) -> GhostResult {
+    match old {
+        Option.None => GhostResult {
+            code: Option.Some { value: ghost_code_for(kind, mr_price_v(kind)) },
+            outcome: WriteKind.Recorded,
+        },
+        Option.Some { value: code } => {
+            if code == G_EST_PLACEHOLDER {
+                return GhostResult {
+                    code: Option.Some { value: ghost_code_for(kind, mr_price_v(kind)) },
+                    outcome: WriteKind.Recorded,
+                }
+            }
+            let old_row: ModelRow = expected_from_code(model, code)
+            if mr_estimated(kind) && !old_row.estimated {
+                return GhostResult { code: Option.Some { value: code }, outcome: WriteKind.Stale }
+            }
+            if mr_seq(kind) < old_row.seq {
+                return GhostResult { code: Option.Some { value: code }, outcome: WriteKind.Stale }
+            }
+            if mr_seq(kind) == old_row.seq {
+                if same_content(old_row, kind) {
+                    return GhostResult { code: Option.Some { value: code }, outcome: WriteKind.Duplicate }
+                }
+                return GhostResult { code: Option.Some { value: code }, outcome: WriteKind.Stale }
+            }
+            GhostResult {
+                code: Option.Some { value: ghost_code_for(kind, old_row.price_v) },
+                outcome: WriteKind.Recorded,
+            }
         }
     }
-}
-
-priv fn usage_row_cost(m: UsageModel, model: u8, report: UsageReport) -> u64 {
-    let input: u64 = report.input_tokens
-    let cached: u64 = report.cached_tokens
-    let output: u64 = report.output_tokens
-    let cached_rate: u64 = if m.bug == 4u8 {
-        input_rate_per_million(model)
-    } else {
-        cached_rate_per_million(model)
-    }
-    (input * input_rate_per_million(model) + cached * cached_rate + output * output_rate_per_million(model)) / 1_000_000u64
 }
 
 priv fn sat_sub_u64(a: u64, b: u64) -> u64 {
     if a > b { a - b } else { 0u64 }
 }
 
-priv fn usage_write(m: UsageModel, s: UsageState, attempt: u8, model: u8, kind: ReportKind) -> Option<UsageState> {
-    let code: u8 = report_code(kind)
+priv fn wrong_cached_cost(model: u8, price_v: u8, input: u64, cached: u64, output: u64) -> u64 {
+    let table: PriceTable = model_price_version(model, price_v)
+    input * (table.input_rate / 1_000_000u64)
+        + cached * (table.input_rate / 1_000_000u64)
+        + output * (table.output_rate / 1_000_000u64)
+}
+
+priv fn usage_apply_row(n: UsageState, attempt: u8, model: u8, row: ModelRow) -> UsageState {
+    let existing: Option<ModelRow> = usage_slot(n, attempt, model)
+    let out: UsageState = usage_put(n, attempt, model, Option.Some { value: row })
+    match existing {
+        Option.Some { value: old } => {
+            let base: u64 = sat_sub_u64(n.counted_cost, old.cost)
+            if row.cost <= MAX_COUNTED && base + row.cost <= MAX_COUNTED {
+                out.counted_cost = base + row.cost
+            }
+        }
+        Option.None => {
+            if row.cost <= MAX_COUNTED && n.counted_cost + row.cost <= MAX_COUNTED && n.counted_rows < 32u64 {
+                out.counted_cost = n.counted_cost + row.cost
+                out.counted_rows = n.counted_rows + 1u64
+            }
+        }
+    }
+    out
+}
+
+priv fn usage_write(m: UsageModel, s: UsageState, attempt: u8, model: u8, kind: ModelReport) -> Option<UsageState> {
     let old_ghost: Option<u8> = ghost_slot(s, attempt, model)
-    let expected: ModelRow = expected_model_row(model, code)
-    let n: UsageState = ghost_put(s, attempt, model, code)
+    let res: GhostResult = ghost_apply(old_ghost, model, kind)
+    let n: UsageState = match res.code {
+        Option.Some { value: code } => ghost_put(s, attempt, model, code),
+        Option.None => s,
+    }
     // Mutants that drop the model or attempt dimension write through the wrong key.
     let aa: u8 = if m.bug == 8u8 { 0u8 } else { attempt }
     let am: u8 = if m.bug == 7u8 { 0u8 } else { model }
-    let existing: Option<ModelRow> = usage_slot(s, aa, am)
-    if m.bug == 2u8 && existing.is_some() {
-        match old_ghost {
-            Option.Some { value: old } => if old != code { return Option.Some { value: n } },
-            Option.None => {}
-        }
+    let old_row: Option<ModelRow> = match old_ghost {
+        Option.Some { value: code } => Option.Some { value: expected_from_code(model, code) },
+        Option.None => Option.None,
     }
-    if m.bug == 1u8 && existing.is_some() {
-        match old_ghost {
-            Option.Some { value: old } => if old == code {
-                let next_cost: u64 = s.counted_cost + expected.cost
-                if next_cost <= MAX_COUNTED && s.counted_rows < 32u64 {
-                    n.counted_cost = next_cost
-                    n.counted_rows = s.counted_rows + 1u64
+    let old_is_report: bool = match old_ghost {
+        Option.Some { value: code } => code != G_EST_PLACEHOLDER,
+        Option.None => false,
+    }
+    let old_price_v: u8 = match old_row {
+        Option.Some { value: r } => r.price_v,
+        Option.None => mr_price_v(kind),
+    }
+    let old_is_real: bool = match old_row {
+        Option.Some { value: r } => !r.estimated,
+        Option.None => false,
+    }
+    let inc_est_over_real: bool = mr_estimated(kind) && old_is_real
+    match res.outcome {
+        WriteKind.Recorded => {
+            let row: ModelRow = match res.code {
+                Option.Some { value: code } => expected_from_code(model, code),
+                Option.None => report_row(model, kind, mr_price_v(kind)),
+            }
+            if m.bug == 4u8 && !row.estimated {
+                row.cost = wrong_cached_cost(model, row.price_v, row.input, row.cached, row.output)
+            }
+            if m.bug == 10u8 && old_ghost == (Option.Some { value: G_EST_PLACEHOLDER }) && !row.estimated {
+                row.estimated = true
+            }
+            if m.bug == 2u8 && old_is_report {
+                return Option.Some { value: n }
+            }
+            if m.bug == 12u8 && old_is_report && mr_price_v(kind) != old_price_v {
+                row = report_row(model, kind, mr_price_v(kind))
+            }
+            Option.Some { value: usage_apply_row(n, aa, am, row) }
+        }
+        WriteKind.Duplicate => {
+            if m.bug == 1u8 {
+                match old_row {
+                    Option.Some { value: r } => {
+                        if s.counted_cost + r.cost <= MAX_COUNTED && s.counted_rows < 32u64 {
+                            n.counted_cost = s.counted_cost + r.cost
+                            n.counted_rows = s.counted_rows + 1u64
+                        }
+                    }
+                    Option.None => {}
                 }
                 return Option.Some { value: n }
-            },
-            Option.None => {}
-        }
-    }
-    let row: ModelRow = expected
-    if m.bug == 4u8 {
-        row.cost = usage_row_cost(m, model, usage_report(kind))
-    }
-    if m.bug == 10u8 {
-        match existing {
-            Option.Some { value: old } => if old.estimated { row.estimated = true },
-            Option.None => {}
-        }
-    }
-    let out: UsageState = usage_put(n, aa, am, Option.Some { value: row })
-    match existing {
-        Option.Some { value: old } => {
-            let base: u64 = sat_sub_u64(s.counted_cost, old.cost)
-            if row.cost > MAX_COUNTED || base + row.cost > MAX_COUNTED {
-                return Option.Some { value: out }
             }
-            out.counted_cost = base + row.cost
-        }
-        Option.None => {
-            if row.cost > MAX_COUNTED || s.counted_cost + row.cost > MAX_COUNTED || s.counted_rows >= 32u64 {
-                return Option.Some { value: out }
+            if m.bug == 12u8 && old_is_report && mr_price_v(kind) != old_price_v {
+                let row: ModelRow = report_row(model, kind, mr_price_v(kind))
+                return Option.Some { value: usage_apply_row(n, aa, am, row) }
             }
-            out.counted_cost = s.counted_cost + row.cost
-            out.counted_rows = s.counted_rows + 1u64
+            Option.Some { value: n }
         }
+        WriteKind.Stale => {
+            if m.bug == 13u8 && inc_est_over_real {
+                let row: ModelRow = report_row(model, kind, mr_price_v(kind))
+                return Option.Some { value: usage_apply_row(n, aa, am, row) }
+            }
+            if m.bug == 11u8 && !inc_est_over_real {
+                let pv: u8 = if old_is_report && old_is_real { old_price_v } else { mr_price_v(kind) }
+                let row: ModelRow = report_row(model, kind, pv)
+                return Option.Some { value: usage_apply_row(n, aa, am, row) }
+            }
+            Option.Some { value: n }
+        }
+        WriteKind.Rejected => Option.Some { value: n },
     }
-    Option.Some { value: out }
 }
 
 priv fn usage_finish(m: UsageModel, s: UsageState, attempt: u8, model: u8) -> Option<UsageState> {
@@ -322,26 +523,12 @@ priv fn usage_finish(m: UsageModel, s: UsageState, attempt: u8, model: u8) -> Op
         }
         return Option.Some { value: base }
     }
-    let n: UsageState = ghost_put(base, attempt, model, G_EST)
+    let n: UsageState = ghost_put(base, attempt, model, G_EST_PLACEHOLDER)
     if m.bug == 3u8 { return Option.Some { value: n } }
-    let row: ModelRow = expected_model_row(model, G_EST)
+    let row: ModelRow = expected_from_code(model, G_EST_PLACEHOLDER)
     if m.bug == 5u8 { row.estimated = false }
     if m.bug == 6u8 { row.cost = RESERVED_COST - 1u64 }
-    let existing: Option<ModelRow> = usage_slot(s, attempt, model)
-    let out: UsageState = usage_put(n, attempt, model, Option.Some { value: row })
-    match existing {
-        Option.Some { value: old } => {
-            out.counted_cost = sat_sub_u64(s.counted_cost, old.cost) + row.cost
-        }
-        Option.None => {
-            if s.counted_cost + row.cost > MAX_COUNTED || s.counted_rows >= 32u64 {
-                return Option.Some { value: out }
-            }
-            out.counted_cost = s.counted_cost + row.cost
-            out.counted_rows = s.counted_rows + 1u64
-        }
-    }
-    Option.Some { value: out }
+    Option.Some { value: usage_apply_row(n, attempt, model, row) }
 }
 
 impl verify.Model<UsageState, UsageAct> for UsageModel {
@@ -352,7 +539,7 @@ impl verify.Model<UsageState, UsageAct> for UsageModel {
     fn actions(m: Self, s: UsageState, mut out: Vec<UsageAct>) {
         for attempt: u8 in 0u8..2u8 {
             for model: u8 in 0u8..2u8 {
-                for kind in [ReportKind.Standard, ReportKind.Alt] {
+                for kind in [ModelReport.Low, ModelReport.HighV1, ModelReport.HighV2, ModelReport.EstReport] {
                     out.push(UsageAct.Write { attempt: attempt, model: model, kind: kind })
                 }
                 let closed: bool = if attempt == 0u8 { s.closed0 } else { s.closed1 }
@@ -391,7 +578,6 @@ impl verify.Model<UsageState, UsageAct> for UsageModel {
                 broken.push(verify.FailureId.invariant("INV-USAGE-1", verify.FailureKind.Custom("attempt-attributed")))
             }
         }
-        // Every ghost key expected from the report history must have exactly one row.
         for attempt: u8 in 0u8..2u8 {
             for model: u8 in 0u8..2u8 {
                 let ghost: Option<u8> = ghost_slot(s, attempt, model)
@@ -407,19 +593,24 @@ impl verify.Model<UsageState, UsageAct> for UsageModel {
                 }
             }
         }
-        // The stored row for a key must be the exact latest cumulative report or estimate.
         for attempt: u8 in 0u8..2u8 {
             for model: u8 in 0u8..2u8 {
                 let ghost: Option<u8> = ghost_slot(s, attempt, model)
                 let actual: Option<ModelRow> = usage_slot(s, attempt, model)
                 match (ghost, actual) {
                     (Option.Some { value: code }, Option.Some { value: row }) => {
-                        let expected: ModelRow = expected_model_row(model, code)
+                        let expected: ModelRow = expected_from_code(model, code)
                         if expected.estimated != row.estimated {
                             broken.push(verify.FailureId.invariant("INV-USAGE-1", verify.FailureKind.Custom("estimated-flag")))
-                        } else if expected.estimated && row.cost != expected.cost {
-                            broken.push(verify.FailureId.invariant("INV-USAGE-1", verify.FailureKind.Custom("estimated-cost")))
-                        } else if !expected.estimated && row.cost != exact_model_cost(model, row.input, row.cached, row.output) {
+                        } else if expected.estimated {
+                            if row.cost != expected.cost {
+                                broken.push(verify.FailureId.invariant("INV-USAGE-1", verify.FailureKind.Custom("estimated-cost")))
+                            } else if row != expected {
+                                broken.push(verify.FailureId.invariant("INV-USAGE-1", verify.FailureKind.Custom("latest-report-replaces")))
+                            }
+                        } else if row.price_v != expected.price_v {
+                            broken.push(verify.FailureId.invariant("INV-USAGE-1", verify.FailureKind.Custom("price-pinned")))
+                        } else if row.cost != exact_model_cost_v(model, row.price_v, row.input, row.cached, row.output) {
                             broken.push(verify.FailureId.invariant("INV-USAGE-1", verify.FailureKind.Custom("cost-exact")))
                         } else if row != expected {
                             broken.push(verify.FailureId.invariant("INV-USAGE-1", verify.FailureKind.Custom("latest-report-replaces")))
@@ -437,29 +628,55 @@ priv fn observe_usage(mut rt: verify.ReachTracker, s: UsageState, a: UsageAct, n
         UsageAct.Write { attempt, model, kind } => {
             match next {
                 Option.Some { value: ns } => {
-                    let before: Option<ModelRow> = usage_slot(s, attempt, model)
-                    let after: Option<ModelRow> = usage_slot(ns, attempt, model)
-                    let code: u8 = report_code(kind)
+                    let old_ghost: Option<u8> = ghost_slot(s, attempt, model)
+                    let res: GhostResult = ghost_apply(old_ghost, model, kind)
                     let closed: bool = if attempt == 0u8 { s.closed0 } else { s.closed1 }
                     if closed { rt.reachable("late_write_after_finish") }
-                    match before {
-                        Option.None => {
-                            if after.is_some() { rt.reachable("write_recorded") }
-                            if usage_has_estimated(s, attempt) { rt.reachable("other_model_after_estimate") }
-                        }
-                        Option.Some { value: old } => {
-                            if ghost_slot(s, attempt, model) == (Option.Some { value: code }) && after == before && ns.counted_rows == s.counted_rows {
-                                rt.reachable("duplicate_write")
-                                rt.reachable("duplicate_ignored")
-                            } else if old.estimated && !after.is_none() {
-                                match after {
-                                    Option.Some { value: ar } => if !ar.estimated { rt.reachable("actual_replaces_estimate") },
-                                    Option.None => {}
+                    match res.outcome {
+                        WriteKind.Recorded => {
+                            match old_ghost {
+                                Option.None => rt.reachable("write_recorded"),
+                                Option.Some { value: code } => {
+                                    if code == G_EST_PLACEHOLDER {
+                                        rt.reachable("actual_replaces_estimate")
+                                    } else {
+                                        rt.reachable("cumulative_report_updated")
+                                        let old_row: ModelRow = expected_from_code(model, code)
+                                        if mr_price_v(kind) != old_row.price_v {
+                                            rt.reachable("price_change_cumulative_pinned")
+                                        }
+                                    }
                                 }
-                            } else if after != before {
-                                rt.reachable("cumulative_report_updated")
                             }
                         }
+                        WriteKind.Duplicate => {
+                            rt.reachable("duplicate_write")
+                            rt.reachable("duplicate_ignored")
+                            match old_ghost {
+                                Option.Some { value: code } => {
+                                    let old_row: ModelRow = expected_from_code(model, code)
+                                    if mr_price_v(kind) != old_row.price_v {
+                                        rt.reachable("price_change_retry_ignored")
+                                    }
+                                }
+                                Option.None => {}
+                            }
+                        }
+                        WriteKind.Stale => {
+                            let old_is_real: bool = match old_ghost {
+                                Option.Some { value: code } => code != G_EST_PLACEHOLDER && !expected_from_code(model, code).estimated,
+                                Option.None => false,
+                            }
+                            if mr_estimated(kind) && old_is_real {
+                                rt.reachable("estimated_report_refused")
+                            } else {
+                                rt.reachable("stale_report_ignored")
+                            }
+                        }
+                        WriteKind.Rejected => {}
+                    }
+                    if usage_has_estimated(s, attempt) && old_ghost.is_none() {
+                        rt.reachable("other_model_after_estimate")
                     }
                 }
                 Option.None => {}
@@ -518,8 +735,9 @@ test "INV-USAGE-1: exhaustive usage ledger model is proved and key behaviors are
         "reported_row", "estimated_row", "reported_and_estimated", "escalation_same_attempt",
         "failover_across_attempts", "closed_reported", "duplicate_write", "duplicate_ignored",
         "write_recorded", "cumulative_report_updated", "actual_replaces_estimate",
-        "other_model_after_estimate", "finish_unreported", "finish_inserts_estimate",
-        "finish_after_report", "late_write_after_finish",
+        "other_model_after_estimate", "price_change_retry_ignored", "price_change_cumulative_pinned",
+        "stale_report_ignored", "estimated_report_refused", "finish_unreported",
+        "finish_inserts_estimate", "finish_after_report", "late_write_after_finish",
     ] {
         rt.expect(.Reachable, name)
     }
@@ -550,20 +768,23 @@ test "INV-USAGE-1 mutations: duplicate double count, dropped cumulative report a
     ])
 }
 
-test "INV-USAGE-1 mutations: missing attribution row, bad estimate flag and wrong estimate cost are caught" {
+test "INV-USAGE-1 mutations: missing attribution, estimate flag/cost, stale replay and estimate-over-real are caught" {
     verify.assert_all_break([
         usage_mutant_break("missing-attribution-row", 3u8, "attempt-attributed"),
         usage_mutant_break("unreported-not-estimated", 5u8, "estimated-flag"),
         usage_mutant_break("estimate-not-reservation", 6u8, "estimated-cost"),
         usage_mutant_break("actual-keeps-estimated-flag", 10u8, "estimated-flag"),
+        usage_mutant_break("stale-report-applied", 11u8, "latest-report-replaces"),
+        usage_mutant_break("estimated-replaces-real", 13u8, "estimated-flag"),
     ])
 }
 
-test "INV-USAGE-1 mutations: cached-as-input pricing and incomplete usage keys are caught" {
+test "INV-USAGE-1 mutations: cached-as-input pricing, reprice and incomplete keys are caught" {
     verify.assert_all_break([
         usage_mutant_break("cached-priced-as-input", 4u8, "cost-exact"),
         usage_mutant_break("key-ignores-model", 7u8, "key-row-matches-ghost"),
         usage_mutant_break("key-ignores-attempt", 8u8, "key-row-matches-ghost"),
+        usage_mutant_break("price-change-reprices", 12u8, "price-pinned"),
     ])
 }
 
@@ -575,6 +796,11 @@ priv fn build_usage_ledger(s: UsageState) -> UsageLedger {
             match usage_slot(s, attempt, model) {
                 Option.Some { value: r } => {
                     let key = UsageKey { run: ctx.run, attempt: attempt.to_u64(), model: model_name(model) }
+                    let price: PriceTable = model_price_version(model, r.price_v)
+                    let version: str = if r.seq == 0u64 { "v1" } else if r.price_v == 2u8 { "v2" } else { "v1" }
+                    let rate_in: u64 = if r.seq == 0u64 { 0u64 } else { price.input_rate }
+                    let rate_c: u64 = if r.seq == 0u64 { 0u64 } else { price.cached_rate }
+                    let rate_o: u64 = if r.seq == 0u64 { 0u64 } else { price.output_rate }
                     l.rows.insert(key, UsageRow {
                         run: ctx.run,
                         attempt: attempt.to_u64(),
@@ -583,14 +809,18 @@ priv fn build_usage_ledger(s: UsageState) -> UsageLedger {
                         repo: ctx.repo,
                         stage: ctx.stage.clone(),
                         model: model_name(model),
+                        seq: r.seq,
                         input_tokens: r.input,
                         cached_tokens: r.cached,
                         output_tokens: r.output,
                         cost_micro_usd: r.cost,
                         billing: BillingKind.Api,
-                        price_version: "v1",
+                        price_version: version,
                         estimated: r.estimated,
                         recorded_at: 0u64,
+                        rate_input: rate_in,
+                        rate_cached: rate_c,
+                        rate_output: rate_o,
                     })
                     l.attributed.insert(AttemptKey { run: ctx.run, attempt: attempt.to_u64() })
                 }
@@ -614,10 +844,12 @@ priv fn usage_ledger_matches(l: UsageLedger, s: UsageState) -> bool {
             match (want, got) {
                 (Option.None, Option.None) => {}
                 (Option.Some { value: w }, Option.Some { value: g }) => {
-                    if g.input_tokens != w.input || g.cached_tokens != w.cached || g.output_tokens != w.output
-                        || g.cost_micro_usd != w.cost || g.estimated != w.estimated
+                    let want_version: str = if w.seq == 0u64 { "v1" } else if w.price_v == 2u8 { "v2" } else { "v1" }
+                    if g.seq != w.seq || g.input_tokens != w.input || g.cached_tokens != w.cached
+                        || g.output_tokens != w.output || g.cost_micro_usd != w.cost
+                        || g.estimated != w.estimated || g.price_version != want_version
                         || g.workspace != ctx.workspace || g.project != ctx.project || g.repo != ctx.repo
-                        || g.stage != ctx.stage || g.price_version != "v1" {
+                        || g.stage != ctx.stage {
                         return false
                     }
                 }
@@ -631,32 +863,26 @@ priv fn usage_ledger_matches(l: UsageLedger, s: UsageState) -> bool {
 priv fn usage_impl_apply(mut l: UsageLedger, a: UsageAct) -> WriteOutcome {
     match a {
         UsageAct.Write { attempt, model, kind } => {
-            let report: UsageReport = usage_report(kind)
-            l.record(model_ctx(), attempt.to_u64(), model_name(model), report, model_price(model), 0u64)
+            let report: UsageReport = model_report(kind)
+            let price: PriceTable = model_price_version(model, mr_price_v(kind))
+            l.record(model_ctx(), attempt.to_u64(), model_name(model), report, price, 10u64)
         }
         UsageAct.Finish { attempt, model } => {
-            l.close_attempt(model_ctx(), attempt.to_u64(), model_name(model), RESERVED_COST, BillingKind.Api, "v1", 0u64)
+            l.close_attempt(model_ctx(), attempt.to_u64(), model_name(model), RESERVED_COST, BillingKind.Api, "v1", 10u64)
         }
     }
 }
 
 priv fn usage_expected_kind(s: UsageState, a: UsageAct) -> WriteKind {
     match a {
-        UsageAct.Write { attempt, model, kind } => {
-            let expected: ModelRow = expected_model_row(model, report_code(kind))
-            if usage_slot(s, attempt, model) == (Option.Some { value: expected }) {
-                WriteKind.Duplicate
-            } else {
-                WriteKind.Recorded
-            }
-        }
+        UsageAct.Write { attempt, model, kind } => ghost_apply(ghost_slot(s, attempt, model), model, kind).outcome,
         UsageAct.Finish { attempt, .. } => {
             if usage_has_row(s, attempt) { WriteKind.Duplicate } else { WriteKind.Recorded }
         }
     }
 }
 
-test "INV-USAGE-1: model writes, replacements, estimates and late reports match the ledger" {
+test "INV-USAGE-1: model writes, ordering, price pinning, estimates and late reports match the ledger" {
     let m = UsageModel { bug: 0u8 }
     let found = verify.spec<UsageModel, UsageState, UsageAct>(m).try_explore(.{ name: "usage_equiv" })
     let assert verify.Proof.Proved { .. } = found.verdict
@@ -708,7 +934,9 @@ test "INV-USAGE-1 anti-vacuity: randomized ledger walk matches the model" {
     let reach: verify.ReachTracker = verify.ReachTracker.new()
     for name in [
         "duplicate_write", "duplicate_ignored", "cumulative_report_updated",
-        "actual_replaces_estimate", "finish_unreported", "late_write_after_finish",
+        "actual_replaces_estimate", "price_change_retry_ignored",
+        "price_change_cumulative_pinned", "stale_report_ignored",
+        "estimated_report_refused", "finish_unreported", "late_write_after_finish",
     ] {
         reach.expect(.Reachable, name)
     }
@@ -776,7 +1004,6 @@ priv fn asserts_cost_examples() {
     assert token_cost(1u64, 1u64) == 1u64
     assert token_cost(1_000_000u64, 1_000_000u64) == 1_000_000u64
     assert token_cost(1_000_001u64, 1u64) == 2u64
-    // Overflow is bounded rather than trapping: out-of-bound tokens saturate.
     assert token_cost(100_000_000_000_000u64, 75_000_000u64) == u64.MAX
     assert cost_micro_usd(t0, 1_000_000_001u64, 0u64, 0u64) == u64.MAX
     assert price_valid_for("m0", model_price(0u8), 0u64)
@@ -794,7 +1021,6 @@ priv fn asserts_cost_examples() {
         model: "m1", version: "2026-01", effective_from: 0u64, effective_until: Option.None,
         input_rate: 9_000_000u64, cached_rate: 9_000_000u64, output_rate: 9_000_000u64,
     }
-    // Effective window is [from, until): 99/199 outside, 100/199 in, 200 switches to v2.
     assert !price_in_effect(v1, 99u64)
     assert price_in_effect(v1, 100u64)
     assert price_in_effect(v1, 199u64)
@@ -856,11 +1082,11 @@ test "INV-USAGE-1 property: price table selection uses effective dates and versi
     }
 }
 
-test "INV-USAGE-1 implementation: cumulative reports, estimate reconciliation, bounds and flags" {
+test "INV-USAGE-1 implementation: cumulative ordering, price pinning, estimates, bounds and attribution" {
     let ctx: RunContext = model_ctx()
     let l: UsageLedger = UsageLedger.new()
-    let first10 = UsageReport { input_tokens: 10u64, cached_tokens: 0u64, output_tokens: 0u64, billing: BillingKind.Api, estimated: false }
-    let final1000 = UsageReport { input_tokens: 1000u64, cached_tokens: 0u64, output_tokens: 0u64, billing: BillingKind.Api, estimated: false }
+    let first10 = report_of(1u64, 10u64, 0u64, 0u64, false)
+    let final1000 = report_of(2u64, 1000u64, 0u64, 0u64, false)
     let r1: WriteOutcome = l.record(ctx, 0u64, "m0", first10, model_price(0u8), 10u64)
     assert r1.kind == WriteKind.Recorded && r1.cost_micro_usd == 20u64
     assert l.charged_micro_usd() == 20u64
@@ -870,40 +1096,44 @@ test "INV-USAGE-1 implementation: cumulative reports, estimate reconciliation, b
     let r3: WriteOutcome = l.record(ctx, 0u64, "m0", final1000, model_price(0u8), 12u64)
     assert r3.kind == WriteKind.Duplicate && r3.cost_micro_usd == 2000u64
     assert l.row_count() == 1u64 && l.charged_micro_usd() == 2000u64
+    // Resent older report and conflicting same-sequence report are ignored.
+    let stale: WriteOutcome = l.record(ctx, 0u64, "m0", first10, model_price(0u8), 13u64)
+    assert stale.kind == WriteKind.Stale && stale.cost_micro_usd == 2000u64
+    let conflict: WriteOutcome = l.record(ctx, 0u64, "m0", report_of(2u64, 500u64, 0u64, 0u64, false), model_price(0u8), 14u64)
+    assert conflict.kind == WriteKind.Stale && l.charged_micro_usd() == 2000u64
     match l.row(ctx.run, 0u64, "m0") {
         Option.Some { value: row } => {
-            assert row.input_tokens == 1000u64 && row.cost_micro_usd == 2000u64
+            assert row.input_tokens == 1000u64 && row.cost_micro_usd == 2000u64 && row.seq == 2u64
             assert !row.estimated && row.project == ctx.project && row.price_version == "v1"
         }
         Option.None => assert false,
     }
     let std: UsageReport = usage_report(ReportKind.Standard)
-    let alt: UsageReport = usage_report(ReportKind.Alt)
-    let second: WriteOutcome = l.record(ctx, 0u64, "m1", std, model_price(1u8), 13u64)
+    let second: WriteOutcome = l.record(ctx, 0u64, "m1", std, model_price(1u8), 15u64)
     assert second.kind == WriteKind.Recorded && second.cost_micro_usd == 13u64
     assert l.row_count() == 2u64 && l.charged_micro_usd() == 2013u64
-    let finished_reported: WriteOutcome = l.close_attempt(ctx, 0u64, "m0", RESERVED_COST, BillingKind.Api, "v1", 14u64)
+    let finished_reported: WriteOutcome = l.close_attempt(ctx, 0u64, "m0", RESERVED_COST, BillingKind.Api, "v1", 16u64)
     assert finished_reported.kind == WriteKind.Duplicate
     assert l.row_count() == 2u64 && l.charged_micro_usd() == 2013u64
 
-    // Estimate 7 for m0; another model m1 adds its own row; then actual m0 replaces the estimate.
-    let est: WriteOutcome = l.close_attempt(ctx, 1u64, "m0", RESERVED_COST, BillingKind.Api, "v1", 15u64)
+    // Estimate for m0; another model m1 adds its own row; actual m0 replaces the placeholder.
+    let est: WriteOutcome = l.close_attempt(ctx, 1u64, "m0", RESERVED_COST, BillingKind.Api, "v1", 17u64)
     assert est.kind == WriteKind.Recorded && est.cost_micro_usd == RESERVED_COST
     assert l.row_count() == 3u64 && l.charged_micro_usd() == 2020u64
-    let other_model: WriteOutcome = l.record(ctx, 1u64, "m1", std, model_price(1u8), 16u64)
+    let other_model: WriteOutcome = l.record(ctx, 1u64, "m1", std, model_price(1u8), 18u64)
     assert other_model.kind == WriteKind.Recorded && other_model.cost_micro_usd == 13u64
     assert l.row_count() == 4u64 && l.charged_micro_usd() == 2033u64
     match l.row(ctx.run, 1u64, "m0") {
-        Option.Some { value: row } => assert row.estimated && row.cost_micro_usd == RESERVED_COST,
+        Option.Some { value: row } => assert row.estimated && row.cost_micro_usd == RESERVED_COST && row.seq == 0u64,
         Option.None => assert false,
     }
-    let replace_est: WriteOutcome = l.record(ctx, 1u64, "m0", std, model_price(0u8), 17u64)
+    let replace_est: WriteOutcome = l.record(ctx, 1u64, "m0", std, model_price(0u8), 19u64)
     assert replace_est.kind == WriteKind.Recorded && replace_est.cost_micro_usd == 9u64
     assert l.row_count() == 4u64 && l.charged_micro_usd() == 2035u64
     match l.row(ctx.run, 1u64, "m0") {
         Option.Some { value: row } => {
             assert !row.estimated && row.input_tokens == 2u64 && row.cached_tokens == 1u64
-            assert row.output_tokens == 1u64 && row.cost_micro_usd == 9u64
+            assert row.output_tokens == 1u64 && row.cost_micro_usd == 9u64 && row.seq == 1u64
         }
         Option.None => assert false,
     }
@@ -911,66 +1141,126 @@ test "INV-USAGE-1 implementation: cumulative reports, estimate reconciliation, b
         Option.Some { value: row } => assert !row.estimated && row.cost_micro_usd == 13u64,
         Option.None => assert false,
     }
-    let finished_again: WriteOutcome = l.close_attempt(ctx, 1u64, "m0", RESERVED_COST, BillingKind.Api, "v1", 18u64)
+    let finished_again: WriteOutcome = l.close_attempt(ctx, 1u64, "m0", RESERVED_COST, BillingKind.Api, "v1", 20u64)
     assert finished_again.kind == WriteKind.Duplicate
     assert l.row_count() == 4u64 && l.charged_micro_usd() == 2035u64
 
-    // Estimated report flag is preserved and exact retry is idempotent.
+    // Estimated report flag is preserved; higher sequence real report clears it using pinned price.
     let l2: UsageLedger = UsageLedger.new()
-    let est_report = UsageReport { input_tokens: 2u64, cached_tokens: 1u64, output_tokens: 1u64, billing: BillingKind.Api, estimated: true }
+    let est_report = report_of(1u64, 2u64, 1u64, 1u64, true)
     let er1: WriteOutcome = l2.record(ctx, 0u64, "m0", est_report, model_price(0u8), 20u64)
     assert er1.kind == WriteKind.Recorded && er1.cost_micro_usd == 9u64
     match l2.row(ctx.run, 0u64, "m0") {
-        Option.Some { value: row } => assert row.estimated && row.cost_micro_usd == 9u64,
+        Option.Some { value: row } => assert row.estimated && row.cost_micro_usd == 9u64 && row.seq == 1u64,
         Option.None => assert false,
     }
     let er2: WriteOutcome = l2.record(ctx, 0u64, "m0", est_report, model_price(0u8), 21u64)
     assert er2.kind == WriteKind.Duplicate && l2.charged_micro_usd() == 9u64 && l2.row_count() == 1u64
-    let er3: WriteOutcome = l2.record(ctx, 0u64, "m0", std, model_price(0u8), 22u64)
-    assert er3.kind == WriteKind.Recorded
+    let er3: WriteOutcome = l2.record(ctx, 0u64, "m0", report_of(2u64, 2u64, 1u64, 1u64, false), model_price(0u8), 22u64)
+    assert er3.kind == WriteKind.Recorded && l2.charged_micro_usd() == 9u64 && l2.row_count() == 1u64
     match l2.row(ctx.run, 0u64, "m0") {
-        Option.Some { value: row } => assert !row.estimated && row.cost_micro_usd == 9u64,
+        Option.Some { value: row } => assert !row.estimated && row.seq == 2u64 && row.cost_micro_usd == 9u64,
         Option.None => assert false,
     }
-    assert l2.charged_micro_usd() == 9u64 && l2.row_count() == 1u64
 
-    // Price model/window, token bounds and overflow rejection leave the ledger untouched.
-    let before_rows: u64 = l2.row_count()
-    let before_charge: u64 = l2.charged_micro_usd()
-    let wrong_model = l2.record(ctx, 1u64, "m0", std, model_price(1u8), 23u64)
-    assert wrong_model.kind == WriteKind.Rejected
-    let window = PriceTable {
-        model: "m0", version: "w", effective_from: 100u64, effective_until: Option.Some { value: 200u64 },
-        input_rate: 2_000_000u64, cached_rate: 1_000_000u64, output_rate: 4_000_000u64,
-    }
-    let too_early = l2.record(ctx, 1u64, "m0", std, window, 99u64)
-    assert too_early.kind == WriteKind.Rejected
-    let too_late = l2.record(ctx, 1u64, "m0", std, window, 200u64)
-    assert too_late.kind == WriteKind.Rejected
-    let in_window = l2.record(ctx, 1u64, "m0", std, window, 100u64)
-    assert in_window.kind == WriteKind.Recorded && in_window.cost_micro_usd == 9u64
-    let huge_report = UsageReport { input_tokens: 100_000_000_000_000u64, cached_tokens: 0u64, output_tokens: 0u64, billing: BillingKind.Api, estimated: false }
-    let too_many = l2.record(ctx, 2u64, "m0", huge_report, model_price(0u8), 24u64)
-    assert too_many.kind == WriteKind.Rejected
+    // Price validation: model/window/bounds rejected without mutating.
+    let l_empty: UsageLedger = UsageLedger.new()
+    let huge_report = report_of(1u64, MAX_TOKENS + 1u64, 0u64, 0u64, false)
+    let too_many_empty: WriteOutcome = l_empty.record(ctx, 0u64, "m0", huge_report, model_price(0u8), 0u64)
+    assert too_many_empty.kind == WriteKind.Rejected
+    assert l_empty.row_count() == 0u64 && l_empty.charged_micro_usd() == 0u64
     let huge_price = PriceTable {
         model: "m0", version: "huge", effective_from: 0u64, effective_until: Option.None,
         input_rate: MAX_RATE_PER_MILLION + 1u64, cached_rate: 1u64, output_rate: 1u64,
     }
-    let bad_rate = l2.record(ctx, 2u64, "m0", std, huge_price, 24u64)
-    assert bad_rate.kind == WriteKind.Rejected
-    assert l2.row_count() == before_rows + 1u64 && l2.charged_micro_usd() == before_charge + 9u64
-    // Late report same model after estimate on a fresh attempt never adds estimate + actual.
+    let bad_rate_empty: WriteOutcome = l_empty.record(ctx, 0u64, "m0", std, huge_price, 0u64)
+    assert bad_rate_empty.kind == WriteKind.Rejected && l_empty.row_count() == 0u64
+    let zero_seq = report_of(0u64, 2u64, 0u64, 0u64, false)
+    assert l_empty.record(ctx, 0u64, "m0", zero_seq, model_price(0u8), 0u64).kind == WriteKind.Rejected
+    let wrong_model = l2.record(ctx, 1u64, "m0", std, model_price(1u8), 23u64)
+    assert wrong_model.kind == WriteKind.Rejected
+    let window = model_price_window(0u8, 1u8, 100u64, Option.Some { value: 200u64 })
+    assert l2.record(ctx, 1u64, "m0", std, window, 99u64).kind == WriteKind.Rejected
+    assert l2.record(ctx, 1u64, "m0", std, window, 200u64).kind == WriteKind.Rejected
+    let in_window = l2.record(ctx, 1u64, "m0", std, window, 100u64)
+    assert in_window.kind == WriteKind.Recorded && in_window.cost_micro_usd == 9u64
+
+    // Retry after price change keeps original price; later cumulative report uses pinned price.
     let l3: UsageLedger = UsageLedger.new()
-    let e3 = l3.close_attempt(ctx, 0u64, "m0", RESERVED_COST, BillingKind.Api, "v1", 30u64)
-    assert e3.kind == WriteKind.Recorded && l3.charged_micro_usd() == 7u64
-    let late = l3.record(ctx, 0u64, "m0", std, model_price(0u8), 31u64)
-    assert late.kind == WriteKind.Recorded && late.cost_micro_usd == 9u64
-    assert l3.row_count() == 1u64 && l3.charged_micro_usd() == 9u64
+    let v1_win = model_price_window(0u8, 1u8, 0u64, Option.Some { value: 100u64 })
+    let v2_win = model_price_window(0u8, 2u8, 100u64, Option.None)
+    let r_v1_1000 = report_of(1u64, 1000u64, 0u64, 0u64, false)
+    let r_v1_2000 = report_of(2u64, 2000u64, 0u64, 0u64, false)
+    let p1: WriteOutcome = l3.record(ctx, 0u64, "m0", r_v1_1000, v1_win, 99u64)
+    assert p1.kind == WriteKind.Recorded && p1.cost_micro_usd == 2000u64
+    let retry_v2: WriteOutcome = l3.record(ctx, 0u64, "m0", r_v1_1000, v2_win, 100u64)
+    assert retry_v2.kind == WriteKind.Duplicate && retry_v2.cost_micro_usd == 2000u64
+    assert l3.charged_micro_usd() == 2000u64
     match l3.row(ctx.run, 0u64, "m0") {
-        Option.Some { value: row } => assert !row.estimated && row.cost_micro_usd == 9u64,
+        Option.Some { value: row } => assert row.price_version == "v1" && row.cost_micro_usd == 2000u64,
         Option.None => assert false,
     }
-    assert alt.input_tokens == 1u64
+    let same_totals_newer_seq: WriteOutcome = l3.record(ctx, 0u64, "m0", report_of(2u64, 1000u64, 0u64, 0u64, false), v2_win, 100u64)
+    assert same_totals_newer_seq.kind == WriteKind.Duplicate && same_totals_newer_seq.cost_micro_usd == 2000u64
+    assert l3.charged_micro_usd() == 2000u64
+    match l3.row(ctx.run, 0u64, "m0") {
+        Option.Some { value: row } => assert row.price_version == "v1" && row.cost_micro_usd == 2000u64 && row.seq == 1u64,
+        Option.None => assert false,
+    }
+    let later_v2: WriteOutcome = l3.record(ctx, 0u64, "m0", r_v1_2000, v2_win, 100u64)
+    assert later_v2.kind == WriteKind.Recorded && later_v2.cost_micro_usd == 4000u64
+    assert l3.charged_micro_usd() == 4000u64
+    match l3.row(ctx.run, 0u64, "m0") {
+        Option.Some { value: row } => {
+            assert row.price_version == "v1" && row.cost_micro_usd == 4000u64
+            assert row.input_tokens == 2000u64 && row.seq == 2u64
+        }
+        Option.None => assert false,
+    }
+    // V2 pinned first report keeps V2 when a retry arrives under V1.
+    let p_v2_first: WriteOutcome = l3.record(ctx, 1u64, "m0", r_v1_1000, v2_win, 100u64)
+    assert p_v2_first.kind == WriteKind.Recorded && p_v2_first.cost_micro_usd == 1000u64
+    let retry_old_v1: WriteOutcome = l3.record(ctx, 1u64, "m0", r_v1_1000, v1_win, 99u64)
+    assert retry_old_v1.kind == WriteKind.Duplicate && retry_old_v1.cost_micro_usd == 1000u64
+    match l3.row(ctx.run, 1u64, "m0") {
+        Option.Some { value: row } => assert row.price_version == "v2" && row.cost_micro_usd == 1000u64,
+        Option.None => assert false,
+    }
+    // Estimated report never replaces a real row, even with a higher sequence.
+    let est_over_real: WriteOutcome = l3.record(ctx, 0u64, "m0", report_of(3u64, 1u64, 0u64, 0u64, true), v2_win, 101u64)
+    assert est_over_real.kind == WriteKind.Stale && l3.charged_micro_usd() == 5000u64
+    match l3.row(ctx.run, 0u64, "m0") {
+        Option.Some { value: row } => assert !row.estimated && row.input_tokens == 2000u64 && row.seq == 2u64,
+        Option.None => assert false,
+    }
+
+    // Replacement with a moved RunContext keeps the original attribution fields.
+    let moved = RunContext {
+        run: ctx.run,
+        workspace: WorkspaceId { raw: 2u64 },
+        project: ProjectId { raw: 99u64 },
+        repo: RepoId { raw: 200u64 },
+        stage: "reviewer",
+    }
+    let moved_report = report_of(3u64, 3000u64, 0u64, 0u64, false)
+    let moved_out: WriteOutcome = l3.record(moved, 0u64, "m0", moved_report, v2_win, 101u64)
+    assert moved_out.kind == WriteKind.Recorded && moved_out.cost_micro_usd == 6000u64
+    match l3.row(ctx.run, 0u64, "m0") {
+        Option.Some { value: row } => {
+            assert row.workspace == ctx.workspace && row.project == ctx.project
+            assert row.repo == ctx.repo && row.stage == "builder"
+            assert row.input_tokens == 3000u64 && row.price_version == "v1"
+        }
+        Option.None => assert false,
+    }
+    // Extreme charge overflow fails closed and leaves an attempt unattributed.
+    let l4: UsageLedger = UsageLedger.new()
+    l4.charged_micro_usd = u64.MAX - 3u64
+    let overflow_est: WriteOutcome = l4.close_attempt(ctx, 0u64, "m0", RESERVED_COST, BillingKind.Api, "v1", 110u64)
+    assert overflow_est.kind == WriteKind.Rejected
+    assert l4.row_count() == 0u64 && !l4.attempt_attributed(ctx.run, 0u64)
+    let alt = usage_report(ReportKind.Alt)
+    assert alt.seq == 2u64
 }
 
 // ---------------------------------------------------------------------------
@@ -1469,9 +1759,11 @@ priv fn attr_record_check(s: AttribState, slot: u8, ns: AttribState) -> bool {
                 run: ctx.run, attempt: 0u64,
                 workspace: ctx.workspace, project: attr_project_id(old),
                 repo: ctx.repo, stage: "builder", model: "m0",
+                seq: 1u64,
                 input_tokens: 2u64, cached_tokens: 1u64, output_tokens: 1u64,
                 cost_micro_usd: 9u64, billing: BillingKind.Api,
                 price_version: "v1", estimated: false, recorded_at: 0u64,
+                rate_input: 2_000_000u64, rate_cached: 1_000_000u64, rate_output: 4_000_000u64,
             })
             l.attributed.insert(AttemptKey { run: ctx.run, attempt: 0u64 })
             l.charged_micro_usd = 9u64

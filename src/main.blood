@@ -150,6 +150,7 @@ priv fn usage_smoke() -> bool {
     let .Some { value: price } = mill.usage.select_price([table], "smoke-model", 1u64) else { return false }
     let ledger = mill.usage.UsageLedger.new()
     let report = mill.usage.UsageReport {
+        seq: 1u64,
         input_tokens: 1u64,
         cached_tokens: 1u64,
         output_tokens: 1u64,
