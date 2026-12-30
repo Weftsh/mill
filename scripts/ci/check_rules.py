@@ -686,15 +686,14 @@ def check_agent_flow(root: Path) -> list[Violation]:
                 )
     rules_md = read_text(root, "RULES.md") or ""
     for number in range(1, 16):
-        if f"R-{number:02d}" not in rules_md:
-            out.append(Violation("R-12", "RULES.md", 1, f"RULES.md must define R-{number:02d}"))
+        if f"| R-{number:02d} |" not in rules_md:
+            out.append(Violation("R-12", "RULES.md", 1, f"RULES.md must define a `| R-{number:02d} |` row"))
     for rel in ("RULES.md", "docs/process/agent-workflow.md", "docs/process/lessons.md"):
         if read_text(root, rel) is None:
             out.append(Violation("R-12", rel, 1, "rules/workflow/lessons document is required"))
     notices = read_text(root, "THIRD-PARTY-NOTICES.md") or ""
-    for plugin in ("Weftsh/opencode-github-triggers", "zenibako/opencode-webhooks"):
-        if plugin not in notices:
-            out.append(Violation("R-15", "THIRD-PARTY-NOTICES.md", 1, f"must record MIT plugin `{plugin}` for reuse (R-15)"))
+    if "Weftsh/opencode-github-triggers" not in notices:
+        out.append(Violation("R-15", "THIRD-PARTY-NOTICES.md", 1, "must record MIT plugin `Weftsh/opencode-github-triggers` for reuse (R-15)"))
     return out
 
 

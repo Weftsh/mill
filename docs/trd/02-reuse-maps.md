@@ -30,12 +30,11 @@ Checked against `anomalyco/opencode` v2.7.0 and OpenCode docs; `sst/opencode` re
 
 ## OpenCode webhook plugin reuse map
 
-| Plugin (MIT, pin by commit/version) | Reuse | Do not rebuild |
+| Plugin (MIT, pin by commit) | Reuse | Do not rebuild |
 |---|---|---|
-| `Weftsh/opencode-github-triggers` | Label rules for issues/PRs, `without` veto labels, stop label, poll plus optional signed webhook wake, run dedupe, canonical-checkout ownership, worktree concurrency | GitHub label poller, webhook wake listener, stop-label/run bookkeeping (`ADR-0013`) |
-| `zenibako/opencode-webhooks` | Outbound Slack Workflow Builder/custom webhooks, event filters, payload transforms, exponential-backoff retries, rate-limit queue | Slack/webhook delivery formatting, retry/backoff and rate-limit queue (`ADR-0013`) |
+| `Weftsh/opencode-github-triggers` v0.1.0 (`96ec78aa547519729383f52a5c99c7351a672f78`) | GitHub label/`without`/stop rules, polling, optional signed webhook wake, run bookkeeping, worktree concurrency | GitHub label poller, label-rule engine, stop-label/bookkeeping, webhook wake listener (`ADR-0013`) |
 
-Outbound payloads stay metadata-only (`ADR-0001`). Webhook URLs and signing secrets are referenced by name, never logged.
+Weft Factory wraps the plugin with a thin job hook: matched rules emit metadata-only triggers that create/reuse a Postgres job instead of starting a session directly, so leases/budgets/slots/sandbox still apply. Outbound Slack waits for the owner-provided notifier; `zenibako/opencode-webhooks` is V1-only and not adopted.
 
 ## software-factory reuse map
 

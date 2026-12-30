@@ -16,7 +16,7 @@ summary: Current state of the Weft Factory plan and implementation.
 - Job lifecycle and delivery dedupe core in `src/jobs.blood`; verification in `src/jobs_verify.blood`: deterministic `job_key`, one active job per key, idempotent delivery IDs, first lease expiry requeues once, second expiry leaves the job `timed_out` for the coordinator sweep, and stale lease holders cannot start/complete/expire. Exhaustive `JobModel` reaches `.Proved`, 12 mutants are caught by `verify.breaks`, transition-equivalence tests tie the model to the implementation, and randomized walk plus seeded properties pass. Postgres persistence, heartbeat timing and the coordinator sweep are still pending.
 - Slot capacity, lease and local CLI concurrency core in `src/slots.blood`; verification in `src/slots_verify.blood`: exhaustive slot/lease/status/local-CLI model reaches `.Proved`, fourteen mutants are caught by `verify.breaks` (`INV-SLOT-1` overflow/old-peak; `INV-SLOT-2` drop-kills, inactive-leases, release-all, status-kills; CLI over-limit, slot-ignoring, release-leak, wrong-default, status-forget, non-CLI-blocked, shared-count, zero-weight), exhaustive transition-equivalence tests tie the model to `lease`/`release`, status changes preserve running leases with an expected-lease check plus a randomized walk that rejects drift using `ReachTracker`, and capacity/lease/CLI property tests run with fixed seeds. 23 slot tests pass (34 Blood tests total with jobs).
 - Required gates in `scripts/gates.sh` (Blood check/lint/test/build smoke plus rule checks) and CI jobs `blood` and `rules`.
-- Deterministic rules in `RULES.md` enforced by `scripts/ci/check_rules.py` with 78 self-tests in `scripts/ci/test_check_rules.py`, including bypass fixtures for commented/wrapped/early-exit/`||`/`set +o` gates, workflow conditionals/permissions/secrets, quoted unpinned actions, commented installer checksums, weak proofs, and agent permission ordering.
+- Deterministic rules in `RULES.md` enforced by `scripts/ci/check_rules.py` with 79 self-tests in `scripts/ci/test_check_rules.py`, including bypass fixtures for commented/wrapped/early-exit/`||`/`set +o` gates, workflow conditionals/permissions/secrets, quoted unpinned actions, commented installer checksums, weak proofs, and agent permission ordering.
 - Review/QA/merge flow in `docs/process/agent-workflow.md`, Sonnet 5.6 configs in `.opencode/agents/`, and a deterministic merge guard in `scripts/agents/merge_pr.py` with 53 tests (fail-closed on untrusted/unsigned/changed-signature verdict-shaped comments including decorated, list-, emoji- and case-prefixed forms, first-line-only verdict parsing, malformed verdict blocking, `needs-fix` blocking, required non-empty `Rules impact:`, exact head SHA). Lessons log: `docs/process/lessons.md`.
 
 ## Agreed decisions
@@ -33,7 +33,7 @@ summary: Current state of the Weft Factory plan and implementation.
 - First-party logic in Blood; formal verification via `pkg/verify`; SDK bridges stateless (`ADR-0010`).
 - Environment profiles provide `prepare`/`start`/`healthcheck`, env injection and secret references (`ADR-0011`).
 - Repository is `Weftsh/mill`, licensed `FSL-1.1-ALv2`; describe it as source-available, not open source (`ADR-0012`).
-- Glue first: reuse MIT `Weftsh/opencode-github-triggers` for GitHub label/webhook triggers and `zenibako/opencode-webhooks` for outbound Slack/webhook notifications; do not rebuild them (`R-15`, `ADR-0013`).
+- Glue first: use MIT `Weftsh/opencode-github-triggers` (pinned) with a thin job hook for GitHub label/webhook triggers, so leases/budgets/slots/Postgres/sandbox apply; do not rebuild its poller, label rules or webhook wake. Outbound Slack waits for the owner-provided notifier; `zenibako/opencode-webhooks` is V1-only and not adopted (`R-15`, `ADR-0013`).
 
 ## Open questions
 
@@ -51,3 +51,4 @@ summary: Current state of the Weft Factory plan and implementation.
 - Prototype the control-plane Postgres schema and service layer; confirm the SDK bridge and AWS-LC crypto path.
 - Confirm open questions 4–6.
 - Resolve the remaining PostHog webhook-signing capability question (ADR-0007).
+- Integrate the owner-provided Slack notifier when shared; build the thin `opencode-github-triggers` job hook and contract tests for matched-label-to-Postgres-job handoff (`ADR-0013`).

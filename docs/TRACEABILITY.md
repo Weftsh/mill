@@ -13,12 +13,12 @@ Legend: `M` model check (`pkg/verify`, must reach `.Proved`), `P` property-based
 | PRD-1 | `trd/03-control-plane.md`, `prd/03-onboarding.md` | INV-ENV-2, INV-META-2 |
 | PRD-2 | `prd/05-stages-and-routing.md`, `trd/05-environment-profiles.md` | INV-ENV-1 |
 | PRD-3 | `prd/05-stages-and-routing.md`, `trd/06-routing-failover.md` | INV-ROUTE-1 |
-| PRD-4 | `trd/03-control-plane.md` | INV-JOB-1 |
+| PRD-4 | `trd/03-control-plane.md`, `ADR-0013` | INV-JOB-1 |
 | PRD-5 | `trd/03-control-plane.md` | INV-JOB-2 |
 | PRD-6 | `trd/07-autosizing.md` | INV-SLOT-1 |
 | PRD-7 | `trd/12-ui-and-marketplace.md` | INV-META-1 |
 | PRD-8 | `trd/11-projects-usage-budgets.md` | INV-USAGE-1 |
-| PRD-9 | `trd/03-control-plane.md`, `prd/06-posthog.md` | — |
+| PRD-9 | `trd/03-control-plane.md`, `prd/06-posthog.md`, `ADR-0013` | — |
 | PRD-10 | `trd/03-control-plane.md` | INV-JOB-3 |
 | PRD-11 | `trd/08-identity-and-security.md` | INV-GATE-1 |
 | PRD-12 | `trd/08-identity-and-security.md` | INV-SEC-3 |
@@ -35,7 +35,7 @@ Legend: `M` model check (`pkg/verify`, must reach `.Proved`), `P` property-based
 | PRD-23 | `prd/06-posthog.md` | — |
 | PRD-24 | `prd/07-projects-and-budgets.md` | INV-USAGE-2 |
 | PRD-25 | `trd/11-projects-usage-budgets.md` | INV-BUDGET-1 |
-| PRD-26 | `trd/11-projects-usage-budgets.md` | INV-USAGE-2 |
+| PRD-26 | `trd/11-projects-usage-budgets.md`, `ADR-0013` | INV-USAGE-2 |
 | PRD-27 | `trd/06-routing-failover.md` | INV-ROUTE-3 |
 | PRD-28 | `trd/06-routing-failover.md`, `trd/11-projects-usage-budgets.md` | INV-BUDGET-2, INV-ROUTE-4 |
 | PRD-29 | `trd/03-control-plane.md`, `ADR-0001` | INV-META-1 |
