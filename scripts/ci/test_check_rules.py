@@ -397,7 +397,7 @@ class CheckRulesTests(unittest.TestCase):
 
     def test_r06_missing_gate_self_tests_are_rejected(self) -> None:
         bad = MINIMAL_FILES["scripts/gates-rules.sh"].replace(
-            "python3 -m unittest discover -s scripts/agents -p 'test_*.py'\n", ""
+            "python3 scripts/agents/test_merge_pr.py\n", ""
         )
         self.assertIn("R-06", rule_ids({"scripts/gates-rules.sh": bad}))
 

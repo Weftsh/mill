@@ -344,6 +344,34 @@ class MergeGuardTests(unittest.TestCase):
                     [review("PASS"), qa("PASS"), comment, qa("PASS")],
                 )
 
+    def test_unsigned_prefixed_qa_fail_blocks_both_roles(self) -> None:
+        for first in (
+            "Final TEST VERDICT: FAIL",
+            "<b>TEST VERDICT: FAIL</b>",
+            "- [x] TEST VERDICT: FAIL",
+            "TEST_VERDICT: FAIL",
+            "**TEST** VERDICT: FAIL",
+        ):
+            with self.subTest(first=first):
+                body = first + "\nCommit `" + HEAD + "`\n\nBroken.\n"
+                comment = {"body": body, "authorAssociation": "MEMBER"}
+                self.assert_blocked(
+                    good_pr(),
+                    good_checks(),
+                    [qa("PASS"), comment, review("PASS")],
+                )
+
+    def test_test_prefixed_reviewer_block_blocks_both_roles(self) -> None:
+        for first in ("Test - VERDICT: BLOCK", "Test: VERDICT: BLOCK", "test_VERDICT: BLOCK"):
+            with self.subTest(first=first):
+                body = first + "\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
+                comment = {"body": body, "authorAssociation": "MEMBER"}
+                self.assert_blocked(
+                    good_pr(),
+                    good_checks(),
+                    [review("PASS"), qa("PASS"), comment, qa("PASS")],
+                )
+
     def test_changed_signature_newer_block_blocks_merge(self) -> None:
         body = (
             "VERDICT: BLOCK\nCommit `" + HEAD + "`\n\nRules impact: issue\n— Reviewer (rerun)"

@@ -76,7 +76,7 @@ EXPECTED_GATE_DIGESTS = {
     ".github/workflows/ci.yml": "bcd41b2de9ef4b46dc33b5eeadaad8aed585c54b336de023323bba7d75ba5e8c",
     "scripts/gates.sh": "4081adc996a043f232b647c654677f29a87e7ce78551d5a3b71d396d2fe88384",
     "scripts/gates-blood.sh": "376af8a3562451a230d4a73bd74d5aee9d7b7eec5f460e589c15ebc4dcb2c921",
-    "scripts/gates-rules.sh": "667ed17a45d0a3f8ed427e42bbf1f32fa58d253b97c152dcc50f7f272dacc513",
+    "scripts/gates-rules.sh": "d156fe5ab8069d9c0199a4301c7141a2a1e9490f91f33030cea05409c80f6216",
 }
 GATE_ACTIVE_COMMANDS = {
     "scripts/gates-blood.sh": (
@@ -86,8 +86,8 @@ GATE_ACTIVE_COMMANDS = {
     ),
     "scripts/gates-rules.sh": (
         "python3 scripts/ci/check_rules.py",
-        "python3 -m unittest discover -s scripts/ci -p 'test_*.py'",
-        "python3 -m unittest discover -s scripts/agents -p 'test_*.py'",
+        "python3 scripts/ci/test_check_rules.py",
+        "python3 scripts/agents/test_merge_pr.py",
     ),
     "scripts/gates.sh": (
         '"$here/gates-blood.sh"',
