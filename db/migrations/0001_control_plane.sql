@@ -40,7 +40,7 @@ CREATE TABLE project (
     monthly_soft_micro_usd bigint CHECK (monthly_soft_micro_usd IS NULL OR monthly_soft_micro_usd >= 0),
     monthly_hard_micro_usd bigint CHECK (monthly_hard_micro_usd IS NULL OR monthly_hard_micro_usd >= 0),
     timezone text NOT NULL DEFAULT 'UTC' CHECK (length(timezone) BETWEEN 1 AND 64),
-    model_credentials jsonb NOT NULL DEFAULT '{}'::jsonb,
+    model_credential_refs jsonb NOT NULL DEFAULT '{}'::jsonb,
     hard_cap_backstop_mode text
         CHECK (hard_cap_backstop_mode IS NULL OR hard_cap_backstop_mode IN ('provider_cap', 'dedicated_key')),
     hard_cap_backstop_ref text CHECK (hard_cap_backstop_ref IS NULL OR length(hard_cap_backstop_ref) BETWEEN 1 AND 256),
@@ -197,19 +197,35 @@ CREATE INDEX job_issue_order_idx ON job (workspace_id, repo_id, kind, number, cr
 CREATE INDEX job_delivery_idx ON job (workspace_id, delivery_id) WHERE delivery_id IS NOT NULL;
 CREATE INDEX job_repo_state_idx ON job (workspace_id, repo_id, state);
 
--- New jobs must capture the repository's current project mapping. Existing
--- historical jobs keep their captured project_id when project_repo is updated.
-CREATE FUNCTION job_require_current_project_repo() RETURNS trigger
+-- New repo-scoped rows must name the repository's current owning project.
+-- Rows bound to a historical job (job_id IS NOT NULL) keep the job's captured
+-- project after a repo move; the composite job FK validates their scope.
+-- FOR SHARE serializes a concurrent project_repo move against this check.
+CREATE FUNCTION require_current_project_repo_mapping() RETURNS trigger
 LANGUAGE plpgsql AS $$
+DECLARE
+    v_workspace text := to_jsonb(NEW)->>'workspace_id';
+    v_project text := to_jsonb(NEW)->>'project_id';
+    v_repo text := to_jsonb(NEW)->>TG_ARGV[0];
+    v_job text := NULL;
 BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM project_repo pr
-        WHERE pr.workspace_id = NEW.workspace_id
-          AND pr.project_id = NEW.project_id
-          AND pr.repo_id = NEW.repo_id
-    ) THEN
-        RAISE EXCEPTION 'job project_repo mapping does not exist for workspace %, project %, repo %',
-            NEW.workspace_id, NEW.project_id, NEW.repo_id
+    IF TG_NARGS > 1 THEN
+        v_job := to_jsonb(NEW)->>TG_ARGV[1];
+    END IF;
+    IF v_job IS NOT NULL THEN
+        RETURN NEW;
+    END IF;
+    IF v_workspace IS NULL OR v_project IS NULL OR v_repo IS NULL THEN
+        RETURN NEW;
+    END IF;
+    PERFORM 1 FROM project_repo pr
+    WHERE pr.workspace_id = v_workspace
+      AND pr.project_id = v_project
+      AND pr.repo_id = v_repo
+    FOR SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'project % does not currently own repo % in workspace %',
+            v_project, v_repo, v_workspace
             USING ERRCODE = 'foreign_key_violation';
     END IF;
     RETURN NEW;
@@ -218,7 +234,7 @@ $$;
 
 CREATE TRIGGER job_require_current_project_repo_trg
 BEFORE INSERT OR UPDATE OF workspace_id, project_id, repo_id ON job
-FOR EACH ROW EXECUTE FUNCTION job_require_current_project_repo();
+FOR EACH ROW EXECUTE FUNCTION require_current_project_repo_mapping('repo_id');
 
 CREATE TABLE delivery (
     delivery_id text NOT NULL CHECK (length(delivery_id) BETWEEN 1 AND 512),
@@ -235,6 +251,7 @@ CREATE TABLE delivery (
     received_at timestamptz NOT NULL DEFAULT now(),
     processed_at timestamptz,
     PRIMARY KEY (workspace_id, delivery_id),
+    CHECK (repository_id IS NULL OR project_id IS NOT NULL),
     CHECK (job_id IS NULL OR (project_id IS NOT NULL AND repository_id IS NOT NULL)),
     FOREIGN KEY (workspace_id, project_id) REFERENCES project (workspace_id, id) ON DELETE CASCADE,
     FOREIGN KEY (workspace_id, repository_id) REFERENCES repository (workspace_id, id) ON DELETE CASCADE,
@@ -245,6 +262,10 @@ CREATE TABLE delivery (
 
 CREATE INDEX delivery_workspace_received_idx ON delivery (workspace_id, received_at DESC);
 CREATE INDEX delivery_job_idx ON delivery (job_id) WHERE job_id IS NOT NULL;
+
+CREATE TRIGGER delivery_require_current_project_repo_trg
+BEFORE INSERT OR UPDATE OF workspace_id, project_id, repository_id, job_id ON delivery
+FOR EACH ROW EXECUTE FUNCTION require_current_project_repo_mapping('repository_id', 'job_id');
 
 CREATE TABLE job_attempt (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -447,6 +468,10 @@ CREATE INDEX posthog_issue_mapping_issue_idx
     ON posthog_issue_mapping (workspace_id, repo_id, github_issue_number)
     WHERE github_issue_number IS NOT NULL;
 
+CREATE TRIGGER posthog_issue_mapping_require_current_project_repo_trg
+BEFORE INSERT OR UPDATE OF workspace_id, project_id, repo_id ON posthog_issue_mapping
+FOR EACH ROW EXECUTE FUNCTION require_current_project_repo_mapping('repo_id');
+
 CREATE TABLE repo_environment_meta (
     workspace_id text NOT NULL,
     project_id text NOT NULL,
@@ -463,6 +488,10 @@ CREATE TABLE repo_environment_meta (
     FOREIGN KEY (workspace_id, project_id) REFERENCES project (workspace_id, id) ON DELETE CASCADE,
     FOREIGN KEY (workspace_id, repo_id) REFERENCES repository (workspace_id, id) ON DELETE CASCADE
 );
+
+CREATE TRIGGER repo_environment_meta_require_current_project_repo_trg
+BEFORE INSERT OR UPDATE OF workspace_id, project_id, repo_id ON repo_environment_meta
+FOR EACH ROW EXECUTE FUNCTION require_current_project_repo_mapping('repo_id');
 
 CREATE TABLE setup_run_meta (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -492,5 +521,9 @@ CREATE TABLE setup_run_meta (
 );
 
 CREATE INDEX setup_run_meta_repo_idx ON setup_run_meta (workspace_id, repo_id, created_at DESC);
+
+CREATE TRIGGER setup_run_meta_require_current_project_repo_trg
+BEFORE INSERT OR UPDATE OF workspace_id, project_id, repo_id, job_id ON setup_run_meta
+FOR EACH ROW EXECUTE FUNCTION require_current_project_repo_mapping('repo_id', 'job_id');
 
 COMMIT;

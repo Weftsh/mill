@@ -24,7 +24,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, unquote
 
 ROOT = Path(__file__).resolve().parents[2]
 MIGRATIONS_DIR = ROOT / "db" / "migrations"
@@ -61,7 +61,7 @@ REQUIRED_COLUMNS = {
     },
     "project": {
         "id", "workspace_id", "name", "daily_soft_micro_usd", "daily_hard_micro_usd",
-        "monthly_soft_micro_usd", "monthly_hard_micro_usd", "timezone", "model_credentials",
+        "monthly_soft_micro_usd", "monthly_hard_micro_usd", "timezone", "model_credential_refs",
         "hard_cap_backstop_mode", "hard_cap_backstop_ref", "slack_channel",
         "posthog_connection_id", "scoreboard_daily", "scoreboard_weekly", "created_at", "updated_at",
     },
@@ -161,8 +161,9 @@ FORBIDDEN_CONTENT_COLUMN = re.compile(
 # references (`*_ref`), configured-status booleans (`*_configured`) and token
 # usage counters (`input_tokens`, `cached_tokens`, `output_tokens`) are allowed.
 FORBIDDEN_SECRET_COLUMN = re.compile(
-    r"(?:^|_)(?:password|passwd|pwd|secret|secrets|token|api_key|apikey|"
-    r"private_key|access_key|secret_key|auth_token|webhook_secret|client_secret)(?:_|$)",
+    r"(?:^|_)(?:password|passwd|pwd|passphrase|secret|secrets|token|api_key|apikey|"
+    r"private_key|access_key|secret_key|client_key|signing_key|credential|credentials|"
+    r"cookie|cookies|bearer|auth_token|webhook_secret|client_secret)(?:_|$)",
     re.IGNORECASE,
 )
 ALLOWED_SECRET_METADATA_SUFFIXES = ("_ref", "_refs", "_configured")
@@ -199,51 +200,107 @@ def redact_secrets(text: str, secret_values: list[str]) -> str:
     return re.sub(r"postgres(?:ql)?://\S+", "<redacted-database-url>", out, flags=re.IGNORECASE)
 
 
+def url_redaction_hints(url: str) -> list[str]:
+    """Collect the URL, userinfo and password fragments for redaction."""
+    hints = [url]
+    match = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://([^/]*)", url)
+    if match:
+        authority = match.group(1)
+        if "@" in authority:
+            userinfo = authority.rsplit("@", 1)[0]
+            hints.append(userinfo)
+            if ":" in userinfo:
+                password_part = userinfo.split(":", 1)[1]
+                hints.extend([password_part, unquote(password_part)])
+    return [hint for hint in hints if hint]
+
+
 def parse_database_url(url: str) -> tuple[dict[str, str], list[str]]:
-    """Parse the local test URL into libpq env vars without argv exposure."""
-    try:
-        parts = urlsplit(url)
-    except ValueError:
-        raise CheckFailure("WEFT_TEST_DATABASE_URL is not a valid Postgres connection URL") from None
-    if parts.scheme not in ("postgres", "postgresql"):
+    """Parse the local test URL into libpq env vars without echoing URL pieces."""
+    scheme_match = re.match(r"^(postgres|postgresql)://", url)
+    if not scheme_match:
         raise CheckFailure("WEFT_TEST_DATABASE_URL must use a Postgres URL scheme")
-    query = parse_qs(parts.query, keep_blank_values=True)
-    for key in query:
-        if key.lower() == "options":
-            raise CheckFailure(
-                "WEFT_TEST_DATABASE_URL must not set libpq `options`; the harness sets search_path per session"
-            )
+    rest = url[scheme_match.end():]
+    slash = rest.find("/")
+    if slash == -1:
+        authority = rest
+        path_and_query = ""
+    else:
+        authority = rest[:slash]
+        path_and_query = rest[slash + 1:]
+    if "@" in authority:
+        userinfo, hostport = authority.rsplit("@", 1)
+    else:
+        userinfo, hostport = "", authority
+    if slash == -1 and "?" in hostport:
+        hostport, query_part = hostport.split("?", 1)
+        database_part = ""
+    elif "?" in path_and_query:
+        database_part, query_part = path_and_query.split("?", 1)
+    else:
+        database_part, query_part = path_and_query, ""
+    if userinfo:
+        if ":" in userinfo:
+            user_part, password_part = userinfo.split(":", 1)
+        else:
+            user_part, password_part = userinfo, None
+        username = unquote(user_part) if user_part else None
+        password = unquote(password_part) if password_part is not None else None
+    else:
+        username = None
+        password = None
+    if not hostport or any(ch.isspace() for ch in hostport) or "?" in hostport or "@" in hostport:
+        raise CheckFailure("WEFT_TEST_DATABASE_URL has an invalid host or port")
+    if hostport.startswith("["):
+        end = hostport.find("]")
+        if end == -1:
+            raise CheckFailure("WEFT_TEST_DATABASE_URL has an invalid host or port")
+        host = hostport[1:end]
+        suffix = hostport[end + 1:]
+        if suffix.startswith(":"):
+            port_part = suffix[1:]
+        elif suffix == "":
+            port_part = None
+        else:
+            raise CheckFailure("WEFT_TEST_DATABASE_URL has an invalid host or port")
+    else:
+        if hostport.count(":") > 1:
+            raise CheckFailure("WEFT_TEST_DATABASE_URL has an invalid host or port")
+        if ":" in hostport:
+            host, port_part = hostport.rsplit(":", 1)
+        else:
+            host, port_part = hostport, None
+    if not host:
+        raise CheckFailure("WEFT_TEST_DATABASE_URL must include a host")
+    query = parse_qs(query_part, keep_blank_values=True) if query_part else {}
     conn_env: dict[str, str] = {}
     for key, values in query.items():
         lowered = key.lower()
+        if lowered == "options":
+            raise CheckFailure(
+                "WEFT_TEST_DATABASE_URL must not set libpq `options`; the harness sets search_path per session"
+            )
         if lowered not in ALLOWED_QUERY_ENV:
-            raise CheckFailure(f"unsupported WEFT_TEST_DATABASE_URL parameter `{key}`")
+            raise CheckFailure("WEFT_TEST_DATABASE_URL contains an unsupported query parameter")
         if len(values) != 1:
-            raise CheckFailure(f"duplicate WEFT_TEST_DATABASE_URL parameter `{key}`")
+            raise CheckFailure("WEFT_TEST_DATABASE_URL contains a duplicate query parameter")
         conn_env[ALLOWED_QUERY_ENV[lowered]] = values[0]
-    if not parts.hostname:
-        raise CheckFailure("WEFT_TEST_DATABASE_URL must include a host")
-    conn_env["PGHOST"] = parts.hostname
-    try:
-        port = parts.port
-    except ValueError:
-        raise CheckFailure("WEFT_TEST_DATABASE_URL has an invalid port") from None
-    if port is not None:
+    conn_env["PGHOST"] = host
+    if port_part is not None:
+        if not port_part.isdigit():
+            raise CheckFailure("WEFT_TEST_DATABASE_URL has an invalid host or port")
+        port = int(port_part)
+        if not 1 <= port <= 65535:
+            raise CheckFailure("WEFT_TEST_DATABASE_URL has an invalid host or port")
         conn_env["PGPORT"] = str(port)
-    if parts.username is not None:
-        conn_env["PGUSER"] = unquote(parts.username)
-    password = unquote(parts.password) if parts.password is not None else None
+    if username is not None:
+        conn_env["PGUSER"] = username
     if password is not None:
         conn_env["PGPASSWORD"] = password
-    database = unquote(parts.path.lstrip("/"))
+    database = unquote(database_part)
     if database:
         conn_env["PGDATABASE"] = database
-    secret_values = [url]
-    if parts.password:
-        secret_values.append(parts.password)
-    if password:
-        secret_values.append(password)
-    return conn_env, secret_values
+    return conn_env, url_redaction_hints(url)
 
 
 class Psql:
@@ -359,14 +416,34 @@ def run_checks(psql: Psql) -> int:
         redacted = probe.redact(f"failed for {fake_url} using {fake_pw}")
         if fake_pw in redacted or fake_url in redacted:
             raise CheckFailure("redaction left credentials in output")
-        options_url = fake_url + "?options=-csearch_path%3Dpublic"
-        try:
-            Psql(options_url)
-        except CheckFailure as exc:
-            if "options" not in str(exc):
-                raise CheckFailure(f"options rejection message unclear: {exc}")
-        else:
-            raise CheckFailure("URL options parameter was accepted")
+        question_secret = "FAKEpw" + "?TAILSECRET"
+        question_url = f"{scheme}://user:{question_secret}@127.0.0.1:1/db"
+        question_probe = Psql(question_url)
+        if question_probe._conn_env.get("PGPASSWORD") != question_secret:
+            raise CheckFailure("password containing unencoded ? was not parsed into PG env")
+        if "FAKEpw" in " ".join(question_probe.command) or "TAILSECRET" in " ".join(question_probe.command):
+            raise CheckFailure("password fragment appeared in psql argv")
+        question_redacted = question_probe.redact(f"failed for {question_url} using {question_secret}")
+        if "FAKEpw" in question_redacted or "TAILSECRET" in question_redacted:
+            raise CheckFailure("redaction left question-mark password fragment in output")
+        for bad_url, secret_fragment in (
+            (fake_url + "?options=-csearch_path%3Dpublic", "options"),
+            (fake_url + "?unsupported=TAILSECRET", "TAILSECRET"),
+            (question_url + "?unsupported=TAILSECRET", "TAILSECRET"),
+            (fake_url + "?sslmode=require&sslmode=disable", "require"),
+        ):
+            try:
+                Psql(bad_url)
+            except CheckFailure as exc:
+                message = str(exc)
+                if secret_fragment in message and secret_fragment != "options":
+                    raise CheckFailure("parse error echoed URL/password fragment")
+                if "options" not in message and secret_fragment == "options":
+                    raise CheckFailure("options rejection message unclear")
+                if fake_pw in message or "FAKEpw" in message or "TAILSECRET" in message:
+                    raise CheckFailure("parse error echoed URL/password fragment")
+            else:
+                raise CheckFailure("disallowed URL parameter was accepted")
         timeout_probe = Psql(fake_url)
         timeout_probe.command = [sys.executable, "-c", "import time; time.sleep(5)"]
         try:
@@ -384,6 +461,7 @@ def run_checks(psql: Psql) -> int:
             "input_tokens",
             "api_key_ref",
             "webhook_secret_ref",
+            "model_credential_refs",
         ):
             if is_forbidden_secret_column(allowed):
                 raise CheckFailure(f"allowed metadata column flagged: {allowed}")
@@ -395,10 +473,17 @@ def run_checks(psql: Psql) -> int:
             "password",
             "secret",
             "token",
+            "credential",
+            "credentials",
+            "cookie",
+            "bearer",
+            "passphrase",
+            "client_key",
+            "signing_key",
         ):
             if not is_forbidden_secret_column(forbidden):
                 raise CheckFailure(f"forbidden secret-like column missed: {forbidden}")
-        return "env-only auth, redacted errors/timeouts, options rejected, secret-name rules"
+        return "env-only auth, redacted errors/timeouts, unencoded-? password safe, options/query rejection, secret-name rules"
 
     checks.record("harness secret/schema safety self-checks", harness_safety_self_checks)
 
@@ -467,7 +552,9 @@ def run_checks(psql: Psql) -> int:
         psql.run(
             "CREATE TABLE negative_secret_fixture ("
             "review_token text, api_key text, webhook_secret text, "
-            "client_secret text, password text, token text, secret text);"
+            "client_secret text, password text, token text, secret text, "
+            "credential text, credentials text, cookie text, bearer text, "
+            "passphrase text, client_key text, signing_key text);"
         )
         try:
             fixture_rows = psql.rows(
@@ -479,14 +566,18 @@ def run_checks(psql: Psql) -> int:
                 for ref in fixture_rows
                 if is_forbidden_secret_column(ref.split(".", 1)[1])
             }
-            expected = {"review_token", "api_key", "webhook_secret", "client_secret", "password", "token", "secret"}
+            expected = {
+                "review_token", "api_key", "webhook_secret", "client_secret",
+                "password", "token", "secret", "credential", "credentials",
+                "cookie", "bearer", "passphrase", "client_key", "signing_key",
+            }
             if not expected.issubset(caught):
                 raise CheckFailure(
                     f"negative secret fixture missed: {', '.join(sorted(expected - caught))}"
                 )
         finally:
             psql.run("DROP TABLE negative_secret_fixture;")
-        return f"scanned {len(rows)} column names; negative secret fixture caught 7 forbidden columns"
+        return f"scanned {len(rows)} column names; negative secret fixture caught {len(expected)} forbidden columns"
 
     checks.record("column-name guard (content + secret-like names, negative fixture)", forbidden_content_and_secret_name_scan)
 
@@ -919,6 +1010,82 @@ VALUES ('job_bad_fk', 'ws_test', 'proj_test', 'repo_missing',
 
     checks.record("tenant scoping and direct foreign keys", tenant_and_fk_constraints)
 
+    def project_scoping_for_repo_records() -> str:
+        psql.run(
+            """
+INSERT INTO posthog_issue_mapping (
+    workspace_id, project_id, repo_id, mapping_key, posthog_issue_id
+) VALUES ('ws_test', 'proj_test', 'repo_test', 'scoped-map-ok', 'ph-scoped-ok');
+INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_version)
+VALUES ('ws_test', 'proj_test', 'repo_test', 'profile-scoped-ok');
+INSERT INTO setup_run_meta (workspace_id, project_id, repo_id, purpose, status)
+VALUES ('ws_test', 'proj_test', 'repo_test', 'setup', 'succeeded');
+INSERT INTO delivery (delivery_id, workspace_id, project_id, repository_id, source)
+VALUES ('delivery_scoped_ok', 'ws_test', 'proj_test', 'repo_test', 'github');
+"""
+        )
+        negatives = [
+            (
+                "posthog_issue_mapping names non-owning project",
+                """
+INSERT INTO posthog_issue_mapping (
+    workspace_id, project_id, repo_id, mapping_key, posthog_issue_id
+) VALUES ('ws_test', 'proj_test2', 'repo_test', 'scoped-map-bad', 'ph-bad')
+""",
+            ),
+            (
+                "repo_environment_meta names non-owning project",
+                """
+INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_version)
+VALUES ('ws_test', 'proj_test2', 'repo_test', 'profile-bad')
+""",
+            ),
+            (
+                "setup_run_meta without job names non-owning project",
+                """
+INSERT INTO setup_run_meta (workspace_id, project_id, repo_id, purpose, status)
+VALUES ('ws_test', 'proj_test2', 'repo_test', 'setup', 'queued')
+""",
+            ),
+            (
+                "delivery names non-owning project",
+                """
+INSERT INTO delivery (delivery_id, workspace_id, project_id, repository_id, source)
+VALUES ('delivery_scoped_bad', 'ws_test', 'proj_test2', 'repo_test', 'github')
+""",
+            ),
+            (
+                "posthog_issue_mapping update names non-owning project",
+                """
+UPDATE posthog_issue_mapping
+SET project_id = 'proj_test2'
+WHERE workspace_id = 'ws_test' AND mapping_key = 'scoped-map-ok'
+""",
+            ),
+        ]
+        for label, statement in negatives:
+            psql.run(expect_failure_block(statement, "foreign_key_violation", f"{label} was accepted"))
+        psql.run(expect_failure_block(
+            """
+INSERT INTO delivery (delivery_id, workspace_id, repository_id, source)
+VALUES ('delivery_no_project', 'ws_test', 'repo_test', 'github')
+""",
+            "check_violation",
+            "delivery named a repository without a project",
+        ))
+        counts = psql.scalar(
+            "SELECT "
+            "(SELECT count(*) FROM posthog_issue_mapping WHERE mapping_key = 'scoped-map-ok') || ':' || "
+            "(SELECT count(*) FROM repo_environment_meta WHERE workspace_id = 'ws_test' AND repo_id = 'repo_test' AND project_id = 'proj_test') || ':' || "
+            "(SELECT count(*) FROM setup_run_meta WHERE workspace_id = 'ws_test' AND repo_id = 'repo_test' AND job_id IS NULL AND project_id = 'proj_test') || ':' || "
+            "(SELECT count(*) FROM delivery WHERE delivery_id = 'delivery_scoped_ok');"
+        )
+        if counts != "1:1:1:1":
+            raise CheckFailure(f"valid owning-project rows not stored: {counts}")
+        return "non-owning same-workspace project rejected for posthog/env/setup/delivery; owning project accepted"
+
+    checks.record("repository project ownership on new repo-scoped rows", project_scoping_for_repo_records)
+
     def cross_tenant_isolation() -> str:
         psql.run(
             """
@@ -1128,8 +1295,6 @@ COMMIT;
     def repo_move_preserves_history() -> str:
         psql.run(
             """
-INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_version)
-VALUES ('ws_test', 'proj_test', 'repo_test', 'profile-v1');
 INSERT INTO posthog_issue_mapping (
     workspace_id, project_id, repo_id, mapping_key, posthog_issue_id
 ) VALUES (
@@ -1143,6 +1308,10 @@ WHERE workspace_id = 'ws_test' AND repo_id = 'repo_test';
 INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage)
 VALUES ('job_move_new', 'ws_test', 'proj_test2', 'repo_test',
         'example/repo:issue:3:build:moved', 'issue', 3, 'build');
+INSERT INTO setup_run_meta (workspace_id, project_id, repo_id, job_id, purpose, status)
+VALUES ('ws_test', 'proj_test', 'repo_test', 'job_2', 'environment_test', 'queued');
+INSERT INTO delivery (delivery_id, workspace_id, project_id, repository_id, source, job_id)
+VALUES ('delivery_job_hist', 'ws_test', 'proj_test', 'repo_test', 'github', 'job_2');
 """
         )
         psql.run(expect_failure_block(
@@ -1174,9 +1343,9 @@ VALUES ('job_move_old', 'ws_test', 'proj_test', 'repo_test',
             "(SELECT count(*) FROM posthog_issue_mapping WHERE workspace_id = 'ws_test' AND repo_id = 'repo_test') || ':' || "
             "(SELECT count(*) FROM setup_run_meta WHERE workspace_id = 'ws_test' AND repo_id = 'repo_test');"
         )
-        if remaining != "4:3:1:1:1":
+        if remaining != "4:3:1:2:3":
             raise CheckFailure(f"deleting repo mapping cascade-deleted history/metadata: {remaining}")
-        return "move updates future mapping only; stale project insert rejected; history/meta retained on mapping delete"
+        return "move updates future mapping only; stale project rejected; job-bound rows keep old project; history/meta retained"
 
     checks.record("repo move preserves historical attribution (INV-USAGE-2)", repo_move_preserves_history)
 
@@ -1211,7 +1380,7 @@ def main() -> int:
         created = True
         code = run_checks(psql)
     except Exception as exc:  # noqa: BLE001 - fail with clear redacted message
-        message = psql.redact(str(exc)) if psql else str(exc)
+        message = psql.redact(str(exc)) if psql else redact_secrets(str(exc), url_redaction_hints(url))
         print(f"FAIL setup: {message}")
         code = 1
     finally:
