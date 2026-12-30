@@ -419,3 +419,123 @@ test "request validation bounds ids, amounts, attempts and versions" {
     assert mill.store.schema_ident_ok("weft_test_1")
     assert !mill.store.schema_ident_ok("bad schema")
 }
+
+test "ledger_store decisions match merged mill.usage ledger transitions" {
+    let ledger = mill.usage.UsageLedger.new()
+    let ctx = mill.usage.RunContext {
+        run: mill.usage.RunId { raw: 1u64 },
+        workspace: mill.usage.WorkspaceId { raw: 1u64 },
+        project: mill.usage.ProjectId { raw: 10u64 },
+        repo: mill.usage.RepoId { raw: 100u64 },
+        stage: "builder",
+    }
+    let p1 = mill.usage.PriceTable {
+        model: "model-a",
+        version: "price-v1",
+        effective_from: 0u64,
+        effective_until: Option.Some { value: 100u64 },
+        input_rate: 1_000_000u64,
+        cached_rate: 100_000u64,
+        output_rate: 2_000_000u64,
+    }
+    let p2 = mill.usage.PriceTable {
+        model: "model-a",
+        version: "price-v2",
+        effective_from: 0u64,
+        effective_until: Option.None,
+        input_rate: 4_000_000u64,
+        cached_rate: 200_000u64,
+        output_rate: 8_000_000u64,
+    }
+    let u1 = mill.usage.UsageReport {
+        seq: 1u64, input_tokens: 1000u64, cached_tokens: 200u64, output_tokens: 500u64,
+        billing: mill.usage.BillingKind.Api, estimated: false,
+    }
+    let uo1 = ledger.record(ctx, 1u64, "model-a", u1, p1, 50u64)
+    let d1 = decide_usage_write(Option.None, rec_with(1u64, 1000u64, 200u64, 500u64, false, price_v1(), 50u64))
+    assert uo1.kind == mill.usage.WriteKind.Recorded && d1.kind is UsageWriteKind.Recorded
+    assert uo1.cost_micro_usd == 2020u64 && d1.cost_micro_usd == 2020u64
+    let row1 = must_row(d1)
+
+    let uo2 = ledger.record(ctx, 1u64, "model-a", u1, p2, 60u64)
+    let d2 = decide_usage_write(Option.Some { value: row1 }, rec_with(1u64, 1000u64, 200u64, 500u64, false, price_v2(), 60u64))
+    assert uo2.kind == mill.usage.WriteKind.Duplicate && d2.kind is UsageWriteKind.Duplicate
+    assert uo2.cost_micro_usd == 2020u64 && d2.cost_micro_usd == 2020u64 && !d2.write
+    let row2 = must_row(d2)
+    assert row2.price_table_version == "price-v1" && row2.cost_micro_usd == 2020u64
+
+    let u2 = mill.usage.UsageReport {
+        seq: 2u64, input_tokens: 2000u64, cached_tokens: 400u64, output_tokens: 1000u64,
+        billing: mill.usage.BillingKind.Api, estimated: false,
+    }
+    let uo3 = ledger.record(ctx, 1u64, "model-a", u2, p2, 70u64)
+    let d3 = decide_usage_write(Option.Some { value: row2 }, rec_with(2u64, 2000u64, 400u64, 1000u64, false, price_v2(), 70u64))
+    assert uo3.kind == mill.usage.WriteKind.Recorded && d3.kind is UsageWriteKind.Recorded
+    assert uo3.cost_micro_usd == 4040u64 && d3.cost_micro_usd == 4040u64
+    let row3 = must_row(d3)
+    assert row3.price_table_version == "price-v1" && row3.report_seq == 2u64
+
+    let stale_s = mill.usage.UsageReport {
+        seq: 1u64, input_tokens: 5u64, cached_tokens: 0u64, output_tokens: 0u64,
+        billing: mill.usage.BillingKind.Api, estimated: false,
+    }
+    let uo4 = ledger.record(ctx, 1u64, "model-a", stale_s, p2, 75u64)
+    let d4 = decide_usage_write(Option.Some { value: row3 }, rec_with(1u64, 5u64, 0u64, 0u64, false, price_v2(), 75u64))
+    assert uo4.kind == mill.usage.WriteKind.Stale && d4.kind is UsageWriteKind.Stale
+    assert uo4.cost_micro_usd == 4040u64 && d4.cost_micro_usd == 4040u64 && !d4.write
+    let row4 = must_row(d4)
+
+    let est_s = mill.usage.UsageReport {
+        seq: 3u64, input_tokens: 3000u64, cached_tokens: 0u64, output_tokens: 0u64,
+        billing: mill.usage.BillingKind.Api, estimated: true,
+    }
+    let uo5 = ledger.record(ctx, 1u64, "model-a", est_s, p2, 76u64)
+    let d5 = decide_usage_write(Option.Some { value: row4 }, rec_with(3u64, 3000u64, 0u64, 0u64, true, price_v2(), 76u64))
+    assert uo5.kind == mill.usage.WriteKind.Stale && d5.kind is UsageWriteKind.Stale
+    assert uo5.cost_micro_usd == 4040u64 && d5.cost_micro_usd == 4040u64
+    let _ = must_row(d5)
+
+    let uo6 = ledger.close_attempt(ctx, 2u64, "model-a", 5000u64, mill.usage.BillingKind.Api, "reserved-v1", 90u64)
+    let d6 = close_attempt_decision(false, Option.None, close_req(5000u64, "reserved-v1", 90u64))
+    assert uo6.kind == mill.usage.WriteKind.Recorded && d6.kind is UsageWriteKind.Recorded
+    assert uo6.cost_micro_usd == 5000u64 && d6.cost_micro_usd == 5000u64
+    let prow = must_row(d6)
+    assert prow.report_seq == 0u64 && prow.estimated && prow.cost_micro_usd == 5000u64
+    assert prow.price_table_version == "reserved-v1"
+
+    let est_over = mill.usage.UsageReport {
+        seq: 1u64, input_tokens: 100u64, cached_tokens: 0u64, output_tokens: 0u64,
+        billing: mill.usage.BillingKind.Api, estimated: true,
+    }
+    let uo7 = ledger.record(ctx, 2u64, "model-a", est_over, p2, 95u64)
+    let d7 = decide_usage_write(Option.Some { value: prow }, rec_with(1u64, 100u64, 0u64, 0u64, true, price_v2(), 95u64))
+    assert uo7.kind == mill.usage.WriteKind.Stale && d7.kind is UsageWriteKind.Stale
+    assert uo7.cost_micro_usd == 5000u64 && d7.cost_micro_usd == 5000u64
+    let prow2 = must_row(d7)
+
+    let real = mill.usage.UsageReport {
+        seq: 1u64, input_tokens: 1000u64, cached_tokens: 0u64, output_tokens: 500u64,
+        billing: mill.usage.BillingKind.Api, estimated: false,
+    }
+    let uo8 = ledger.record(ctx, 2u64, "model-a", real, p2, 100u64)
+    let d8 = decide_usage_write(Option.Some { value: prow2 }, rec_with(1u64, 1000u64, 0u64, 500u64, false, price_v2(), 100u64))
+    assert uo8.kind == mill.usage.WriteKind.Recorded && d8.kind is UsageWriteKind.Recorded
+    assert uo8.cost_micro_usd == 8000u64 && d8.cost_micro_usd == 8000u64
+    let real_row = must_row(d8)
+    let .Some { value: usage_row } = ledger.row(ctx.run, 2u64, "model-a") else { assert false; return }
+    assert usage_row.seq == real_row.report_seq && usage_row.cost_micro_usd == real_row.cost_micro_usd
+    assert usage_row.price_version == real_row.price_table_version
+    assert usage_row.estimated == real_row.estimated && usage_row.input_tokens == real_row.input_tokens
+    assert real_row.stage == "builder" && !real_row.estimated && real_row.price_table_version == "price-v2"
+
+    let zero = mill.usage.UsageReport {
+        seq: 1u64, input_tokens: 0u64, cached_tokens: 0u64, output_tokens: 0u64,
+        billing: mill.usage.BillingKind.Api, estimated: true,
+    }
+    let fresh = mill.usage.UsageLedger.new()
+    let uo_zero = fresh.record(ctx, 3u64, "model-a", zero, p2, 110u64)
+    let d_zero = decide_usage_write(Option.None, rec_with(1u64, 0u64, 0u64, 0u64, true, price_v2(), 110u64))
+    assert uo_zero.kind == mill.usage.WriteKind.Stale && d_zero.kind is UsageWriteKind.Stale
+    assert uo_zero.cost_micro_usd == 0u64 && d_zero.cost_micro_usd == 0u64 && !d_zero.write
+    assert fresh.row_count() == 0u64 && d_zero.row.is_none()
+}

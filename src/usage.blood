@@ -1,0 +1,555 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.usage
+
+// Usage ledger, pricing and attribution contracts (TRD-11, INV-USAGE-1, INV-USAGE-2).
+//
+// Pure transitions only. Usage reports carry cumulative totals and a monotonic sequence number
+// per `(run, attempt, model)`. The persistent store must make each ledger write atomic and apply
+// ordered replacement semantics: exactly one row exists per key; a report with a lower sequence
+// (or an estimated report over a real row) is ignored as stale; exact usage retries are no-ops
+// that keep the stored price version/rates; a higher-sequence cumulative report uses the price
+// pinned by the first report for that key; and a real report replaces a reservation estimate,
+// pinning the price table of that first real report. All money is integer micro-USD.
+//
+// The ledger key is `(run_id, attempt, model)` exactly as TRD-11 requires; the Postgres store
+// must therefore guarantee `run_id` is globally unique across workspaces (for example a UUID),
+// otherwise two workspaces sharing a run id would collide on the same row.
+
+@derive(Copy, Eq, Hash, Show)
+pub struct WorkspaceId {
+    pub raw: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ProjectId {
+    pub raw: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct RepoId {
+    pub raw: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct RunId {
+    pub raw: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Project {
+    pub id: ProjectId,
+    pub workspace: WorkspaceId,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct RepoAssignment {
+    pub workspace: WorkspaceId,
+    pub repo: RepoId,
+    pub project: ProjectId,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AssignError {
+    UnknownProject,
+    WrongWorkspace,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum StartError {
+    UnassignedRepo,
+}
+
+/// Captured at run start: later repo moves never change these attribution fields.
+@derive(Eq, Show)
+pub struct RunContext {
+    pub run: RunId,
+    pub workspace: WorkspaceId,
+    pub project: ProjectId,
+    pub repo: RepoId,
+    pub stage: str,
+}
+
+pub fn project_owner(projects: Vec<Project>, id: ProjectId) -> Option<WorkspaceId> {
+    for i: u64 in 0u64..projects.len() {
+        let p: Project = projects[i]
+        if p.id == id { return Option.Some { value: p.workspace } }
+    }
+    Option.None
+}
+
+/// The single project for `(workspace, repo)`. Conflicting duplicate rows fail closed.
+pub fn project_for(rows: Vec<RepoAssignment>, workspace: WorkspaceId, repo: RepoId) -> Option<ProjectId> {
+    let found: Option<ProjectId> = Option.None
+    let conflict: bool = false
+    for i: u64 in 0u64..rows.len() {
+        let row: RepoAssignment = rows[i]
+        if row.workspace == workspace && row.repo == repo {
+            match found {
+                Option.None => { found = Option.Some { value: row.project } }
+                Option.Some { value: prior } => {
+                    if prior != row.project { conflict = true }
+                }
+            }
+        }
+    }
+    if conflict { Option.None } else { found }
+}
+
+/// Assigns or moves a repository inside one workspace. The project must belong to that
+/// workspace; every other `(workspace, repo)` row is preserved. Unique `(workspace, repo)`.
+pub fn assign_repo(
+    rows: Vec<RepoAssignment>,
+    projects: Vec<Project>,
+    workspace: WorkspaceId,
+    repo: RepoId,
+    project: ProjectId,
+) -> Result<Vec<RepoAssignment>, AssignError> {
+    let .Some { value: owner } = project_owner(projects, project) else {
+        return Result.Err { error: AssignError.UnknownProject }
+    }
+    if owner != workspace { return Result.Err { error: AssignError.WrongWorkspace } }
+    let out: Vec<RepoAssignment> = []
+    for i: u64 in 0u64..rows.len() {
+        let row: RepoAssignment = rows[i]
+        if row.workspace != workspace || row.repo != repo { out.push(row) }
+    }
+    out.push(RepoAssignment { workspace: workspace, repo: repo, project: project })
+    Result.Ok { value: out }
+}
+
+/// Captures the repository's current project for a new run. An unassigned repo cannot start.
+pub fn start_run(
+    rows: Vec<RepoAssignment>,
+    workspace: WorkspaceId,
+    repo: RepoId,
+    run: RunId,
+    stage: str,
+) -> Result<RunContext, StartError> {
+    match project_for(rows, workspace, repo) {
+        Option.Some { value: project } => Result.Ok { value: RunContext {
+            run: run,
+            workspace: workspace,
+            project: project,
+            repo: repo,
+            stage: stage.clone(),
+        } },
+        Option.None => Result.Err { error: StartError.UnassignedRepo },
+    }
+}
+
+// ---- Pricing ----
+
+/// Rates are micro-USD per 1,000,000 tokens; bounds keep integer cost arithmetic overflow-free.
+pub const MAX_TOKENS: u64 = 1_000_000_000u64;
+pub const MAX_RATE_PER_MILLION: u64 = 1_000_000_000u64;
+
+/// Rate card for one model. `effective_until` is exclusive.
+@derive(Eq, Show)
+pub struct PriceTable {
+    pub model: str,
+    pub version: str,
+    pub effective_from: u64,
+    pub effective_until: Option<u64>,
+    pub input_rate: u64,
+    pub cached_rate: u64,
+    pub output_rate: u64,
+}
+
+pub fn price_in_effect(table: PriceTable, at: u64) -> bool {
+    if at < table.effective_from { return false }
+    match table.effective_until {
+        Option.Some { value: until } => at < until,
+        Option.None => true,
+    }
+}
+
+/// Selects the one table for `model` in effect at `at`. Overlapping windows are rejected by
+/// returning `None` so a release cannot silently price the same model two ways at once.
+pub fn select_price(tables: Vec<PriceTable>, model: str, at: u64) -> Option<PriceTable> {
+    let chosen: Option<PriceTable> = Option.None
+    let matches: u64 = 0u64
+    for i: u64 in 0u64..tables.len() {
+        let t: PriceTable = tables[i].clone()
+        if t.model != model || !price_in_effect(t, at) { continue }
+        matches = matches + 1u64
+        chosen = Option.Some { value: t }
+    }
+    if matches == 1u64 { chosen } else { Option.None }
+}
+
+priv fn rate_ok(rate: u64) -> bool {
+    rate <= MAX_RATE_PER_MILLION
+}
+
+/// True when this table can price `model` at `at` without overflow.
+pub fn price_valid_for(model: str, price: PriceTable, at: u64) -> bool {
+    price.model == model
+        && price_in_effect(price, at)
+        && rate_ok(price.input_rate)
+        && rate_ok(price.cached_rate)
+        && rate_ok(price.output_rate)
+}
+
+priv fn add_sat(a: u64, b: u64) -> u64 {
+    if a >= u64.MAX - b { u64.MAX } else { a + b }
+}
+
+/// Exact integer micro-USD for one token class, rounded up. Out-of-bound inputs saturate to
+/// `u64.MAX`; callers that store usage reject them before charging.
+pub fn token_cost(tokens: u64, rate_per_million: u64) -> u64 {
+    if tokens > MAX_TOKENS || rate_per_million > MAX_RATE_PER_MILLION { return u64.MAX }
+    let num: u64 = tokens * rate_per_million
+    if num >= u64.MAX - 999_999u64 { return u64.MAX }
+    (num + 999_999u64) / 1_000_000u64
+}
+
+/// `input_tokens` excludes cached tokens. Input, cached input and output are priced from
+/// their own rates and summed as integer micro-USD.
+pub fn cost_micro_usd(table: PriceTable, input_tokens: u64, cached_tokens: u64, output_tokens: u64) -> u64 {
+    let a: u64 = token_cost(input_tokens, table.input_rate)
+    let b: u64 = token_cost(cached_tokens, table.cached_rate)
+    let c: u64 = token_cost(output_tokens, table.output_rate)
+    add_sat(add_sat(a, b), c)
+}
+
+// ---- Usage ledger ----
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BillingKind {
+    Api,
+    Subscription,
+    LocalCli,
+    Unknown,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct UsageReport {
+    /// Monotonic report sequence per `(run, attempt, model)`; 0 is reserved for estimates.
+    pub seq: u64,
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+    pub billing: BillingKind,
+    pub estimated: bool,
+}
+
+@derive(Eq, Hash, Show)
+pub struct UsageKey {
+    pub run: RunId,
+    pub attempt: u64,
+    pub model: str,
+}
+
+@derive(Copy, Eq, Hash)
+struct AttemptKey {
+    run: RunId,
+    attempt: u64,
+}
+
+@derive(Eq, Show)
+pub struct UsageRow {
+    pub run: RunId,
+    pub attempt: u64,
+    pub workspace: WorkspaceId,
+    pub project: ProjectId,
+    pub repo: RepoId,
+    pub stage: str,
+    pub model: str,
+    /// Applied report sequence; 0 marks a reservation-estimate placeholder row.
+    pub seq: u64,
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_micro_usd: u64,
+    pub billing: BillingKind,
+    pub price_version: str,
+    pub estimated: bool,
+    pub recorded_at: u64,
+    priv rate_input: u64,
+    priv rate_cached: u64,
+    priv rate_output: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum WriteKind {
+    Recorded,
+    Duplicate,
+    Stale,
+    Rejected,
+}
+
+@derive(Copy, Eq, Show)
+pub struct WriteOutcome {
+    pub kind: WriteKind,
+    /// Cost of the keyed row after the write (existing row on duplicate; 0 on reject).
+    pub cost_micro_usd: u64,
+}
+
+/// Ledger state: rows keyed by `(run, attempt, model)`, plus a per-attempt index so an
+/// attempt is never given a second estimated row after any model reported.
+pub struct UsageLedger {
+    priv rows: std.Map<UsageKey, UsageRow>,
+    priv attributed: std.Set<AttemptKey>,
+    priv charged_micro_usd: u64,
+}
+
+pub fn UsageLedger.new() -> UsageLedger {
+    UsageLedger {
+        rows: std.Map.new<UsageKey, UsageRow>(),
+        attributed: std.Set.new<AttemptKey>(),
+        charged_micro_usd: 0u64,
+    }
+}
+
+pub fn UsageLedger.row(l: UsageLedger, run: RunId, attempt: u64, model: str) -> Option<UsageRow> {
+    l.rows.lookup(UsageKey { run: run, attempt: attempt, model: model.clone() })
+}
+
+pub fn UsageLedger.row_count(l: UsageLedger) -> u64 {
+    l.rows.len()
+}
+
+pub fn UsageLedger.charged_micro_usd(l: UsageLedger) -> u64 {
+    l.charged_micro_usd
+}
+
+pub fn UsageLedger.attempt_attributed(l: UsageLedger, run: RunId, attempt: u64) -> bool {
+    l.attributed.contains(AttemptKey { run: run, attempt: attempt })
+}
+
+priv fn report_bounds_ok(r: UsageReport) -> bool {
+    r.seq > 0u64
+        && r.input_tokens <= MAX_TOKENS
+        && r.cached_tokens <= MAX_TOKENS
+        && r.output_tokens <= MAX_TOKENS
+}
+
+priv fn same_usage(existing: UsageRow, report: UsageReport) -> bool {
+    existing.input_tokens == report.input_tokens
+        && existing.cached_tokens == report.cached_tokens
+        && existing.output_tokens == report.output_tokens
+        && existing.billing == report.billing
+        && existing.estimated == report.estimated
+}
+
+priv fn cost_from_rates(rate_input: u64, rate_cached: u64, rate_output: u64, report: UsageReport) -> u64 {
+    let a: u64 = token_cost(report.input_tokens, rate_input)
+    let b: u64 = token_cost(report.cached_tokens, rate_cached)
+    let c: u64 = token_cost(report.output_tokens, rate_output)
+    add_sat(add_sat(a, b), c)
+}
+
+/// Replacement row that always keeps the original row's attribution and identity fields.
+priv fn replacement_row(
+    existing: UsageRow,
+    seq: u64,
+    input_tokens: u64,
+    cached_tokens: u64,
+    output_tokens: u64,
+    cost_micro_usd: u64,
+    billing: BillingKind,
+    price_version: str,
+    estimated: bool,
+    recorded_at: u64,
+    rate_input: u64,
+    rate_cached: u64,
+    rate_output: u64,
+) -> UsageRow {
+    UsageRow {
+        run: existing.run,
+        attempt: existing.attempt,
+        workspace: existing.workspace,
+        project: existing.project,
+        repo: existing.repo,
+        stage: existing.stage.clone(),
+        model: existing.model.clone(),
+        seq: seq,
+        input_tokens: input_tokens,
+        cached_tokens: cached_tokens,
+        output_tokens: output_tokens,
+        cost_micro_usd: cost_micro_usd,
+        billing: billing,
+        price_version: price_version.clone(),
+        estimated: estimated,
+        recorded_at: recorded_at,
+        rate_input: rate_input,
+        rate_cached: rate_cached,
+        rate_output: rate_output,
+    }
+}
+
+/// Records a cumulative usage report for `(run, attempt, model)`.
+///
+/// Reports are ordered by `seq` per key. A stale older sequence, a conflicting reuse of the
+/// same sequence, or an estimated report over a real row is ignored (`Stale`). A retry with
+/// identical totals/flags is a no-op (`Duplicate`) that keeps the stored price and cost even
+/// when a new price table would now apply. A newer cumulative report updates the row using the
+/// price version/rates pinned by the first report for that key. A real report replaces a
+/// reservation-estimate placeholder (seq 0), pinning the price table of that first real report.
+/// Replacement always preserves the row's original workspace/project/repo/stage attribution.
+pub fn UsageLedger.record(
+    mut l: UsageLedger,
+    ctx: RunContext,
+    attempt: u64,
+    model: str,
+    report: UsageReport,
+    price: PriceTable,
+    at: u64,
+) -> WriteOutcome {
+    if !report_bounds_ok(report) || !price_valid_for(model, price, at) {
+        return WriteOutcome { kind: WriteKind.Rejected, cost_micro_usd: 0u64 }
+    }
+    let key = UsageKey { run: ctx.run, attempt: attempt, model: model.clone() }
+    if report.estimated && report.input_tokens == 0u64 && report.cached_tokens == 0u64 && report.output_tokens == 0u64 {
+        // An estimated report carrying no usage is unreported: ignore it so a later close
+        // still writes the reservation estimate instead of a zero-cost row.
+        let existing_cost: u64 = match l.rows.lookup(key.clone()) {
+            Option.Some { value: row } => row.cost_micro_usd,
+            Option.None => 0u64,
+        }
+        return WriteOutcome { kind: WriteKind.Stale, cost_micro_usd: existing_cost }
+    }
+    match l.rows.lookup(key.clone()) {
+        Option.Some { value: existing } => {
+            let placeholder: bool = existing.seq == 0u64 && existing.estimated
+            if placeholder {
+                if report.estimated {
+                    // Provider-omitted/estimated reports never erase the reservation estimate.
+                    return WriteOutcome { kind: WriteKind.Stale, cost_micro_usd: existing.cost_micro_usd }
+                }
+                let cost: u64 = cost_micro_usd(price, report.input_tokens, report.cached_tokens, report.output_tokens)
+                let base: u64 = l.charged_micro_usd - existing.cost_micro_usd
+                if cost > u64.MAX - base {
+                    return WriteOutcome { kind: WriteKind.Rejected, cost_micro_usd: 0u64 }
+                }
+                l.rows.insert(key, replacement_row(
+                    existing, report.seq, report.input_tokens, report.cached_tokens,
+                    report.output_tokens, cost, report.billing, price.version, report.estimated,
+                    at, price.input_rate, price.cached_rate, price.output_rate,
+                ))
+                l.attributed.insert(AttemptKey { run: ctx.run, attempt: attempt })
+                l.charged_micro_usd = base + cost
+                return WriteOutcome { kind: WriteKind.Recorded, cost_micro_usd: cost }
+            }
+            if report.seq < existing.seq {
+                return WriteOutcome { kind: WriteKind.Stale, cost_micro_usd: existing.cost_micro_usd }
+            }
+            if report.seq == existing.seq {
+                if same_usage(existing, report) {
+                    return WriteOutcome { kind: WriteKind.Duplicate, cost_micro_usd: existing.cost_micro_usd }
+                }
+                return WriteOutcome { kind: WriteKind.Stale, cost_micro_usd: existing.cost_micro_usd }
+            }
+            // report.seq > existing.seq from here.
+            if report.estimated && !existing.estimated {
+                return WriteOutcome { kind: WriteKind.Stale, cost_micro_usd: existing.cost_micro_usd }
+            }
+            if same_usage(existing, report) {
+                // Same cumulative totals on a newer sequence keep the originally recorded price,
+                // but advance the applied sequence so later older reports are ignored.
+                l.rows.insert(key, replacement_row(
+                    existing, report.seq, existing.input_tokens, existing.cached_tokens,
+                    existing.output_tokens, existing.cost_micro_usd, existing.billing,
+                    existing.price_version, existing.estimated, at,
+                    existing.rate_input, existing.rate_cached, existing.rate_output,
+                ))
+                return WriteOutcome { kind: WriteKind.Duplicate, cost_micro_usd: existing.cost_micro_usd }
+            }
+            let cost: u64 = cost_from_rates(existing.rate_input, existing.rate_cached, existing.rate_output, report)
+            let base: u64 = l.charged_micro_usd - existing.cost_micro_usd
+            if cost > u64.MAX - base {
+                return WriteOutcome { kind: WriteKind.Rejected, cost_micro_usd: 0u64 }
+            }
+            l.rows.insert(key, replacement_row(
+                existing, report.seq, report.input_tokens, report.cached_tokens,
+                report.output_tokens, cost, report.billing, existing.price_version,
+                report.estimated, at, existing.rate_input, existing.rate_cached,
+                existing.rate_output,
+            ))
+            l.attributed.insert(AttemptKey { run: ctx.run, attempt: attempt })
+            l.charged_micro_usd = base + cost
+            WriteOutcome { kind: WriteKind.Recorded, cost_micro_usd: cost }
+        }
+        Option.None => {
+            let cost: u64 = cost_micro_usd(price, report.input_tokens, report.cached_tokens, report.output_tokens)
+            if cost > u64.MAX - l.charged_micro_usd {
+                return WriteOutcome { kind: WriteKind.Rejected, cost_micro_usd: 0u64 }
+            }
+            l.rows.insert(key, UsageRow {
+                run: ctx.run,
+                attempt: attempt,
+                workspace: ctx.workspace,
+                project: ctx.project,
+                repo: ctx.repo,
+                stage: ctx.stage.clone(),
+                model: model.clone(),
+                seq: report.seq,
+                input_tokens: report.input_tokens,
+                cached_tokens: report.cached_tokens,
+                output_tokens: report.output_tokens,
+                cost_micro_usd: cost,
+                billing: report.billing,
+                price_version: price.version.clone(),
+                estimated: report.estimated,
+                recorded_at: at,
+                rate_input: price.input_rate,
+                rate_cached: price.cached_rate,
+                rate_output: price.output_rate,
+            })
+            l.attributed.insert(AttemptKey { run: ctx.run, attempt: attempt })
+            l.charged_micro_usd = l.charged_micro_usd + cost
+            WriteOutcome { kind: WriteKind.Recorded, cost_micro_usd: cost }
+        }
+    }
+}
+
+/// Ends an attempt with no reported usage row by writing one estimated row at the reserved
+/// amount. If any model row already exists for the attempt, this is an idempotent no-op.
+/// A later real report for the same model replaces the estimated row through `record`.
+pub fn UsageLedger.close_attempt(
+    mut l: UsageLedger,
+    ctx: RunContext,
+    attempt: u64,
+    model: str,
+    reserved_micro_usd: u64,
+    billing: BillingKind,
+    price_version: str,
+    at: u64,
+) -> WriteOutcome {
+    let ak = AttemptKey { run: ctx.run, attempt: attempt }
+    if l.attributed.contains(ak) {
+        let existing_cost: u64 = match l.rows.lookup(UsageKey { run: ctx.run, attempt: attempt, model: model.clone() }) {
+            Option.Some { value: row } => row.cost_micro_usd,
+            Option.None => 0u64,
+        }
+        return WriteOutcome { kind: WriteKind.Duplicate, cost_micro_usd: existing_cost }
+    }
+    if reserved_micro_usd > u64.MAX - l.charged_micro_usd {
+        return WriteOutcome { kind: WriteKind.Rejected, cost_micro_usd: 0u64 }
+    }
+    let key = UsageKey { run: ctx.run, attempt: attempt, model: model.clone() }
+    l.rows.insert(key, UsageRow {
+        run: ctx.run,
+        attempt: attempt,
+        workspace: ctx.workspace,
+        project: ctx.project,
+        repo: ctx.repo,
+        stage: ctx.stage.clone(),
+        model: model.clone(),
+        seq: 0u64,
+        input_tokens: 0u64,
+        cached_tokens: 0u64,
+        output_tokens: 0u64,
+        cost_micro_usd: reserved_micro_usd,
+        billing: billing,
+        price_version: price_version.clone(),
+        estimated: true,
+        recorded_at: at,
+        rate_input: 0u64,
+        rate_cached: 0u64,
+        rate_output: 0u64,
+    })
+    l.attributed.insert(ak)
+    l.charged_micro_usd = l.charged_micro_usd + reserved_micro_usd
+    WriteOutcome { kind: WriteKind.Recorded, cost_micro_usd: reserved_micro_usd }
+}
