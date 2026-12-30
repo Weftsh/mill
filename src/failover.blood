@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.failover
+
+/// Failover and cooldown transitions (TRD-06, INV-ROUTE-3). Everything here is pure: the
+/// caller owns storage, the clock, the kill of a runtime and the budget lookup.
+pub const MIN_BACKOFF_SECS: u64 = 60u64
+pub const MAX_BACKOFF_SECS: u64 = 1800u64
+pub const ESCALATION_STRIKES: u8 = 2u8
+/// Chain positions are tracked as bits of a u64.
+pub const MAX_CHAIN: u64 = 64u64
+
+/// Normalized worker signals.
+@derive(Copy, Eq, Show)
+pub enum Signal {
+    Http429,
+    Http403Quota,
+    Http403Permission,
+    CliRateLimit,
+    GatewayAllowanceExhausted,
+    BuildFailed,
+    Succeeded,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Class {
+    UsageLimit,
+    Permission,
+    QualityFailure,
+    Success,
+}
+
+pub fn classify(s: Signal) -> Class {
+    match (s) {
+        Signal.Http429 => Class.UsageLimit,
+        Signal.Http403Quota => Class.UsageLimit,
+        Signal.CliRateLimit => Class.UsageLimit,
+        Signal.GatewayAllowanceExhausted => Class.UsageLimit,
+        Signal.Http403Permission => Class.Permission,
+        Signal.BuildFailed => Class.QualityFailure,
+        Signal.Succeeded => Class.Success,
+    }
+}
+
+// ---- Cooldown ----
+
+/// Cooldown identity. Project, job and worker are deliberately absent: everything using the
+/// same credential shares the cooldown.
+@derive(Copy, Eq, Hash, Show)
+pub struct CooldownKey {
+    pub workspace: u64,
+    pub provider: u64,
+    pub credential: u64,
+    pub model: Option<u64>,
+}
+
+/// Whether a stored cooldown applies to a chain entry. A key without a model covers every
+/// model of that credential.
+pub fn applies_to(stored: CooldownKey, entry: CooldownKey) -> bool {
+    if stored.workspace != entry.workspace { return false }
+    if stored.provider != entry.provider { return false }
+    if stored.credential != entry.credential { return false }
+    match stored.model {
+        Option.None => true,
+        Option.Some { value } => entry.model == Option.Some { value: value },
+    }
+}
+
+/// End of a cooldown in seconds. A `Retry-After` or reset time wins; otherwise exponential
+/// backoff from 1 to 30 minutes with jitter. `hits` counts earlier consecutive limits.
+pub fn cooldown_end(now: u64, reset_at: Option<u64>, hits: u64, jitter: u64) -> u64 {
+    match reset_at {
+        Option.Some { value } => if value > now { value } else { now + MIN_BACKOFF_SECS },
+        Option.None => {
+            let base: u64 = MIN_BACKOFF_SECS
+            for _i: u64 in 0u64..hits {
+                if base >= MAX_BACKOFF_SECS { break }
+                base = base * 2u64
+            }
+            if base > MAX_BACKOFF_SECS { base = MAX_BACKOFF_SECS }
+            let delay: u64 = base - jitter % (base / 2u64 + 1u64)
+            now + if delay < MIN_BACKOFF_SECS { MIN_BACKOFF_SECS } else { delay }
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum Cooldown {
+    Clear,
+    Until { at: u64 },
+    Probing { job: u64 },
+}
+
+@derive(Copy, Eq, Hash)
+pub struct KeyState {
+    pub cooldown: Cooldown,
+    /// Set by a plain permission 403. Cleared only by the owner, never by time.
+    pub unhealthy: bool,
+}
+
+pub fn healthy_key() -> KeyState {
+    KeyState { cooldown: Cooldown.Clear, unhealthy: false }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Availability {
+    Ready,
+    /// Cooldown expired: one job may take the key as a probe.
+    ProbeRequired,
+    Blocked,
+}
+
+pub fn availability(k: KeyState, now: u64) -> Availability {
+    if k.unhealthy { return Availability.Blocked }
+    match (k.cooldown) {
+        Cooldown.Clear => Availability.Ready,
+        Cooldown.Until { at } => if now >= at { Availability.ProbeRequired } else { Availability.Blocked },
+        Cooldown.Probing { job: _ } => Availability.Blocked,
+    }
+}
+
+/// A probe of the primary (index 0) is only taken by a job dispatched from the queue, not
+/// by a job that is failing over.
+pub fn entry_eligible(k: KeyState, index: u64, from_queue: bool, now: u64) -> bool {
+    match (availability(k, now)) {
+        Availability.Ready => true,
+        Availability.ProbeRequired => index > 0u64 || from_queue,
+        Availability.Blocked => false,
+    }
+}
+
+/// Applied to the key of the entry a job just started on.
+pub fn claim_on_start(k: KeyState, job: u64, now: u64) -> KeyState {
+    match (availability(k, now)) {
+        Availability.ProbeRequired => KeyState { cooldown: Cooldown.Probing { job: job }, unhealthy: k.unhealthy },
+        _ => k,
+    }
+}
+
+/// A usage limit (re)starts the cooldown. A later end time is never shortened.
+pub fn on_limit(k: KeyState, until: u64) -> KeyState {
+    let at: u64 = match (k.cooldown) {
+        Cooldown.Until { at } => if at > until { at } else { until },
+        _ => until,
+    }
+    KeyState { cooldown: Cooldown.Until { at: at }, unhealthy: k.unhealthy }
+}
+
+/// The provider answered (success or a quality failure). Only the probe clears a cooldown.
+pub fn on_response(k: KeyState, job: u64) -> KeyState {
+    match (k.cooldown) {
+        Cooldown.Probing { job: owner } => if owner == job {
+            KeyState { cooldown: Cooldown.Clear, unhealthy: k.unhealthy }
+        } else {
+            k
+        },
+        _ => k,
+    }
+}
+
+/// Plain permission 403: unhealthy credential, no timed reset. The caller alerts the owner.
+pub fn on_permission(k: KeyState, job: u64) -> KeyState {
+    let cleared: KeyState = on_response(k, job)
+    KeyState { cooldown: cleared.cooldown, unhealthy: true }
+}
+
+/// The probing attempt was lost without an answer: the next job may probe.
+pub fn release_probe(k: KeyState, job: u64, now: u64) -> KeyState {
+    match (k.cooldown) {
+        Cooldown.Probing { job: owner } => if owner == job {
+            KeyState { cooldown: Cooldown.Until { at: now }, unhealthy: k.unhealthy }
+        } else {
+            k
+        },
+        _ => k,
+    }
+}
+
+// ---- Job ----
+
+@derive(Copy, Eq, Hash)
+pub enum Phase {
+    Queued,
+    Running,
+    /// Kill requested; the old attempt may still be writing.
+    Stopping,
+    /// Kill confirmed.
+    Stopped,
+    Checkpointed,
+    Done,
+    NeedsHuman,
+}
+
+@derive(Copy, Eq, Hash)
+pub struct Job {
+    pub phase: Phase,
+    /// Chain position of the current or last attempt.
+    pub entry: u64,
+    /// Chain positions already tried in this failover cycle.
+    pub tried: u64,
+    /// Quality failures only.
+    pub strikes: u8,
+    /// Id of the latest attempt; 0 means none yet.
+    pub attempt: u64,
+    /// Attempt allowed to write the worktree; 0 means nobody.
+    pub writer: u64,
+    pub reserved: bool,
+}
+
+pub fn new_job() -> Job {
+    Job {
+        phase: Phase.Queued,
+        entry: 0u64,
+        tried: 0u64,
+        strikes: 0u8,
+        attempt: 0u64,
+        writer: 0u64,
+        reserved: false,
+    }
+}
+
+/// First chain position that is eligible and not yet tried. Bit i of `eligible` is entry i.
+pub fn pick(chain_len: u64, tried: u64, eligible: u64) -> Option<u64> {
+    let len: u64 = if chain_len > MAX_CHAIN { MAX_CHAIN } else { chain_len }
+    for i: u64 in 0u64..len {
+        let bit: u64 = 1u64 << i
+        if eligible & bit != 0u64 && tried & bit == 0u64 {
+            return Option.Some { value: i }
+        }
+    }
+    Option.None
+}
+
+@derive(Copy, Eq, Hash)
+pub enum Decision {
+    Started { entry: u64 },
+    BudgetPaused,
+    NoEligible,
+}
+
+@derive(Copy, Eq, Hash)
+pub struct StartResult {
+    pub job: Job,
+    pub decision: Decision,
+}
+
+priv fn queued(j: Job, tried: u64) -> Job {
+    Job {
+        phase: Phase.Queued,
+        entry: j.entry,
+        tried: tried,
+        strikes: j.strikes,
+        attempt: j.attempt,
+        writer: 0u64,
+        reserved: false,
+    }
+}
+
+/// Dispatch a queued job, or fail over a checkpointed one. Returns None in any other phase,
+/// so no attempt can start before the previous one is stopped and checkpointed.
+/// `budget_paused` is the project's soft or hard pause; `reserved` is set only on a start.
+pub fn start(j: Job, chain_len: u64, eligible: u64, budget_paused: bool) -> Option<StartResult> {
+    if !(j.phase is Phase.Queued) && !(j.phase is Phase.Checkpointed) { return Option.None }
+    if budget_paused {
+        return Option.Some { value: StartResult { job: queued(j, j.tried), decision: Decision.BudgetPaused } }
+    }
+    match pick(chain_len, j.tried, eligible) {
+        Option.Some { value: i } => {
+            let id: u64 = j.attempt + 1u64
+            let next = Job {
+                phase: Phase.Running,
+                entry: i,
+                tried: j.tried | (1u64 << i),
+                strikes: j.strikes,
+                attempt: id,
+                writer: id,
+                reserved: true,
+            }
+            Option.Some { value: StartResult { job: next, decision: Decision.Started { entry: i } } }
+        }
+        // The cycle is over; the job waits in the queue for the next reset.
+        Option.None => Option.Some { value: StartResult { job: queued(j, 0u64), decision: Decision.NoEligible } },
+    }
+}
+
+pub fn write_allowed(j: Job, attempt: u64) -> bool {
+    attempt != 0u64 && j.writer == attempt
+}
+
+priv fn ended(j: Job, phase: Phase, strikes: u8, tried: u64, writer: u64, reserved: bool) -> Job {
+    Job {
+        phase: phase,
+        entry: j.entry,
+        tried: tried,
+        strikes: strikes,
+        attempt: j.attempt,
+        writer: writer,
+        reserved: reserved,
+    }
+}
+
+/// Outcome reported by an attempt. Rejected (None) unless it comes from the running writer.
+pub fn report(j: Job, attempt: u64, class: Class) -> Option<Job> {
+    if !(j.phase is Phase.Running) || !write_allowed(j, attempt) { return Option.None }
+    let next: Job = match (class) {
+        Class.Success => ended(j, Phase.Done, j.strikes, 0u64, 0u64, false),
+        Class.QualityFailure => if j.strikes >= ESCALATION_STRIKES {
+            ended(j, Phase.NeedsHuman, j.strikes, 0u64, 0u64, false)
+        } else {
+            ended(j, Phase.Queued, j.strikes + 1u8, 0u64, 0u64, false)
+        },
+        Class.UsageLimit => ended(j, Phase.Stopping, j.strikes, j.tried, j.writer, j.reserved),
+        Class.Permission => ended(j, Phase.Stopping, j.strikes, j.tried, j.writer, j.reserved),
+    }
+    Option.Some { value: next }
+}
+
+/// The attempt was lost (crash, expired lease). It is stopped and checkpointed like any other.
+pub fn lose(j: Job) -> Option<Job> {
+    if !(j.phase is Phase.Running) { return Option.None }
+    Option.Some { value: ended(j, Phase.Stopping, j.strikes, j.tried, j.writer, j.reserved) }
+}
+
+/// Call only once the runtime is confirmed dead.
+pub fn confirm_stopped(j: Job) -> Option<Job> {
+    if !(j.phase is Phase.Stopping) { return Option.None }
+    Option.Some { value: ended(j, Phase.Stopped, j.strikes, j.tried, 0u64, false) }
+}
+
+pub fn checkpoint(j: Job) -> Option<Job> {
+    if !(j.phase is Phase.Stopped) { return Option.None }
+    Option.Some { value: ended(j, Phase.Checkpointed, j.strikes, j.tried, 0u64, false) }
+}

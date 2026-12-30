@@ -1,0 +1,733 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.failover
+
+/// Exhaustive model of failover and cooldown. Every transition is computed by the functions
+/// in `failover.blood`; the model adds the composition (two chain entries, up to two jobs
+/// sharing their cooldown keys, ticks and budget pauses) and independent transition checks.
+///
+/// `probe == false`: one job; chain length 0..2; all errors, stale writes and budget pauses.
+/// `probe == true`: two jobs on one two-entry chain; limits, loss, success and recovery.
+///
+/// `bug == 0` is correct. Mutants:
+/// 1 a tried entry may be retried in the same cycle
+/// 2 failover increments the strike counter
+/// 3 a stopped attempt keeps its write fence
+/// 4 the next entry starts before the old attempt is stopped and checkpointed
+/// 5 a plain permission 403 sets a timed cooldown
+/// 6 a usage limit sets no cooldown
+/// 7 no eligible entry fails the job
+/// 8 a budget pause is ignored
+/// 9 cooldown expiry stops running fallback jobs
+/// 10 the probe is not claimed, so a second job probes too
+/// 11 a failed probe leaves the key clear
+@derive(Copy)
+struct FailoverModel {
+    pub bug: u8,
+    pub probe: bool,
+}
+
+const COOL_TICKS: u64 = 2u64
+
+@derive(Copy, Eq, Hash)
+struct World {
+    pub len: u64,
+    /// Both entries use one credential-wide cooldown key.
+    pub shared: bool,
+    pub paused: bool,
+    pub k0: KeyState,
+    pub k1: KeyState,
+    pub a: Job,
+    pub b: Job,
+    /// Ghost: entries each job started in its current cycle.
+    pub seen_a: u64,
+    pub seen_b: u64,
+    /// Violation bits, see `check`.
+    pub bad: u64,
+}
+
+@derive(Copy, Eq, Hash)
+enum Act {
+    Start { job: u64 },
+    Report { job: u64, class: Class },
+    Lose { job: u64 },
+    Confirm { job: u64 },
+    Checkpoint { job: u64 },
+    StaleWrite { job: u64, attempt: u64 },
+    Tick,
+    TogglePause,
+}
+
+const BAD_RETRY: u64 = 1u64
+const BAD_STRIKES: u64 = 2u64
+const BAD_WRITE: u64 = 4u64
+const BAD_ORDER: u64 = 8u64
+const BAD_PERMISSION: u64 = 16u64
+const BAD_QUOTA: u64 = 32u64
+const BAD_QUEUED: u64 = 64u64
+const BAD_BUDGET: u64 = 128u64
+const BAD_INTERRUPT: u64 = 256u64
+const BAD_PROBE: u64 = 512u64
+
+priv fn job_of(s: World, id: u64) -> Job {
+    if id == 0u64 { s.a } else { s.b }
+}
+
+priv fn slot_of(s: World, entry: u64) -> u64 {
+    if s.shared { 0u64 } else { entry }
+}
+
+priv fn key_of(s: World, entry: u64) -> KeyState {
+    if slot_of(s, entry) == 0u64 { s.k0 } else { s.k1 }
+}
+
+priv fn with_key(s: World, entry: u64, k: KeyState) -> World {
+    let out: World = s
+    if slot_of(s, entry) == 0u64 { out.k0 = k } else { out.k1 = k }
+    out
+}
+
+priv fn with_job(s: World, id: u64, j: Job) -> World {
+    let out: World = s
+    if id == 0u64 { out.a = j } else { out.b = j }
+    out
+}
+
+priv fn seen_of(s: World, id: u64) -> u64 {
+    if id == 0u64 { s.seen_a } else { s.seen_b }
+}
+
+priv fn with_seen(s: World, id: u64, seen: u64) -> World {
+    let out: World = s
+    if id == 0u64 { out.seen_a = seen } else { out.seen_b = seen }
+    out
+}
+
+priv fn flag(s: World, bit: u64) -> World {
+    let out: World = s
+    out.bad = s.bad | bit
+    out
+}
+
+priv fn eligible_mask(s: World, j: Job) -> u64 {
+    let mask: u64 = 0u64
+    for i: u64 in 0u64..s.len {
+        if entry_eligible(key_of(s, i), i, j.phase is Phase.Queued, 0u64) {
+            mask = mask | (1u64 << i)
+        }
+    }
+    mask
+}
+
+priv fn max_attempts(m: FailoverModel) -> u64 {
+    if m.probe { 3u64 } else { 4u64 }
+}
+
+priv fn start_step(m: FailoverModel, s: World, id: u64) -> Option<World> {
+    let before: Job = job_of(s, id)
+    let input: Job = before
+    if m.bug == 1u8 { input.tried = 0u64 }
+    if m.bug == 4u8 && (before.phase is Phase.Stopping) { input.phase = Phase.Checkpointed }
+    if before.attempt >= max_attempts(m) && (pick(s.len, input.tried, eligible_mask(s, input)) is Option.Some) {
+        return Option.None
+    }
+    let paused: bool = if m.bug == 8u8 { false } else { s.paused }
+    let .Some { value: got } = start(input, s.len, eligible_mask(s, input), paused) else { return Option.None }
+    let after: Job = got.job
+    if m.bug == 2u8 && (before.phase is Phase.Checkpointed) && after.strikes < ESCALATION_STRIKES {
+        after.strikes = after.strikes + 1u8
+    }
+    if m.bug == 7u8 && got.decision == Decision.NoEligible { after.phase = Phase.NeedsHuman }
+    let next: World = with_job(s, id, after)
+    match (got.decision) {
+        Decision.Started { entry } => {
+            let bit: u64 = 1u64 << entry
+            if s.paused { next = flag(next, BAD_BUDGET) }
+            if !(before.phase is Phase.Queued) && !(before.phase is Phase.Checkpointed) { next = flag(next, BAD_ORDER) }
+            if seen_of(s, id) & bit != 0u64 { next = flag(next, BAD_RETRY) }
+            next = with_seen(next, id, seen_of(s, id) | bit)
+            let key: KeyState = key_of(s, entry)
+            let claimed: KeyState = if m.bug == 10u8 { key } else { claim_on_start(key, id, 0u64) }
+            // An expired or probing key may only be used by the job that owns the probe.
+            if !(key.cooldown is Cooldown.Clear) && claimed.cooldown != (Cooldown.Probing { job: id }) {
+                next = flag(next, BAD_PROBE)
+            }
+            next = with_key(next, entry, claimed)
+        }
+        Decision.NoEligible => {
+            if !(after.phase is Phase.Queued) { next = flag(next, BAD_QUEUED) }
+            next = with_seen(next, id, 0u64)
+        }
+        Decision.BudgetPaused => {
+            if !(after.phase is Phase.Queued) { next = flag(next, BAD_QUEUED) }
+            if after.reserved { next = flag(next, BAD_BUDGET) }
+        }
+    }
+    Option.Some { value: next }
+}
+
+priv fn report_step(m: FailoverModel, s: World, id: u64, class: Class) -> Option<World> {
+    let before: Job = job_of(s, id)
+    let .Some { value: after } = report(before, before.writer, class) else { return Option.None }
+    let next: World = with_job(s, id, after)
+    let key: KeyState = key_of(s, before.entry)
+    let updated: KeyState = match (class) {
+        Class.Success => on_response(key, id),
+        Class.QualityFailure => on_response(key, id),
+        Class.UsageLimit => if m.bug == 6u8 {
+            key
+        } else if m.bug == 11u8 && (key.cooldown is Cooldown.Probing) {
+            on_response(key, id)
+        } else {
+            on_limit(key, COOL_TICKS)
+        },
+        Class.Permission => if m.bug == 5u8 {
+            on_limit(on_permission(key, id), COOL_TICKS)
+        } else {
+            on_permission(key, id)
+        },
+    }
+    next = with_key(next, before.entry, updated)
+    match (class) {
+        Class.UsageLimit => {
+            if !(updated.cooldown is Cooldown.Until) || availability(updated, 0u64) != Availability.Blocked {
+                next = flag(next, BAD_QUOTA)
+            }
+        }
+        Class.Permission => {
+            let timed: bool = (updated.cooldown is Cooldown.Until) && updated.cooldown != key.cooldown
+            if timed || !updated.unhealthy { next = flag(next, BAD_PERMISSION) }
+        }
+        Class.Success => {
+            next = with_seen(next, id, 0u64)
+        }
+        Class.QualityFailure => {
+            if (after.phase is Phase.NeedsHuman) && before.strikes < ESCALATION_STRIKES {
+                next = flag(next, BAD_STRIKES)
+            }
+            next = with_seen(next, id, 0u64)
+        }
+    }
+    Option.Some { value: next }
+}
+
+priv fn age(k: KeyState) -> KeyState {
+    match (k.cooldown) {
+        Cooldown.Until { at } => if at > 0u64 {
+            KeyState { cooldown: Cooldown.Until { at: at - 1u64 }, unhealthy: k.unhealthy }
+        } else {
+            k
+        },
+        _ => k,
+    }
+}
+
+priv fn interrupt_fallback(j: Job) -> Job {
+    if (j.phase is Phase.Running) && j.entry > 0u64 {
+        match lose(j) {
+            Option.Some { value } => value,
+            Option.None => j,
+        }
+    } else {
+        j
+    }
+}
+
+/// Checks every transition: only the acting job may change, and only a quality failure may
+/// add a strike.
+priv fn guard(before: World, after: World, actor: Option<u64>, may_strike: bool) -> World {
+    let out: World = after
+    for id: u64 in 0u64..2u64 {
+        let acting: bool = actor == Option.Some { value: id }
+        if !acting && job_of(before, id) != job_of(after, id) {
+            out.bad = out.bad | BAD_INTERRUPT
+        }
+        if !may_strike && job_of(before, id).strikes != job_of(after, id).strikes {
+            out.bad = out.bad | BAD_STRIKES
+        }
+    }
+    out
+}
+
+priv fn world_step(m: FailoverModel, s: World, a: Act) -> Option<World> {
+    match (a) {
+        Act.Start { job } => {
+            let .Some { value: next } = start_step(m, s, job) else { return Option.None }
+            Option.Some { value: guard(s, next, Option.Some { value: job }, false) }
+        }
+        Act.Report { job, class } => {
+            let .Some { value: next } = report_step(m, s, job, class) else { return Option.None }
+            Option.Some { value: guard(s, next, Option.Some { value: job }, class == Class.QualityFailure) }
+        }
+        Act.Lose { job } => {
+            let before: Job = job_of(s, job)
+            let .Some { value: after } = lose(before) else { return Option.None }
+            let key: KeyState = release_probe(key_of(s, before.entry), job, 0u64)
+            let next: World = with_key(with_job(s, job, after), before.entry, key)
+            Option.Some { value: guard(s, next, Option.Some { value: job }, false) }
+        }
+        Act.Confirm { job } => {
+            let before: Job = job_of(s, job)
+            let .Some { value: after } = confirm_stopped(before) else { return Option.None }
+            if m.bug == 3u8 { after.writer = before.writer }
+            let next: World = with_job(s, job, after)
+            if write_allowed(after, before.attempt) { next = flag(next, BAD_WRITE) }
+            Option.Some { value: guard(s, next, Option.Some { value: job }, false) }
+        }
+        Act.Checkpoint { job } => {
+            let .Some { value: after } = checkpoint(job_of(s, job)) else { return Option.None }
+            let next: World = with_job(s, job, after)
+            if after.writer != 0u64 { next = flag(next, BAD_ORDER) }
+            Option.Some { value: guard(s, next, Option.Some { value: job }, false) }
+        }
+        Act.StaleWrite { job, attempt } => {
+            // Enabled only when accepted: a live writer is the running or stopping latest attempt.
+            let j: Job = job_of(s, job)
+            if !write_allowed(j, attempt) && (report(j, attempt, Class.Success) is Option.None) {
+                return Option.None
+            }
+            let live: bool = attempt == j.attempt && ((j.phase is Phase.Running) || (j.phase is Phase.Stopping))
+            if live { Option.None } else { Option.Some { value: flag(s, BAD_WRITE) } }
+        }
+        Act.Tick => {
+            let next: World = s
+            next.k0 = age(s.k0)
+            next.k1 = age(s.k1)
+            if m.bug == 9u8 && (next.k0.cooldown == (Cooldown.Until { at: 0u64 })) {
+                next.a = interrupt_fallback(next.a)
+                next.b = interrupt_fallback(next.b)
+            }
+            if next == s { Option.None } else { Option.Some { value: guard(s, next, Option.None, false) } }
+        }
+        Act.TogglePause => {
+            let next: World = s
+            next.paused = !s.paused
+            Option.Some { value: guard(s, next, Option.None, false) }
+        }
+    }
+}
+
+priv fn world(len: u64, shared: bool) -> World {
+    World {
+        len: len,
+        shared: shared,
+        paused: false,
+        k0: healthy_key(),
+        k1: healthy_key(),
+        a: new_job(),
+        b: new_job(),
+        seen_a: 0u64,
+        seen_b: 0u64,
+        bad: 0u64,
+    }
+}
+
+impl verify.Named<Act> for FailoverModel {
+    fn action_name(_m: Self, a: Act) -> str {
+        match (a) {
+            Act.Start { job } => "start ${job}",
+            Act.Report { job, class } => match (class) {
+                Class.UsageLimit => "limit ${job}",
+                Class.Permission => "permission ${job}",
+                Class.QualityFailure => "quality-fail ${job}",
+                Class.Success => "success ${job}",
+            },
+            Act.Lose { job } => "lose ${job}",
+            Act.Confirm { job } => "confirm-stopped ${job}",
+            Act.Checkpoint { job } => "checkpoint ${job}",
+            Act.StaleWrite { job, attempt } => "stale-write ${job} ${attempt}",
+            Act.Tick => "tick",
+            Act.TogglePause => "toggle-pause",
+        }
+    }
+}
+
+priv fn push_enabled(m: FailoverModel, s: World, a: Act, mut out: Vec<Act>) {
+    match world_step(m, s, a) {
+        Option.Some { value: _ } => out.push(a),
+        Option.None => {}
+    }
+}
+
+impl verify.Model<World, Act> for FailoverModel {
+    fn init(m: Self, mut out: Vec<World>) {
+        if m.probe {
+            out.push(world(2u64, false))
+        } else {
+            for len: u64 in 0u64..=2u64 {
+                out.push(world(len, false))
+            }
+            out.push(world(2u64, true))
+        }
+    }
+
+    fn actions(m: Self, s: World, mut out: Vec<Act>) {
+        let jobs: u64 = if m.probe { 2u64 } else { 1u64 }
+        for job: u64 in 0u64..jobs {
+            push_enabled(m, s, Act.Start { job: job }, mut out)
+            push_enabled(m, s, Act.Report { job: job, class: Class.UsageLimit }, mut out)
+            push_enabled(m, s, Act.Report { job: job, class: Class.Success }, mut out)
+            push_enabled(m, s, Act.Confirm { job: job }, mut out)
+            push_enabled(m, s, Act.Checkpoint { job: job }, mut out)
+            if m.probe {
+                push_enabled(m, s, Act.Lose { job: job }, mut out)
+            } else {
+                push_enabled(m, s, Act.Report { job: job, class: Class.Permission }, mut out)
+                push_enabled(m, s, Act.Report { job: job, class: Class.QualityFailure }, mut out)
+                for attempt: u64 in 1u64..=job_of(s, job).attempt {
+                    push_enabled(m, s, Act.StaleWrite { job: job, attempt: attempt }, mut out)
+                }
+            }
+        }
+        push_enabled(m, s, Act.Tick, mut out)
+        if !m.probe {
+            push_enabled(m, s, Act.TogglePause, mut out)
+        }
+    }
+
+    fn step(m: Self, s: World, a: Act) -> Option<World> {
+        world_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: World, mut broken: Vec<verify.FailureId>) {
+        if s.bad & BAD_RETRY != 0u64 { broken.push(route3("retry-once")) }
+        if s.bad & BAD_STRIKES != 0u64 { broken.push(route3("failover-no-strike")) }
+        if s.bad & BAD_WRITE != 0u64 { broken.push(route3("stopped-never-writes")) }
+        if s.bad & BAD_ORDER != 0u64 { broken.push(route3("stop-checkpoint-first")) }
+        if s.bad & BAD_PERMISSION != 0u64 { broken.push(route3("permission-not-timed")) }
+        if s.bad & BAD_QUOTA != 0u64 { broken.push(route3("limit-cools")) }
+        if s.bad & BAD_QUEUED != 0u64 { broken.push(route3("no-eligible-queued")) }
+        if s.bad & BAD_BUDGET != 0u64 { broken.push(route3("budget-pause")) }
+        if s.bad & BAD_INTERRUPT != 0u64 { broken.push(route3("no-interrupt")) }
+        if s.bad & BAD_PROBE != 0u64 { broken.push(route3("single-probe")) }
+    }
+}
+
+priv fn route3(kind: str) -> verify.FailureId {
+    verify.FailureId.invariant("INV-ROUTE-3", verify.FailureKind.Custom(kind.clone()))
+}
+
+test "INV-ROUTE-3: exhaustive single-job failover model is proved with reachable witness states" {
+    let found = verify.spec<FailoverModel, World, Act>(FailoverModel { bug: 0u8, probe: false })
+        .try_explore(.{ name: "failover" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let space = found.space
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "empty_chain_queued")
+    reach.expect(.Sometimes, "failover_running")
+    reach.expect(.Sometimes, "both_cooling_queued")
+    reach.expect(.Sometimes, "permission_unhealthy")
+    reach.expect(.Sometimes, "stopping")
+    reach.expect(.Sometimes, "checkpointed")
+    reach.expect(.Sometimes, "paused_queued")
+    reach.expect(.Sometimes, "escalation_after_failover")
+    reach.expect(.Sometimes, "needs_human")
+    reach.expect(.Sometimes, "probing")
+    reach.expect(.Sometimes, "shared_key_blocks_fallback")
+    for idx: u64 in 0u64..space.states_len() {
+        match space.get_cloned(idx) {
+            Option.Some { value: s } => {
+                let j: Job = s.a
+                let cooling0: bool = s.k0.cooldown is Cooldown.Until
+                reach.sometimes("empty_chain_queued", s.len == 0u64 && (j.phase is Phase.Queued))
+                reach.sometimes("failover_running", (j.phase is Phase.Running) && j.entry == 1u64 && j.tried == 3u64)
+                reach.sometimes("both_cooling_queued", s.len == 2u64 && (j.phase is Phase.Queued) && cooling0 && (s.k1.cooldown is Cooldown.Until))
+                reach.sometimes("permission_unhealthy", s.k0.unhealthy && (j.phase is Phase.Stopping))
+                reach.sometimes("stopping", j.phase is Phase.Stopping)
+                reach.sometimes("checkpointed", j.phase is Phase.Checkpointed)
+                reach.sometimes("paused_queued", s.paused && (j.phase is Phase.Queued) && j.tried != 0u64)
+                reach.sometimes("escalation_after_failover", j.strikes == ESCALATION_STRIKES && j.attempt == 3u64)
+                reach.sometimes("needs_human", j.phase is Phase.NeedsHuman)
+                reach.sometimes("probing", s.k0.cooldown is Cooldown.Probing)
+                reach.sometimes("shared_key_blocks_fallback", s.shared && cooling0 && (j.phase is Phase.Queued) && j.attempt == 1u64)
+            }
+            Option.None => {}
+        }
+    }
+    reach.assert_all()
+}
+
+test "INV-ROUTE-3: exhaustive two-job recovery model is proved with reachable witness states" {
+    let found = verify.spec<FailoverModel, World, Act>(FailoverModel { bug: 0u8, probe: true })
+        .try_explore(.{ name: "failover_probe" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let space = found.space
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "probe_with_running_fallback")
+    reach.expect(.Sometimes, "cooldown_restored_with_running_fallback")
+    reach.expect(.Sometimes, "expired_waits_for_new_job")
+    reach.expect(.Sometimes, "primary_recovered")
+    reach.expect(.Sometimes, "probe_released")
+    for idx: u64 in 0u64..space.states_len() {
+        match space.get_cloned(idx) {
+            Option.Some { value: s } => {
+                let fallback_b: bool = (s.b.phase is Phase.Running) && s.b.entry == 1u64
+                reach.sometimes("probe_with_running_fallback", s.k0.cooldown == (Cooldown.Probing { job: 0u64 }) && fallback_b)
+                reach.sometimes("cooldown_restored_with_running_fallback", s.a.attempt == 2u64 && s.a.entry == 0u64 && (s.a.phase is Phase.Stopping) && (s.k0.cooldown is Cooldown.Until) && fallback_b)
+                reach.sometimes("expired_waits_for_new_job", s.k0.cooldown == (Cooldown.Until { at: 0u64 }) && (s.a.phase is Phase.Checkpointed))
+                reach.sometimes("primary_recovered", s.a.attempt == 2u64 && s.a.entry == 0u64 && (s.a.phase is Phase.Done) && (s.k0.cooldown is Cooldown.Clear))
+                reach.sometimes("probe_released", (s.a.phase is Phase.Stopping) && s.a.entry == 0u64 && s.k0.cooldown == (Cooldown.Until { at: 0u64 }))
+            }
+            Option.None => {}
+        }
+    }
+    reach.assert_all()
+}
+
+priv fn expect_break(name: str, bug: u8, probe: bool, kind: str) needs { std.test.Asserts } {
+    let mutant = verify.spec<FailoverModel, World, Act>(FailoverModel { bug: bug, probe: probe })
+        .try_explore(.{ name: "failover_mutant" }).verdict
+    verify.assert_all_break([
+        verify.breaks(name, mutant, op: .Some("INV-ROUTE-3"), kind: .Some(verify.FailureKind.Custom(kind.clone()))),
+    ])
+}
+
+test "INV-ROUTE-3 mutation: retrying a tried entry is caught" {
+    expect_break("retry", 1u8, false, "retry-once")
+}
+
+test "INV-ROUTE-3 mutation: failover adding a strike is caught" {
+    expect_break("strike", 2u8, false, "failover-no-strike")
+}
+
+test "INV-ROUTE-3 mutation: stopped attempt still writing is caught" {
+    expect_break("zombie-write", 3u8, false, "stopped-never-writes")
+}
+
+test "INV-ROUTE-3 mutation: starting before stop and checkpoint is caught" {
+    expect_break("early-start", 4u8, false, "stop-checkpoint-first")
+}
+
+test "INV-ROUTE-3 mutation: plain 403 setting a timed cooldown is caught" {
+    expect_break("timed-403", 5u8, false, "permission-not-timed")
+}
+
+test "INV-ROUTE-3 mutation: usage limit without cooldown is caught" {
+    expect_break("no-cooldown", 6u8, false, "limit-cools")
+}
+
+test "INV-ROUTE-3 mutation: no eligible entry failing the job is caught" {
+    expect_break("fail-job", 7u8, false, "no-eligible-queued")
+}
+
+test "INV-ROUTE-3 mutation: bypassing a budget pause is caught" {
+    expect_break("budget-bypass", 8u8, false, "budget-pause")
+}
+
+test "INV-ROUTE-3 mutation: recovery interrupting a fallback job is caught" {
+    expect_break("interrupt", 9u8, true, "no-interrupt")
+}
+
+test "INV-ROUTE-3 mutation: a second concurrent probe is caught" {
+    expect_break("double-probe", 10u8, true, "single-probe")
+}
+
+test "INV-ROUTE-3 mutation: failed probe not restoring cooldown is caught" {
+    expect_break("probe-forgets", 11u8, true, "limit-cools")
+}
+
+priv fn job_in(phase: Phase, tried: u64, strikes: u8, live: bool) -> Job {
+    Job {
+        phase: phase,
+        entry: 0u64,
+        tried: tried,
+        strikes: strikes,
+        attempt: 2u64,
+        writer: if live { 2u64 } else { 0u64 },
+        reserved: live,
+    }
+}
+
+test "job transitions match the transition table over every small job" {
+    for phase in [Phase.Queued, Phase.Running, Phase.Stopping, Phase.Stopped, Phase.Checkpointed, Phase.Done, Phase.NeedsHuman] {
+        for tried: u64 in 0u64..4u64 {
+            for strikes: u8 in 0u8..=2u8 {
+                let live: bool = (phase is Phase.Running) || (phase is Phase.Stopping)
+                let j: Job = job_in(phase, tried, strikes, live)
+                let startable: bool = (phase is Phase.Queued) || (phase is Phase.Checkpointed)
+                assert (confirm_stopped(j) is Option.Some) == (phase is Phase.Stopping)
+                assert (checkpoint(j) is Option.Some) == (phase is Phase.Stopped)
+                assert (lose(j) is Option.Some) == (phase is Phase.Running)
+                for eligible: u64 in 0u64..4u64 {
+                    for len: u64 in 0u64..=2u64 {
+                        for paused in [false, true] {
+                            let got = start(j, len, eligible, paused)
+                            assert (got is Option.Some) == startable
+                            let .Some { value: r } = got else { continue }
+                            assert r.job.strikes == strikes
+                            if paused {
+                                assert r.decision == Decision.BudgetPaused && !r.job.reserved && r.job.attempt == 2u64
+                                assert (r.job.phase is Phase.Queued) && r.job.tried == tried
+                                continue
+                            }
+                            match (r.decision) {
+                                Decision.Started { entry } => {
+                                    let bit: u64 = 1u64 << entry
+                                    assert entry < len && eligible & bit != 0u64 && tried & bit == 0u64
+                                    assert entry == 0u64 || eligible & 1u64 == 0u64 || tried & 1u64 != 0u64
+                                    assert r.job.tried == tried | bit && r.job.attempt == 3u64 && r.job.writer == 3u64
+                                }
+                                Decision.NoEligible => {
+                                    let mask: u64 = (1u64 << len) - 1u64
+                                    assert eligible & mask & (3u64 - tried) == 0u64
+                                    assert (r.job.phase is Phase.Queued) && r.job.tried == 0u64 && r.job.writer == 0u64
+                                }
+                                Decision.BudgetPaused => assert false,
+                            }
+                        }
+                    }
+                }
+                for class in [Class.UsageLimit, Class.Permission, Class.QualityFailure, Class.Success] {
+                    for attempt: u64 in 0u64..=3u64 {
+                        let got = report(j, attempt, class)
+                        assert (got is Option.Some) == ((phase is Phase.Running) && attempt == 2u64)
+                        let .Some { value: n } = got else { continue }
+                        match (class) {
+                            Class.UsageLimit => assert (n.phase is Phase.Stopping) && n.strikes == strikes && n.tried == tried && n.writer == 2u64,
+                            Class.Permission => assert (n.phase is Phase.Stopping) && n.strikes == strikes && n.tried == tried && n.writer == 2u64,
+                            Class.Success => assert (n.phase is Phase.Done) && n.strikes == strikes && n.writer == 0u64,
+                            Class.QualityFailure => if strikes == 2u8 {
+                                assert (n.phase is Phase.NeedsHuman) && n.strikes == 2u8 && n.writer == 0u64
+                            } else {
+                                assert (n.phase is Phase.Queued) && n.strikes == strikes + 1u8 && n.writer == 0u64
+                            },
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "key transitions match the transition table over every small key state" {
+    let cooldowns = [
+        Cooldown.Clear,
+        Cooldown.Until { at: 0u64 },
+        Cooldown.Until { at: 5u64 },
+        Cooldown.Probing { job: 0u64 },
+        Cooldown.Probing { job: 1u64 },
+    ]
+    for c in cooldowns {
+        for unhealthy in [false, true] {
+            let k = KeyState { cooldown: c, unhealthy: unhealthy }
+            let av: Availability = availability(k, 1u64)
+            if unhealthy || (c is Cooldown.Probing) || c == (Cooldown.Until { at: 5u64 }) {
+                assert av == Availability.Blocked
+            } else if c == Cooldown.Clear {
+                assert av == Availability.Ready
+            } else {
+                assert av == Availability.ProbeRequired
+            }
+            assert entry_eligible(k, 0u64, true, 1u64) == (av != Availability.Blocked)
+            assert entry_eligible(k, 0u64, false, 1u64) == (av == Availability.Ready)
+            assert entry_eligible(k, 1u64, false, 1u64) == (av != Availability.Blocked)
+            let claimed = claim_on_start(k, 0u64, 1u64)
+            assert claimed.unhealthy == unhealthy
+            assert claimed.cooldown == if av == Availability.ProbeRequired { Cooldown.Probing { job: 0u64 } } else { c }
+            let limited = on_limit(k, 3u64)
+            assert limited.unhealthy == unhealthy
+            assert limited.cooldown == Cooldown.Until { at: if c == (Cooldown.Until { at: 5u64 }) { 5u64 } else { 3u64 } }
+            let mine: bool = c == Cooldown.Probing { job: 0u64 }
+            assert on_response(k, 0u64).cooldown == if mine { Cooldown.Clear } else { c }
+            assert on_response(k, 0u64).unhealthy == unhealthy
+            assert on_permission(k, 0u64).unhealthy
+            assert on_permission(k, 0u64).cooldown == on_response(k, 0u64).cooldown
+            assert release_probe(k, 0u64, 1u64).cooldown == if mine { Cooldown.Until { at: 1u64 } } else { c }
+        }
+    }
+}
+
+test "signals classify quota limits apart from plain permission errors" {
+    assert classify(Signal.Http429) == Class.UsageLimit
+    assert classify(Signal.Http403Quota) == Class.UsageLimit
+    assert classify(Signal.CliRateLimit) == Class.UsageLimit
+    assert classify(Signal.GatewayAllowanceExhausted) == Class.UsageLimit
+    assert classify(Signal.Http403Permission) == Class.Permission
+    assert classify(Signal.BuildFailed) == Class.QualityFailure
+    assert classify(Signal.Succeeded) == Class.Success
+}
+
+test "cooldown keys are scoped by workspace, provider, credential and optional model" {
+    let entry = CooldownKey { workspace: 1u64, provider: 2u64, credential: 3u64, model: Option.Some { value: 4u64 } }
+    let wide = CooldownKey { workspace: 1u64, provider: 2u64, credential: 3u64, model: Option.None }
+    assert applies_to(entry, entry)
+    assert applies_to(wide, entry)
+    assert !applies_to(entry, wide)
+    assert !applies_to(CooldownKey { workspace: 9u64, provider: 2u64, credential: 3u64, model: Option.None }, entry)
+    assert !applies_to(CooldownKey { workspace: 1u64, provider: 9u64, credential: 3u64, model: Option.None }, entry)
+    assert !applies_to(CooldownKey { workspace: 1u64, provider: 2u64, credential: 9u64, model: Option.None }, entry)
+    assert !applies_to(CooldownKey { workspace: 1u64, provider: 2u64, credential: 3u64, model: Option.Some { value: 9u64 } }, entry)
+}
+
+test "pick and cooldown_end properties hold across sampled inputs" {
+    verify.property(name: "failover_pick_first_untried", seed: 51u64, trials: 256u64, shrink_replays: 64u64) { mut t =>
+        let len: u64 = t.uint_span(0u64, 8u64)
+        let tried: u64 = t.uint_span(0u64, 255u64)
+        let eligible: u64 = t.uint_span(0u64, 255u64)
+        let open: u64 = eligible & (255u64 - tried) & ((1u64 << len) - 1u64)
+        match pick(len, tried, eligible) {
+            Option.Some { value } => open & (1u64 << value) != 0u64 && open & ((1u64 << value) - 1u64) == 0u64,
+            Option.None => open == 0u64,
+        }
+    }
+    verify.property(name: "failover_cooldown_end", seed: 52u64, trials: 256u64, shrink_replays: 64u64) { mut t =>
+        let now: u64 = t.uint_span(0u64, 1000000u64)
+        let hits: u64 = t.uint_span(0u64, 100u64)
+        let jitter: u64 = t.uint_span(0u64, 100000u64)
+        let reset: u64 = t.uint_span(0u64, 2000000u64)
+        let backoff: u64 = cooldown_end(now, Option.None, hits, jitter)
+        let hinted: u64 = cooldown_end(now, Option.Some { value: reset }, hits, jitter)
+        backoff >= now + MIN_BACKOFF_SECS
+            && backoff <= now + MAX_BACKOFF_SECS
+            && hinted > now
+            && (reset <= now || hinted == reset)
+    }
+    assert cooldown_end(0u64, Option.None, 0u64, 0u64) == 60u64
+    assert cooldown_end(0u64, Option.None, 1u64, 0u64) == 120u64
+    assert cooldown_end(0u64, Option.None, 99u64, 0u64) == 1800u64
+    assert cooldown_end(0u64, Option.None, 99u64, 900u64) == 900u64
+}
+
+priv fn failover_walk(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    let m = FailoverModel { bug: 0u8, probe: t.uint_span(0u64, 1u64) == 1u64 }
+    let s: World = world(2u64, false)
+    for _i: u64 in 0u64..32u64 {
+        let acts: Vec<Act> = []
+        verify.Model.actions(m, s, mut acts)
+        if acts.len() == 0u64 { break }
+        let idx: u64 = t.pick(acts.len())
+        let .Some { value: act } = acts.get_cloned(idx) else {
+            return verify.Check.fail("failover", verify.FailureKind.Custom("action-get"), "missing action")
+        }
+        let .Some { value: next } = verify.Model.step(m, s, act) else {
+            return verify.Check.fail("failover", verify.FailureKind.Custom("step"), "enabled action refused")
+        }
+        if next.bad != 0u64 {
+            return verify.Check.fail("failover", verify.FailureKind.Custom("violation"), "invariant broken on walk")
+        }
+        match (act) {
+            Act.Start { job } => {
+                rt.sometimes("fallback_started", (job_of(next, job).phase is Phase.Running) && job_of(next, job).entry == 1u64)
+            }
+            Act.Checkpoint { job: _ } => rt.sometimes("checkpoint_taken", true),
+            Act.TogglePause => rt.sometimes("pause_toggled", true),
+            _ => {}
+        }
+        s = next
+    }
+    verify.Check.Pass
+}
+
+test "INV-ROUTE-3 anti-vacuity: randomized walk reaches failover, checkpoint and pause" {
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "fallback_started")
+    reach.expect(.Sometimes, "checkpoint_taken")
+    reach.expect(.Sometimes, "pause_toggled")
+    let proof = verify.simulate_with(
+        "failover_reach",
+        verify.CampaignOptions { seed: 13u64, trials: 256u64, shrink_replays: 64u64 },
+        mut reach,
+        failover_walk,
+    )
+    proof.assert_ok()
+    reach.assert_all()
+}
