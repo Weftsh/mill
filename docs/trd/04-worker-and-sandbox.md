@@ -14,7 +14,7 @@ depends_on: [ADR-0002, TRD-05, TRD-07, TRD-08]
 2. **Lease.** Take a job only if the server has `free_slots >= weight` and required providers/environment capability are ready.
 3. **Get scoped credentials.** Control plane mints a short-lived installation token for the stage's role app, bound to the leased job, repository, role and TTL. GitHub App private keys live in KMS/envelope-encrypted storage and never reach workers.
 4. **Prepare sandbox.** Fresh per-job worktree at the target SHA, fresh sandbox, then environment profile lifecycle (`trd/05-environment-profiles.md`).
-5. **Run.** Drive `opencode serve` or the local Claude/Codex adapter inside the sandbox with the rendered prompt, model chain and injected env.
+5. **Run.** Drive `opencode serve` or the local Claude/Codex adapter inside the sandbox with the rendered prompt, model chain and injected env. For factory sessions, create the OpenCode session with metadata `{ source: "opencode-github-triggers", repo, kind, number, sha }` from the leased job trigger (metadata only; no prompt/transcript/diff) so `opencode-slack-notify` source filtering can match. Never load the Slack notifier or put `SLACK_WEBHOOK_URL` inside the job sandbox; the host-side notifier consumes metadata-only lifecycle events.
 6. **Finish.** On timeout interrupt, save job-local checkpoint metadata, read outcome from labels, delete worktree, destroy sandbox. Preserve unpushed work configurable for failure inspection without exposing it to the control plane.
 
 Default timeouts: 10 minutes for ops stages and 30 minutes for build, fix, QA, review and planning stages, plus separate setup/healthcheck timeouts from the environment profile.

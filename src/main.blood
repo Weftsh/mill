@@ -1,6 +1,26 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 namespace mill
 
+/// Admits one sample `building` job and asks the scheduler whether it may start.
+priv fn sample_builder_starts() -> bool {
+    let admitted = mill.scheduler.create_job(
+        mill.scheduler.Stage.Builder,
+        mill.scheduler.Trigger.Labeled { label: mill.scheduler.Label.Building },
+        mill.scheduler.RouteConfig { rows: 1u64, entries: 1u64 },
+    )
+    let item = mill.scheduler.Item {
+        stage: mill.scheduler.Stage.Builder,
+        urgent: false,
+        hold: false,
+        needs_human: false,
+        queued: true,
+    }
+    match admitted {
+        Result.Ok { value: job } => mill.scheduler.can_start(job) && mill.scheduler.select_next([item], false) is Option.Some,
+        Result.Err { error: _ } => false,
+    }
+}
+
 // No dispatcher exists yet, so startup runs one budget lifecycle through the ledger and traps
 // if it misbehaves.
 priv fn budget_self_check() -> bool {
@@ -136,6 +156,18 @@ priv fn console_smoke() -> bool {
 
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     assert budget_self_check()
+    if !sample_builder_starts() {
+        std.sys.Stdio.write_out("scheduler smoke failed\n")?
+    }
+    // Smoke self-check: an unapproved gate-file change must be refused. The extra line breaks the
+    // exact-output smoke in `scripts/gates-blood.sh`.
+    let head = mill.gate.push(mill.gate.Head { sha: "", since: 0u64 }, "head", 1u64)
+    let changed: Vec<mill.gate.ChangedFile> = [mill.gate.ChangedFile { path: "RULES.md", previous_path: Option.None }]
+    let owner_marked: Vec<str> = []
+    let reviews: Vec<mill.gate.Review> = []
+    if mill.gate.merge_decision(changed, owner_marked, head, reviews) == mill.gate.Decision.Merge {
+        std.sys.Stdio.write_out("gate self-check failed\n")?
+    }
     let cap: u64 = mill.slots.compute_slots(4u64, 7u64, 60u64, Option.None)
     let limits = mill.slots.cli_limits(Option.None, Option.None)
     let claude = Option.Some { value: mill.slots.Cli.Claude }

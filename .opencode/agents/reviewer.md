@@ -68,5 +68,10 @@ Then update labels:
 - PASS: `gh pr edit <number> --add-label review-pass --remove-label needs-fix`
 - BLOCK: `gh pr edit <number> --remove-label review-pass --add-label needs-fix`
 
+Round cap: count signed reviewer verdict comments already on the PR (or use the caller's round
+number) before posting. You may post at most three rounds total per PR. If this would be round four
+or later and the owner has not explicitly authorized a new round, do not post a verdict; report
+`ESCALATE` to the caller with the remaining blockers instead.
+
 If a draft or closed PR: stop without commenting. If the head SHA changed while reviewing: re-run
 against the new head instead of posting a stale verdict. Never approve a PR you could not run.
