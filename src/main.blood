@@ -1,6 +1,30 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 namespace mill
 
+/// Runs one limit, failover and recovery path so the built binary links the failover core.
+/// Times are seconds; the second job stands for another worker sharing the credential.
+priv fn failover_smoke() -> bool {
+    let key = mill.failover.CooldownKey { workspace: 1u64, provider: 1u64, credential: 1u64, model: Option.None }
+    if !mill.failover.applies_to(key, key) { return false }
+    let ready = mill.failover.healthy_key()
+    if !mill.failover.entry_eligible(ready, 0u64, true, 0u64) { return false }
+    let .Some { value: first } = mill.failover.start(mill.failover.new_job(), 2u64, 3u64, false) else { return false }
+    let limit = mill.failover.classify(mill.failover.Signal.Http429)
+    let .Some { value: stopping } = mill.failover.report(first.job, first.job.attempt, limit) else { return false }
+    let until: u64 = mill.failover.cooldown_end(0u64, Option.None, 0u64, 0u64)
+    let cooling = mill.failover.on_limit(ready, 1u64, until)
+    let .Some { value: stopped } = mill.failover.confirm_stopped(stopping) else { return false }
+    let .Some { value: saved } = mill.failover.checkpoint(stopped) else { return false }
+    let .Some { value: second } = mill.failover.start(saved, 2u64, 2u64, false) else { return false }
+    let probing = mill.failover.claim_on_start(cooling, 2u64, until)
+    let released = mill.failover.release_probe(probing, 2u64, until)
+    let denied = mill.failover.on_permission(released, 2u64)
+    let .Some { value: lost } = mill.failover.lose(second.job) else { return false }
+    second.decision == mill.failover.Decision.Started { entry: 1u64 }
+        && denied.unhealthy
+        && (lost.phase is mill.failover.Phase.Stopping)
+}
+
 // One delivery through requeue, completion and skip; the built binary's smoke check fails if not.
 priv fn jobs_smoke() -> bool {
     let .Some { value: key } = mill.jobs.job_key("Weftsh/mill", mill.jobs.JobKind.Issue, 1u64, "code", "abc") else { return false }
@@ -22,6 +46,9 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let draining = mill.slots.set_status(online, mill.slots.ServerStatus.Draining, leased) ?? online
     let held = mill.slots.lease_job(draining, cap, limits, leased, 1u64, Option.None) ?? leased
     let released = mill.slots.release_job(held, 3u64, claude) ?? mill.slots.Occupancy { slots: cap, claude: 0u64, codex: 0u64 }
+    if !failover_smoke() {
+        std.sys.Stdio.write_out("failover smoke failed\n")?
+    }
     let jobs: str = if jobs_smoke() { "" } else { " jobs=broken" }
     std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}\n")?
 }
