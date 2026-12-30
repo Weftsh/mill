@@ -879,7 +879,10 @@ struct TrustState {
     pub head: u8,
     pub approval: u8, // 0 none, 1 human, 2 bot
     pub approval_sha: u8, // 2 means no approval SHA
-    pub carried: bool, // ghost: an approval was carried across a push
+    /// Authoritative history ghost: SHA of the last human review on the current
+    /// fork/environment context (2 = none). Only a human Approve sets it; Withdraw and every
+    /// head or fork/environment-context change clear it. Mutant branches never assign it.
+    pub human_reviewed_sha: u8,
 }
 
 @derive(Copy, Eq, Hash)
@@ -980,25 +983,17 @@ priv fn trust_step(m: TrustModel, s: TrustState, a: TrustAct) -> Option<TrustSta
             if same_sha && fork == s.fork && changes == s.changes {
                 return Option.Some { value: s }
             }
-            if m.bug == 8u8 && s.approval != 0u8 {
-                Option.Some { value: TrustState {
-                    fork: fork,
-                    changes: changes,
-                    head: sha,
-                    approval: s.approval,
-                    approval_sha: sha,
-                    carried: true,
-                } }
-            } else {
-                Option.Some { value: TrustState {
-                    fork: fork,
-                    changes: changes,
-                    head: sha,
-                    approval: 0u8,
-                    approval_sha: 2u8,
-                    carried: false,
-                } }
-            }
+            let keep_approval: bool = m.bug == 8u8 && s.approval != 0u8
+            // History is cleared for every head or fork/environment-context change, independent
+            // of the bug branch that may carry the mutable approval fields.
+            Option.Some { value: TrustState {
+                fork: fork,
+                changes: changes,
+                head: sha,
+                approval: if keep_approval { s.approval } else { 0u8 },
+                approval_sha: if keep_approval { sha } else { 2u8 },
+                human_reviewed_sha: 2u8,
+            } }
         }
         TrustAct.Approve { sha, human } => {
             Option.Some { value: TrustState {
@@ -1007,7 +1002,7 @@ priv fn trust_step(m: TrustModel, s: TrustState, a: TrustAct) -> Option<TrustSta
                 head: s.head,
                 approval: if human { 1u8 } else { 2u8 },
                 approval_sha: sha,
-                carried: false,
+                human_reviewed_sha: if human { sha } else { s.human_reviewed_sha },
             } }
         }
         TrustAct.Withdraw => {
@@ -1017,7 +1012,7 @@ priv fn trust_step(m: TrustModel, s: TrustState, a: TrustAct) -> Option<TrustSta
                 head: s.head,
                 approval: 0u8,
                 approval_sha: 2u8,
-                carried: false,
+                human_reviewed_sha: 2u8,
             } }
         }
     }
@@ -1031,7 +1026,7 @@ impl verify.Model<TrustState, TrustAct> for TrustModel {
             head: 1u8,
             approval: 0u8,
             approval_sha: 2u8,
-            carried: false,
+            human_reviewed_sha: 2u8,
         })
     }
 
@@ -1055,14 +1050,20 @@ impl verify.Model<TrustState, TrustAct> for TrustModel {
 
     fn check(m: Self, s: TrustState, mut broken: Vec<verify.FailureId>) {
         let p = model_trust_policy(m, s)
-        let approved_real: bool = s.approval == 1u8 && s.approval_sha == s.head
-        if !s.fork && s.changes && !approved_real {
-            if p.effective == ProfileSource.PrHead && s.approval == 2u8 {
-                broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("bot-approval-accepted")))
-            } else if p.effective == ProfileSource.PrHead && s.carried {
-                broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("approval-carried-over-push")))
-            } else if p.effective == ProfileSource.PrHead && s.approval == 1u8 && s.approval_sha != s.head {
-                broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("stale-approval-accepted")))
+        let authorized_real: bool = s.human_reviewed_sha == s.head
+            && s.approval == 1u8
+            && s.approval_sha == s.head
+        if !s.fork && s.changes && !authorized_real {
+            if p.effective == ProfileSource.PrHead {
+                if s.approval == 2u8 {
+                    broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("bot-approval-accepted")))
+                } else if s.approval == 1u8 && s.approval_sha != s.head {
+                    broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("stale-approval-accepted")))
+                } else if s.approval == 1u8 && s.approval_sha == s.head && s.human_reviewed_sha != s.head {
+                    broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("approval-carried-over-push")))
+                } else {
+                    broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("unapproved-head-effective")))
+                }
             } else {
                 if p.head_repo_secrets {
                     broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("unapproved-secrets")))
@@ -1072,9 +1073,6 @@ impl verify.Model<TrustState, TrustAct> for TrustModel {
                 }
                 if p.head_default_write {
                     broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("unapproved-default-write")))
-                }
-                if p.effective == ProfileSource.PrHead {
-                    broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("unapproved-head-effective")))
                 }
             }
         }
@@ -1091,9 +1089,6 @@ impl verify.Model<TrustState, TrustAct> for TrustModel {
             if p.effective == ProfileSource.PrHead {
                 broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("fork-head-effective")))
             }
-        }
-        if !s.fork && s.changes && s.carried && p.effective == ProfileSource.PrHead {
-            broken.push(verify.FailureId.invariant("INV-ENV-3", verify.FailureKind.Custom("approval-carried-over-push")))
         }
     }
 }
