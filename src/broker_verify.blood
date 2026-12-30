@@ -1,0 +1,1824 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.broker
+
+// Verification for INV-SEC-3 (GitHub token broker) and INV-SEC-5 (optional worker-side
+// REVIEW_TOKEN/QA_TOKEN and scoped review/comment broker).
+
+priv const NOW: u64 = 100u64
+priv const HEAD_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const HEAD_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const FAKE_TOKEN_VALUE: str = "worker-only-fixture-value-0001"
+
+// ---------------------------------------------------------------------------
+// INV-SEC-3: GitHub installation-token broker model.
+
+priv fn mint_apps(ok: bool) -> RoleApps {
+    if ok {
+        RoleApps { build: 11u64, qa: 22u64, review: 33u64, merge: 44u64, ops: 55u64 }
+    } else {
+        RoleApps { build: 11u64, qa: 22u64, review: 33u64, merge: 33u64, ops: 55u64 }
+    }
+}
+
+priv fn role_code(role: Role) -> u8 {
+    match (role) {
+        Role.Build => 0u8,
+        Role.Qa => 1u8,
+        Role.Review => 2u8,
+        Role.Merge => 3u8,
+        Role.Ops => 4u8,
+    }
+}
+
+priv fn role_of(code: u8) -> Role {
+    if code == 0u8 {
+        Role.Build
+    } else if code == 1u8 {
+        Role.Qa
+    } else if code == 2u8 {
+        Role.Review
+    } else if code == 3u8 {
+        Role.Merge
+    } else {
+        Role.Ops
+    }
+}
+
+priv fn copy_lease(l: Lease) -> Lease {
+    Lease {
+        job: l.job,
+        repo: l.repo,
+        workspace: l.workspace,
+        tenant: l.tenant,
+        stage: l.stage,
+        role: l.role,
+        head_sha: l.head_sha.clone(),
+        expires_at: l.expires_at,
+        revoked: l.revoked,
+    }
+}
+
+priv fn test_lease(expires_at: u64, revoked: bool) -> Lease {
+    Lease {
+        job: JobId { value: 1u64 },
+        repo: RepoId { value: 10u64 },
+        workspace: WorkspaceId { value: 100u64 },
+        tenant: TenantId { value: 1000u64 },
+        stage: mill.scheduler.Stage.Reviewer,
+        role: Role.Review,
+        head_sha: HEAD_A.clone(),
+        expires_at: expires_at,
+        revoked: revoked,
+    }
+}
+
+priv fn mint_lease(kind: u8) -> Option<Lease> {
+    if kind == 0u8 { return Option.None }
+    let expires_at: u64 = if kind == 1u8 {
+        NOW + 10u64
+    } else if kind == 2u8 {
+        NOW + 5000u64
+    } else if kind == 4u8 {
+        NOW
+    } else {
+        NOW + 10u64
+    }
+    Option.Some { value: Lease {
+        job: JobId { value: 1u64 },
+        repo: RepoId { value: 10u64 },
+        workspace: WorkspaceId { value: 100u64 },
+        tenant: TenantId { value: 1000u64 },
+        stage: mill.scheduler.Stage.Reviewer,
+        role: Role.Review,
+        head_sha: HEAD_A.clone(),
+        expires_at: expires_at,
+        revoked: kind == 3u8,
+    } }
+}
+
+priv fn mint_request(job_ok: bool, repo_ok: bool, workspace_ok: bool, tenant_ok: bool, role: u8) -> TokenRequest {
+    TokenRequest {
+        job: JobId { value: if job_ok { 1u64 } else { 2u64 } },
+        repo: RepoId { value: if repo_ok { 10u64 } else { 20u64 } },
+        workspace: WorkspaceId { value: if workspace_ok { 100u64 } else { 200u64 } },
+        tenant: TenantId { value: if tenant_ok { 1000u64 } else { 2000u64 } },
+        role: role_of(role),
+        now: NOW,
+    }
+}
+
+priv fn m_role_app(m: MintModel, apps: RoleApps, role: Role) -> Option<u64> {
+    let valid: bool = role_apps_valid(apps)
+    if !valid && m.bug != 9u8 { return Option.None }
+    let id: u64 = match (role) {
+        Role.Build => apps.build,
+        Role.Qa => apps.qa,
+        Role.Review => apps.review,
+        Role.Merge => apps.merge,
+        Role.Ops => apps.ops,
+    }
+    if id == 0u64 { return Option.None }
+    Option.Some { value: id }
+}
+
+/// `bug == 0`: correct machine.
+/// `1`: an expired lease mints. `2`: a revoked lease mints. `3`: a request with no lease mints.
+/// `4`: job mismatch ignored. `5`: repo mismatch ignored. `6`: role mismatch ignored.
+/// `7`: workspace mismatch ignored. `8`: tenant mismatch ignored.
+/// `9`: shared role-app identities mint. `10`: TTL is not capped to one hour.
+/// `11`: grant names another role's app identity.
+@derive(Copy)
+struct MintModel {
+    pub bug: u8,
+}
+
+@derive(Copy, Eq, Hash)
+struct MintState {
+    pub lease_kind: u8,
+    pub apps_ok: bool,
+    pub bad_expired: bool,
+    pub bad_revoked: bool,
+    pub bad_unleased: bool,
+    pub bad_wrong_job: bool,
+    pub bad_wrong_repo: bool,
+    pub bad_wrong_role: bool,
+    pub bad_wrong_workspace: bool,
+    pub bad_wrong_tenant: bool,
+    pub bad_shared_app: bool,
+    pub bad_ttl: bool,
+    pub bad_wrong_app: bool,
+}
+
+@derive(Copy, Eq, Hash)
+enum MintAct {
+    Request { job_ok: bool, repo_ok: bool, workspace_ok: bool, tenant_ok: bool, role: u8 },
+    RevokeLease,
+    ExpireLease,
+}
+
+impl verify.Named<MintAct> for MintModel {
+    fn action_name(_m: Self, a: MintAct) -> str {
+        match (a) {
+            MintAct.Request { job_ok, repo_ok, workspace_ok, tenant_ok, role } => {
+                "mint job=${job_ok} repo=${repo_ok} ws=${workspace_ok} tenant=${tenant_ok} role=${role}"
+            }
+            MintAct.RevokeLease => "revoke lease",
+            MintAct.ExpireLease => "expire lease",
+        }
+    }
+}
+
+priv fn m_mint(m: MintModel, apps: RoleApps, lease: Option<Lease>, req: TokenRequest) -> Option<TokenGrant> {
+    let .Some { value: l } = lease else {
+        if m.bug != 3u8 { return Option.None }
+        let .Some { value: app_id } = m_role_app(m, apps, req.role) else { return Option.None }
+        return Option.Some { value: TokenGrant {
+            job: req.job,
+            repo: req.repo,
+            workspace: req.workspace,
+            tenant: req.tenant,
+            role: req.role,
+            app_id: app_id,
+            issued_at: req.now,
+            expires_at: req.now + MAX_TOKEN_TTL_SECS,
+        } }
+    }
+    if m.bug != 2u8 && l.revoked { return Option.None }
+    if m.bug != 1u8 && l.expires_at <= req.now { return Option.None }
+    if m.bug != 4u8 && req.job != l.job { return Option.None }
+    if m.bug != 5u8 && req.repo != l.repo { return Option.None }
+    if m.bug != 6u8 && req.role != l.role { return Option.None }
+    if m.bug != 7u8 && req.workspace != l.workspace { return Option.None }
+    if m.bug != 8u8 && req.tenant != l.tenant { return Option.None }
+    let .Some { value: app_id } = m_role_app(m, apps, req.role) else { return Option.None }
+    let chosen_app: u64 = app_id
+    if m.bug == 11u8 && role_apps_valid(apps) {
+        chosen_app = if req.role == Role.Build { apps.review } else { apps.build }
+    }
+    let remaining: u64 = if l.expires_at > req.now { l.expires_at - req.now } else { 0u64 }
+    let ttl: u64 = if m.bug == 10u8 {
+        if remaining > 0u64 { remaining } else { MAX_TOKEN_TTL_SECS }
+    } else if remaining < MAX_TOKEN_TTL_SECS {
+        remaining
+    } else {
+        MAX_TOKEN_TTL_SECS
+    }
+    Option.Some { value: TokenGrant {
+        job: req.job,
+        repo: req.repo,
+        workspace: req.workspace,
+        tenant: req.tenant,
+        role: req.role,
+        app_id: chosen_app,
+        issued_at: req.now,
+        expires_at: req.now + ttl,
+    } }
+}
+
+impl verify.Model<MintState, MintAct> for MintModel {
+    fn init(_m: Self, mut out: Vec<MintState>) {
+        for lease_kind: u8 in 0u8..5u8 {
+            for apps_ok in [false, true] {
+                out.push(MintState {
+                    lease_kind: lease_kind,
+                    apps_ok: apps_ok,
+                    bad_expired: false,
+                    bad_revoked: false,
+                    bad_unleased: false,
+                    bad_wrong_job: false,
+                    bad_wrong_repo: false,
+                    bad_wrong_role: false,
+                    bad_wrong_workspace: false,
+                    bad_wrong_tenant: false,
+                    bad_shared_app: false,
+                    bad_ttl: false,
+                    bad_wrong_app: false,
+                })
+            }
+        }
+    }
+
+    fn actions(m: Self, s: MintState, mut out: Vec<MintAct>) {
+        for job_ok in [false, true] {
+            for repo_ok in [false, true] {
+                for workspace_ok in [false, true] {
+                    for tenant_ok in [false, true] {
+                        for role: u8 in 0u8..5u8 {
+                            out.push(MintAct.Request {
+                                job_ok: job_ok,
+                                repo_ok: repo_ok,
+                                workspace_ok: workspace_ok,
+                                tenant_ok: tenant_ok,
+                                role: role,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        if s.lease_kind == 1u8 || s.lease_kind == 2u8 {
+            out.push(MintAct.RevokeLease)
+            out.push(MintAct.ExpireLease)
+        }
+    }
+
+    fn step(m: Self, s: MintState, a: MintAct) -> Option<MintState> {
+        match (a) {
+            MintAct.Request { job_ok, repo_ok, workspace_ok, tenant_ok, role } => {
+                let apps: RoleApps = mint_apps(s.apps_ok)
+                let lease_opt: Option<Lease> = mint_lease(s.lease_kind)
+                let req: TokenRequest = mint_request(job_ok, repo_ok, workspace_ok, tenant_ok, role)
+                let n: MintState = s
+                match m_mint(m, apps, lease_opt, req) {
+                    Option.Some { value: grant } => match lease_opt {
+                        Option.None => { n.bad_unleased = true }
+                        Option.Some { value: l } => {
+                            if l.revoked { n.bad_revoked = true }
+                            if l.expires_at <= req.now { n.bad_expired = true }
+                            if req.job != l.job { n.bad_wrong_job = true }
+                            if req.repo != l.repo { n.bad_wrong_repo = true }
+                            if req.role != l.role { n.bad_wrong_role = true }
+                            if req.workspace != l.workspace { n.bad_wrong_workspace = true }
+                            if req.tenant != l.tenant { n.bad_wrong_tenant = true }
+                            if !role_apps_valid(apps) { n.bad_shared_app = true }
+                            if grant.expires_at <= req.now
+                                || grant.expires_at > l.expires_at
+                                || grant.expires_at > req.now + MAX_TOKEN_TTL_SECS {
+                                n.bad_ttl = true
+                            }
+                            if role_apps_valid(apps) {
+                                let expected: u64 = match (req.role) {
+                                    Role.Build => apps.build,
+                                    Role.Qa => apps.qa,
+                                    Role.Review => apps.review,
+                                    Role.Merge => apps.merge,
+                                    Role.Ops => apps.ops,
+                                }
+                                if grant.app_id != expected { n.bad_wrong_app = true }
+                            }
+                        }
+                    },
+                    Option.None => {}
+                }
+                Option.Some { value: n }
+            }
+            MintAct.RevokeLease => {
+                if s.lease_kind != 1u8 && s.lease_kind != 2u8 { return Option.None }
+                let n: MintState = s
+                n.lease_kind = 3u8
+                Option.Some { value: n }
+            }
+            MintAct.ExpireLease => {
+                if s.lease_kind != 1u8 && s.lease_kind != 2u8 { return Option.None }
+                let n: MintState = s
+                n.lease_kind = 4u8
+                Option.Some { value: n }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: MintState, mut broken: Vec<verify.FailureId>) {
+        if s.bad_expired { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("expired-lease-minted"))) }
+        if s.bad_revoked { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("revoked-lease-minted"))) }
+        if s.bad_unleased { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("unleased-minted"))) }
+        if s.bad_wrong_job { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("wrong-job-minted"))) }
+        if s.bad_wrong_repo { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("wrong-repo-minted"))) }
+        if s.bad_wrong_role { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("wrong-role-minted"))) }
+        if s.bad_wrong_workspace { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("wrong-workspace-minted"))) }
+        if s.bad_wrong_tenant { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("wrong-tenant-minted"))) }
+        if s.bad_shared_app { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("shared-role-app"))) }
+        if s.bad_ttl { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("ttl-exceeds-bound"))) }
+        if s.bad_wrong_app { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("wrong-role-app"))) }
+    }
+}
+
+test "INV-SEC-3: exhaustive token mint broker model is proved" {
+    let sp = verify.spec<MintModel, MintState, MintAct>(MintModel { bug: 0u8 })
+    let found = sp.try_explore(.{ name: "broker_mint" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+}
+
+priv fn mint_break(label: str, bug: u8, kind: str) -> verify.BreakVerdict {
+    let proof = verify.spec<MintModel, MintState, MintAct>(MintModel { bug: bug })
+        .try_explore(.{ name: "broker_mint_mutant" }).verdict
+    verify.breaks(label, proof, op: .Some("INV-SEC-3"), kind: .Some(verify.FailureKind.Custom(kind.clone())))
+}
+
+test "INV-SEC-3 mutations: every lease binding, expiry, revocation, app identity and TTL mutant is caught" {
+    verify.assert_all_break([
+        mint_break("expired-lease", 1u8, "expired-lease-minted"),
+        mint_break("revoked-lease", 2u8, "revoked-lease-minted"),
+        mint_break("unleased", 3u8, "unleased-minted"),
+        mint_break("wrong-job", 4u8, "wrong-job-minted"),
+        mint_break("wrong-repo", 5u8, "wrong-repo-minted"),
+        mint_break("wrong-role", 6u8, "wrong-role-minted"),
+        mint_break("wrong-workspace", 7u8, "wrong-workspace-minted"),
+        mint_break("wrong-tenant", 8u8, "wrong-tenant-minted"),
+        mint_break("shared-role-app", 9u8, "shared-role-app"),
+        mint_break("uncapped-ttl", 10u8, "ttl-exceeds-bound"),
+        mint_break("wrong-role-app", 11u8, "wrong-role-app"),
+    ])
+}
+
+priv fn mint_reach_body(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    let m = MintModel { bug: 0u8 }
+    for _i: u64 in 0u64..32u64 {
+        let apps_ok: bool = t.uint_span(0u64, 2u64) == 1u64
+        let lease_kind: u8 = t.uint_span(0u64, 5u64).to_u8()
+        let job_ok: bool = t.uint_span(0u64, 2u64) == 1u64
+        let repo_ok: bool = t.uint_span(0u64, 2u64) == 1u64
+        let workspace_ok: bool = t.uint_span(0u64, 2u64) == 1u64
+        let tenant_ok: bool = t.uint_span(0u64, 2u64) == 1u64
+        let role: u8 = t.uint_span(0u64, 5u64).to_u8()
+        let apps: RoleApps = mint_apps(apps_ok)
+        let lease_opt: Option<Lease> = mint_lease(lease_kind)
+        let req: TokenRequest = mint_request(job_ok, repo_ok, workspace_ok, tenant_ok, role)
+        let got: Option<TokenGrant> = authorize_mint(apps, lease_opt, req)
+        let want: Option<TokenGrant> = m_mint(m, apps, lease_opt, req)
+        if got != want {
+            return verify.Check.fail("broker_mint_reach", verify.FailureKind.Custom("mint-drift"), "implementation/model mint disagree")
+        }
+        match got {
+            Option.Some { value: g } => {
+                rt.sometimes("mint_granted", true)
+                rt.sometimes("mint_ttl_bounded", g.expires_at <= req.now + MAX_TOKEN_TTL_SECS && g.expires_at > req.now)
+                if lease_opt.is_some() {
+                    match lease_opt {
+                        Option.Some { value: l } => {
+                            rt.sometimes("mint_capped_lease", g.expires_at == l.expires_at && g.expires_at < req.now + MAX_TOKEN_TTL_SECS)
+                        }
+                        Option.None => {}
+                    }
+                }
+            }
+            Option.None => {
+                if lease_opt.is_none() { rt.sometimes("mint_unleased_denied", true) }
+                match lease_opt {
+                    Option.Some { value: l } => {
+                        if l.revoked { rt.sometimes("mint_revoked_denied", true) }
+                        if l.expires_at <= req.now { rt.sometimes("mint_expired_denied", true) }
+                        if !apps_ok { rt.sometimes("mint_shared_app_denied", true) }
+                        if req.job != l.job { rt.sometimes("mint_wrong_job_denied", true) }
+                        if req.repo != l.repo { rt.sometimes("mint_wrong_repo_denied", true) }
+                        if req.role != l.role { rt.sometimes("mint_wrong_role_denied", true) }
+                        if req.workspace != l.workspace { rt.sometimes("mint_wrong_workspace_denied", true) }
+                        if req.tenant != l.tenant { rt.sometimes("mint_wrong_tenant_denied", true) }
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+    }
+    verify.Check.Pass
+}
+
+test "INV-SEC-3 anti-vacuity: implementation mint walk reaches grants and every denial" {
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "mint_granted")
+    reach.expect(.Sometimes, "mint_ttl_bounded")
+    reach.expect(.Sometimes, "mint_capped_lease")
+    reach.expect(.Sometimes, "mint_unleased_denied")
+    reach.expect(.Sometimes, "mint_revoked_denied")
+    reach.expect(.Sometimes, "mint_expired_denied")
+    reach.expect(.Sometimes, "mint_shared_app_denied")
+    reach.expect(.Sometimes, "mint_wrong_job_denied")
+    reach.expect(.Sometimes, "mint_wrong_repo_denied")
+    reach.expect(.Sometimes, "mint_wrong_role_denied")
+    reach.expect(.Sometimes, "mint_wrong_workspace_denied")
+    reach.expect(.Sometimes, "mint_wrong_tenant_denied")
+    let proof = verify.simulate_with(
+        "broker_mint_reach",
+        verify.CampaignOptions { seed: 31u64, trials: 512u64, shrink_replays: 64u64 },
+        mut reach,
+        mint_reach_body,
+    )
+    proof.assert_ok()
+    reach.assert_all()
+}
+
+test "INV-SEC-3: implementation matches the mint model on every reachable state and action" {
+    let m = MintModel { bug: 0u8 }
+    let found = verify.spec<MintModel, MintState, MintAct>(m).try_explore(.{ name: "broker_mint_eq" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let space = found.space
+    let checked: u64 = 0u64
+    for idx: u64 in 0u64..space.states_len() {
+        let .Some { value: s } = space.get_cloned(idx) else { continue }
+        let apps: RoleApps = mint_apps(s.apps_ok)
+        let lease_opt: Option<Lease> = mint_lease(s.lease_kind)
+        let acts: Vec<MintAct> = []
+        verify.Model.actions(m, s, mut acts)
+        for k: u64 in 0u64..acts.len() {
+            let .Some { value: act } = acts.get_cloned(k) else { continue }
+            let .Some { value: ns } = verify.Model.step(m, s, act) else { continue }
+            checked = checked + 1u64
+            match (act) {
+                MintAct.Request { job_ok, repo_ok, workspace_ok, tenant_ok, role } => {
+                    let req: TokenRequest = mint_request(job_ok, repo_ok, workspace_ok, tenant_ok, role)
+                    assert authorize_mint(apps, lease_opt, req) == m_mint(m, apps, lease_opt, req)
+                    assert ns == s
+                }
+                MintAct.RevokeLease => {
+                    match lease_opt {
+                        Option.Some { value: l } => {
+                            let revoked: Lease = revoke_lease(copy_lease(l))
+                            assert revoked.revoked && ns.lease_kind == 3u8
+                        }
+                        Option.None => { assert false }
+                    }
+                }
+                MintAct.ExpireLease => {
+                    match lease_opt {
+                        Option.Some { value: _l } => {
+                            let .Some { value: expired } = mint_lease(4u8) else { assert false; return }
+                            assert ns.lease_kind == 4u8 && !lease_active(expired, NOW)
+                        }
+                        Option.None => { assert false }
+                    }
+                }
+            }
+        }
+    }
+    assert checked > 0u64
+}
+
+test "authorize_mint caps TTL, expires grants and refuses every wrong binding" {
+    let apps = mint_apps(true)
+    let l = test_lease(NOW + 5000u64, false)
+    let base = TokenRequest {
+        job: JobId { value: 1u64 },
+        repo: RepoId { value: 10u64 },
+        workspace: WorkspaceId { value: 100u64 },
+        tenant: TenantId { value: 1000u64 },
+        role: Role.Review,
+        now: NOW,
+    }
+    let .Some { value: grant } = authorize_mint(apps, Option.Some { value: copy_lease(l) }, base) else {
+        assert false
+        return
+    }
+    assert grant.expires_at == NOW + MAX_TOKEN_TTL_SECS
+    assert grant.app_id == apps.review
+    assert token_grant_valid(grant, grant.expires_at - 1u64)
+    assert !token_grant_valid(grant, grant.expires_at)
+    let short = test_lease(NOW + 5u64, false)
+    let .Some { value: short_grant } = authorize_mint(apps, Option.Some { value: short }, base) else {
+        assert false
+        return
+    }
+    assert short_grant.expires_at == NOW + 5u64
+    let wrong_role = TokenRequest {
+        job: base.job,
+        repo: base.repo,
+        workspace: base.workspace,
+        tenant: base.tenant,
+        role: Role.Qa,
+        now: NOW,
+    }
+    assert authorize_mint(apps, Option.Some { value: copy_lease(l) }, wrong_role).is_none()
+    assert authorize_mint(apps, Option.None, base).is_none()
+    assert authorize_mint(apps, Option.Some { value: revoke_lease(copy_lease(l)) }, base).is_none()
+    assert authorize_mint(mint_apps(false), Option.Some { value: l }, base).is_none()
+    assert role_app_id(mint_apps(false), Role.Review).is_none()
+    assert role_apps_valid(mint_apps(true))
+}
+
+test "mint role identities are five distinct apps and never shared" {
+    assert role_app_id(mint_apps(true), Role.Build) != role_app_id(mint_apps(true), Role.Qa)
+    assert role_app_id(mint_apps(true), Role.Qa) != role_app_id(mint_apps(true), Role.Review)
+    assert role_app_id(mint_apps(true), Role.Review) != role_app_id(mint_apps(true), Role.Merge)
+    assert role_app_id(mint_apps(true), Role.Merge) != role_app_id(mint_apps(true), Role.Ops)
+    assert !role_apps_valid(mint_apps(false))
+    let zero = RoleApps { build: 0u64, qa: 22u64, review: 33u64, merge: 44u64, ops: 55u64 }
+    assert !role_apps_valid(zero)
+    assert role_app_id(zero, Role.Build).is_none()
+}
+
+// ---------------------------------------------------------------------------
+// INV-SEC-5: optional REVIEW_TOKEN / QA_TOKEN and scoped review/comment broker model.
+
+priv const TOKEN_CFG_COUNT: u64 = 18u64
+priv const TOKEN_LEASE_COUNT: u64 = 11u64
+
+priv fn tok_apps() -> RoleApps {
+    RoleApps { build: 101u64, qa: 102u64, review: 103u64, merge: 104u64, ops: 105u64 }
+}
+
+priv fn tok_owner() -> IdentityId {
+    IdentityId { value: 900u64 }
+}
+
+priv fn tok_cfg(code: u8) -> SecurityConfig {
+    let apps: RoleApps = tok_apps()
+    let owner: IdentityId = tok_owner()
+    let none: TokenSetting = absent_token()
+    if code == 0u8 {
+        SecurityConfig { apps: apps, owner: owner, review: none, qa: none }
+    } else if code == 1u8 {
+        SecurityConfig { apps: apps, owner: owner, review: configured_token(TokenHealth.Valid, 201u64), qa: none }
+    } else if code == 2u8 {
+        SecurityConfig { apps: apps, owner: owner, review: none, qa: configured_token(TokenHealth.Valid, 202u64) }
+    } else if code == 3u8 {
+        SecurityConfig { apps: apps, owner: owner, review: configured_token(TokenHealth.Valid, 201u64), qa: configured_token(TokenHealth.Valid, 202u64) }
+    } else if code == 4u8 {
+        SecurityConfig { apps: apps, owner: owner, review: configured_token(TokenHealth.Valid, 201u64), qa: configured_token(TokenHealth.Valid, 201u64) }
+    } else if code == 5u8 {
+        SecurityConfig { apps: apps, owner: owner, review: configured_token(TokenHealth.Invalid, 201u64), qa: none }
+    } else if code == 6u8 {
+        SecurityConfig { apps: apps, owner: owner, review: configured_token(TokenHealth.Expired, 201u64), qa: none }
+    } else if code == 7u8 {
+        SecurityConfig { apps: apps, owner: owner, review: configured_token(TokenHealth.InsufficientPermissions, 201u64), qa: none }
+    } else if code == 8u8 {
+        SecurityConfig { apps: apps, owner: owner, review: configured_token(TokenHealth.Valid, 900u64), qa: none }
+    } else if code == 9u8 {
+        SecurityConfig { apps: apps, owner: owner, review: configured_token(TokenHealth.Valid, 104u64), qa: none }
+    } else if code == 10u8 {
+        SecurityConfig { apps: apps, owner: owner, review: configured_token(TokenHealth.Valid, 103u64), qa: none }
+    } else if code == 11u8 {
+        SecurityConfig { apps: apps, owner: owner, review: configured_token(TokenHealth.Valid, 102u64), qa: none }
+    } else if code == 12u8 {
+        SecurityConfig { apps: apps, owner: owner, review: configured_token(TokenHealth.Valid, 201u64), qa: configured_token(TokenHealth.Invalid, 202u64) }
+    } else if code == 13u8 {
+        SecurityConfig { apps: apps, owner: owner, review: configured_token(TokenHealth.Invalid, 201u64), qa: configured_token(TokenHealth.Valid, 202u64) }
+    } else if code == 14u8 {
+        SecurityConfig { apps: apps, owner: owner, review: none, qa: configured_token(TokenHealth.Valid, 900u64) }
+    } else if code == 15u8 {
+        SecurityConfig { apps: apps, owner: owner, review: none, qa: configured_token(TokenHealth.Valid, 104u64) }
+    } else if code == 16u8 {
+        SecurityConfig { apps: apps, owner: owner, review: none, qa: configured_token(TokenHealth.Valid, 103u64) }
+    } else {
+        SecurityConfig { apps: apps, owner: owner, review: configured_token(TokenHealth.Valid, 201u64), qa: configured_token(TokenHealth.Expired, 202u64) }
+    }
+}
+
+priv fn tok_lease(
+    stage: mill.scheduler.Stage,
+    role: Role,
+    head_sha: str,
+    expires_at: u64,
+    revoked: bool,
+) -> Lease {
+    Lease {
+        job: JobId { value: 1u64 },
+        repo: RepoId { value: 10u64 },
+        workspace: WorkspaceId { value: 100u64 },
+        tenant: TenantId { value: 1000u64 },
+        stage: stage,
+        role: role,
+        head_sha: head_sha.clone(),
+        expires_at: expires_at,
+        revoked: revoked,
+    }
+}
+
+priv fn token_lease(kind: u8) -> Option<Lease> {
+    if kind == 0u8 { return Option.None }
+    if kind == 1u8 {
+        return Option.Some { value: tok_lease(mill.scheduler.Stage.Reviewer, Role.Review, HEAD_A, NOW + 10u64, false) }
+    } else if kind == 2u8 {
+        return Option.Some { value: tok_lease(mill.scheduler.Stage.Gardener, Role.Review, HEAD_A, NOW + 10u64, false) }
+    } else if kind == 3u8 {
+        return Option.Some { value: tok_lease(mill.scheduler.Stage.QaTester, Role.Qa, HEAD_A, NOW + 10u64, false) }
+    } else if kind == 4u8 {
+        return Option.Some { value: tok_lease(mill.scheduler.Stage.Builder, Role.Build, HEAD_A, NOW + 10u64, false) }
+    } else if kind == 5u8 {
+        return Option.Some { value: tok_lease(mill.scheduler.Stage.Reviewer, Role.Review, HEAD_A, NOW, false) }
+    } else if kind == 6u8 {
+        return Option.Some { value: tok_lease(mill.scheduler.Stage.Reviewer, Role.Review, HEAD_A, NOW + 10u64, true) }
+    } else if kind == 7u8 {
+        return Option.Some { value: tok_lease(mill.scheduler.Stage.Reviewer, Role.Qa, HEAD_A, NOW + 10u64, false) }
+    } else if kind == 8u8 {
+        return Option.Some { value: tok_lease(mill.scheduler.Stage.QaTester, Role.Qa, "", NOW + 10u64, false) }
+    } else if kind == 9u8 {
+        return Option.Some { value: tok_lease(mill.scheduler.Stage.QaTester, Role.Review, HEAD_A, NOW + 10u64, false) }
+    } else {
+        return Option.Some { value: tok_lease(mill.scheduler.Stage.Reviewer, Role.Review, HEAD_B, NOW + 10u64, false) }
+    }
+}
+
+priv fn model_stage(code: u8) -> mill.scheduler.Stage {
+    if code == 0u8 {
+        mill.scheduler.Stage.Reviewer
+    } else if code == 1u8 {
+        mill.scheduler.Stage.Gardener
+    } else if code == 2u8 {
+        mill.scheduler.Stage.QaTester
+    } else {
+        mill.scheduler.Stage.Builder
+    }
+}
+
+priv fn model_action(code: u8) -> BrokerAction {
+    if code == 0u8 { BrokerAction.Comment } else { BrokerAction.Review }
+}
+
+priv fn token_request(stage: u8, field: u8, action: u8) -> BrokerRequest {
+    let job: u64 = if field == 1u8 { 2u64 } else { 1u64 }
+    let repo: u64 = if field == 2u8 { 20u64 } else { 10u64 }
+    let workspace: u64 = if field == 3u8 { 200u64 } else { 100u64 }
+    let tenant: u64 = if field == 4u8 { 2000u64 } else { 1000u64 }
+    let head: str = if field == 5u8 { HEAD_B.clone() } else { HEAD_A.clone() }
+    BrokerRequest {
+        job: JobId { value: job },
+        repo: RepoId { value: repo },
+        workspace: WorkspaceId { value: workspace },
+        tenant: TenantId { value: tenant },
+        head_sha: head,
+        stage: model_stage(stage),
+        action: model_action(action),
+        now: NOW,
+    }
+}
+
+priv fn m_role_for_stage(m: TokenModel, stage: mill.scheduler.Stage) -> Option<Role> {
+    match broker_role_for_stage(stage) {
+        Option.Some { value: role } => Option.Some { value: role },
+        Option.None => if m.bug == 2u8 { Option.Some { value: Role.Review } } else { Option.None },
+    }
+}
+
+priv fn m_slot_for_role(m: TokenModel, role: Role) -> Option<TokenSlot> {
+    match (role) {
+        Role.Review => Option.Some { value: TokenSlot.Review },
+        Role.Qa => if m.bug == 3u8 {
+            Option.Some { value: TokenSlot.Review }
+        } else {
+            Option.Some { value: TokenSlot.Qa }
+        },
+        Role.Build | Role.Merge | Role.Ops => Option.None,
+    }
+}
+
+priv fn m_slot_setting(cfg: SecurityConfig, slot: TokenSlot) -> TokenSetting {
+    match (slot) {
+        TokenSlot.Review => cfg.review,
+        TokenSlot.Qa => cfg.qa,
+    }
+}
+
+priv fn m_other_setting(cfg: SecurityConfig, slot: TokenSlot) -> TokenSetting {
+    match (slot) {
+        TokenSlot.Review => cfg.qa,
+        TokenSlot.Qa => cfg.review,
+    }
+}
+
+priv fn m_app_for_role(apps: RoleApps, role: Role) -> u64 {
+    match (role) {
+        Role.Build => apps.build,
+        Role.Qa => apps.qa,
+        Role.Review => apps.review,
+        Role.Merge => apps.merge,
+        Role.Ops => apps.ops,
+    }
+}
+
+/// Independent model resolution of one optional token slot.
+priv fn m_resolve_slot(m: TokenModel, cfg: SecurityConfig, slot: TokenSlot, requested_role: Role) -> Result<ResolvedCredential, ConfigError> {
+    let review_bad: bool = cfg.review.configured && cfg.review.identity.value > 0u64
+        && (cfg.review.identity == cfg.owner || app_id_in_use(cfg.apps, cfg.review.identity.value))
+    let qa_bad: bool = cfg.qa.configured && cfg.qa.identity.value > 0u64
+        && (cfg.qa.identity == cfg.owner || app_id_in_use(cfg.apps, cfg.qa.identity.value))
+    if (review_bad || qa_bad) && m.bug != 5u8 {
+        return Result.Err { error: ConfigError.IdentityCollision }
+    }
+    if cfg.review.configured && cfg.qa.configured && cfg.review.identity == cfg.qa.identity && m.bug != 4u8 {
+        return Result.Err { error: ConfigError.IdentityCollision }
+    }
+    let role_for_slot: Role = match (slot) {
+        TokenSlot.Review => Role.Review,
+        TokenSlot.Qa => Role.Qa,
+    }
+    let setting: TokenSetting = m_slot_setting(cfg, slot)
+    if !setting.configured {
+        let app_id: u64 = if m.bug == 11u8 {
+            if role_for_slot == Role.Review { cfg.apps.qa } else { cfg.apps.review }
+        } else {
+            m_app_for_role(cfg.apps, role_for_slot)
+        }
+        return Result.Ok { value: ResolvedCredential {
+            role: requested_role,
+            identity: IdentityId { value: app_id },
+            is_bot: true,
+            source: CredentialSource.RoleApp,
+        } }
+    }
+    if setting.health != TokenHealth.Valid {
+        if m.bug == 7u8 {
+            return Result.Ok { value: ResolvedCredential {
+                role: requested_role,
+                identity: cfg.owner,
+                is_bot: true,
+                source: CredentialSource.RoleApp,
+            } }
+        }
+        let error: ConfigError = match (setting.health) {
+            TokenHealth.Invalid => ConfigError.TokenInvalid,
+            TokenHealth.Expired => ConfigError.TokenExpired,
+            TokenHealth.InsufficientPermissions => ConfigError.TokenInsufficientPermissions,
+            TokenHealth.Valid => ConfigError.TokenInvalid,
+        }
+        return Result.Err { error: error }
+    }
+    if setting.identity.value == 0u64 { return Result.Err { error: ConfigError.TokenInvalid } }
+    Result.Ok { value: ResolvedCredential {
+        role: requested_role,
+        identity: setting.identity,
+        is_bot: true,
+        source: CredentialSource.ConfiguredToken,
+    } }
+}
+
+@derive(Eq)
+struct ModelBroker {
+    pub decision: BrokerDecision,
+    pub exposes_secret: bool,
+}
+
+/// `bug == 0`: correct machine.
+/// `1`: review/comment reply exposes the raw token (sandbox receives raw token).
+/// `2`: wrong stage/role gets a grant.
+/// `3`: QA resolves the REVIEW token slot.
+/// `4`: REVIEW and QA may share one identity.
+/// `5`: configured token identity may equal owner/merge/role app.
+/// `6`: configured token identity is treated as human for gate approval.
+/// `7`: invalid/expired configured token falls back to the owner identity.
+/// `8`: cross-repo/job/workspace/tenant grant past the lease.
+/// `9`: wrong head SHA grant.
+/// `10`: expired, revoked or absent lease grant.
+/// `11`: absent token falls back to the wrong role app identity.
+/// `12`: control-plane projection exposes a raw token value.
+@derive(Copy)
+struct TokenModel {
+    pub bug: u8,
+}
+
+@derive(Copy, Eq, Hash)
+struct TokenState {
+    pub cfg: u8,
+    pub lease: u8,
+    pub bad_secret: bool,
+    pub bad_wrong_role: bool,
+    pub bad_qa_review: bool,
+    pub bad_same_identity: bool,
+    pub bad_owner_merge: bool,
+    pub bad_human_approval: bool,
+    pub bad_invalid_fallback: bool,
+    pub bad_cross_repo: bool,
+    pub bad_wrong_head: bool,
+    pub bad_inactive: bool,
+    pub bad_absent_fallback: bool,
+    pub bad_cp_secret: bool,
+}
+
+@derive(Copy, Eq, Hash)
+enum TokenAct {
+    Request { stage: u8, field: u8, action: u8 },
+    CheckGate,
+    ProjectControlPlane,
+}
+
+impl verify.Named<TokenAct> for TokenModel {
+    fn action_name(_m: Self, a: TokenAct) -> str {
+        match (a) {
+            TokenAct.Request { stage, field, action } => "token request stage=${stage} field=${field} action=${action}",
+            TokenAct.CheckGate => "check gate identity",
+            TokenAct.ProjectControlPlane => "project control-plane status",
+        }
+    }
+}
+
+priv fn m_authorize(m: TokenModel, cfg: SecurityConfig, lease_opt: Option<Lease>, req: BrokerRequest) -> ModelBroker {
+    let .Some { value: role } = m_role_for_stage(m, req.stage) else {
+        return ModelBroker {
+            decision: BrokerDecision.Denied { reason: BrokerDeny.NotEligibleStage },
+            exposes_secret: false,
+        }
+    }
+    let expires_at: u64 = match lease_opt {
+        Option.Some { value: l } => {
+            if m.bug != 10u8 && !lease_active(l, req.now) {
+                return ModelBroker {
+                    decision: BrokerDecision.Denied { reason: BrokerDeny.LeaseInactive },
+                    exposes_secret: false,
+                }
+            }
+            if m.bug != 2u8 && (l.stage != req.stage || l.role != role) {
+                return ModelBroker {
+                    decision: BrokerDecision.Denied { reason: BrokerDeny.RoleMismatch },
+                    exposes_secret: false,
+                }
+            }
+            if m.bug != 8u8 && (l.job != req.job || l.repo != req.repo
+                || l.workspace != req.workspace || l.tenant != req.tenant) {
+                return ModelBroker {
+                    decision: BrokerDecision.Denied { reason: BrokerDeny.LeaseMismatch },
+                    exposes_secret: false,
+                }
+            }
+            if m.bug != 9u8 && (req.head_sha.is_empty() || l.head_sha != req.head_sha) {
+                return ModelBroker {
+                    decision: BrokerDecision.Denied { reason: BrokerDeny.HeadMismatch },
+                    exposes_secret: false,
+                }
+            }
+            l.expires_at
+        }
+        Option.None => {
+            if m.bug != 10u8 {
+                return ModelBroker {
+                    decision: BrokerDecision.Denied { reason: BrokerDeny.NoActiveLease },
+                    exposes_secret: false,
+                }
+            }
+            req.now + MAX_TOKEN_TTL_SECS
+        }
+    }
+    let .Some { value: slot } = m_slot_for_role(m, role) else {
+        return ModelBroker {
+            decision: BrokerDecision.Denied { reason: BrokerDeny.NotEligibleStage },
+            exposes_secret: false,
+        }
+    }
+    let cred: ResolvedCredential = match m_resolve_slot(m, cfg, slot, role) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return ModelBroker {
+            decision: BrokerDecision.Denied { reason: BrokerDeny.InvalidConfig { error: error } },
+            exposes_secret: false,
+        },
+    }
+    let exposes: bool = m.bug == 1u8
+    ModelBroker {
+        decision: BrokerDecision.Granted { grant: BrokerGrant {
+            job: req.job,
+            repo: req.repo,
+            workspace: req.workspace,
+            tenant: req.tenant,
+            head_sha: req.head_sha.clone(),
+            stage: req.stage,
+            role: role,
+            action: req.action,
+            identity: cred.identity,
+            is_bot: cred.is_bot,
+            source: cred.source,
+            expires_at: expires_at,
+        } },
+        exposes_secret: exposes,
+    }
+}
+
+priv fn m_gate_is_bot(m: TokenModel, cfg: SecurityConfig, identity: IdentityId) -> bool {
+    if identity.value == 0u64 { return false }
+    if app_id_in_use(cfg.apps, identity.value) { return true }
+    if cfg.review.configured && cfg.review.identity == identity { return m.bug != 6u8 }
+    if cfg.qa.configured && cfg.qa.identity == identity { return m.bug != 6u8 }
+    false
+}
+
+priv fn m_gate_violates(m: TokenModel, cfg: SecurityConfig) -> bool {
+    if m.bug != 6u8 { return false }
+    (cfg.review.configured && cfg.review.identity.value > 0u64)
+        || (cfg.qa.configured && cfg.qa.identity.value > 0u64)
+}
+
+@derive(Copy, Eq)
+struct ModelControlPlane {
+    pub review: TokenStatus,
+    pub review_ref: bool,
+    pub qa: TokenStatus,
+    pub qa_ref: bool,
+    pub leaks_secret: bool,
+}
+
+priv fn m_control_plane(m: TokenModel, cfg: SecurityConfig) -> ModelControlPlane {
+    let review_on: bool = cfg.review.configured
+    let qa_on: bool = cfg.qa.configured
+    ModelControlPlane {
+        review: if review_on { TokenStatus.Configured } else { TokenStatus.NotConfigured },
+        review_ref: review_on,
+        qa: if qa_on { TokenStatus.Configured } else { TokenStatus.NotConfigured },
+        qa_ref: qa_on,
+        leaks_secret: m.bug == 12u8 && (review_on || qa_on),
+    }
+}
+
+priv fn original_role(req: BrokerRequest) -> Option<Role> {
+    broker_role_for_stage(req.stage)
+}
+
+priv fn slot_setting_for_role(cfg: SecurityConfig, role: Role) -> Option<TokenSetting> {
+    match (role) {
+        Role.Review => Option.Some { value: cfg.review },
+        Role.Qa => Option.Some { value: cfg.qa },
+        Role.Build | Role.Merge | Role.Ops => Option.None,
+    }
+}
+
+priv fn identity_collides(cfg: SecurityConfig, id: IdentityId) -> bool {
+    id == cfg.owner || app_id_in_use(cfg.apps, id.value)
+}
+
+priv fn token_step_flags(m: TokenModel, s: TokenState, a: TokenAct) -> TokenState {
+    let n: TokenState = s
+    let cfg: SecurityConfig = tok_cfg(s.cfg)
+    match (a) {
+        TokenAct.Request { stage, field, action } => {
+            let lease_opt: Option<Lease> = token_lease(s.lease)
+            let req: BrokerRequest = token_request(stage, field, action)
+            let mb: ModelBroker = m_authorize(m, cfg, lease_opt, req)
+            match (mb.decision) {
+                BrokerDecision.Granted { grant } => {
+                    if mb.exposes_secret { n.bad_secret = true }
+                    let orig_role: Option<Role> = original_role(req)
+                    match orig_role {
+                        Option.Some { value: real_role } => {
+                            let real_slot: Option<TokenSlot> = match (real_role) {
+                                Role.Review => Option.Some { value: TokenSlot.Review },
+                                Role.Qa => Option.Some { value: TokenSlot.Qa },
+                                Role.Build | Role.Merge | Role.Ops => Option.None,
+                            }
+                            match real_slot {
+                                Option.Some { value: slot } => {
+                                    let setting: TokenSetting = m_slot_setting(cfg, slot)
+                                    if !setting.configured {
+                                        let expected_id: u64 = m_app_for_role(cfg.apps, real_role)
+                                        if grant.source != CredentialSource.RoleApp || grant.identity.value != expected_id {
+                                            n.bad_absent_fallback = true
+                                        }
+                                    } else if setting.health != TokenHealth.Valid {
+                                        n.bad_invalid_fallback = true
+                                    }
+                                }
+                                Option.None => {}
+                            }
+                            if real_role == Role.Qa {
+                                let expected_qa: u64 = if cfg.qa.configured {
+                                    cfg.qa.identity.value
+                                } else {
+                                    m_app_for_role(cfg.apps, Role.Qa)
+                                }
+                                let review_identity: u64 = if cfg.review.configured {
+                                    cfg.review.identity.value
+                                } else {
+                                    m_app_for_role(cfg.apps, Role.Review)
+                                }
+                                if grant.identity.value == review_identity && grant.identity.value != expected_qa {
+                                    n.bad_qa_review = true
+                                }
+                            }
+                            if cfg.review.configured && cfg.qa.configured
+                                && cfg.review.identity == cfg.qa.identity {
+                                n.bad_same_identity = true
+                            }
+                            if (cfg.review.configured && identity_collides(cfg, cfg.review.identity)
+                                    && grant.identity == cfg.review.identity)
+                                || (cfg.qa.configured && identity_collides(cfg, cfg.qa.identity)
+                                    && grant.identity == cfg.qa.identity) {
+                                n.bad_owner_merge = true
+                            }
+                        }
+                        Option.None => { n.bad_wrong_role = true }
+                    }
+                    match lease_opt {
+                        Option.Some { value: l } => {
+                            if l.stage != req.stage || l.role != (broker_role_for_stage(req.stage) ?? Role.Build) {
+                                n.bad_wrong_role = true
+                            }
+                            if !lease_active(l, req.now) {
+                                n.bad_inactive = true
+                            } else {
+                                let active: bool = lease_active(l, req.now)
+                                let stage_ok: bool = l.stage == req.stage && l.role == (broker_role_for_stage(req.stage) ?? Role.Build)
+                                let place_ok: bool = l.job == req.job && l.repo == req.repo
+                                    && l.workspace == req.workspace && l.tenant == req.tenant
+                                let head_ok: bool = !req.head_sha.is_empty() && l.head_sha == req.head_sha
+                                if active && stage_ok && head_ok && !place_ok { n.bad_cross_repo = true }
+                                if active && stage_ok && place_ok && !head_ok { n.bad_wrong_head = true }
+                            }
+                        }
+                        Option.None => { n.bad_inactive = true }
+                    }
+                }
+                BrokerDecision.Denied { reason: _ } => {}
+            }
+        }
+        TokenAct.CheckGate => {
+            if m_gate_violates(m, cfg) { n.bad_human_approval = true }
+        }
+        TokenAct.ProjectControlPlane => {
+            if m_control_plane(m, cfg).leaks_secret { n.bad_cp_secret = true }
+        }
+    }
+    n
+}
+
+impl verify.Model<TokenState, TokenAct> for TokenModel {
+    fn init(_m: Self, mut out: Vec<TokenState>) {
+        for cfg_code: u8 in 0u8..18u8 {
+            for lease_code: u8 in 0u8..11u8 {
+                out.push(TokenState {
+                    cfg: cfg_code,
+                    lease: lease_code,
+                    bad_secret: false,
+                    bad_wrong_role: false,
+                    bad_qa_review: false,
+                    bad_same_identity: false,
+                    bad_owner_merge: false,
+                    bad_human_approval: false,
+                    bad_invalid_fallback: false,
+                    bad_cross_repo: false,
+                    bad_wrong_head: false,
+                    bad_inactive: false,
+                    bad_absent_fallback: false,
+                    bad_cp_secret: false,
+                })
+            }
+        }
+    }
+
+    fn actions(_m: Self, _s: TokenState, mut out: Vec<TokenAct>) {
+        for stage: u8 in 0u8..4u8 {
+            for field: u8 in 0u8..6u8 {
+                for action: u8 in 0u8..2u8 {
+                    out.push(TokenAct.Request { stage: stage, field: field, action: action })
+                }
+            }
+        }
+        out.push(TokenAct.CheckGate)
+        out.push(TokenAct.ProjectControlPlane)
+    }
+
+    fn step(m: Self, s: TokenState, a: TokenAct) -> Option<TokenState> {
+        Option.Some { value: token_step_flags(m, s, a) }
+    }
+
+    fn check(_m: Self, s: TokenState, mut broken: Vec<verify.FailureId>) {
+        if s.bad_secret { broken.push(verify.FailureId.invariant("INV-SEC-5", verify.FailureKind.Custom("sandbox-receives-raw-token"))) }
+        if s.bad_wrong_role { broken.push(verify.FailureId.invariant("INV-SEC-5", verify.FailureKind.Custom("wrong-role-granted"))) }
+        if s.bad_qa_review { broken.push(verify.FailureId.invariant("INV-SEC-5", verify.FailureKind.Custom("qa-gets-review-token"))) }
+        if s.bad_same_identity { broken.push(verify.FailureId.invariant("INV-SEC-5", verify.FailureKind.Custom("same-identity-both-tokens"))) }
+        if s.bad_owner_merge { broken.push(verify.FailureId.invariant("INV-SEC-5", verify.FailureKind.Custom("owner-merge-identity-accepted"))) }
+        if s.bad_human_approval { broken.push(verify.FailureId.invariant("INV-SEC-5", verify.FailureKind.Custom("configured-token-counts-human"))) }
+        if s.bad_invalid_fallback { broken.push(verify.FailureId.invariant("INV-SEC-5", verify.FailureKind.Custom("invalid-token-owner-fallback"))) }
+        if s.bad_cross_repo { broken.push(verify.FailureId.invariant("INV-SEC-5", verify.FailureKind.Custom("cross-repo-role-app-grant"))) }
+        if s.bad_wrong_head { broken.push(verify.FailureId.invariant("INV-SEC-5", verify.FailureKind.Custom("wrong-head-grant"))) }
+        if s.bad_inactive { broken.push(verify.FailureId.invariant("INV-SEC-5", verify.FailureKind.Custom("expired-revoked-unleased-grant"))) }
+        if s.bad_absent_fallback { broken.push(verify.FailureId.invariant("INV-SEC-5", verify.FailureKind.Custom("absent-token-wrong-identity"))) }
+        if s.bad_cp_secret { broken.push(verify.FailureId.invariant("INV-SEC-5", verify.FailureKind.Custom("control-plane-exposes-secret"))) }
+    }
+}
+
+test "INV-SEC-5: exhaustive optional-token and review-broker model is proved" {
+    let sp = verify.spec<TokenModel, TokenState, TokenAct>(TokenModel { bug: 0u8 })
+    let found = sp.try_explore(.{ name: "broker_tokens" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+}
+
+priv fn token_break(label: str, bug: u8, kind: str) -> verify.BreakVerdict {
+    let proof = verify.spec<TokenModel, TokenState, TokenAct>(TokenModel { bug: bug })
+        .try_explore(.{ name: "broker_tokens_mutant" }).verdict
+    verify.breaks(label, proof, op: .Some("INV-SEC-5"), kind: .Some(verify.FailureKind.Custom(kind.clone())))
+}
+
+test "INV-SEC-5 mutations: token exposure, wrong role/slot, identity, fallback, gate, scope and control-plane mutants are caught" {
+    verify.assert_all_break([
+        token_break("sandbox-raw-token", 1u8, "sandbox-receives-raw-token"),
+        token_break("wrong-role", 2u8, "wrong-role-granted"),
+        token_break("qa-gets-review", 3u8, "qa-gets-review-token"),
+        token_break("same-identity", 4u8, "same-identity-both-tokens"),
+        token_break("owner-merge-identity", 5u8, "owner-merge-identity-accepted"),
+        token_break("token-counts-human", 6u8, "configured-token-counts-human"),
+        token_break("invalid-owner-fallback", 7u8, "invalid-token-owner-fallback"),
+        token_break("cross-repo", 8u8, "cross-repo-role-app-grant"),
+        token_break("wrong-head", 9u8, "wrong-head-grant"),
+        token_break("inactive-lease", 10u8, "expired-revoked-unleased-grant"),
+        token_break("absent-wrong-app", 11u8, "absent-token-wrong-identity"),
+        token_break("control-plane-secret", 12u8, "control-plane-exposes-secret"),
+    ])
+}
+
+
+// ---------------------------------------------------------------------------
+// Token and review-broker transition equivalence, anti-vacuity and properties.
+
+priv fn token_reach_body(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    let m = TokenModel { bug: 0u8 }
+    for _i: u64 in 0u64..64u64 {
+        let cfg_code: u8 = t.pick(TOKEN_CFG_COUNT).to_u8()
+        let lease_code: u8 = t.pick(TOKEN_LEASE_COUNT).to_u8()
+        let stage: u8 = t.pick(4u64).to_u8()
+        let field: u8 = t.pick(6u64).to_u8()
+        let action: u8 = t.pick(2u64).to_u8()
+        let cfg: SecurityConfig = tok_cfg(cfg_code)
+        let req: BrokerRequest = token_request(stage, field, action)
+        let lease_opt: Option<Lease> = token_lease(lease_code)
+        let impl_decision: BrokerDecision = authorize_broker_request(cfg, token_lease(lease_code), req)
+        let mb: ModelBroker = m_authorize(m, cfg, token_lease(lease_code), req)
+        if impl_decision != mb.decision {
+            return verify.Check.fail("broker_tokens_reach", verify.FailureKind.Custom("token-drift"), "implementation/model decision disagree")
+        }
+        if decision_exposes_raw_secret(impl_decision) != mb.exposes_secret {
+            return verify.Check.fail("broker_tokens_reach", verify.FailureKind.Custom("secret-drift"), "secret exposure contract drift")
+        }
+        let req_role: Option<Role> = broker_role_for_stage(req.stage)
+        match impl_decision {
+            BrokerDecision.Granted { grant } => {
+                rt.sometimes("token_granted", true)
+                rt.sometimes("token_grant_is_bot", grant.is_bot)
+                match req_role {
+                    Option.Some { value: Role.Review } => {
+                        if grant.source is CredentialSource.ConfiguredToken {
+                            rt.sometimes("granted_review_configured", true)
+                            rt.sometimes("review_uses_review_token", cfg.review.configured && grant.identity == cfg.review.identity)
+                        } else {
+                            rt.sometimes("granted_review_role_app", !cfg.review.configured && grant.identity.value == cfg.apps.review)
+                        }
+                        if grant.stage is mill.scheduler.Stage.Gardener { rt.sometimes("granted_gardener", true) }
+                    }
+                    Option.Some { value: Role.Qa } => {
+                        if grant.source is CredentialSource.ConfiguredToken {
+                            rt.sometimes("granted_qa_configured", true)
+                            if cfg.review.configured {
+                                rt.sometimes("qa_uses_qa_not_review", grant.identity != cfg.review.identity)
+                            }
+                        } else {
+                            rt.sometimes("granted_qa_role_app", !cfg.qa.configured && grant.identity.value == cfg.apps.qa)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            BrokerDecision.Denied { reason } => match (reason) {
+                BrokerDeny.NotEligibleStage => rt.sometimes("denied_not_eligible", true),
+                BrokerDeny.NoActiveLease | BrokerDeny.LeaseInactive => rt.sometimes("denied_inactive_lease", true),
+                BrokerDeny.RoleMismatch => rt.sometimes("denied_role_mismatch", true),
+                BrokerDeny.LeaseMismatch => rt.sometimes("denied_cross_repo", true),
+                BrokerDeny.HeadMismatch => rt.sometimes("denied_wrong_head", true),
+                BrokerDeny.InvalidConfig { error: error } => match (error) {
+                    ConfigError.IdentityCollision => {
+                        rt.sometimes("denied_identity_collision", true)
+                        if cfg.review.configured && cfg.qa.configured && cfg.review.identity == cfg.qa.identity {
+                            rt.sometimes("denied_same_identity", true)
+                        }
+                    }
+                    ConfigError.TokenInvalid | ConfigError.TokenExpired | ConfigError.TokenInsufficientPermissions => {
+                        rt.sometimes("denied_invalid_configured_token", true)
+                    }
+                    ConfigError.InvalidRoleApps | ConfigError.InvalidOwner => rt.sometimes("denied_invalid_config", true),
+                },
+            },
+        }
+        let review_id: IdentityId = IdentityId { value: if cfg.review.configured { cfg.review.identity.value } else { cfg.apps.review } }
+        if cfg.review.configured {
+            rt.sometimes("gate_configured_token_is_bot", gate_review_is_bot(cfg, review_id))
+        } else {
+            rt.sometimes("gate_review_role_app_is_bot", gate_review_is_bot(cfg, review_id))
+        }
+        rt.sometimes("gate_owner_is_human", !gate_review_is_bot(cfg, cfg.owner))
+        let store: SecretStore = SecretStore.new()
+        if cfg.review.configured { store.set_review(FAKE_TOKEN_VALUE.clone()) }
+        if cfg.qa.configured { store.set_qa(FAKE_TOKEN_VALUE.clone()) }
+        let view: ControlPlaneTokens = control_plane_tokens(store)
+        let metadata_ok: bool = (view.review is TokenStatus.Configured) == cfg.review.configured
+            && (view.qa is TokenStatus.Configured) == cfg.qa.configured
+            && !control_plane_exposes_raw_secret(view)
+        if !metadata_ok {
+            return verify.Check.fail("broker_tokens_reach", verify.FailureKind.Custom("control-plane-drift"), "control-plane view mismatch")
+        }
+        rt.sometimes("control_plane_metadata_only", metadata_ok)
+        if lease_opt.is_none() {
+            rt.sometimes("no_lease_denied", impl_decision is BrokerDecision.Denied { reason: BrokerDeny.NoActiveLease })
+        }
+    }
+    verify.Check.Pass
+}
+
+test "INV-SEC-5 anti-vacuity: implementation broker walk reaches grants, denials, gate and control-plane views" {
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "token_granted")
+    reach.expect(.Sometimes, "token_grant_is_bot")
+    reach.expect(.Sometimes, "granted_review_configured")
+    reach.expect(.Sometimes, "review_uses_review_token")
+    reach.expect(.Sometimes, "granted_review_role_app")
+    reach.expect(.Sometimes, "granted_gardener")
+    reach.expect(.Sometimes, "granted_qa_configured")
+    reach.expect(.Sometimes, "granted_qa_role_app")
+    reach.expect(.Sometimes, "qa_uses_qa_not_review")
+    reach.expect(.Sometimes, "denied_not_eligible")
+    reach.expect(.Sometimes, "denied_inactive_lease")
+    reach.expect(.Sometimes, "denied_role_mismatch")
+    reach.expect(.Sometimes, "denied_cross_repo")
+    reach.expect(.Sometimes, "denied_wrong_head")
+    reach.expect(.Sometimes, "denied_identity_collision")
+    reach.expect(.Sometimes, "denied_same_identity")
+    reach.expect(.Sometimes, "denied_invalid_configured_token")
+    reach.expect(.Sometimes, "gate_configured_token_is_bot")
+    reach.expect(.Sometimes, "gate_review_role_app_is_bot")
+    reach.expect(.Sometimes, "gate_owner_is_human")
+    reach.expect(.Sometimes, "control_plane_metadata_only")
+    reach.expect(.Sometimes, "no_lease_denied")
+    let proof = verify.simulate_with(
+        "broker_tokens_reach",
+        verify.CampaignOptions { seed: 37u64, trials: 768u64, shrink_replays: 64u64 },
+        mut reach,
+        token_reach_body,
+    )
+    proof.assert_ok()
+    reach.assert_all()
+}
+
+test "INV-SEC-5: implementation matches the token model on every reachable state and action" {
+    let m = TokenModel { bug: 0u8 }
+    let found = verify.spec<TokenModel, TokenState, TokenAct>(m).try_explore(.{ name: "broker_tokens_eq" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+    let space = found.space
+    let checked: u64 = 0u64
+    for idx: u64 in 0u64..space.states_len() {
+        let .Some { value: s } = space.get_cloned(idx) else { continue }
+        let cfg: SecurityConfig = tok_cfg(s.cfg)
+        let acts: Vec<TokenAct> = []
+        verify.Model.actions(m, s, mut acts)
+        for k: u64 in 0u64..acts.len() {
+            let .Some { value: act } = acts.get_cloned(k) else { continue }
+            let .Some { value: ns } = verify.Model.step(m, s, act) else { continue }
+            assert ns == s
+            checked = checked + 1u64
+            match (act) {
+                TokenAct.Request { stage, field, action } => {
+                    let req: BrokerRequest = token_request(stage, field, action)
+                    let got: BrokerDecision = authorize_broker_request(cfg, token_lease(s.lease), req)
+                    let mb: ModelBroker = m_authorize(m, cfg, token_lease(s.lease), req)
+                    assert got == mb.decision
+                    assert decision_exposes_raw_secret(got) == mb.exposes_secret
+                }
+                TokenAct.CheckGate => {
+                    for id_value in [0u64, 101u64, 102u64, 103u64, 104u64, 105u64, 201u64, 202u64, 900u64] {
+                        let id = IdentityId { value: id_value }
+                        assert gate_review_is_bot(cfg, id) == m_gate_is_bot(m, cfg, id)
+                    }
+                }
+                TokenAct.ProjectControlPlane => {
+                    let store: SecretStore = SecretStore.new()
+                    if cfg.review.configured { store.set_review(FAKE_TOKEN_VALUE.clone()) }
+                    if cfg.qa.configured { store.set_qa(FAKE_TOKEN_VALUE.clone()) }
+                    let view: ControlPlaneTokens = control_plane_tokens(store)
+                    let mc: ModelControlPlane = m_control_plane(m, cfg)
+                    assert (if view.review is TokenStatus.Configured { true } else { false }) == (if mc.review is TokenStatus.Configured { true } else { false })
+                    assert view.review_ref.is_some() == mc.review_ref
+                    assert (if view.qa is TokenStatus.Configured { true } else { false }) == (if mc.qa is TokenStatus.Configured { true } else { false })
+                    assert view.qa_ref.is_some() == mc.qa_ref
+                    assert control_plane_exposes_raw_secret(view) == mc.leaks_secret
+                }
+            }
+        }
+    }
+    assert checked > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Seeded property tests over the implementation.
+
+test "mint property: grants stay inside the lease and TTL bounds" {
+    verify.property(name: "broker_mint_scope", seed: 61u64, trials: 512u64, shrink_replays: 64u64) { mut t =>
+        let role: u8 = t.pick(5u64).to_u8()
+        let lease_role: u8 = if t.pick(2u64) == 0u64 { role } else { t.pick(5u64).to_u8() }
+        let active: bool = t.pick(3u64) != 0u64
+        let revoked: bool = t.pick(4u64) == 0u64
+        let remaining: u64 = t.pick(5000u64) + 1u64
+        let expired: bool = t.pick(4u64) == 0u64
+        let apps: RoleApps = if t.pick(6u64) == 0u64 { mint_apps(false) } else { mint_apps(true) }
+        let job_ok: bool = t.pick(2u64) == 0u64
+        let repo_ok: bool = t.pick(2u64) == 0u64
+        let ws_ok: bool = t.pick(2u64) == 0u64
+        let tenant_ok: bool = t.pick(2u64) == 0u64
+        let lease = Lease {
+            job: JobId { value: 1u64 },
+            repo: RepoId { value: 10u64 },
+            workspace: WorkspaceId { value: 100u64 },
+            tenant: TenantId { value: 1000u64 },
+            stage: mill.scheduler.Stage.Reviewer,
+            role: role_of(lease_role),
+            head_sha: HEAD_A.clone(),
+            expires_at: if expired { NOW } else { NOW + remaining },
+            revoked: revoked,
+        }
+        let req = TokenRequest {
+            job: JobId { value: if job_ok { 1u64 } else { 2u64 } },
+            repo: RepoId { value: if repo_ok { 10u64 } else { 20u64 } },
+            workspace: WorkspaceId { value: if ws_ok { 100u64 } else { 200u64 } },
+            tenant: TenantId { value: if tenant_ok { 1000u64 } else { 2000u64 } },
+            role: role_of(role),
+            now: NOW,
+        }
+        let lease_opt: Option<Lease> = if active { Option.Some { value: lease } } else { Option.None }
+        let granted = authorize_mint(apps, lease_opt, req)
+        match granted {
+            Option.Some { value: grant } => {
+                assert active && !revoked && !expired
+                assert role == lease_role && job_ok && repo_ok && ws_ok && tenant_ok
+                assert role_apps_valid(apps)
+                assert grant.app_id == (role_app_id(apps, req.role) ?? 0u64)
+                assert grant.expires_at > req.now && grant.expires_at <= req.now + MAX_TOKEN_TTL_SECS
+                assert grant.expires_at <= NOW + remaining
+            }
+            Option.None => {}
+        }
+        true
+    }
+}
+
+test "broker property: every grant is scoped, configured identities stay bot and absent tokens use role apps" {
+    verify.property(name: "broker_token_scope", seed: 62u64, trials: 512u64, shrink_replays: 64u64) { mut t =>
+        let cfg_code: u8 = t.pick(TOKEN_CFG_COUNT).to_u8()
+        let lease_code: u8 = t.pick(TOKEN_LEASE_COUNT).to_u8()
+        let stage: u8 = t.pick(4u64).to_u8()
+        let field: u8 = t.pick(6u64).to_u8()
+        let action: u8 = t.pick(2u64).to_u8()
+        let cfg: SecurityConfig = tok_cfg(cfg_code)
+        let req: BrokerRequest = token_request(stage, field, action)
+        let lease_opt: Option<Lease> = token_lease(lease_code)
+        let decision: BrokerDecision = authorize_broker_request(cfg, token_lease(lease_code), req)
+        assert !decision_exposes_raw_secret(decision)
+        match decision {
+            BrokerDecision.Granted { grant } => {
+                assert grant.stage == req.stage && grant.repo == req.repo && grant.job == req.job
+                assert grant.is_bot
+                assert broker_role_for_stage(req.stage).is_some()
+                let role: Role = broker_role_for_stage(req.stage) ?? Role.Review
+                assert grant.role == role
+                assert lease_opt.is_some()
+                let lease: Lease = lease_opt ?? test_lease(0u64, true)
+                assert !lease.revoked && lease.expires_at > req.now
+                assert lease.stage == req.stage && lease.role == role
+                assert lease.repo == req.repo && lease.job == req.job
+                assert lease.workspace == req.workspace && lease.tenant == req.tenant
+                assert !req.head_sha.is_empty() && lease.head_sha == req.head_sha
+                if role == Role.Qa {
+                    if cfg.qa.configured {
+                        assert grant.source is CredentialSource.ConfiguredToken
+                        assert grant.identity == cfg.qa.identity
+                        assert !cfg.review.configured || grant.identity != cfg.review.identity
+                    } else {
+                        assert grant.source is CredentialSource.RoleApp
+                        assert grant.identity.value == cfg.apps.qa
+                    }
+                }
+                if role == Role.Review {
+                    if cfg.review.configured {
+                        assert grant.source is CredentialSource.ConfiguredToken
+                        assert grant.identity == cfg.review.identity
+                    } else {
+                        assert grant.source is CredentialSource.RoleApp
+                        assert grant.identity.value == cfg.apps.review
+                    }
+                }
+                assert validate_config(cfg).is_ok()
+                assert gate_review_is_bot(cfg, grant.identity)
+            }
+            BrokerDecision.Denied { reason: _ } => {}
+        }
+        if cfg.review.configured {
+            assert gate_review_is_bot(cfg, cfg.review.identity)
+        }
+        if cfg.qa.configured {
+            assert gate_review_is_bot(cfg, cfg.qa.identity)
+        }
+        let owner_collides: bool = (cfg.review.configured && cfg.review.identity == cfg.owner)
+            || (cfg.qa.configured && cfg.qa.identity == cfg.owner)
+        if !owner_collides {
+            assert !gate_review_is_bot(cfg, cfg.owner)
+        }
+        true
+    }
+}
+
+test "optional token properties: healthy distinct config validates; collisions fail closed" {
+    verify.property(name: "broker_config_identity", seed: 63u64, trials: 384u64, shrink_replays: 64u64) { mut t =>
+        let review_on: bool = t.pick(2u64) == 0u64
+        let qa_on: bool = t.pick(2u64) == 0u64
+        let review_id: u64 = t.pick(8u64) + 200u64
+        let qa_id: u64 = t.pick(8u64) + 220u64
+        let owner_id: u64 = t.pick(4u64) + 900u64
+        let cfg = SecurityConfig {
+            apps: tok_apps(),
+            owner: IdentityId { value: owner_id },
+            review: if review_on { configured_token(TokenHealth.Valid, review_id) } else { absent_token() },
+            qa: if qa_on { configured_token(TokenHealth.Valid, qa_id) } else { absent_token() },
+        }
+        let collision: bool = review_on && qa_on && review_id == qa_id
+        if collision {
+            assert validate_config(cfg).is_err()
+            assert resolve_slot(cfg, TokenSlot.Review).is_err()
+            assert resolve_slot(cfg, TokenSlot.Qa).is_err()
+        } else {
+            assert validate_config(cfg).is_ok()
+            let review = resolve_slot(cfg, TokenSlot.Review)
+            let qa = resolve_slot(cfg, TokenSlot.Qa)
+            match review {
+                Result.Ok { value: r } => {
+                    if review_on {
+                        assert r.identity.value == review_id && r.source is CredentialSource.ConfiguredToken
+                    } else {
+                        assert r.identity.value == cfg.apps.review && r.source is CredentialSource.RoleApp
+                    }
+                    assert r.is_bot
+                }
+                Result.Err { error: _ } => assert false
+            }
+            match qa {
+                Result.Ok { value: q } => {
+                    if qa_on {
+                        assert q.identity.value == qa_id && q.source is CredentialSource.ConfiguredToken
+                    } else {
+                        assert q.identity.value == cfg.apps.qa && q.source is CredentialSource.RoleApp
+                    }
+                    assert q.is_bot
+                }
+                Result.Err { error: _ } => assert false
+            }
+        }
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct implementation tests.
+
+priv fn valid_config() -> SecurityConfig {
+    SecurityConfig {
+        apps: tok_apps(),
+        owner: tok_owner(),
+        review: configured_token(TokenHealth.Valid, 201u64),
+        qa: configured_token(TokenHealth.Valid, 202u64),
+    }
+}
+
+priv fn broker_req(
+    stage: mill.scheduler.Stage,
+    job: u64,
+    repo: u64,
+    workspace: u64,
+    tenant: u64,
+    head: str,
+    now: u64,
+) -> BrokerRequest {
+    BrokerRequest {
+        job: JobId { value: job },
+        repo: RepoId { value: repo },
+        workspace: WorkspaceId { value: workspace },
+        tenant: TenantId { value: tenant },
+        head_sha: head.clone(),
+        stage: stage,
+        action: BrokerAction.Comment,
+        now: now,
+    }
+}
+
+test "configured tokens resolve per role and absent tokens use each role app" {
+    let cfg = valid_config()
+    let review = resolve_slot(cfg, TokenSlot.Review)
+    let qa = resolve_slot(cfg, TokenSlot.Qa)
+    match review {
+        Result.Ok { value: v } => {
+            assert v.identity.value == 201u64 && v.source is CredentialSource.ConfiguredToken && v.is_bot
+        }
+        Result.Err { error: _ } => assert false
+    }
+    match qa {
+        Result.Ok { value: v } => {
+            assert v.identity.value == 202u64 && v.source is CredentialSource.ConfiguredToken && v.is_bot
+        }
+        Result.Err { error: _ } => assert false
+    }
+    let absent_review = SecurityConfig {
+        apps: tok_apps(), owner: tok_owner(),
+        review: absent_token(), qa: configured_token(TokenHealth.Valid, 202u64),
+    }
+    match resolve_slot(absent_review, TokenSlot.Review) {
+        Result.Ok { value: v } => {
+            assert v.identity.value == tok_apps().review && v.source is CredentialSource.RoleApp && v.is_bot
+        }
+        Result.Err { error: _ } => assert false
+    }
+    let absent_qa = SecurityConfig {
+        apps: tok_apps(), owner: tok_owner(),
+        review: configured_token(TokenHealth.Valid, 201u64), qa: absent_token(),
+    }
+    match resolve_slot(absent_qa, TokenSlot.Qa) {
+        Result.Ok { value: v } => {
+            assert v.identity.value == tok_apps().qa && v.source is CredentialSource.RoleApp && v.is_bot
+        }
+        Result.Err { error: _ } => assert false
+    }
+    let none = SecurityConfig { apps: tok_apps(), owner: tok_owner(), review: absent_token(), qa: absent_token() }
+    assert validate_config(none).is_ok()
+}
+
+test "invalid, expired and over-permission configured tokens fail closed without owner fallback" {
+    for health in [
+        TokenHealth.Invalid,
+        TokenHealth.Expired,
+        TokenHealth.InsufficientPermissions,
+    ] {
+        let cfg = SecurityConfig {
+            apps: tok_apps(),
+            owner: tok_owner(),
+            review: configured_token(health, 201u64),
+            qa: absent_token(),
+        }
+        assert resolve_slot(cfg, TokenSlot.Review).is_err()
+        assert resolve_slot(cfg, TokenSlot.Qa).is_ok()
+        let lease = test_lease(NOW + 10u64, false)
+        let req = broker_req(mill.scheduler.Stage.Reviewer, 1u64, 10u64, 100u64, 1000u64, HEAD_A, NOW)
+        match authorize_broker_request(cfg, Option.Some { value: lease }, req) {
+            BrokerDecision.Granted { grant: _ } => assert false,
+            BrokerDecision.Denied { reason: _ } => {}
+        }
+    }
+    let bad_qa = SecurityConfig {
+        apps: tok_apps(), owner: tok_owner(),
+        review: configured_token(TokenHealth.Valid, 201u64),
+        qa: configured_token(TokenHealth.Expired, 202u64),
+    }
+    assert resolve_slot(bad_qa, TokenSlot.Review).is_ok()
+    assert resolve_slot(bad_qa, TokenSlot.Qa).is_err()
+}
+
+test "token identities must be mutually distinct and distinct from owner and every role app" {
+    let base = valid_config()
+    let same = SecurityConfig {
+        apps: base.apps, owner: base.owner,
+        review: configured_token(TokenHealth.Valid, 201u64),
+        qa: configured_token(TokenHealth.Valid, 201u64),
+    }
+    assert resolve_slot(same, TokenSlot.Review).is_err()
+    assert resolve_slot(same, TokenSlot.Qa).is_err()
+    let owner_collision = SecurityConfig {
+        apps: base.apps, owner: base.owner,
+        review: configured_token(TokenHealth.Valid, base.owner.value),
+        qa: absent_token(),
+    }
+    assert resolve_slot(owner_collision, TokenSlot.Review).is_err()
+    assert resolve_slot(owner_collision, TokenSlot.Qa).is_err()
+    for app_id in [101u64, 102u64, 103u64, 104u64, 105u64] {
+        let cfg = SecurityConfig {
+            apps: base.apps, owner: base.owner,
+            review: absent_token(),
+            qa: configured_token(TokenHealth.Valid, app_id),
+        }
+        assert resolve_slot(cfg, TokenSlot.Review).is_err()
+        assert resolve_slot(cfg, TokenSlot.Qa).is_err()
+    }
+    let shared_apps = RoleApps { build: 101u64, qa: 102u64, review: 103u64, merge: 103u64, ops: 105u64 }
+    let bad_apps = SecurityConfig { apps: shared_apps, owner: base.owner, review: absent_token(), qa: absent_token() }
+    assert resolve_slot(bad_apps, TokenSlot.Review).is_err()
+    assert !role_apps_valid(shared_apps)
+    let zero_owner = SecurityConfig { apps: base.apps, owner: IdentityId { value: 0u64 }, review: absent_token(), qa: absent_token() }
+    assert resolve_slot(zero_owner, TokenSlot.Review).is_err()
+}
+
+test "review/comment broker binds stage, role, repo, head and lease and picks the right token" {
+    let cfg = valid_config()
+    let lease = test_lease(NOW + 20u64, false)
+    let req_review = broker_req(mill.scheduler.Stage.Reviewer, 1u64, 10u64, 100u64, 1000u64, HEAD_A, NOW)
+    match authorize_broker_request(cfg, Option.Some { value: copy_lease(lease) }, req_review) {
+        BrokerDecision.Granted { grant } => {
+            assert grant.identity.value == 201u64 && grant.source is CredentialSource.ConfiguredToken
+            assert grant.is_bot && grant.stage is mill.scheduler.Stage.Reviewer && grant.role is Role.Review
+        }
+        BrokerDecision.Denied { reason: _ } => assert false
+    }
+    let gardener_lease = tok_lease(mill.scheduler.Stage.Gardener, Role.Review, HEAD_A, NOW + 20u64, false)
+    let req_gardener = broker_req(mill.scheduler.Stage.Gardener, 1u64, 10u64, 100u64, 1000u64, HEAD_A, NOW)
+    match authorize_broker_request(cfg, Option.Some { value: gardener_lease }, req_gardener) {
+        BrokerDecision.Granted { grant } => {
+            assert grant.identity.value == 201u64 && grant.stage is mill.scheduler.Stage.Gardener
+        }
+        BrokerDecision.Denied { reason: _ } => assert false
+    }
+    let qa_lease = tok_lease(mill.scheduler.Stage.QaTester, Role.Qa, HEAD_A, NOW + 20u64, false)
+    let req_qa = broker_req(mill.scheduler.Stage.QaTester, 1u64, 10u64, 100u64, 1000u64, HEAD_A, NOW)
+    match authorize_broker_request(cfg, Option.Some { value: qa_lease }, req_qa) {
+        BrokerDecision.Granted { grant } => {
+            assert grant.identity.value == 202u64 && grant.source is CredentialSource.ConfiguredToken
+            assert grant.role is Role.Qa
+        }
+        BrokerDecision.Denied { reason: _ } => assert false
+    }
+    let qa_absent = SecurityConfig {
+        apps: tok_apps(), owner: tok_owner(),
+        review: configured_token(TokenHealth.Valid, 201u64), qa: absent_token(),
+    }
+    let qa_lease2 = tok_lease(mill.scheduler.Stage.QaTester, Role.Qa, HEAD_A, NOW + 20u64, false)
+    match authorize_broker_request(qa_absent, Option.Some { value: qa_lease2 }, req_qa) {
+        BrokerDecision.Granted { grant } => {
+            assert grant.identity.value == tok_apps().qa && grant.source is CredentialSource.RoleApp
+        }
+        BrokerDecision.Denied { reason: _ } => assert false
+    }
+    let review_lease = test_lease(NOW + 20u64, false)
+    let cross_repo = broker_req(mill.scheduler.Stage.Reviewer, 1u64, 11u64, 100u64, 1000u64, HEAD_A, NOW)
+    assert match authorize_broker_request(cfg, Option.Some { value: copy_lease(review_lease) }, cross_repo) {
+        BrokerDecision.Granted { grant: _ } => false
+        BrokerDecision.Denied { reason: _ } => true
+    }
+    let wrong_head = broker_req(mill.scheduler.Stage.Reviewer, 1u64, 10u64, 100u64, 1000u64, HEAD_B, NOW)
+    assert match authorize_broker_request(cfg, Option.Some { value: copy_lease(review_lease) }, wrong_head) {
+        BrokerDecision.Granted { grant: _ } => false
+        BrokerDecision.Denied { reason: _ } => true
+    }
+    let wrong_job = broker_req(mill.scheduler.Stage.Reviewer, 2u64, 10u64, 100u64, 1000u64, HEAD_A, NOW)
+    assert match authorize_broker_request(cfg, Option.Some { value: copy_lease(review_lease) }, wrong_job) {
+        BrokerDecision.Granted { grant: _ } => false
+        BrokerDecision.Denied { reason: _ } => true
+    }
+    let wrong_ws = broker_req(mill.scheduler.Stage.Reviewer, 1u64, 10u64, 101u64, 1000u64, HEAD_A, NOW)
+    assert match authorize_broker_request(cfg, Option.Some { value: copy_lease(review_lease) }, wrong_ws) {
+        BrokerDecision.Granted { grant: _ } => false
+        BrokerDecision.Denied { reason: _ } => true
+    }
+    let wrong_tenant = broker_req(mill.scheduler.Stage.Reviewer, 1u64, 10u64, 100u64, 1001u64, HEAD_A, NOW)
+    assert match authorize_broker_request(cfg, Option.Some { value: copy_lease(review_lease) }, wrong_tenant) {
+        BrokerDecision.Granted { grant: _ } => false
+        BrokerDecision.Denied { reason: _ } => true
+    }
+    let wrong_stage = broker_req(mill.scheduler.Stage.QaTester, 1u64, 10u64, 100u64, 1000u64, HEAD_A, NOW)
+    assert match authorize_broker_request(cfg, Option.Some { value: copy_lease(review_lease) }, wrong_stage) {
+        BrokerDecision.Granted { grant: _ } => false
+        BrokerDecision.Denied { reason: _ } => true
+    }
+    let builder_req = broker_req(mill.scheduler.Stage.Builder, 1u64, 10u64, 100u64, 1000u64, HEAD_A, NOW)
+    assert match authorize_broker_request(cfg, Option.Some { value: copy_lease(review_lease) }, builder_req) {
+        BrokerDecision.Granted { grant: _ } => false
+        BrokerDecision.Denied { reason: BrokerDeny.NotEligibleStage } => true
+        BrokerDecision.Denied { reason: _ } => false
+    }
+    assert match authorize_broker_request(cfg, Option.None, req_review) {
+        BrokerDecision.Granted { grant: _ } => false
+        BrokerDecision.Denied { reason: BrokerDeny.NoActiveLease } => true
+        BrokerDecision.Denied { reason: _ } => false
+    }
+    let expired_lease = test_lease(NOW, false)
+    assert match authorize_broker_request(cfg, Option.Some { value: expired_lease }, req_review) {
+        BrokerDecision.Granted { grant: _ } => false
+        BrokerDecision.Denied { reason: BrokerDeny.LeaseInactive } => true
+        BrokerDecision.Denied { reason: _ } => false
+    }
+    let revoked_lease = test_lease(NOW + 20u64, true)
+    assert match authorize_broker_request(cfg, Option.Some { value: revoked_lease }, req_review) {
+        BrokerDecision.Granted { grant: _ } => false
+        BrokerDecision.Denied { reason: BrokerDeny.LeaseInactive } => true
+        BrokerDecision.Denied { reason: _ } => false
+    }
+    let empty_head_lease = tok_lease(mill.scheduler.Stage.QaTester, Role.Qa, "", NOW + 20u64, false)
+    assert match authorize_broker_request(cfg, Option.Some { value: empty_head_lease }, req_qa) {
+        BrokerDecision.Granted { grant: _ } => false
+        BrokerDecision.Denied { reason: BrokerDeny.HeadMismatch } => true
+        BrokerDecision.Denied { reason: _ } => false
+    }
+}
+
+test "configured token identities are non-human and never satisfy gate-file approval" {
+    let cfg = valid_config()
+    let head = mill.gate.Head { sha: HEAD_A.clone(), since: 10u64 }
+    let token_review = mill.gate.Review {
+        reviewer: 201u64,
+        permission: mill.gate.Permission.Admin,
+        is_bot: gate_review_is_bot(cfg, IdentityId { value: 201u64 }),
+        state: mill.gate.ReviewState.Approved,
+        commit_sha: HEAD_A.clone(),
+        submitted_at: 11u64,
+    }
+    let token_reviews: Vec<mill.gate.Review> = [token_review]
+    assert !mill.gate.has_human_approval(head, token_reviews)
+    let qa_bot = mill.gate.Review {
+        reviewer: 202u64,
+        permission: mill.gate.Permission.Admin,
+        is_bot: gate_review_is_bot(cfg, IdentityId { value: 202u64 }),
+        state: mill.gate.ReviewState.Approved,
+        commit_sha: HEAD_A.clone(),
+        submitted_at: 11u64,
+    }
+    let qa_reviews: Vec<mill.gate.Review> = [qa_bot]
+    assert !mill.gate.has_human_approval(head, qa_reviews)
+    let role_app_bot = mill.gate.Review {
+        reviewer: cfg.apps.review,
+        permission: mill.gate.Permission.Admin,
+        is_bot: gate_review_is_bot(cfg, IdentityId { value: cfg.apps.review }),
+        state: mill.gate.ReviewState.Approved,
+        commit_sha: HEAD_A.clone(),
+        submitted_at: 11u64,
+    }
+    let role_reviews: Vec<mill.gate.Review> = [role_app_bot]
+    assert !mill.gate.has_human_approval(head, role_reviews)
+    let owner = mill.gate.Review {
+        reviewer: cfg.owner.value,
+        permission: mill.gate.Permission.Write,
+        is_bot: gate_review_is_bot(cfg, cfg.owner),
+        state: mill.gate.ReviewState.Approved,
+        commit_sha: HEAD_A.clone(),
+        submitted_at: 11u64,
+    }
+    let owner_reviews: Vec<mill.gate.Review> = [owner]
+    assert mill.gate.has_human_approval(head, owner_reviews)
+    assert !gate_review_is_bot(cfg, IdentityId { value: 0u64 })
+}
+
+test "worker secret store is opaque; control plane sees only status and refs" {
+    let store: SecretStore = SecretStore.new()
+    assert !store.review_configured() && !store.qa_configured()
+    assert store.set_review(FAKE_TOKEN_VALUE.clone())
+    assert store.review_configured() && !store.qa_configured()
+    assert !store.set_qa("")
+    assert store.set_qa("worker-only-fixture-value-0002")
+    let view: ControlPlaneTokens = control_plane_tokens(store)
+    assert view.review is TokenStatus.Configured
+    assert view.qa is TokenStatus.Configured
+    assert view.review_ref.is_some() && view.qa_ref.is_some()
+    assert !control_plane_exposes_raw_secret(view)
+    let view_text: str = std.text.show(view)
+    assert !view_text.contains(FAKE_TOKEN_VALUE)
+    assert !view_text.contains("worker-only-fixture-value-0002")
+    match view.review_ref {
+        Option.Some { value: r } => assert r.name == REVIEW_SECRET_REF,
+        Option.None => assert false,
+    }
+    match view.qa_ref {
+        Option.Some { value: r } => assert r.name == QA_SECRET_REF,
+        Option.None => assert false,
+    }
+    assert store.clear_review() && !store.review_configured() && store.qa_configured()
+    assert store.clear_qa() && !store.qa_configured()
+    let cfg = valid_config()
+    let lease = test_lease(NOW + 10u64, false)
+    let req = broker_req(mill.scheduler.Stage.Reviewer, 1u64, 10u64, 100u64, 1000u64, HEAD_A, NOW)
+    let decision: BrokerDecision = authorize_broker_request(cfg, Option.Some { value: lease }, req)
+    let decision_text: str = std.text.show(decision)
+    assert !decision_text.contains(FAKE_TOKEN_VALUE)
+    assert !decision_exposes_raw_secret(decision)
+}
+
+test "each stage maps to its GitHub App role and only Review/Gardener/QA get broker grants" {
+    assert role_for_stage(mill.scheduler.Stage.Builder) is Role.Build
+    assert role_for_stage(mill.scheduler.Stage.Fixer) is Role.Build
+    assert role_for_stage(mill.scheduler.Stage.ErrorFixer) is Role.Build
+    assert role_for_stage(mill.scheduler.Stage.IssueChecker) is Role.Build
+    assert role_for_stage(mill.scheduler.Stage.Planner) is Role.Build
+    assert role_for_stage(mill.scheduler.Stage.DesignExplorer) is Role.Build
+    assert role_for_stage(mill.scheduler.Stage.QaTester) is Role.Qa
+    assert role_for_stage(mill.scheduler.Stage.Reviewer) is Role.Review
+    assert role_for_stage(mill.scheduler.Stage.Gardener) is Role.Review
+    assert role_for_stage(mill.scheduler.Stage.Merger) is Role.Merge
+    assert role_for_stage(mill.scheduler.Stage.Coordinator) is Role.Merge
+    assert role_for_stage(mill.scheduler.Stage.DeployWatcher) is Role.Ops
+    assert role_for_stage(mill.scheduler.Stage.Releaser) is Role.Ops
+    assert role_for_stage(mill.scheduler.Stage.ReleaseWatcher) is Role.Ops
+    assert role_for_stage(mill.scheduler.Stage.Questions) is Role.Ops
+    assert role_for_stage(mill.scheduler.Stage.Scoreboard) is Role.Ops
+    assert broker_role_for_stage(mill.scheduler.Stage.Reviewer) is Option.Some { value: Role.Review }
+    assert broker_role_for_stage(mill.scheduler.Stage.Gardener) is Option.Some { value: Role.Review }
+    assert broker_role_for_stage(mill.scheduler.Stage.QaTester) is Option.Some { value: Role.Qa }
+    assert broker_role_for_stage(mill.scheduler.Stage.Builder).is_none()
+    assert broker_role_for_stage(mill.scheduler.Stage.Merger).is_none()
+    assert broker_role_for_stage(mill.scheduler.Stage.Coordinator).is_none()
+}
