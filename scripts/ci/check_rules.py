@@ -407,6 +407,24 @@ def check_gates(root: Path, files: list[tuple[str, str]]) -> list[Violation]:
                 if token in line:
                     out.append(Violation("R-06", rel, lineno, f"weakening token `{token}`"))
 
+    rules_script = read_text(root, "scripts/gates-rules.sh") or ""
+    rules_top = [line for _lineno, line in top_level_active(rules_script)]
+    for rel, _text in files:
+        if (
+            rel.startswith("scripts/")
+            and rel.endswith(".py")
+            and Path(rel).name.startswith("test_")
+        ):
+            if f"python3 {rel}" not in rules_top:
+                out.append(
+                    Violation(
+                        "R-06",
+                        "scripts/gates-rules.sh",
+                        1,
+                        f"test file `{rel}` is not run by scripts/gates-rules.sh",
+                    )
+                )
+
     workflow_active = [line for _lineno, line in active_lines(workflow)]
     for rel in ("scripts/gates-blood.sh", "scripts/gates-rules.sh"):
         pattern = re.compile(r"^(?:-\s*)?run:\s*\./" + re.escape(rel) + r"\s*$")

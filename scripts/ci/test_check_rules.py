@@ -395,6 +395,14 @@ class CheckRulesTests(unittest.TestCase):
         bad = MINIMAL_FILES["scripts/gates-blood.sh"].replace("set -euo pipefail\n", "")
         self.assertIn("R-06", rule_ids({"scripts/gates-blood.sh": bad}))
 
+    def test_r06_unrun_test_file_is_rejected(self) -> None:
+        self.assertIn(
+            "R-06",
+            rule_ids(
+                {"scripts/ci/test_extra.py": "# SPDX-License-Identifier: FSL-1.1-ALv2\npass\n"}
+            ),
+        )
+
     def test_r06_missing_gate_self_tests_are_rejected(self) -> None:
         bad = MINIMAL_FILES["scripts/gates-rules.sh"].replace(
             "python3 scripts/agents/test_merge_pr.py\n", ""

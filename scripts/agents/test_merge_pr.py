@@ -372,6 +372,26 @@ class MergeGuardTests(unittest.TestCase):
                     [review("PASS"), qa("PASS"), comment, qa("PASS")],
                 )
 
+    def test_reviewer_block_quoting_qa_signature_blocks(self) -> None:
+        body = (
+            "VERDICT: BLOCK\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
+            "Quoted footer: `— QA`"
+        )
+        comment = {"body": body, "authorAssociation": "MEMBER"}
+        self.assert_blocked(
+            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment, qa("PASS")]
+        )
+
+    def test_qa_fail_quoting_reviewer_signature_blocks(self) -> None:
+        body = (
+            "TEST VERDICT: FAIL\nCommit `" + HEAD + "`\n\nBroken.\n"
+            "Quoted footer: `— Reviewer`"
+        )
+        comment = {"body": body, "authorAssociation": "MEMBER"}
+        self.assert_blocked(
+            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment, review("PASS")]
+        )
+
     def test_changed_signature_newer_block_blocks_merge(self) -> None:
         body = (
             "VERDICT: BLOCK\nCommit `" + HEAD + "`\n\nRules impact: issue\n— Reviewer (rerun)"

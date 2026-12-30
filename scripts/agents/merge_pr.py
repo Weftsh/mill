@@ -83,6 +83,7 @@ def _latest_verdict(
     verdict_re: re.Pattern[str],
     signature: str,
     other_signature: str,
+    other_verdict_re: re.Pattern[str],
 ) -> tuple[str, str | None, str, bool, bool] | None:
     """Return the newest verdict-shaped or signed comment for this role.
 
@@ -97,7 +98,11 @@ def _latest_verdict(
         body = comment.get("body", "")
         first = next((line.strip() for line in body.splitlines() if line.strip()), "")
         signed = _signed_by(body, signature)
-        if not signed and _signed_by(body, other_signature):
+        if (
+            not signed
+            and _signed_by(body, other_signature)
+            and other_verdict_re.match(first) is not None
+        ):
             continue
         if not signed and not _verdict_shaped(body):
             continue
@@ -152,6 +157,7 @@ def evaluate(pr: dict[str, Any], checks: list[dict[str, Any]], comments: list[An
         verdict_re=REVIEW_VERDICT,
         signature=SIG_REVIEWER,
         other_signature=SIG_QA,
+        other_verdict_re=QA_VERDICT,
     )
     if review is None:
         reasons.append("missing trusted reviewer verdict signed — Reviewer")
@@ -177,6 +183,7 @@ def evaluate(pr: dict[str, Any], checks: list[dict[str, Any]], comments: list[An
         verdict_re=QA_VERDICT,
         signature=SIG_QA,
         other_signature=SIG_REVIEWER,
+        other_verdict_re=REVIEW_VERDICT,
     )
     if qa is None:
         reasons.append("missing trusted QA verdict signed — QA")
