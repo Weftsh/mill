@@ -19,8 +19,10 @@ depends_on: [ADR-0002, ADR-0013, ADR-0026, TRD-04, TRD-05]
 
 **Runtime.** The `docker` CLI, driven by argv (`std.sys.command`, no host shell). No Docker SDK
 or socket client is added. Rootless Docker 28 or newer with cgroup v2 is the target; a rootful
-daemon is refused unless `require_rootless` is turned off for local development. Podman is not
-supported or tested.
+daemon is refused unless `require_rootless` is turned off for local development. Before anything
+is created, `docker info` must show server 28 or newer, cgroup v2 with a `systemd` or `cgroupfs`
+driver, memory, swap, CPU and PID limit support and the built-in seccomp profile; missing or
+unreadable fields are refused. Podman is not supported or tested.
 
 **Replay drivers.** `mill.docker_runtime.DockerRuntime` implements the trait without I/O: it
 consumes recorded command results or records the next command and suspends. The drivers
@@ -38,13 +40,22 @@ unchanged. A trait whose methods carry effects would remove the replay.
 - no bind mounts, volumes, published ports or Docker socket;
 - PID 1 is `sleep <wall clock>`, so the sandbox dies at the job deadline.
 
-Invalid ids, limits or images run no command. Cleanup removes the container and network and
-treats "already gone" as success.
+Invalid ids, limits or images run no command. The container is created, then started, so a
+second run of a live job and attempt fails on the taken name. A run cleans up only the objects it
+created, so it cannot remove another run's sandbox; `cleanup(job, attempt)` removes both
+explicitly, for example after a worker crash. Cleanup succeeds only if Docker did the removal or
+says the named object is already gone.
 
-**Secrets.** Secret values are passed as `--env NAME` to `docker exec` only, with the value in
-the CLI process environment, so they are not in argv or the container config. Names that would
-steer the host CLI (`PATH`, `DOCKER_*`, proxies and similar) and the `OPENCODE_`/`WEFT_`
-prefixes are refused. Step output is cut to 32 KiB inside the sandbox and scrubbed by the runner.
+**Secrets.** Secret values go only to `docker exec`, in the CLI process environment under
+`WEFT_SECRET_<n>` aliases that the in-sandbox shell renames, so they are not in argv or the
+container config and no job-chosen name reaches the host CLI. The CLI environment is otherwise a
+fixed allowlist. Job env names with the `OPENCODE_`/`WEFT_` prefixes are refused.
+
+**Output bounds.** The 32 KiB `tail` inside the sandbox is a convenience, not a boundary: job code
+can write to the wrapper's `docker exec` pipes. The host therefore reads at most 64 KiB per
+command (1 MiB for adapter API calls) and kills the CLI beyond it; the step fails. A replayed run
+keeps at most 256 KiB of output (plus results of 1 KiB or less); further output is withheld whole.
+A direct `exec` that times out or overflows kills the sandbox.
 
 **Egress and broker.** The sandbox has no network, or one internal network per job with
 `gateway_mode_ipv4=isolated` (no address on the host) that holds only the sandbox and a broker
@@ -68,11 +79,12 @@ results.
 ## Proven and unproven
 
 Proven on OrbStack (Docker 29.8.2, arm64, cgroup v2, **rootful**) by
-`scripts/testing/docker_sandbox.py` (78 checks), with a **test stub** in place of both broker and
+`scripts/testing/docker_sandbox.py` (103 checks), with a **test stub** in place of both broker and
 model: the lifecycle through the Blood runner; hardening seen by `docker inspect` and by probes
 inside; egress blocked to the Internet, metadata address and host names, with a positive control;
 OpenCode's real agent loop with a tool call, usage, cancel, failure and events; cleanup on
-success, failure and timeout.
+success, failure and timeout; a flood written around the in-sandbox cap is stopped with bounded
+host memory; a second run leaves the live sandbox alone; an `exec` timeout kills the sandbox.
 
 Not proven:
 
