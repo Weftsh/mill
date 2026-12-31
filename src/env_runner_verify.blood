@@ -604,3 +604,61 @@ test "cache key is computed only for trusted profiles and isolates every cache d
         _ => assert false,
     }
 }
+
+test "log scrubber replaces longest secrets first so prefix overlaps leave no remainder" {
+    let short: mill.env.SecretValue = mill.env.SecretValue {
+        name: "secret-ref://workspace/short",
+        value: "runner-prefix-secret",
+    }
+    let long: mill.env.SecretValue = mill.env.SecretValue {
+        name: "secret-ref://workspace/long",
+        value: "runner-prefix-secret-with-long-suffix",
+    }
+    let logs: Vec<str> = [
+        "leak long=${long.value}",
+        "leak short=${short.value} and long=${long.value}",
+        "repeat ${long.value} ${short.value}",
+    ].to_vec()
+    let scrubbed: Vec<str> = scrub_log_lines(logs, [short, long].to_vec())
+    assert scrubbed.len() == 3u64
+    for line in scrubbed.clone() {
+        assert !line.contains("runner-prefix-secret")
+        assert !line.contains("with-long-suffix")
+        assert line.contains("***")
+    }
+}
+
+test "plan names allow 256-byte refs and 128-name union but reject overflow and overlength" {
+    let long_name: str = "secret-ref://"
+    for _i: u64 in 0u64..243u64 { long_name.push("a") }
+    assert long_name.len() == 256u64
+    let profile: mill.env.Profile = empty_profile()
+    let req_long: PlanRequest = request_for(profile.clone(), true, "default_branch",
+        [long_name.clone()].to_vec(), [long_name.clone()].to_vec(), true)
+    match build_plan(req_long) {
+        Result.Ok { value: plan } => {
+            assert plan.injection_plan.len() == 1u64
+            assert plan.injection_plan[0u64] == long_name
+        }
+        Result.Err { error: _ } => assert false,
+    }
+    let too_long: str = long_name.clone()
+    too_long.push("a")
+    let req_too_long: PlanRequest = request_for(profile.clone(), true, "default_branch",
+        [too_long.clone()].to_vec(), [too_long].to_vec(), true)
+    assert build_plan(req_too_long) == Result.Err { error: PlanError.InvalidSecretName }
+    let names: Vec<str> = Vec.new<str>()
+    for i: u64 in 0u64..128u64 { names.push("worker:ref-${i}") }
+    let req_128: PlanRequest = request_for(profile.clone(), true, "default_branch",
+        names.clone(), names.clone(), true)
+    match build_plan(req_128) {
+        Result.Ok { value: plan } => assert plan.injection_plan.len() == 128u64,
+        Result.Err { error: _ } => assert false,
+    }
+    let more: Vec<str> = Vec.new<str>()
+    for i: u64 in 0u64..128u64 { more.push("worker:ref-${i}") }
+    more.push("worker:ref-overflow")
+    let req_129: PlanRequest = request_for(profile, true, "default_branch",
+        more.clone(), more, true)
+    assert build_plan(req_129) == Result.Err { error: PlanError.InvalidSecretName }
+}

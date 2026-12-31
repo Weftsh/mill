@@ -14,7 +14,8 @@ namespace mill.env_runner
 pub const MAX_PROFILE_STEPS: u64 = 64u64
 pub const MAX_STEP_BYTES: u64 = 512u64
 pub const MAX_VALUE_BYTES: u64 = 1024u64
-pub const MAX_NAME_BYTES: u64 = 200u64
+pub const MAX_NAME_BYTES: u64 = 256u64
+pub const MAX_PLAN_NAMES: u64 = 128u64
 pub const MAX_LOG_LINES: u64 = 64u64
 pub const MAX_LOG_BYTES: u64 = 512u64
 
@@ -156,7 +157,7 @@ pub fn normalize_names(raw: Vec<str>) -> Option<Vec<str>> {
             if existing == item { found = true }
         }
         if !found { unique.push(item.clone()) }
-        if unique.len() > MAX_PROFILE_STEPS { return Option.None }
+        if unique.len() > MAX_PLAN_NAMES { return Option.None }
     }
     let sorted: Vec<str> = Vec.new<str>()
     let n: u64 = unique.len()
@@ -370,13 +371,36 @@ pub trait Runtime {
 }
 
 pub fn scrub_log_lines(logs: Vec<str>, values: Vec<mill.env.SecretValue>) -> Vec<str> {
+    // Replace longest secret values first so a shorter prefix secret cannot mask only the
+    // prefix of a longer value and leave the remainder in the log.
+    let ordered: Vec<str> = Vec.new<str>()
+    for i: u64 in 0u64..values.len() {
+        if !values[i].value.is_empty() {
+            let candidate: str = values[i].value.clone()
+            let pos: u64 = ordered.len()
+            let insert_at: u64 = pos
+            for j: u64 in 0u64..ordered.len() {
+                if candidate.len() > ordered[j].len() {
+                    insert_at = j
+                    break
+                }
+            }
+            ordered.push(candidate.clone())
+            if insert_at < pos {
+                let k: u64 = pos
+                while k > insert_at {
+                    ordered[k] = ordered[k - 1u64].clone()
+                    k -= 1u64
+                }
+                ordered[insert_at] = candidate
+            }
+        }
+    }
     let out: Vec<str> = Vec.new<str>()
     for line in logs {
         let cleaned: str = line.clone()
-        for i: u64 in 0u64..values.len() {
-            if !values[i].value.is_empty() {
-                cleaned = cleaned.replace(values[i].value.clone(), "***")
-            }
+        for i: u64 in 0u64..ordered.len() {
+            cleaned = cleaned.replace(ordered[i].clone(), "***")
         }
         let bounded: str = if cleaned.len() > MAX_LOG_BYTES {
             cleaned[0u64..MAX_LOG_BYTES].clone()

@@ -1800,11 +1800,13 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             idx_prep = shim_run_log.find("event=runtime_prepare job=job_shim_run result=ok")
             idx_env = shim_run_log.find("event=env_prepare job=job_shim_run result=ok")
             idx_start = shim_run_log.find("event=runtime_start job=job_shim_run result=ok")
+            idx_cleanup = shim_run_log.find("event=env_cleanup job=job_shim_run result=ok")
             record(
-                idx_prep >= 0 and idx_env > idx_prep and idx_start > idx_env
+                idx_prep >= 0 and idx_env > idx_prep and idx_start > idx_env and idx_cleanup > idx_start
+                and shim_run_log.count("event=env_cleanup job=job_shim_run result=ok") == 1
                 and "secret-ref://" not in shim_run_log and "worker:workspace/" not in shim_run_log,
-                "shim orders workspace prepare before env runner before lease_start/runtime start without ref leak",
-                f"prepare={idx_prep} env={idx_env} start={idx_start}",
+                "shim orders workspace prepare before env runner before lease_start/runtime start and cleans ready env once",
+                f"prepare={idx_prep} env={idx_env} start={idx_start} cleanup={idx_cleanup}",
             )
 
             # --- Live shim reconnect/resume: TCP drop mid-lease, reconnect, complete, claim next
@@ -2145,9 +2147,9 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             )
             run_sql(
                 "INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_id, profile_version, profile_hash, "
-                "profile_source, source_commit, trusted, approval_sha, cache_key) "
+                "profile_source, source_commit, trusted, approval_sha, cache_key, pr_from_fork) "
                 f"VALUES ('ws_b', '{proj_payload}', '{repo_payload}', 'node-ts', 'v7', '{payload_hash}', "
-                f"'default_branch', '{payload_sha}', true, NULL, '{payload_hash}'); "
+                f"'default_branch', '{payload_sha}', true, NULL, '{payload_hash}', false); "
                 "INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name) VALUES "
                 f"('ws_b', '{proj_payload}', '{repo_payload}', 0, 'kms://weft/env-db'), "
                 f"('ws_b', '{proj_payload}', '{repo_payload}', 1, 'secret-ref://repo/build');"
@@ -2801,6 +2803,68 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             )
             complete_granted(ws_ev, "worker-bgt2", epoch_ev, "job_envv3_default")
 
+            # A2. Fork indicator + secret-ref boundary: known same-repo PR gets profile secrets
+            # (including a max-length 256-byte ref name); fork or unknown-origin PR gets none.
+            long_ref = "worker:" + ("b" * 249)
+            assert len(long_ref) == 256
+            run_sql(
+                "INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name) "
+                f"VALUES ('ws_b', '{proj_ev}', '{repo_ev}', 3, '{long_ref}'); "
+                "UPDATE repo_environment_meta SET pr_from_fork = false "
+                f"WHERE workspace_id = 'ws_b' AND repo_id = '{repo_ev}';"
+            )
+            head_pr = "abababababababababababababababababababab"
+            seed_job("job_envv3_pr_same", workspace=w_ev, project=proj_ev, repo=repo_ev,
+                     kind="pr", number=15, head_sha=head_pr, environment_name="node-22",
+                     provider="stub-provider", model="stub-model", budget_reserve_micro_usd=120)
+            g_pr_same = claim(ws_ev, "worker-bgt2", epoch_ev)
+            record(
+                isinstance(g_pr_same, dict) and g_pr_same.get("type") == "lease_granted"
+                and g_pr_same.get("environment_profile_source") == "default_branch"
+                and g_pr_same.get("environment_profile_trusted") is True
+                and g_pr_same.get("environment_secret_refs") == [
+                    "kms://weft/env-db", "secret-ref://repo/build", long_ref, "worker:z/last"],
+                "same-repo PR gets trusted default-branch profile secrets including 256-byte ref name",
+                f"resp={g_pr_same}",
+            )
+            complete_granted(ws_ev, "worker-bgt2", epoch_ev, "job_envv3_pr_same")
+
+            run_sql("UPDATE repo_environment_meta SET pr_from_fork = true "
+                    f"WHERE workspace_id = 'ws_b' AND repo_id = '{repo_ev}';")
+            seed_job("job_envv3_pr_fork", workspace=w_ev, project=proj_ev, repo=repo_ev,
+                     kind="pr", number=16, head_sha=head_pr, environment_name="node-22",
+                     provider="stub-provider", model="stub-model", budget_reserve_micro_usd=120)
+            g_pr_fork = claim(ws_ev, "worker-bgt2", epoch_ev)
+            fork_wire = json.dumps(g_pr_fork)
+            record(
+                isinstance(g_pr_fork, dict) and g_pr_fork.get("type") == "lease_granted"
+                and g_pr_fork.get("environment_profile_source") == "default_branch"
+                and g_pr_fork.get("environment_profile_trusted") is True
+                and g_pr_fork.get("environment_secret_refs") == []
+                and "kms://weft/env-db" not in fork_wire
+                and long_ref not in fork_wire,
+                "fork PR from trusted default-branch profile gets no profile secret names",
+                f"resp={g_pr_fork}",
+            )
+            complete_granted(ws_ev, "worker-bgt2", epoch_ev, "job_envv3_pr_fork")
+
+            run_sql("UPDATE repo_environment_meta SET pr_from_fork = NULL "
+                    f"WHERE workspace_id = 'ws_b' AND repo_id = '{repo_ev}';")
+            seed_job("job_envv3_pr_unknown", workspace=w_ev, project=proj_ev, repo=repo_ev,
+                     kind="pr", number=17, head_sha=head_pr, environment_name="node-22",
+                     provider="stub-provider", model="stub-model", budget_reserve_micro_usd=120)
+            g_pr_unknown = claim(ws_ev, "worker-bgt2", epoch_ev)
+            record(
+                isinstance(g_pr_unknown, dict) and g_pr_unknown.get("type") == "lease_granted"
+                and g_pr_unknown.get("environment_profile_source") == "default_branch"
+                and g_pr_unknown.get("environment_profile_trusted") is True
+                and g_pr_unknown.get("environment_secret_refs") == []
+                and long_ref not in json.dumps(g_pr_unknown),
+                "PR job with unknown fork status fails closed to no profile secret names",
+                f"resp={g_pr_unknown}",
+            )
+            complete_granted(ws_ev, "worker-bgt2", epoch_ev, "job_envv3_pr_unknown")
+
             # B. Trusted PR-head profile bound to the current head: approval sha present, but
             # PR-head profile secret names are empty (no PR-head repo profile secrets).
             w_eh, proj_eh, repo_eh = create_fixture("envhead", daily_hard=1000000, monthly_hard=10000000,
@@ -2808,9 +2872,9 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             head_eh = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
             run_sql(
                 "INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_id, "
-                "profile_version, profile_hash, profile_source, source_commit, trusted, approval_sha, cache_key) "
+                "profile_version, profile_hash, profile_source, source_commit, trusted, approval_sha, cache_key, pr_from_fork) "
                 f"VALUES ('ws_b', '{proj_eh}', '{repo_eh}', 'node-pr', 'vhead', '{env_v3_hash2}', "
-                f"'pr_head', '{head_eh}', true, '{head_eh}', '{env_v3_hash2}'); "
+                f"'pr_head', '{head_eh}', true, '{head_eh}', '{env_v3_hash2}', false); "
                 "INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name) VALUES "
                 f"('ws_b', '{proj_eh}', '{repo_eh}', 0, 'kms://weft/pr-secret');"
             )
@@ -2832,15 +2896,36 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             )
             complete_granted(ws_ev, "worker-bgt2", epoch_ev, "job_envv3_prhead")
 
+            # B2. Fork PR with a trusted PR-head approval still falls back to empty profile
+            # (mill.env trust policy treats fork PR head as untrusted; no profile/no secrets).
+            run_sql("UPDATE repo_environment_meta SET pr_from_fork = true "
+                    f"WHERE workspace_id = 'ws_b' AND repo_id = '{repo_eh}';")
+            seed_job("job_envv3_prhead_fork", workspace=w_eh, project=proj_eh, repo=repo_eh,
+                     kind="pr", number=18, head_sha=head_eh, environment_name="node-22",
+                     provider="stub-provider", model="stub-model", budget_reserve_micro_usd=120)
+            g_eh_fork = claim(ws_ev, "worker-bgt2", epoch_ev)
+            record(
+                isinstance(g_eh_fork, dict) and g_eh_fork.get("type") == "lease_granted"
+                and g_eh_fork.get("environment_profile_version") is None
+                and g_eh_fork.get("environment_profile_hash") is None
+                and g_eh_fork.get("environment_profile_source") == ""
+                and g_eh_fork.get("environment_profile_trusted") is False
+                and g_eh_fork.get("environment_approval_sha") is None
+                and g_eh_fork.get("environment_secret_refs") == [],
+                "fork PR with stored PR-head approval falls back to empty untrusted profile",
+                f"resp={g_eh_fork}",
+            )
+            complete_granted(ws_ev, "worker-bgt2", epoch_ev, "job_envv3_prhead_fork")
+
             # C. Untrusted PR-head profile falls back to empty profile/no profile secrets.
             w_eu, proj_eu, repo_eu = create_fixture("envuntrusted", daily_hard=1000000, monthly_hard=10000000,
                                                     refs="'{}'::jsonb")
             head_eu = "cccccccccccccccccccccccccccccccccccccccc"
             run_sql(
                 "INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_id, "
-                "profile_version, profile_hash, profile_source, source_commit, trusted, approval_sha, cache_key) "
+                "profile_version, profile_hash, profile_source, source_commit, trusted, approval_sha, cache_key, pr_from_fork) "
                 f"VALUES ('ws_b', '{proj_eu}', '{repo_eu}', 'node-untrusted', 'vbad', '{env_v3_hash}', "
-                f"'pr_head', '{head_eu}', false, NULL, '{env_v3_hash}'); "
+                f"'pr_head', '{head_eu}', false, NULL, '{env_v3_hash}', false); "
                 "INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name) VALUES "
                 f"('ws_b', '{proj_eu}', '{repo_eu}', 0, 'kms://weft/untrusted-secret');"
             )
@@ -2869,9 +2954,9 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             approval_em = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
             run_sql(
                 "INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_id, "
-                "profile_version, profile_hash, profile_source, source_commit, trusted, approval_sha, cache_key) "
+                "profile_version, profile_hash, profile_source, source_commit, trusted, approval_sha, cache_key, pr_from_fork) "
                 f"VALUES ('ws_b', '{proj_em}', '{repo_em}', 'node-stale', 'vstale', '{env_v3_hash}', "
-                f"'pr_head', '{head_em}', true, '{approval_em}', '{env_v3_hash}'); "
+                f"'pr_head', '{head_em}', true, '{approval_em}', '{env_v3_hash}', false); "
                 "INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name) VALUES "
                 f"('ws_b', '{proj_em}', '{repo_em}', 0, 'kms://weft/stale-secret');"
             )
@@ -3222,9 +3307,9 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 "WHERE table_schema = current_schema() AND table_name = 'repo_environment_secret_ref';"
             )
             env_meta_expected = (
-                "approval_sha,cache_key,error_class,last_test_at,last_test_status,metadata,profile_hash,"
-                "profile_id,profile_source,profile_version,project_id,repo_id,source_commit,trusted,"
-                "updated_at,workspace_id"
+                "approval_sha,cache_key,error_class,last_test_at,last_test_status,metadata,pr_from_fork,"
+                "profile_hash,profile_id,profile_source,profile_version,project_id,repo_id,"
+                "source_commit,trusted,updated_at,workspace_id"
             )
             record(
                 meta_cols == env_meta_expected

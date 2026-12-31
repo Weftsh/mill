@@ -167,7 +167,7 @@ REQUIRED_COLUMNS = {
         "workspace_id", "project_id", "repo_id", "profile_hash", "profile_version",
         "last_test_status", "last_test_at", "error_class", "metadata", "updated_at",
         "profile_id", "profile_source", "source_commit", "trusted", "approval_sha",
-        "cache_key",
+        "cache_key", "pr_from_fork",
     },
     "repo_environment_secret_ref": {
         "workspace_id", "project_id", "repo_id", "position", "ref_name",
@@ -577,7 +577,48 @@ def run_checks(psql: Psql) -> int:
         if current != psql.schema:
             raise CheckFailure(f"session schema is {current!r}, expected {psql.schema!r}")
         for path in migration_files:
+            if path.name == "0009_environment_profile_metadata.sql":
+                # Upgrade path: a pre-0009 database may already contain repo_environment_meta
+                # rows with profile_version/profile_hash and no new metadata columns. Insert
+                # coherent and incoherent legacy rows, then prove 0009 applies cleanly and
+                # backfills them untrusted without aborting on the new constraints.
+                psql.run(
+                    """
+INSERT INTO workspace (id, name, slug) VALUES ('ws_legacy', 'Legacy Workspace', 'legacy-workspace');
+INSERT INTO project (id, workspace_id, name) VALUES ('proj_legacy', 'ws_legacy', 'Legacy Project');
+INSERT INTO repository (id, workspace_id, github_repo_id, full_name) VALUES
+    ('repo_legacy_both', 'ws_legacy', 1001, 'Weftsh/legacy-both'),
+    ('repo_legacy_version', 'ws_legacy', 1002, 'Weftsh/legacy-version'),
+    ('repo_legacy_hash', 'ws_legacy', 1003, 'Weftsh/legacy-hash');
+INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
+    ('ws_legacy', 'proj_legacy', 'repo_legacy_both'),
+    ('ws_legacy', 'proj_legacy', 'repo_legacy_version'),
+    ('ws_legacy', 'proj_legacy', 'repo_legacy_hash');
+INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_version, profile_hash)
+VALUES
+    ('ws_legacy', 'proj_legacy', 'repo_legacy_both', 'legacy-v1', repeat('a', 64)),
+    ('ws_legacy', 'proj_legacy', 'repo_legacy_version', 'legacy-v2', NULL),
+    ('ws_legacy', 'proj_legacy', 'repo_legacy_hash', NULL, repeat('b', 64));
+"""
+                )
             psql.run(path.read_text(encoding="utf-8"))
+            if path.name == "0009_environment_profile_metadata.sql":
+                legacy_both = psql.scalar(
+                    "SELECT coalesce(profile_version, '') || ':' || coalesce(profile_hash, '') || ':' || "
+                    "coalesce(profile_source, '') || ':' || trusted || ':' || coalesce(pr_from_fork::text, 'null') "
+                    "FROM repo_environment_meta WHERE workspace_id = 'ws_legacy' AND repo_id = 'repo_legacy_both';"
+                )
+                if legacy_both != f"legacy-v1:{'a' * 64}:default_branch:false:null":
+                    raise CheckFailure(f"legacy coherent profile row not backfilled untrusted: {legacy_both}")
+                legacy_bad = psql.scalar(
+                    "SELECT count(*) FROM repo_environment_meta WHERE workspace_id = 'ws_legacy' "
+                    "AND repo_id IN ('repo_legacy_version', 'repo_legacy_hash') "
+                    "AND profile_version IS NULL AND profile_hash IS NULL AND profile_source IS NULL "
+                    "AND NOT trusted AND pr_from_fork IS NULL;"
+                )
+                if legacy_bad != "2":
+                    raise CheckFailure(f"legacy incoherent profile rows not normalized to empty untrusted: {legacy_bad}")
+                psql.run("DELETE FROM workspace WHERE id = 'ws_legacy';")
         current_after = psql.scalar("SELECT current_schema();")
         if current_after != psql.schema:
             raise CheckFailure(f"post-migration schema is {current_after!r}, expected {psql.schema!r}")

@@ -26,7 +26,7 @@ pub const SQL_DELETE_CAPABILITIES: str = "DELETE FROM server_capability WHERE wo
 pub const SQL_INSERT_CAPABILITY: str = "INSERT INTO server_capability (workspace_id, server_id, kind, name, status, reported_at) VALUES ($1, $2, $3, $4, $5, now())"
 pub const SQL_RECALC_LEASED_SLOTS: str = "UPDATE server s SET leased_slots = COALESCE((SELECT SUM(l.slot_weight)::bigint FROM lease l WHERE l.workspace_id = s.workspace_id AND l.server_id = s.id AND l.state = 'active'), 0)::int, updated_at = now() WHERE s.workspace_id = $1 AND s.id = $2 RETURNING leased_slots::text"
 pub const SQL_ACTIVE_LEASES_FOR_SERVER: str = "SELECT l.project_id, l.job_id, l.attempt::text, COALESCE(l.worker_id, ''), (l.expires_at <= now()), l.slot_weight::text, (l.acked_at IS NOT NULL), j.state FROM lease l JOIN job j ON j.workspace_id = l.workspace_id AND j.project_id = l.project_id AND j.id = l.job_id WHERE l.workspace_id = $1 AND l.server_id = $2 AND l.state = 'active' ORDER BY l.project_id ASC, l.id ASC"
-pub const SQL_SELECT_CLAIM_JOB: str = "SELECT j.id, j.project_id, j.repo_id, j.stage, j.kind, j.number, j.model, j.provider, j.slot_weight::text, j.head_sha, j.release_version, j.max_tokens::text, j.max_time_seconds::text, j.budget_reserve_micro_usd::text, j.environment_name, r.full_name, r.default_branch, rem.profile_version, rem.profile_hash, rem.profile_id, rem.profile_source, rem.source_commit, rem.trusted, rem.approval_sha, rem.cache_key FROM job j JOIN repository r ON r.workspace_id = j.workspace_id AND r.id = j.repo_id LEFT JOIN repo_environment_meta rem ON rem.workspace_id = j.workspace_id AND rem.repo_id = j.repo_id WHERE j.workspace_id = $1 AND j.state = 'queued' AND j.hold = false AND j.slot_weight <= $3::int AND (j.provider IS NULL OR EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'provider' AND c.name = j.provider AND c.status = 'ready')) AND (j.model IS NULL OR EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'model' AND c.name = j.model AND c.status = 'ready')) AND (j.environment_name IS NULL OR EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'environment' AND c.name = j.environment_name AND c.status = 'ready')) AND NOT EXISTS (SELECT 1 FROM job_model_chain jmc WHERE jmc.workspace_id = j.workspace_id AND jmc.project_id = j.project_id AND jmc.job_id = j.id AND (NOT EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'provider' AND c.name = jmc.provider AND c.status = 'ready') OR NOT EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'model' AND c.name = jmc.model AND c.status = 'ready'))) ORDER BY (CASE WHEN j.priority = 'urgent' THEN 0 ELSE 1 END) ASC, j.queued_at ASC, j.id ASC LIMIT 1 FOR UPDATE OF j SKIP LOCKED"
+pub const SQL_SELECT_CLAIM_JOB: str = "SELECT j.id, j.project_id, j.repo_id, j.stage, j.kind, j.number, j.model, j.provider, j.slot_weight::text, j.head_sha, j.release_version, j.max_tokens::text, j.max_time_seconds::text, j.budget_reserve_micro_usd::text, j.environment_name, r.full_name, r.default_branch, rem.profile_version, rem.profile_hash, rem.profile_id, rem.profile_source, rem.source_commit, rem.trusted, rem.approval_sha, rem.cache_key, rem.pr_from_fork FROM job j JOIN repository r ON r.workspace_id = j.workspace_id AND r.id = j.repo_id LEFT JOIN repo_environment_meta rem ON rem.workspace_id = j.workspace_id AND rem.repo_id = j.repo_id WHERE j.workspace_id = $1 AND j.state = 'queued' AND j.hold = false AND j.slot_weight <= $3::int AND (j.provider IS NULL OR EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'provider' AND c.name = j.provider AND c.status = 'ready')) AND (j.model IS NULL OR EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'model' AND c.name = j.model AND c.status = 'ready')) AND (j.environment_name IS NULL OR EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'environment' AND c.name = j.environment_name AND c.status = 'ready')) AND NOT EXISTS (SELECT 1 FROM job_model_chain jmc WHERE jmc.workspace_id = j.workspace_id AND jmc.project_id = j.project_id AND jmc.job_id = j.id AND (NOT EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'provider' AND c.name = jmc.provider AND c.status = 'ready') OR NOT EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'model' AND c.name = jmc.model AND c.status = 'ready'))) ORDER BY (CASE WHEN j.priority = 'urgent' THEN 0 ELSE 1 END) ASC, j.queued_at ASC, j.id ASC LIMIT 1 FOR UPDATE OF j SKIP LOCKED"
 pub const SQL_LOCK_CLAIM_PROJECT: str = "SELECT 1 FROM project WHERE workspace_id = $1 AND id = $2 FOR NO KEY UPDATE"
 pub const SQL_CLAIM_PROJECT_REFS: str = "SELECT DISTINCT e.val FROM project p, LATERAL jsonb_each_text(p.model_credential_refs) AS e(k, val) WHERE p.workspace_id = $1 AND p.id = $2 ORDER BY 1 LIMIT 65"
 pub const SQL_CLAIM_TOKEN_CONFIG: str = "SELECT review_token_configured, review_token_ref, qa_token_configured, qa_token_ref, build_token_configured, build_token_ref, merge_token_configured, merge_token_ref, ops_token_configured, ops_token_ref FROM workspace WHERE id = $1"
@@ -143,6 +143,7 @@ pub struct ClaimedJob {
     pub environment_profile_trusted: bool,
     pub environment_approval_sha: Option<str>,
     pub environment_cache_key: Option<str>,
+    pub environment_pr_from_fork: Option<bool>,
     pub environment_secret_refs: Vec<str>,
     pub secret_refs: Vec<str>,
     pub review_token_configured: bool,
@@ -259,6 +260,17 @@ priv fn parse_i64_text(text: str) -> Option<i64> {
 priv fn bool_cell(cell: Option<Vec<u8>>) -> bool {
     let text: str = text_or_empty(cell)
     text == "t" || text == "true"
+}
+
+priv fn opt_bool_cell(cell: Option<Vec<u8>>) -> Option<bool> {
+    match text_cell(cell) {
+        Option.Some { value: text } => {
+            if text == "t" || text == "true" { Option.Some { value: true } }
+            else if text == "f" || text == "false" { Option.Some { value: false } }
+            else { Option.None }
+        }
+        Option.None => Option.None,
+    }
 }
 
 priv fn has_row(result: pg.QueryResult) -> bool {
@@ -581,6 +593,7 @@ pub fn claim_job(mut conn: pg.Conn, req: ClaimRequest) -> ClaimOutcome needs {
         let raw_env_trusted: bool = bool_cell(prow[22u64].clone())
         let raw_env_approval: Option<str> = text_cell(prow[23u64].clone())
         let raw_env_cache_key: Option<str> = text_cell(prow[24u64].clone())
+        let raw_pr_from_fork: Option<bool> = opt_bool_cell(prow[25u64].clone())
 
         // Lock order: server -> job -> project/budget rows -> lease.
         let project_locked: pg.QueryResult = c.query(SQL_LOCK_CLAIM_PROJECT, [
@@ -705,7 +718,16 @@ pub fn claim_job(mut conn: pg.Conn, req: ClaimRequest) -> ClaimOutcome needs {
                                     env_trusted = true
                                     env_approval = Option.None
                                     env_cache_key = raw_env_cache_key.clone()
-                                    env_secret_refs = normalized_env_refs.clone()
+                                    // Fork PRs (pr_from_fork true) and PRs with unknown fork
+                                    // status (NULL) never receive profile repo secret names;
+                                    // only a known same-repo PR or non-PR job may receive them.
+                                    let profile_secrets_allowed: bool = kind != "pr"
+                                        || raw_pr_from_fork == Option.Some { value: false }
+                                    if profile_secrets_allowed {
+                                        env_secret_refs = normalized_env_refs.clone()
+                                    } else {
+                                        env_secret_refs = Vec.new<str>()
+                                    }
                                     env_profile_id = match raw_env_profile_id.clone() {
                                         Option.Some { value: pid } => if mill.worker_job.bounded_visible(pid.clone(), 200u64) {
                                             Option.Some { value: pid }
@@ -720,12 +742,15 @@ pub fn claim_job(mut conn: pg.Conn, req: ClaimRequest) -> ClaimOutcome needs {
                                     Option.Some { value: hs } => hs,
                                     Option.None => "",
                                 };
+                                // Fork status unknown or fork => trust policy treats as fork,
+                                // so trusted PR-head profile metadata falls back to empty.
+                                let fork_flag: bool = !(raw_pr_from_fork == Option.Some { value: false })
                                 match raw_env_approval.clone() {
                                     Option.Some { value: approval_sha } => {
                                         if !head_candidate.is_empty() && head_candidate == approval_sha {
                                             let base = mill.env.push_trust(
-                                                mill.env.new_trust_head(false, true, head_candidate.clone()),
-                                                head_candidate.clone(), false, true)
+                                                mill.env.new_trust_head(fork_flag, true, head_candidate.clone()),
+                                                head_candidate.clone(), fork_flag, true)
                                             let reviewed = mill.env.review_trust(base, true, approval_sha.clone())
                                             let policy = mill.env.trust_policy(reviewed.clone())
                                             if mill.env.approval_on_current_head(reviewed)
@@ -906,6 +931,7 @@ pub fn claim_job(mut conn: pg.Conn, req: ClaimRequest) -> ClaimOutcome needs {
             environment_profile_id: env_profile_id, environment_profile_source: env_source,
             environment_source_commit: raw_env_source_commit, environment_profile_trusted: env_trusted,
             environment_approval_sha: env_approval, environment_cache_key: env_cache_key,
+            environment_pr_from_fork: raw_pr_from_fork,
             environment_secret_refs: env_secret_refs,
             secret_refs: secret_refs, review_token_configured: review_token_configured,
             qa_token_configured: qa_token_configured,

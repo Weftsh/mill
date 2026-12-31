@@ -156,10 +156,10 @@ adapter, credential broker or environment profile runner.
 
 ## Verification
 
-Offline Blood tests (`./scripts/gates.sh`, 397 tests total including console/budget, GitHub App manifest/onboarding/credential and worker job payload tests): `src/worker_verify.blood` 6,
+Offline Blood tests (`./scripts/gates.sh`, 401 tests total including console/budget, GitHub App manifest/onboarding/credential and worker job payload tests): `src/worker_verify.blood` 6,
 `src/worker_job_verify.blood` 5 (v2 payload/ref/chain/disposition in `ADR-0024`),
 `src/worker_store_verify.blood` 2, `src/worker_gateway_verify.blood` 3,
-`src/worker_shim_verify.blood` 8, `src/worker_it_verify.blood` 1 cover strict protocol parsing,
+`src/worker_shim_verify.blood` 10, `src/worker_it_verify.blood` 1 cover strict protocol parsing,
 digest/domain separation, config fail-closed/loopback rules, session lease phases/claim
 eligibility/deadline/reconnect, pending completion preservation and idempotent retry across
 `store_unavailable` reconnect, bounded WebSocket codec (masking, fragmentation, UTF-8,
@@ -167,7 +167,7 @@ oversize/close codes), SpyRuntime prepare/start ordering and SQL scoping/locking
 `.Proved` model is claimed (contract tests only). Live Postgres + WebSocket integration:
 `scripts/testing/postgres_worker.py` creates a temp schema applying all sorted migrations (`0001`-`0009`, including `0007_github_apps.sql`, `0008_worker_job_payload.sql` and `0009_environment_profile_metadata.sql`), builds and
 runs the gateway/shim/sweep driver on loopback with placeholder test-only HMAC digests, and
-passes 150 checks (v1 100 plus the ADR-0024 v2 payload/budget checks) covering handshake/auth missing/malformed/wrong/revoked/unknown generic/no
+passes 154 checks (v1 100 plus the ADR-0024 v2 payload/budget checks) covering handshake/auth missing/malformed/wrong/revoked/unknown generic/no
 leak, 101 accept-key, hello epoch/capacity/status/capabilities replacement/unsupported
 runtime/duplicate capability rejection, heartbeat freshness/revocation, claim
 priority/hold/weight/free-slot/provider+model capability filters, two-worker
