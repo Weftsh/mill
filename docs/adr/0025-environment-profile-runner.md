@@ -1,0 +1,124 @@
+---
+id: ADR-0025
+status: Accepted
+date: 2026-12-31
+requirements: [PRD-2, PRD-13, PRD-31, PRD-32]
+invariants: [INV-ENV-1, INV-ENV-2, INV-ENV-3, INV-ENV-4, INV-SEC-6, INV-META-1]
+depends_on: [ADR-0001, ADR-0002, ADR-0011, ADR-0018, ADR-0024, TRD-04, TRD-05]
+---
+
+# ADR-0025: Environment profile metadata, protocol v3 and worker lifecycle runner
+
+## Context
+
+`ADR-0011` and `src/env.blood` proved the pure environment profile contract (prepare →
+services/start → healthcheck lifecycle, explicit env merge/secret resolution, PR-head trust
+gate, prepare cache key/isolation and redaction), but the worker runtime (`ADR-0018`,
+`ADR-0024`) carried only optional `environment_name`/version/hash fields and no runner.
+Control-plane metadata had no typed profile source/trust/approval/cache columns and no ordered
+profile secret-reference names, and the shim only called the stub `prepare`/`start` directly.
+The objective is a testable worker environment-profile runner slice built on the proved
+`mill.env` core, with metadata-only control-plane storage and explicit fake/local runtime
+boundaries until the real rootless sandbox/OpenCode adapter and credential broker land.
+
+## Decision
+
+- **Migration `0009_environment_profile_metadata.sql` (metadata only):** `repo_environment_meta`
+  gains `profile_id`, `profile_source` (`default_branch|pr_head` or null), `source_commit`
+  (40-hex or null), `trusted boolean NOT NULL DEFAULT false`, `approval_sha` (40-hex or
+  null) and `cache_key` (64-hex or null); constraints require profile version/hash/source
+  coherence, trusted ⇒ profile present, `(profile_source='pr_head' AND trusted) =
+  (approval_sha IS NOT NULL)` (so `!trusted ⇒ approval_sha IS NULL` and a trusted PR head
+  always carries an approval SHA). New `repo_environment_secret_ref (workspace_id,
+  project_id, repo_id, position 0..63, ref_name)` has ordered PK, unique `(repo meta,
+  ref_name)`, composite `(workspace_id, project_id, repo_id) -> repo_environment_meta` +
+  `(workspace_id, project_id) -> project` cascade FKs, and a strict bounded names-only
+  `ref_name` check backstop (`kms://`/`secret-ref://`/`worker:`, <=256 bytes, no traversal,
+  whitespace/control or secret shapes). The existing free-form `metadata` JSONB contract is
+  not expanded; no script, setup log, transcript, diff, prompt or secret-value column exists.
+- **Protocol v3 is a breaking version bump:** `PROTOCOL_VERSION = 3`. Strict v3 parsers reject
+  old v2 (and v1) frames as `unsupported_version` (gateway close 1002); gateway and shim must
+  be rolled out together. `lease_granted` adds bounded metadata-only
+  `environment_profile_source` (`default_branch|pr_head`, empty when no profile),
+  `environment_profile_trusted: bool`, `environment_approval_sha: Option<hex40>` and
+  `environment_secret_refs: Vec<str>` (sorted/deduplicated validated reference names, cap
+  64). Validation requires a present profile to carry version + 64-hex hash + valid source,
+  untrusted profiles to have no approval/env secrets, a trusted PR head to carry a 40-hex
+  approval SHA, and PR-head profiles to have empty `environment_secret_refs` (only a
+  trusted default-branch profile receives profile secret names). Existing
+  `environment_name`/version/hash, `secret_refs`, `review_token_configured`/
+  `qa_token_configured` and PR `head_sha` rules remain.
+- **Claim resolves stored profile trust fail-closed:** `worker_store` claim loads the typed
+  profile columns and ordered refs (`ORDER BY position`, cap 64) and validates them. Absent,
+  incoherent, invalid-hash/ref, untrusted or unapproved-PR-head metadata falls back to an empty
+  profile with source `""`, `trusted=false`, no approval and no profile secret refs; a trusted
+  default-branch profile resolves its sorted/deduped profile secret names; a trusted PR head
+  requires the stored approval SHA to equal the job's current PR head via the shared
+  `mill.env` trust policy (`new_trust_head`/`push_trust`/`review_trust`/`trust_policy`/
+  `approval_on_current_head`) and receives an empty profile secret list. Invalid stored refs
+  fail the claim closed (`lease_none empty`) with zero job/lease/slot/budget mutation. Stored
+  trust metadata is a fixture/test contract in this slice: no GitHub fork detector or human
+  environment-change approval ingestion exists yet.
+- **New pure runner module `src/env_runner.blood` + `src/env_runner_verify.blood` (SPDX):**
+  `build_plan` validates an explicit profile (empty profiles allowed; non-explicit rejected),
+  step/value/key bounds, secret-shaped literal rejection, trust/source coherence, untrusted
+  profile secrets rejected, explicit last-wins env layering through `mill.env.resolve_env`,
+  injection-plan/available-name validation and fail-closed `mill.env.resolve_for_job`
+  resolution; it exposes masked rendering (`render_masked`) and computes `cache_key` only for
+  trusted profiles. A `Runtime` trait (`create_workspace`, `run_prepare`, `run_start`,
+  `check_health`, `cleanup`, `exec`, `kill`) is implemented by test-only `FakeRuntime`
+  (ordered events, failure/timeout/cancel injection, cleanup/kill/exec counters). The
+  orchestrator drives `mill.env.Lifecycle`/`advance` through workspace → prepare →
+  services/start → healthcheck, returns `Ready` / `EnvironmentFailed { failing_step_class }`
+  / `Cancelled`, scrubs secret values from bounded logs, calls `kill` on timeout/cancel and
+  `cleanup` exactly once on every failure/cancel terminal path, offers idempotent
+  `cleanup_after_ready`, seeds the prepare cache only after a trusted prepare becomes fully
+  ready (never on untrusted or failed environments), and `run_with_stage` executes the stage
+  only after `model_call_allowed` (healthcheck passed), then cleans up once. No new `.Proved`
+  model is claimed; the existing `mill.env` Lifecycle/Resolve/Trust/Cache models remain
+  `.Proved`, and runner tests add lifecycle conformance coverage.
+- **Worker completion and shim ordering:** the existing store completion path already allows
+  `environment_failed` from an acked-but-not-started (`leased`) lease; tests lock in that it
+  releases the linked reservation via the `Release` disposition and slot weight exactly once,
+  sets `job_attempt` state/error_class without `started_at`, writes no `job.running` outbox,
+  and is idempotent on replay (no model call). The gateway maps the expanded `ClaimedJob` to
+  v3. The shim orders `lease_ack` → workspace/sandbox `runtime.prepare` → environment
+  runner `create_workspace`/prepare/services/start/healthcheck → only then `lease_start`; on
+  environment failure/cancel it sends `lease_complete` (`environment_failed`/
+  `environment_failed`, or `cancelled`/`cancelled`) through the existing pending-completion
+  state machine and cleans up; a resumed already-running lease skips re-prepare and restarts
+  locally without `lease_start`, while a resumed acked/leased lease prepares and runs the
+  environment before start; pending completion retry/resume semantics are preserved and logs
+  contain no secret refs/values. The shim profile is explicit and empty because profile
+  script content is not stored in this slice; real worker checkout/default-branch fetch and
+  secret value resolution remain pending.
+- **Tests/evidence:** offline Blood 390 tests (new `env_runner` 16
+  `env_runner_verify` 16 tests; `worker_job_verify` 5, `worker_shim_verify` 8, `worker_verify`
+  6; existing counts updated), `postgres_schema.py` 26 checks (33 tables, 381 required columns,
+  400 scanned columns; environment metadata coherence/trust/approval, secret-ref grammar,
+  composite FK/cascade), and `postgres_worker.py` 150 checks (17 new over the updated v3
+  fixtures: default-branch source/trust/approval/ordered sorted env refs, approved PR-head
+  empty env secrets, untrusted/stale-approval/untrusted default-branch/absent fallback,
+  invalid hash/overlong version/invalid ref fail-closed, `environment_failed` completion
+  from acked-not-started with slot/reservation/no-start/no-model/idempotency, live shim
+  ordering + env prepare/timeout/cancel failure cleanup, metadata-only schema contract).
+
+## Consequence / limitations
+
+- `environment_secret_refs` are names only; the worker secret store/credential broker still
+  resolves values. Profile content/scripts are not persisted in the control plane; the
+  runner is exercised with fake/local plans and an explicit empty shim profile until profile
+  schema parsing/source fetch lands.
+- The runtime is dev/test-only: `FakeRuntime` and `SpyRuntime` adapters record in-process
+  events; the real rootless container/OpenCode adapter, cgroup/network enforcement and
+  cleanup of real workspaces remain pending (`ADR-0002`).
+- No prepare cache persistence or snapshot storage exists; only cache key/seed decisions are
+  computed (trusted prepare only), with `base_hash` still required to be the full checked-out
+  source-tree digest when persistence lands.
+- Stored trust metadata is fixture/test only: no GitHub fork detection or human approval
+  ingestion, no default-branch profile lookup/fetch separate from a stored PR-head row.
+- Protocol v3 is breaking for older workers/gateways; there is no v2 compatibility shim.
+- Protected gate paths `scripts/testing/postgres_schema.py` and
+  `scripts/testing/postgres_worker.py` change under `R-14`, so merge requires human owner
+  approval on the exact current head (`ADR-0008`/`INV-GATE-1`); no `scripts/ci`,
+  `scripts/agents`, `.github/workflows` or gate-script changes.

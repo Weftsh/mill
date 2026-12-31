@@ -1,0 +1,784 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.env_runner
+
+// Worker environment-profile runner slice (ADR-0025, TRD-05, INV-ENV-1..4).
+//
+// Pure plan validation/merge uses `mill.env` explicit layering and secret resolution. The
+// `Runtime` trait is the boundary to the per-job sandbox/workspace (only a test/local
+// `FakeRuntime` lives here; the real rootless container/OpenCode adapter is pending). The
+// orchestrator drives `mill.env.Lifecycle`/`advance` through
+// workspace -> prepare -> services/start -> healthcheck, fails closed on missing/out-of-plan
+// secrets, cleans up exactly once on failure/cancel, never seeds cache for untrusted or
+// failed preparation, and scrubs secret values out of returned logs.
+
+pub const MAX_PROFILE_STEPS: u64 = 64u64
+pub const MAX_STEP_BYTES: u64 = 512u64
+pub const MAX_VALUE_BYTES: u64 = 1024u64
+pub const MAX_NAME_BYTES: u64 = 200u64
+pub const MAX_LOG_LINES: u64 = 64u64
+pub const MAX_LOG_BYTES: u64 = 512u64
+
+@derive(Eq, Show)
+pub struct PlanRequest {
+    pub job_id: str,
+    pub attempt: u64,
+    pub explicit_profile: bool,
+    pub profile: mill.env.Profile,
+    pub layers: Vec<Vec<mill.env.EnvEntry>>,
+    pub available_secrets: Vec<str>,
+    pub injection_plan: Vec<str>,
+    pub trusted: bool,
+    pub profile_source: str,
+    pub cache_inputs: mill.env.CacheInputs,
+}
+
+@derive(Eq, Show)
+pub enum PlanError {
+    InvalidJob,
+    NotExplicit,
+    InvalidProfile,
+    InvalidSecretName,
+    UntrustedProfileSecret,
+    InvalidTrustSource,
+    MissingSecret { name: str },
+    SecretNotInInjectionPlan { name: str },
+}
+
+@derive(Eq, Show)
+pub struct EnvPlan {
+    pub job_id: str,
+    pub attempt: u64,
+    pub profile: mill.env.Profile,
+    pub resolved: mill.env.ResolvedProfile,
+    pub injection_plan: Vec<str>,
+    pub masked_env: Vec<str>,
+    pub trusted: bool,
+    pub profile_source: str,
+    pub cache_key: Option<str>,
+    pub cache_inputs: mill.env.CacheInputs,
+}
+
+pub fn secret_name_ok(value: str) -> bool {
+    bounded_visible(value.clone(), MAX_NAME_BYTES)
+        && !mill.github_app_manifest.secret_like(value)
+}
+
+pub fn bounded_visible(value: str, max_len: u64) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > max_len { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+    }
+    true
+}
+
+pub fn step_text_ok(value: str) -> bool {
+    bounded_visible(value, MAX_STEP_BYTES)
+}
+
+pub fn healthcheck_text_ok(value: str) -> bool {
+    value.is_empty() || bounded_visible(value, MAX_STEP_BYTES)
+}
+
+pub fn env_key_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > 128u64 { return false }
+    let first: u8 = value.byte(0u64)
+    let starts_ok: bool = (first >= 65u8 && first <= 90u8)
+        || (first >= 97u8 && first <= 122u8) || first == 95u8
+    if !starts_ok { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        let ok: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8) || b == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn literal_value_ok(value: str) -> bool {
+    if value.len() > MAX_VALUE_BYTES { return false }
+    for i: u64 in 0u64..value.len() {
+        let b: u8 = value.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+    }
+    !mill.github_app_manifest.secret_like(value)
+}
+
+priv fn steps_ok(steps: Vec<str>, allow_empty: bool) -> bool {
+    if steps.len() > MAX_PROFILE_STEPS { return false }
+    if !allow_empty && steps.len() == 0u64 { return false }
+    for item in steps {
+        if !step_text_ok(item.clone()) { return false }
+    }
+    true
+}
+
+priv fn profile_ok(profile: mill.env.Profile) -> bool {
+    if !steps_ok(profile.prepare.clone(), true) { return false }
+    if !steps_ok(profile.start.clone(), true) { return false }
+    if !steps_ok(profile.services.clone(), true) { return false }
+    if !steps_ok(profile.network.clone(), true) { return false }
+    if !healthcheck_text_ok(profile.healthcheck.clone()) { return false }
+    for entry in profile.env.clone() {
+        if !env_key_ok(entry.key.clone()) { return false }
+        match entry.value {
+            mill.env.EnvValue.Literal { value } => {
+                if !literal_value_ok(value) { return false }
+            }
+            mill.env.EnvValue.Secret { name } => {
+                if !secret_name_ok(name) { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn str_less(a: str, b: str) -> bool {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let n: u64 = if na < nb { na } else { nb }
+    for i: u64 in 0u64..n {
+        let x: u8 = a.byte(i)
+        let y: u8 = b.byte(i)
+        if x != y { return x < y }
+    }
+    na < nb
+}
+
+pub fn normalize_names(raw: Vec<str>) -> Option<Vec<str>> {
+    let unique: Vec<str> = Vec.new<str>()
+    for item in raw {
+        if !secret_name_ok(item.clone()) { return Option.None }
+        let found: bool = false
+        for existing in unique.clone() {
+            if existing == item { found = true }
+        }
+        if !found { unique.push(item.clone()) }
+        if unique.len() > MAX_PROFILE_STEPS { return Option.None }
+    }
+    let sorted: Vec<str> = Vec.new<str>()
+    let n: u64 = unique.len()
+    let used: Vec<bool> = Vec.new<bool>()
+    for _i: u64 in 0u64..n { used.push(false) }
+    for _i: u64 in 0u64..n {
+        let pick: u64 = 0u64
+        let have: bool = false
+        for j: u64 in 0u64..n {
+            if used[j] { continue }
+            if !have {
+                pick = j
+                have = true
+            } else if str_less(unique[j].clone(), unique[pick].clone()) {
+                pick = j
+            }
+        }
+        used[pick] = true
+        sorted.push(unique[pick].clone())
+    }
+    Option.Some { value: sorted }
+}
+
+priv fn profile_has_secret(profile: mill.env.Profile) -> bool {
+    for entry in profile.env.clone() {
+        match entry.value {
+            mill.env.EnvValue.Secret { name: _ } => return true,
+            mill.env.EnvValue.Literal { value: _ } => (),
+        }
+    }
+    false
+}
+
+priv fn entries_ok(entries: Vec<mill.env.EnvEntry>) -> bool {
+    for entry in entries {
+        if !env_key_ok(entry.key.clone()) { return false }
+        match entry.value {
+            mill.env.EnvValue.Literal { value } => if !literal_value_ok(value) { return false },
+            mill.env.EnvValue.Secret { name } => if !secret_name_ok(name) { return false },
+        }
+    }
+    true
+}
+
+/// Validates one explicit profile plan: structural bounds, trust/source coherence, explicit
+/// last-wins env layering through `mill.env.resolve_env`, and fail-closed secret resolution
+/// against the job's injection plan. Cache key is only computable for trusted profiles.
+pub fn build_plan(req: PlanRequest) -> Result<EnvPlan, PlanError> {
+    if !mill.worker.id_ok(req.job_id.clone()) || req.attempt < 1u64 {
+        return Result.Err { error: PlanError.InvalidJob }
+    }
+    if !req.explicit_profile {
+        return Result.Err { error: PlanError.NotExplicit }
+    }
+    let source: str = req.profile_source.clone()
+    let source_ok: bool = source.is_empty() || source == "default_branch" || source == "pr_head"
+    if !source_ok {
+        return Result.Err { error: PlanError.InvalidTrustSource }
+    }
+    if req.trusted && source.is_empty() {
+        return Result.Err { error: PlanError.InvalidTrustSource }
+    }
+    if !profile_ok(req.profile.clone()) {
+        return Result.Err { error: PlanError.InvalidProfile }
+    }
+    if !req.trusted && profile_has_secret(req.profile.clone()) {
+        return Result.Err { error: PlanError.UntrustedProfileSecret }
+    }
+    for layer in req.layers.clone() {
+        if layer.len() > MAX_PROFILE_STEPS || !entries_ok(layer.clone()) {
+            return Result.Err { error: PlanError.InvalidProfile }
+        }
+    }
+    let available: Vec<str> = match normalize_names(req.available_secrets.clone()) {
+        Option.Some { value: v } => v,
+        Option.None => return Result.Err { error: PlanError.InvalidSecretName },
+    }
+    let injection: Vec<str> = match normalize_names(req.injection_plan.clone()) {
+        Option.Some { value: v } => v,
+        Option.None => return Result.Err { error: PlanError.InvalidSecretName },
+    };
+    let layers: Vec<Vec<mill.env.EnvEntry>> = req.layers.clone()
+    layers.push(req.profile.env.clone())
+    let merged_env: Vec<mill.env.EnvEntry> = mill.env.resolve_env(layers)
+    if !entries_ok(merged_env.clone()) {
+        return Result.Err { error: PlanError.InvalidProfile }
+    }
+    let effective: mill.env.Profile = mill.env.Profile {
+        prepare: req.profile.prepare.clone(),
+        start: req.profile.start.clone(),
+        healthcheck: req.profile.healthcheck.clone(),
+        env: merged_env,
+        services: req.profile.services.clone(),
+        network: req.profile.network.clone(),
+    }
+    match mill.env.resolve_for_job(effective.clone(), available, injection.clone()) {
+        mill.env.Resolution.Failed { reason } => match reason {
+            mill.env.ResolveFailure.MissingSecret { name } => {
+                Result.Err { error: PlanError.MissingSecret { name: name } }
+            }
+            mill.env.ResolveFailure.SecretNotInInjectionPlan { name } => {
+                Result.Err { error: PlanError.SecretNotInInjectionPlan { name: name } }
+            }
+        },
+        mill.env.Resolution.Ready { profile: resolved } => {
+            let masked_env: Vec<str> = mill.env.render_masked(resolved.env.clone())
+            let cache_key: Option<str> = if req.trusted {
+                Option.Some { value: mill.env.cache_key(req.cache_inputs.clone()) }
+            } else {
+                Option.None
+            }
+            Result.Ok { value: EnvPlan {
+                job_id: req.job_id.clone(),
+                attempt: req.attempt,
+                profile: effective,
+                resolved: resolved,
+                injection_plan: injection,
+                masked_env: masked_env,
+                trusted: req.trusted,
+                profile_source: source,
+                cache_key: cache_key,
+                cache_inputs: req.cache_inputs.clone(),
+            } }
+        }
+    }
+}
+
+@derive(Eq)
+pub struct WorkspaceRequest {
+    pub job_id: str,
+    pub attempt: u64,
+    pub profile_source: str,
+    pub trusted: bool,
+    pub env: Vec<mill.env.ResolvedEntry>,
+}
+
+@derive(Eq)
+pub struct StepRequest {
+    pub job_id: str,
+    pub attempt: u64,
+    pub steps: Vec<str>,
+    pub env: Vec<mill.env.ResolvedEntry>,
+}
+
+@derive(Eq)
+pub struct StartRequest {
+    pub job_id: str,
+    pub attempt: u64,
+    pub services: Vec<str>,
+    pub commands: Vec<str>,
+    pub env: Vec<mill.env.ResolvedEntry>,
+}
+
+@derive(Eq)
+pub struct HealthRequest {
+    pub job_id: str,
+    pub attempt: u64,
+    pub healthcheck: str,
+    pub env: Vec<mill.env.ResolvedEntry>,
+}
+
+@derive(Eq)
+pub struct CleanupRequest {
+    pub job_id: str,
+    pub attempt: u64,
+    pub reason: str,
+}
+
+@derive(Eq)
+pub struct ExecRequest {
+    pub job_id: str,
+    pub attempt: u64,
+    pub command: str,
+    pub env: Vec<mill.env.ResolvedEntry>,
+}
+
+@derive(Eq)
+pub struct KillRequest {
+    pub job_id: str,
+    pub attempt: u64,
+    pub reason: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum StepOutcome {
+    Ok,
+    Failed,
+    TimedOut,
+    Cancelled,
+}
+
+@derive(Eq, Show)
+pub struct StepResult {
+    pub outcome: StepOutcome,
+    pub failing_step_class: str,
+    pub logs: Vec<str>,
+}
+
+pub fn step_ok() -> StepResult {
+    StepResult { outcome: StepOutcome.Ok, failing_step_class: "", logs: Vec.new<str>() }
+}
+
+pub trait Runtime {
+    fn create_workspace(mut r: Self, req: WorkspaceRequest) -> StepResult;
+    fn run_prepare(mut r: Self, req: StepRequest) -> StepResult;
+    fn run_start(mut r: Self, req: StartRequest) -> StepResult;
+    fn check_health(mut r: Self, req: HealthRequest) -> StepResult;
+    fn cleanup(mut r: Self, req: CleanupRequest) -> ();
+    fn exec(mut r: Self, req: ExecRequest) -> StepResult;
+    fn kill(mut r: Self, req: KillRequest) -> ();
+}
+
+pub fn scrub_log_lines(logs: Vec<str>, values: Vec<mill.env.SecretValue>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for line in logs {
+        let cleaned: str = line.clone()
+        for i: u64 in 0u64..values.len() {
+            if !values[i].value.is_empty() {
+                cleaned = cleaned.replace(values[i].value.clone(), "***")
+            }
+        }
+        let bounded: str = if cleaned.len() > MAX_LOG_BYTES {
+            cleaned[0u64..MAX_LOG_BYTES].clone()
+        } else {
+            cleaned
+        }
+        if out.len() < MAX_LOG_LINES { out.push(move bounded) }
+    }
+    out
+}
+
+priv fn append_logs(acc: Vec<str>, more: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for line in acc {
+        if out.len() >= MAX_LOG_LINES { break }
+        out.push(line.clone())
+    }
+    for line in more {
+        if out.len() >= MAX_LOG_LINES { break }
+        out.push(line.clone())
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct ReadyInfo {
+    pub job_id: str,
+    pub attempt: u64,
+    pub masked_env: Vec<str>,
+    pub logs: Vec<str>,
+    pub cache_key: Option<str>,
+    pub cache_seeded: bool,
+    pub lifecycle: mill.env.Lifecycle,
+}
+
+@derive(Eq, Show)
+pub enum RunOutcome {
+    Ready { info: ReadyInfo },
+    EnvironmentFailed { failing_step_class: str, logs: Vec<str>, lifecycle: mill.env.Lifecycle },
+    Cancelled { logs: Vec<str>, lifecycle: mill.env.Lifecycle },
+}
+
+priv fn cleanup_after<R: Runtime>(mut runtime: R, job_id: str, attempt: u64, life: mill.env.Lifecycle,
+    reason: str) -> mill.env.Lifecycle {
+    let next: mill.env.Lifecycle = match mill.env.advance(life, mill.env.LifecycleAction.Cleanup) {
+        Option.Some { value: v } => v,
+        Option.None => life,
+    }
+    runtime.cleanup(CleanupRequest { job_id: job_id.clone(), attempt: attempt, reason: reason.clone() })
+    next
+}
+
+priv fn failed<R: Runtime>(mut runtime: R, plan: EnvPlan, life: mill.env.Lifecycle,
+    action: mill.env.LifecycleAction, failing_class: str, logs: Vec<str>) -> RunOutcome {
+    let failed_life: mill.env.Lifecycle = match mill.env.advance(life, action) {
+        Option.Some { value: v } => v,
+        Option.None => life,
+    }
+    let cleaned: mill.env.Lifecycle = match mill.env.advance(failed_life, mill.env.LifecycleAction.Cleanup) {
+        Option.Some { value: v } => v,
+        Option.None => failed_life,
+    }
+    runtime.cleanup(CleanupRequest {
+        job_id: plan.job_id.clone(), attempt: plan.attempt, reason: failing_class.clone(),
+    })
+    RunOutcome.EnvironmentFailed {
+        failing_step_class: failing_class.clone(), logs: logs.clone(), lifecycle: cleaned,
+    }
+}
+
+priv fn cancelled<R: Runtime>(mut runtime: R, plan: EnvPlan, life: mill.env.Lifecycle,
+    logs: Vec<str>) -> RunOutcome {
+    runtime.kill(KillRequest { job_id: plan.job_id.clone(), attempt: plan.attempt, reason: "cancelled" })
+    let cancelled_life: mill.env.Lifecycle = match mill.env.advance(life, mill.env.LifecycleAction.Cancel) {
+        Option.Some { value: v } => v,
+        Option.None => life,
+    }
+    let cleaned: mill.env.Lifecycle = match mill.env.advance(cancelled_life, mill.env.LifecycleAction.Cleanup) {
+        Option.Some { value: v } => v,
+        Option.None => cancelled_life,
+    }
+    runtime.cleanup(CleanupRequest { job_id: plan.job_id.clone(), attempt: plan.attempt, reason: "cancelled" })
+    RunOutcome.Cancelled { logs: logs.clone(), lifecycle: cleaned }
+}
+
+priv fn timed_out<R: Runtime>(mut runtime: R, plan: EnvPlan, life: mill.env.Lifecycle,
+    action: mill.env.LifecycleAction, step: str, logs: Vec<str>) -> RunOutcome {
+    runtime.kill(KillRequest { job_id: plan.job_id.clone(), attempt: plan.attempt, reason: "timeout" })
+    let failing: str = "${step}_timeout"
+    failed(mut runtime, plan, life, action, failing, logs)
+}
+
+/// Drives one environment lifecycle. Failure or cancellation cleans up exactly once; success
+/// returns `Ready` with the workspace left alive for the stage (`cleanup_after_ready` tears it
+/// down exactly once). Cache seeding happens only after a trusted profile becomes fully ready.
+pub fn run_environment<R: Runtime>(mut runtime: R, plan: EnvPlan,
+    values: Vec<mill.env.SecretValue>) -> RunOutcome {
+    let life: mill.env.Lifecycle = mill.env.new_lifecycle()
+    let logs: Vec<str> = Vec.new<str>()
+    let injected_opt: Option<Vec<mill.env.ResolvedEntry>> =
+        mill.env.inject_resolved(plan.resolved.clone(), values.clone())
+    let .Some { value: injected } = injected_opt else {
+        let failed_life: mill.env.Lifecycle = match mill.env.advance(life, mill.env.LifecycleAction.PrepareFail) {
+            Option.Some { value: v } => v,
+            Option.None => life,
+        }
+        let cleaned: mill.env.Lifecycle = match mill.env.advance(failed_life, mill.env.LifecycleAction.Cleanup) {
+            Option.Some { value: v } => v,
+            Option.None => failed_life,
+        }
+        runtime.cleanup(CleanupRequest {
+            job_id: plan.job_id.clone(), attempt: plan.attempt, reason: "secret_injection",
+        })
+        return RunOutcome.EnvironmentFailed {
+            failing_step_class: "secret_injection", logs: logs, lifecycle: cleaned,
+        }
+    }
+
+    let ws: StepResult = runtime.create_workspace(WorkspaceRequest {
+        job_id: plan.job_id.clone(), attempt: plan.attempt,
+        profile_source: plan.profile_source.clone(), trusted: plan.trusted,
+        env: injected.clone(),
+    })
+    logs = append_logs(logs, scrub_log_lines(ws.logs.clone(), values.clone()))
+    match ws.outcome {
+        StepOutcome.Ok => (),
+        StepOutcome.Failed => {
+            return failed(mut runtime, plan, life, mill.env.LifecycleAction.PrepareFail, "workspace", logs)
+        }
+        StepOutcome.TimedOut => {
+            return timed_out(mut runtime, plan, life, mill.env.LifecycleAction.PrepareFail, "workspace", logs)
+        }
+        StepOutcome.Cancelled => return cancelled(mut runtime, plan, life, logs),
+    }
+
+    let prep: StepResult = runtime.run_prepare(StepRequest {
+        job_id: plan.job_id.clone(), attempt: plan.attempt,
+        steps: plan.profile.prepare.clone(), env: injected.clone(),
+    })
+    logs = append_logs(logs, scrub_log_lines(prep.logs.clone(), values.clone()))
+    match prep.outcome {
+        StepOutcome.Ok => {
+            match mill.env.advance(life, mill.env.LifecycleAction.PrepareOk) {
+                Option.Some { value: v } => life = v,
+                Option.None => (),
+            }
+        }
+        StepOutcome.Failed => {
+            return failed(mut runtime, plan, life, mill.env.LifecycleAction.PrepareFail, "prepare", logs)
+        }
+        StepOutcome.TimedOut => {
+            return timed_out(mut runtime, plan, life, mill.env.LifecycleAction.PrepareFail, "prepare", logs)
+        }
+        StepOutcome.Cancelled => return cancelled(mut runtime, plan, life, logs),
+    }
+
+    let started: StepResult = runtime.run_start(StartRequest {
+        job_id: plan.job_id.clone(), attempt: plan.attempt,
+        services: plan.profile.services.clone(), commands: plan.profile.start.clone(),
+        env: injected.clone(),
+    })
+    logs = append_logs(logs, scrub_log_lines(started.logs.clone(), values.clone()))
+    match started.outcome {
+        StepOutcome.Ok => {
+            match mill.env.advance(life, mill.env.LifecycleAction.StartOk) {
+                Option.Some { value: v } => life = v,
+                Option.None => (),
+            }
+        }
+        StepOutcome.Failed => {
+            let step: str = if started.failing_step_class.is_empty() {
+                "start"
+            } else {
+                started.failing_step_class.clone()
+            }
+            return failed(mut runtime, plan, life, mill.env.LifecycleAction.StartFail, step, logs)
+        }
+        StepOutcome.TimedOut => {
+            let step: str = if started.failing_step_class.is_empty() {
+                "start"
+            } else {
+                started.failing_step_class.clone()
+            }
+            return timed_out(mut runtime, plan, life, mill.env.LifecycleAction.StartFail, step, logs)
+        }
+        StepOutcome.Cancelled => return cancelled(mut runtime, plan, life, logs),
+    }
+
+    let health: StepResult = runtime.check_health(HealthRequest {
+        job_id: plan.job_id.clone(), attempt: plan.attempt,
+        healthcheck: plan.profile.healthcheck.clone(), env: injected.clone(),
+    })
+    logs = append_logs(logs, scrub_log_lines(health.logs.clone(), values.clone()))
+    match health.outcome {
+        StepOutcome.Ok => {
+            match mill.env.advance(life, mill.env.LifecycleAction.HealthcheckOk) {
+                Option.Some { value: v } => life = v,
+                Option.None => (),
+            }
+        }
+        StepOutcome.Failed => {
+            return failed(mut runtime, plan, life, mill.env.LifecycleAction.HealthcheckFail, "healthcheck", logs)
+        }
+        StepOutcome.TimedOut => {
+            return timed_out(mut runtime, plan, life, mill.env.LifecycleAction.HealthcheckFail, "healthcheck", logs)
+        }
+        StepOutcome.Cancelled => return cancelled(mut runtime, plan, life, logs),
+    }
+
+    let cache_seeded: bool = false
+    if plan.trusted {
+        match plan.cache_key.clone() {
+            Option.Some { value: _ } => {
+                match mill.env.seed_cache(plan.cache_inputs.clone(), mill.env.CacheSource.Prepare) {
+                    Option.Some { value: _ } => cache_seeded = true,
+                    Option.None => cache_seeded = false,
+                }
+            }
+            Option.None => (),
+        }
+    }
+    RunOutcome.Ready { info: ReadyInfo {
+        job_id: plan.job_id.clone(), attempt: plan.attempt,
+        masked_env: plan.masked_env.clone(), logs: logs,
+        cache_key: plan.cache_key.clone(), cache_seeded: cache_seeded,
+        lifecycle: life,
+    } }
+}
+
+/// Cleans up a ready environment exactly once; a second call is a no-op returning None.
+pub fn cleanup_after_ready<R: Runtime>(mut runtime: R, job_id: str, attempt: u64,
+    life: mill.env.Lifecycle) -> Option<mill.env.Lifecycle> {
+    let next: mill.env.Lifecycle = match mill.env.advance(life, mill.env.LifecycleAction.Cleanup) {
+        Option.Some { value: v } => v,
+        Option.None => return Option.None,
+    }
+    runtime.cleanup(CleanupRequest { job_id: job_id.clone(), attempt: attempt, reason: "ready" })
+    Option.Some { value: next }
+}
+
+/// Runs the environment and, only when it is `Ready` (healthcheck passed), invokes the stage
+/// exec before cleaning up exactly once. Used to verify no model/stage call happens on failure.
+pub fn run_with_stage<R: Runtime>(mut runtime: R, plan: EnvPlan,
+    values: Vec<mill.env.SecretValue>) -> RunOutcome {
+    let outcome: RunOutcome = run_environment(mut runtime, plan.clone(), values.clone())
+    match outcome {
+        RunOutcome.Ready { info } => {
+            if !mill.env.model_call_allowed(info.lifecycle) {
+                return RunOutcome.EnvironmentFailed {
+                    failing_step_class: "lifecycle",
+                    logs: info.logs.clone(),
+                    lifecycle: info.lifecycle,
+                }
+            }
+            let injected_opt: Option<Vec<mill.env.ResolvedEntry>> =
+                mill.env.inject_resolved(plan.resolved.clone(), values.clone())
+            let .Some { value: injected } = injected_opt else {
+                let cleaned: mill.env.Lifecycle = cleanup_after(
+                    mut runtime, plan.job_id.clone(), plan.attempt, info.lifecycle, "secret_injection")
+                return RunOutcome.EnvironmentFailed {
+                    failing_step_class: "secret_injection",
+                    logs: info.logs.clone(), lifecycle: cleaned,
+                }
+            }
+            let exec_res: StepResult = runtime.exec(ExecRequest {
+                job_id: plan.job_id.clone(), attempt: plan.attempt,
+                command: "stage", env: injected,
+            })
+            let logs: Vec<str> = append_logs(info.logs.clone(), scrub_log_lines(exec_res.logs.clone(), values.clone()))
+            let cleaned: mill.env.Lifecycle = match cleanup_after_ready(
+                mut runtime, plan.job_id.clone(), plan.attempt, info.lifecycle) {
+                Option.Some { value: v } => v,
+                Option.None => info.lifecycle,
+            }
+            if exec_res.outcome == StepOutcome.Ok {
+                RunOutcome.Ready { info: ReadyInfo {
+                    job_id: info.job_id.clone(), attempt: info.attempt,
+                    masked_env: info.masked_env.clone(), logs: logs,
+                    cache_key: info.cache_key.clone(), cache_seeded: info.cache_seeded,
+                    lifecycle: cleaned,
+                } }
+            } else {
+                RunOutcome.EnvironmentFailed {
+                    failing_step_class: "stage", logs: logs, lifecycle: cleaned,
+                }
+            }
+        }
+        other => other,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test/local fake runtime (records ordered events, injects failure/timeout/cancel).
+
+@derive(Eq, Show)
+pub struct FakeRuntime {
+    pub events: Vec<str>,
+    pub direct_logs: Vec<str>,
+    pub fail_at: str,
+    pub timeout_at: str,
+    pub cancel_at: str,
+    pub cleanup_count: u64,
+    pub killed_count: u64,
+    pub exec_count: u64,
+}
+
+pub fn fake_runtime_new() -> FakeRuntime {
+    FakeRuntime {
+        events: Vec.new<str>(),
+        direct_logs: Vec.new<str>(),
+        fail_at: "",
+        timeout_at: "",
+        cancel_at: "",
+        cleanup_count: 0u64,
+        killed_count: 0u64,
+        exec_count: 0u64,
+    }
+}
+
+priv fn fake_logs(env: Vec<mill.env.ResolvedEntry>, direct: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for line in direct { out.push(line.clone()) }
+    for entry in env {
+        if entry.secret {
+            out.push("injected=${entry.key}=${entry.value}")
+        }
+    }
+    out
+}
+
+priv fn fake_result(r: FakeRuntime, step: str, env: Vec<mill.env.ResolvedEntry>) -> StepResult {
+    let logs: Vec<str> = fake_logs(env, r.direct_logs.clone())
+    if r.cancel_at == step {
+        return StepResult { outcome: StepOutcome.Cancelled, failing_step_class: step.clone(), logs: logs }
+    }
+    if r.timeout_at == step {
+        return StepResult { outcome: StepOutcome.TimedOut, failing_step_class: step.clone(), logs: logs }
+    }
+    if r.fail_at == step {
+        return StepResult { outcome: StepOutcome.Failed, failing_step_class: step.clone(), logs: logs }
+    }
+    StepResult { outcome: StepOutcome.Ok, failing_step_class: "", logs: logs }
+}
+
+impl Runtime for FakeRuntime {
+    fn create_workspace(mut r: Self, req: WorkspaceRequest) -> StepResult {
+        r.events.push("workspace")
+        fake_result(r.clone(), "workspace", req.env)
+    }
+
+    fn run_prepare(mut r: Self, req: StepRequest) -> StepResult {
+        r.events.push("prepare")
+        fake_result(r.clone(), "prepare", req.env)
+    }
+
+    fn run_start(mut r: Self, req: StartRequest) -> StepResult {
+        let logs: Vec<str> = fake_logs(req.env.clone(), r.direct_logs.clone())
+        if req.services.len() > 0u64 || r.fail_at == "services" || r.timeout_at == "services" || r.cancel_at == "services" {
+            r.events.push("services")
+            if r.cancel_at == "services" {
+                return StepResult { outcome: StepOutcome.Cancelled, failing_step_class: "services", logs: logs }
+            }
+            if r.timeout_at == "services" {
+                return StepResult { outcome: StepOutcome.TimedOut, failing_step_class: "services", logs: logs }
+            }
+            if r.fail_at == "services" {
+                return StepResult { outcome: StepOutcome.Failed, failing_step_class: "services", logs: logs }
+            }
+        }
+        r.events.push("start")
+        if r.cancel_at == "start" {
+            return StepResult { outcome: StepOutcome.Cancelled, failing_step_class: "start", logs: logs }
+        }
+        if r.timeout_at == "start" {
+            return StepResult { outcome: StepOutcome.TimedOut, failing_step_class: "start", logs: logs }
+        }
+        if r.fail_at == "start" {
+            return StepResult { outcome: StepOutcome.Failed, failing_step_class: "start", logs: logs }
+        }
+        StepResult { outcome: StepOutcome.Ok, failing_step_class: "", logs: logs }
+    }
+
+    fn check_health(mut r: Self, req: HealthRequest) -> StepResult {
+        r.events.push("healthcheck")
+        fake_result(r.clone(), "healthcheck", req.env)
+    }
+
+    fn cleanup(mut r: Self, req: CleanupRequest) -> () {
+        let _ = req
+        r.cleanup_count += 1u64
+        r.events.push("cleanup")
+    }
+
+    fn exec(mut r: Self, req: ExecRequest) -> StepResult {
+        r.exec_count += 1u64
+        r.events.push("exec:${req.command}")
+        fake_result(r.clone(), "exec", req.env)
+    }
+
+    fn kill(mut r: Self, req: KillRequest) -> () {
+        let _ = req
+        r.killed_count += 1u64
+        r.events.push("kill")
+    }
+}

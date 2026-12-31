@@ -81,6 +81,7 @@ Read [`AGENTS.md`](../AGENTS.md) first. Then load only the context packet and ca
 | [`adr/0021-github-app-credential-boundary.md`](adr/0021-github-app-credential-boundary.md) | Pure GitHub App credential boundary contract, strict KMS/secret-ref grammar, TTL caps, lease/replay binding and signer capability gate |
 | [`adr/0022-github-app-manifest-and-label-mapping.md`](adr/0022-github-app-manifest-and-label-mapping.md) | Pure offline GitHub App manifest/provisioning-conversion and role bot label/trigger helpers (first ADR number not reserved by open branches) |
 | [`adr/0024-worker-job-payload-and-budget-admission.md`](adr/0024-worker-job-payload-and-budget-admission.md) | Worker protocol v2 lease-bound metadata payload and atomic claim budget admission |
+| [`adr/0025-environment-profile-runner.md`](adr/0025-environment-profile-runner.md) | Environment profile metadata, protocol v3 and worker lifecycle runner |
 
 ## Invariants and context packets
 

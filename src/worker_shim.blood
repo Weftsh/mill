@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 namespace mill.worker_shim
 
-// Minimal outbound worker client shim (`mill.worker_shim.main`) for the v1 worker runtime
-// protocol (ADR-0018, TRD-04). Connects with `http.WsConn.connect`/`connect_with_roots`, sends
+// Minimal outbound worker client shim (`mill.worker_shim.main`) for the worker runtime
+// protocol (ADR-0018, ADR-0024, ADR-0025, TRD-04/05). Connects with `http.WsConn.connect`/`connect_with_roots`, sends
 // hello/heartbeat/claim/ack/start/renew/complete and drives a `WorkerRuntime` trait stub.
 //
 // First slice only: the spy/stub runtime records prepare/start/cancel events and never runs a
@@ -43,6 +43,10 @@ pub struct WorkItem {
     pub environment_name: Option<str>,
     pub environment_profile_version: Option<str>,
     pub environment_profile_hash: Option<str>,
+    pub environment_profile_source: str,
+    pub environment_profile_trusted: bool,
+    pub environment_approval_sha: Option<str>,
+    pub environment_secret_refs: Vec<str>,
     pub secret_refs: Vec<str>,
     pub review_token_configured: bool,
     pub qa_token_configured: bool,
@@ -74,6 +78,12 @@ pub struct SpyRuntime {
     pub fail_start: bool,
     pub complete_after_secs: u64,
     pub completion: Option<Completion>,
+    pub env_fail_at: str,
+    pub env_timeout_at: str,
+    pub env_cancel_at: str,
+    pub env_cleanup_count: u64,
+    pub env_kill_count: u64,
+    pub env_exec_count: u64,
 }
 
 pub fn spy_runtime_new(supported: bool) -> SpyRuntime {
@@ -86,6 +96,12 @@ pub fn spy_runtime_new(supported: bool) -> SpyRuntime {
         fail_start: false,
         complete_after_secs: 0u64,
         completion: Option.Some { value: Completion { outcome: "succeeded", error_class: "" } },
+        env_fail_at: "",
+        env_timeout_at: "",
+        env_cancel_at: "",
+        env_cleanup_count: 0u64,
+        env_kill_count: 0u64,
+        env_exec_count: 0u64,
     }
 }
 
@@ -136,6 +152,120 @@ impl WorkerRuntime for SpyRuntime {
                 outcome: c.outcome.clone(), error_class: c.error_class.clone() } },
             Option.None => Option.None,
         }
+    }
+}
+
+priv fn spy_env_result(r: SpyRuntime, step: str, logs: Vec<str>) -> mill.env_runner.StepResult {
+    if r.env_cancel_at == step {
+        return mill.env_runner.StepResult { outcome: mill.env_runner.StepOutcome.Cancelled,
+            failing_step_class: step.clone(), logs: logs.clone() }
+    }
+    if r.env_timeout_at == step {
+        return mill.env_runner.StepResult { outcome: mill.env_runner.StepOutcome.TimedOut,
+            failing_step_class: step.clone(), logs: logs.clone() }
+    }
+    if r.env_fail_at == step {
+        return mill.env_runner.StepResult { outcome: mill.env_runner.StepOutcome.Failed,
+            failing_step_class: step.clone(), logs: logs.clone() }
+    }
+    mill.env_runner.StepResult { outcome: mill.env_runner.StepOutcome.Ok,
+        failing_step_class: "", logs: logs.clone() }
+}
+
+// Local/test-only environment runner adapter over SpyRuntime. It records env lifecycle events
+// and deterministic failure/timeout/cancel switches; the real rootless sandbox/OpenCode
+// adapter remains pending.
+impl mill.env_runner.Runtime for SpyRuntime {
+    fn create_workspace(mut r: Self, req: mill.env_runner.WorkspaceRequest) -> mill.env_runner.StepResult {
+        r.events.push("env_workspace")
+        spy_env_result(r.clone(), "workspace", Vec.new<str>())
+    }
+
+    fn run_prepare(mut r: Self, req: mill.env_runner.StepRequest) -> mill.env_runner.StepResult {
+        r.events.push("env_prepare")
+        spy_env_result(r.clone(), "prepare", Vec.new<str>())
+    }
+
+    fn run_start(mut r: Self, req: mill.env_runner.StartRequest) -> mill.env_runner.StepResult {
+        if req.services.len() > 0u64 { r.events.push("env_services") }
+        r.events.push("env_start")
+        spy_env_result(r.clone(), "start", Vec.new<str>())
+    }
+
+    fn check_health(mut r: Self, req: mill.env_runner.HealthRequest) -> mill.env_runner.StepResult {
+        r.events.push("env_healthcheck")
+        spy_env_result(r.clone(), "healthcheck", Vec.new<str>())
+    }
+
+    fn cleanup(mut r: Self, req: mill.env_runner.CleanupRequest) -> () {
+        let _ = req
+        r.env_cleanup_count += 1u64
+        r.events.push("env_cleanup")
+    }
+
+    fn exec(mut r: Self, req: mill.env_runner.ExecRequest) -> mill.env_runner.StepResult {
+        let _ = req
+        r.env_exec_count += 1u64
+        r.events.push("env_exec")
+        spy_env_result(r.clone(), "exec", Vec.new<str>())
+    }
+
+    fn kill(mut r: Self, req: mill.env_runner.KillRequest) -> () {
+        let _ = req
+        r.env_kill_count += 1u64
+        r.events.push("env_kill")
+    }
+}
+
+/// Builds the explicit (possibly empty) environment plan carried by one granted work item.
+/// Profile script content is not stored in this slice; the plan validates the explicit empty
+/// profile, trust/source metadata, and the union of project/token/profile secret names as the
+/// job injection plan (names only, never values).
+pub fn work_item_env_plan(item: WorkItem) -> Result<mill.env_runner.EnvPlan, mill.env_runner.PlanError> {
+    let combined: Vec<str> = Vec.new<str>()
+    for r in item.secret_refs.clone() { combined.push(r.clone()) }
+    for r in item.environment_secret_refs.clone() { combined.push(r.clone()) }
+    let norm: Vec<str> = match mill.env_runner.normalize_names(combined) {
+        Option.Some { value: v } => v,
+        Option.None => return Result.Err { error: mill.env_runner.PlanError.InvalidSecretName },
+    }
+    let cache: mill.env.CacheInputs = mill.env.cache_inputs(
+        item.repo_id.clone(), item.repo_id.clone(),
+        item.environment_profile_hash.clone() ?? "",
+        "",
+        item.head_sha.clone() ?? "",
+        "local",
+        "spy-runtime",
+    )
+    mill.env_runner.build_plan(mill.env_runner.PlanRequest {
+        job_id: item.job_id.clone(), attempt: item.attempt, explicit_profile: true,
+        profile: mill.env.empty_profile(), layers: Vec.new<Vec<mill.env.EnvEntry>>(),
+        available_secrets: norm.clone(), injection_plan: norm,
+        trusted: item.environment_profile_trusted,
+        profile_source: item.environment_profile_source.clone(),
+        cache_inputs: cache,
+    })
+}
+
+/// Runs workspace/env prepare/start/healthcheck for one work item. Returns None when Ready,
+/// otherwise the failure Completion (environment failure maps to
+/// `environment_failed/environment_failed`; cancellation maps to `cancelled/cancelled`).
+pub fn prepare_item_environment(mut runtime: SpyRuntime, item: WorkItem) -> Option<Completion> {
+    let plan: mill.env_runner.EnvPlan = match work_item_env_plan(item.clone()) {
+        Result.Ok { value: p } => p,
+        Result.Err { error: _ } => {
+            return Option.Some { value: Completion {
+                outcome: "environment_failed", error_class: "environment_failed" } }
+        }
+    };
+    match mill.env_runner.run_environment(mut runtime, plan, Vec.new<mill.env.SecretValue>()) {
+        mill.env_runner.RunOutcome.Ready { info: _ } => Option.None,
+        mill.env_runner.RunOutcome.EnvironmentFailed { failing_step_class: _, logs: _, lifecycle: _ } =>
+            Option.Some { value: Completion {
+                outcome: "environment_failed", error_class: "environment_failed" } },
+        mill.env_runner.RunOutcome.Cancelled { logs: _, lifecycle: _ } =>
+            Option.Some { value: Completion {
+                outcome: "cancelled", error_class: "cancelled" } },
     }
 }
 
@@ -212,6 +342,10 @@ pub fn client_grant(mut state: ClientState, granted: mill.worker.LeaseGranted, n
         max_time_seconds: granted.max_time_seconds, environment_name: granted.environment_name.clone(),
         environment_profile_version: granted.environment_profile_version.clone(),
         environment_profile_hash: granted.environment_profile_hash.clone(),
+        environment_profile_source: granted.environment_profile_source.clone(),
+        environment_profile_trusted: granted.environment_profile_trusted,
+        environment_approval_sha: granted.environment_approval_sha.clone(),
+        environment_secret_refs: granted.environment_secret_refs.clone(),
         secret_refs: granted.secret_refs.clone(),
         review_token_configured: granted.review_token_configured,
         qa_token_configured: granted.qa_token_configured,
@@ -720,6 +854,18 @@ pub fn main() -> u8 needs {
     if std.sys.Env.var("WEFT_WORKER_STUB_FAIL_PREPARE") is Option.Some { value } {
         if value == "1" { mut_runtime.fail_prepare = true }
     }
+    match std.sys.Env.var("WEFT_WORKER_STUB_ENV_FAIL") {
+        Option.Some { value: v } => mut_runtime.env_fail_at = v,
+        Option.None => (),
+    }
+    match std.sys.Env.var("WEFT_WORKER_STUB_ENV_TIMEOUT") {
+        Option.Some { value: v } => mut_runtime.env_timeout_at = v,
+        Option.None => (),
+    }
+    match std.sys.Env.var("WEFT_WORKER_STUB_ENV_CANCEL") {
+        Option.Some { value: v } => mut_runtime.env_cancel_at = v,
+        Option.None => (),
+    }
     let supported: bool = mut_runtime.supported()
     let caps: Vec<mill.worker.Capability> = default_capabilities(supported)
     provide {
@@ -940,27 +1086,10 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                                                 }
                                               }
                                               Option.None => {
-                                            let prepared: bool = runtime.prepare(item.clone())
-                                            std.sys.Stdio.eprintln(shim_runtime_log(
-                                                "runtime_prepare", item.job_id.clone(),
-                                                if prepared { "ok" } else { "failed" }))
-                                            if !prepared {
-                                                let done: Completion = Completion {
-                                                    outcome: "failed", error_class: "sandbox_failed" }
-                                                if client_on_completing(
-                                                    mut mut_state, item.job_id.clone(), item.attempt, done.clone()) {
-                                                    let frame: mill.worker.LeaseComplete = mill.worker.LeaseComplete {
-                                                        v: mill.worker.PROTOCOL_VERSION, r#type: "lease_complete",
-                                                        worker_id: cfg.worker_id.clone(), connection_epoch: mut_state.connection_epoch,
-                                                        job_id: item.job_id.clone(), attempt: item.attempt,
-                                                        outcome: done.outcome.clone(), error_class: done.error_class.clone(),
-                                                    }
-                                                    if !send_json(mut conn, frame) { connected = false }
-                                                }
-                                            } else if client_on_prepared(mut mut_state, item.job_id.clone(), item.attempt) {
-                                                if resumed_running {
-                                                    // Server job is already running: restart runtime
-                                                    // locally without a new lease_start.
+                                            if resumed_running {
+                                                // Resumed already-running server job: skip re-prepare
+                                                // and restart runtime locally without lease_start.
+                                                if client_on_prepared(mut mut_state, item.job_id.clone(), item.attempt) {
                                                     match client_on_started(mut mut_state, item.job_id.clone(), item.attempt, now) {
                                                         Option.Some { value: started_item } => {
                                                             let started_ok: bool = runtime.start(started_item.clone())
@@ -985,13 +1114,57 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                                                         }
                                                         Option.None => (),
                                                     }
-                                                } else {
-                                                    let start: mill.worker.LeaseStart = mill.worker.LeaseStart {
-                                                        v: mill.worker.PROTOCOL_VERSION, r#type: "lease_start",
-                                                        worker_id: cfg.worker_id.clone(), connection_epoch: mut_state.connection_epoch,
-                                                        job_id: item.job_id.clone(), attempt: item.attempt,
+                                                }
+                                            } else {
+                                                // Workspace/sandbox prepare, then env prepare/services/
+                                                // start/healthcheck; lease_start only when env is Ready.
+                                                let prepared: bool = runtime.prepare(item.clone())
+                                                std.sys.Stdio.eprintln(shim_runtime_log(
+                                                    "runtime_prepare", item.job_id.clone(),
+                                                    if prepared { "ok" } else { "failed" }))
+                                                if !prepared {
+                                                    let done: Completion = Completion {
+                                                        outcome: "failed", error_class: "sandbox_failed" }
+                                                    if client_on_completing(
+                                                        mut mut_state, item.job_id.clone(), item.attempt, done.clone()) {
+                                                        let frame: mill.worker.LeaseComplete = mill.worker.LeaseComplete {
+                                                            v: mill.worker.PROTOCOL_VERSION, r#type: "lease_complete",
+                                                            worker_id: cfg.worker_id.clone(), connection_epoch: mut_state.connection_epoch,
+                                                            job_id: item.job_id.clone(), attempt: item.attempt,
+                                                            outcome: done.outcome.clone(), error_class: done.error_class.clone(),
+                                                        }
+                                                        if !send_json(mut conn, frame) { connected = false }
                                                     }
-                                                    let _ = send_json(mut conn, start)
+                                                } else {
+                                                    match prepare_item_environment(mut runtime, item.clone()) {
+                                                        Option.Some { value: env_done } => {
+                                                            std.sys.Stdio.eprintln(shim_runtime_log(
+                                                                "env_prepare", item.job_id.clone(),
+                                                                if env_done.error_class == "environment_failed" { "failed" } else { "cancelled" }))
+                                                            if client_on_completing(
+                                                                mut mut_state, item.job_id.clone(), item.attempt, env_done.clone()) {
+                                                                let frame: mill.worker.LeaseComplete = mill.worker.LeaseComplete {
+                                                                    v: mill.worker.PROTOCOL_VERSION, r#type: "lease_complete",
+                                                                    worker_id: cfg.worker_id.clone(), connection_epoch: mut_state.connection_epoch,
+                                                                    job_id: item.job_id.clone(), attempt: item.attempt,
+                                                                    outcome: env_done.outcome.clone(), error_class: env_done.error_class.clone(),
+                                                                }
+                                                                if !send_json(mut conn, frame) { connected = false }
+                                                            }
+                                                        }
+                                                        Option.None => {
+                                                            std.sys.Stdio.eprintln(shim_runtime_log(
+                                                                "env_prepare", item.job_id.clone(), "ok"))
+                                                            if client_on_prepared(mut mut_state, item.job_id.clone(), item.attempt) {
+                                                                let start: mill.worker.LeaseStart = mill.worker.LeaseStart {
+                                                                    v: mill.worker.PROTOCOL_VERSION, r#type: "lease_start",
+                                                                    worker_id: cfg.worker_id.clone(), connection_epoch: mut_state.connection_epoch,
+                                                                    job_id: item.job_id.clone(), attempt: item.attempt,
+                                                                }
+                                                                let _ = send_json(mut conn, start)
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }
                                               }

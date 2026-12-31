@@ -53,6 +53,7 @@ REQUIRED_TABLES = {
     "posthog_project_mapping",
     "posthog_issue_mapping",
     "repo_environment_meta",
+    "repo_environment_secret_ref",
     "setup_run_meta",
     "workspace_billing",
     "stripe_webhook_event",
@@ -165,6 +166,11 @@ REQUIRED_COLUMNS = {
     "repo_environment_meta": {
         "workspace_id", "project_id", "repo_id", "profile_hash", "profile_version",
         "last_test_status", "last_test_at", "error_class", "metadata", "updated_at",
+        "profile_id", "profile_source", "source_commit", "trusted", "approval_sha",
+        "cache_key",
+    },
+    "repo_environment_secret_ref": {
+        "workspace_id", "project_id", "repo_id", "position", "ref_name",
     },
     "setup_run_meta": {
         "id", "workspace_id", "project_id", "repo_id", "job_id", "server_id", "attempt",
@@ -1818,6 +1824,143 @@ DELETE FROM job WHERE id = 'job_chain_tmp';
 
     checks.record("worker job payload metadata and budget reservation link constraints", worker_job_payload_constraints)
 
+    def environment_profile_metadata_constraints() -> str:
+        psql.run(
+            """
+INSERT INTO repo_environment_meta (
+    workspace_id, project_id, repo_id, profile_id, profile_version, profile_hash,
+    profile_source, source_commit, trusted, approval_sha, cache_key
+) VALUES (
+    'ws_test', 'proj_test', 'repo_test', 'node-ts', 'v9',
+    repeat('d', 64), 'default_branch', repeat('1', 40), true, NULL, repeat('e', 64)
+);
+INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name)
+VALUES
+    ('ws_test', 'proj_test', 'repo_test', 0, 'kms://weft/node-build'),
+    ('ws_test', 'proj_test', 'repo_test', 1, 'secret-ref://workspace/database-url'),
+    ('ws_test', 'proj_test', 'repo_test', 2, 'worker:projects/app/token');
+"""
+        )
+        for statement, code, label in [
+            (
+                "UPDATE repo_environment_meta SET profile_hash = NULL WHERE repo_id = 'repo_test'",
+                "check_violation",
+                "profile version without hash accepted",
+            ),
+            (
+                "UPDATE repo_environment_meta SET profile_source = NULL WHERE repo_id = 'repo_test'",
+                "check_violation",
+                "profile version without source accepted",
+            ),
+            (
+                "UPDATE repo_environment_meta SET profile_source = 'other' WHERE repo_id = 'repo_test'",
+                "check_violation",
+                "invalid profile source accepted",
+            ),
+            (
+                "UPDATE repo_environment_meta SET source_commit = 'ABC' WHERE repo_id = 'repo_test'",
+                "check_violation",
+                "short/non-hex source commit accepted",
+            ),
+            (
+                "UPDATE repo_environment_meta SET cache_key = repeat('a', 63) WHERE repo_id = 'repo_test'",
+                "check_violation",
+                "short cache key accepted",
+            ),
+            (
+                "UPDATE repo_environment_meta SET profile_source = 'pr_head', trusted = true, approval_sha = NULL WHERE repo_id = 'repo_test'",
+                "check_violation",
+                "trusted PR head without approval_sha accepted",
+            ),
+            (
+                "UPDATE repo_environment_meta SET trusted = false, approval_sha = repeat('2', 40) WHERE repo_id = 'repo_test'",
+                "check_violation",
+                "untrusted profile with approval_sha accepted",
+            ),
+            (
+                "UPDATE repo_environment_meta SET approval_sha = repeat('2', 40) WHERE repo_id = 'repo_test' AND profile_source = 'default_branch'",
+                "check_violation",
+                "default-branch profile with PR approval_sha accepted",
+            ),
+            (
+                "INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_version, profile_hash, profile_source, trusted) "
+                "VALUES ('ws_test', 'proj_test', 'repo_test', 'v9', repeat('d', 64), 'default_branch', true)",
+                "unique_violation",
+                "duplicate repo environment metadata accepted",
+            ),
+            (
+                "INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name) "
+                "VALUES ('ws_test', 'proj_test', 'repo_test', 3, 'worker:ghp_placeholder')",
+                "check_violation",
+                "secret-shaped reference name accepted",
+            ),
+            (
+                "INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name) "
+                "VALUES ('ws_test', 'proj_test', 'repo_test', 3, 'worker:../escape')",
+                "check_violation",
+                "traversal reference name accepted",
+            ),
+            (
+                "INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name) "
+                "VALUES ('ws_test', 'proj_test', 'repo_test', 0, 'kms://weft/other')",
+                "unique_violation",
+                "duplicate secret ref position accepted",
+            ),
+            (
+                "INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name) "
+                "VALUES ('ws_test', 'proj_test', 'repo_test', 1, 'kms://weft/node-build')",
+                "unique_violation",
+                "duplicate secret ref name accepted",
+            ),
+            (
+                "INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name) "
+                "VALUES ('ws_test', 'proj_test', 'repo_test', 64, 'kms://weft/over-cap')",
+                "check_violation",
+                "out-of-range secret ref position accepted",
+            ),
+            (
+                "INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name) "
+                "VALUES ('ws_test', 'proj_test2', 'repo_test', 3, 'kms://weft/wrong-project')",
+                "foreign_key_violation",
+                "secret ref through mismatched project accepted",
+            ),
+            (
+                "INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name) "
+                "VALUES ('ws_other', 'proj_other', 'repo_test', 3, 'kms://weft/cross')",
+                "foreign_key_violation",
+                "cross-tenant secret ref accepted",
+            ),
+        ]:
+            psql.run(expect_failure_block(statement, code, label))
+        # A trusted PR-head profile requires approval_sha; untrusted PR head must be empty.
+        psql.run(
+            "UPDATE repo_environment_meta SET profile_source = 'pr_head', approval_sha = repeat('1', 40) "
+            "WHERE workspace_id = 'ws_test' AND repo_id = 'repo_test';"
+        )
+        psql.run(expect_failure_block(
+            "UPDATE repo_environment_meta SET trusted = false WHERE workspace_id = 'ws_test' AND repo_id = 'repo_test'",
+            "check_violation",
+            "untrusted PR head with approval_sha accepted",
+        ))
+        state = psql.scalar(
+            "SELECT trusted || ':' || profile_source || ':' || coalesce(approval_sha, '') FROM repo_environment_meta "
+            "WHERE workspace_id = 'ws_test' AND repo_id = 'repo_test';"
+        )
+        if state != f"true:pr_head:{'1' * 40}":
+            raise CheckFailure(f"PR-head metadata update state wrong: {state}")
+        # Delete meta row cascades secret refs.
+        psql.run(
+            "DELETE FROM repo_environment_meta WHERE workspace_id = 'ws_test' AND repo_id = 'repo_test';"
+        )
+        refs_left = psql.scalar(
+            "SELECT count(*) FROM repo_environment_secret_ref WHERE workspace_id = 'ws_test' AND repo_id = 'repo_test';"
+        )
+        if refs_left != "0":
+            raise CheckFailure(f"secret refs survived metadata delete: {refs_left}")
+        return "environment profile metadata coherence/trust/approval checks, ordered bounded strict secret refs, composite FKs and cascade enforced"
+
+    checks.record("environment profile metadata and secret-reference constraints", environment_profile_metadata_constraints)
+
     def capacity_drop() -> str:
         psql.run(
             """
@@ -1892,8 +2035,8 @@ VALUES ('job_bad_fk', 'ws_test', 'proj_test', 'repo_missing',
 INSERT INTO posthog_issue_mapping (
     workspace_id, project_id, repo_id, mapping_key, posthog_issue_id
 ) VALUES ('ws_test', 'proj_test', 'repo_test', 'scoped-map-ok', 'ph-scoped-ok');
-INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_version)
-VALUES ('ws_test', 'proj_test', 'repo_test', 'profile-scoped-ok');
+INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_version, profile_hash, profile_source, trusted)
+VALUES ('ws_test', 'proj_test', 'repo_test', 'profile-scoped-ok', repeat('a', 64), 'default_branch', true);
 INSERT INTO setup_run_meta (workspace_id, project_id, repo_id, purpose, status)
 VALUES ('ws_test', 'proj_test', 'repo_test', 'setup', 'succeeded');
 INSERT INTO delivery (delivery_id, workspace_id, project_id, repository_id, source)
@@ -1912,8 +2055,8 @@ INSERT INTO posthog_issue_mapping (
             (
                 "repo_environment_meta names non-owning project",
                 """
-INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_version)
-VALUES ('ws_test', 'proj_test2', 'repo_test', 'profile-bad')
+INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_version, profile_hash, profile_source)
+VALUES ('ws_test', 'proj_test2', 'repo_test', 'profile-bad', repeat('b', 64), 'default_branch')
 """,
             ),
             (
@@ -2103,8 +2246,8 @@ INSERT INTO posthog_issue_mapping (
             (
                 "repo_environment_meta references other-workspace repo",
                 """
-INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_version)
-VALUES ('ws_other', 'proj_other', 'repo_test', 'profile-v1')
+INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_version, profile_hash, profile_source)
+VALUES ('ws_other', 'proj_other', 'repo_test', 'profile-v1', repeat('c', 64), 'default_branch')
 """,
             ),
             (

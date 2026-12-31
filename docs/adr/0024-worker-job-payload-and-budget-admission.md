@@ -9,6 +9,12 @@ depends_on: [ADR-0001, ADR-0002, ADR-0006, ADR-0009, ADR-0018, TRD-04, TRD-05, T
 
 # ADR-0024: Lease-bound worker job payload and atomic budget admission
 
+> Follow-up: `ADR-0025` bumps the wire protocol to **v3** (v1/v2 rejected) adding
+> metadata-only environment profile source/trust/approval and sorted environment-profile
+> secret names, migration `0009_environment_profile_metadata.sql`, and the worker
+> environment-profile lifecycle runner built on `src/env.blood`. The v2 payload/budget
+> decisions below remain the foundation.
+
 ## Context
 
 `ADR-0018` built the worker runtime v1 WebSocket protocol, gateway, store and shim, but the
@@ -25,7 +31,8 @@ harnesses apply all available migrations in sorted order, preserving GitHub App 
 
 ## Decision
 
-- **Protocol v2 is a breaking version bump.** `PROTOCOL_VERSION` is `2`. Parsers are strict
+- **Protocol v2 is a breaking version bump.** `PROTOCOL_VERSION` was `2` in this slice
+  (now `3` after `ADR-0025`; v1/v2 frames are rejected as `unsupported_version`). Parsers are strict
   (unknown/duplicate top-level keys rejected, bounded fields, and raw-JSON shape validation
   rejects unknown, duplicate, missing or non-string keys nested inside every `model_chain`
   entry), so additive fields to `lease_granted`
@@ -168,12 +175,15 @@ script changes are made.
 
 ## Pending
 
-Real sandbox/OpenCode runtime adapter, worker credential broker/secret-store value
-resolution and consumption of the expanded payload, environment profile runner,
-durable local worker state/reconnect reconciliation across restart, worker usage reporting
-and late-usage reconciliation, head-of-line scheduler starvation mitigation, the
-intake/scheduler producer for `budget_reserve_micro_usd`, caps, `job_model_chain` and
-`environment_name` (new jobs fail closed until populated), and production gateway TLS/rate
-limiting. Migrations `0001`-`0008` are contiguous on merged main; the harnesses apply sorted
-migrations dynamically and preserve both the GitHub App onboarding (`0007`) and worker job
-payload (`0008`) schema slices.
+Real sandbox/OpenCode runtime adapter; worker credential broker/secret-store value
+resolution and consumption of the expanded payload; environment profile runner pending
+items are tracked in `ADR-0025` (protocol v3 metadata and fake/local runner slice now
+exist; profile content/source fetch, real rootless runtime, GitHub fork/approval ingestion
+and shared cache persistence still pending); durable local worker state/reconnect
+reconciliation across restart; worker usage reporting and late-usage reconciliation;
+head-of-line scheduler starvation mitigation; the intake/scheduler producer for
+`budget_reserve_micro_usd`, caps, `job_model_chain` and `environment_name` (new jobs fail
+closed until populated); and production gateway TLS/rate limiting. Migrations
+`0001`-`0009` are contiguous on merged main; the harnesses apply sorted migrations
+dynamically and preserve GitHub App onboarding (`0007`), worker job payload (`0008`) and
+environment profile metadata (`0009`).

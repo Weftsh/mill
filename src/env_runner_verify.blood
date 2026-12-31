@@ -1,0 +1,606 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.env_runner
+
+// Offline verification for the environment-profile runner slice (ADR-0025, TRD-05,
+// INV-ENV-1..4). Uses the pure `mill.env` layering/resolution core and the test-only
+// `FakeRuntime`. Live worker/gateway behavior is exercised by scripts/testing/postgres_worker.py.
+
+priv const SECRET_NAME: str = "secret-ref://workspace/db"
+priv const SECRET_VALUE: str = "runner-sentinel-secret-value-0123456789"
+
+priv fn secret_values() -> Vec<mill.env.SecretValue> {
+    [mill.env.SecretValue { name: SECRET_NAME.clone(), value: SECRET_VALUE.clone() }].to_vec()
+}
+
+priv fn cache_inputs(a: str) -> mill.env.CacheInputs {
+    mill.env.cache_inputs(
+        "Weftsh/mill", "ws_a", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "x86_64", a,
+    )
+}
+
+priv fn full_profile() -> mill.env.Profile {
+    mill.env.Profile {
+        prepare: ["pnpm install --frozen-lockfile"].to_vec(),
+        start: ["pnpm dev"].to_vec(),
+        healthcheck: "http://localhost:3000/health",
+        env: [
+            mill.env.literal_entry("NODE_ENV", "test"),
+            mill.env.secret_entry("DATABASE_URL", SECRET_NAME),
+        ].to_vec(),
+        services: ["db"].to_vec(),
+        network: ["registry.npmjs.org"].to_vec(),
+    }
+}
+
+priv fn literal_profile() -> mill.env.Profile {
+    mill.env.Profile {
+        prepare: ["echo prepare"].to_vec(),
+        start: ["echo start"].to_vec(),
+        healthcheck: "http://localhost:3000/health",
+        env: [mill.env.literal_entry("NODE_ENV", "test")].to_vec(),
+        services: Vec.new<str>(),
+        network: Vec.new<str>(),
+    }
+}
+
+priv fn empty_profile() -> mill.env.Profile {
+    mill.env.empty_profile()
+}
+
+priv fn request_for(profile: mill.env.Profile, trusted: bool, source: str,
+    available: Vec<str>, injection: Vec<str>, explicit: bool) -> PlanRequest {
+    PlanRequest {
+        job_id: "job_1", attempt: 1u64, explicit_profile: explicit,
+        profile: profile.clone(), layers: Vec.new(),
+        available_secrets: available.clone(), injection_plan: injection.clone(),
+        trusted: trusted, profile_source: source.clone(), cache_inputs: cache_inputs("sha256:img"),
+    }
+}
+
+priv fn trusted_plan(profile: mill.env.Profile) -> EnvPlan {
+    match build_plan(request_for(profile,
+        true, "default_branch",
+        [SECRET_NAME].to_vec(), [SECRET_NAME].to_vec(), true)) {
+        Result.Ok { value: p } => p,
+        Result.Err { error: _ } => {
+            assert false
+            EnvPlan {
+                job_id: "", attempt: 1u64, profile: empty_profile(),
+                resolved: mill.env.ResolvedProfile { env: Vec.new(), secrets: Vec.new() },
+                injection_plan: Vec.new(), masked_env: Vec.new(), trusted: false,
+                profile_source: "", cache_key: Option.None,
+                cache_inputs: cache_inputs(""),
+            }
+        }
+    }
+}
+
+priv fn literal_plan(trusted: bool, source: str) -> EnvPlan {
+    match build_plan(request_for(literal_profile(), trusted, source.clone(),
+        Vec.new<str>(), Vec.new<str>(), true)) {
+        Result.Ok { value: p } => p,
+        Result.Err { error: _ } => {
+            assert false
+            trusted_plan(empty_profile())
+        }
+    }
+}
+
+test "pure plan merges explicit env layers last-wins, masks secrets and validates injection plan" {
+    let base: Vec<mill.env.EnvEntry> = [
+        mill.env.literal_entry("NODE_ENV", "from-base"),
+        mill.env.literal_entry("API_BASE", "https://api.example"),
+    ].to_vec()
+    let override_layer: Vec<mill.env.EnvEntry> = [
+        mill.env.literal_entry("API_BASE", "https://override.example"),
+    ].to_vec()
+    let req: PlanRequest = request_for(full_profile(), true, "default_branch",
+        [SECRET_NAME].to_vec(), [SECRET_NAME].to_vec(), true)
+    req.layers = [base, override_layer].to_vec()
+    let plan: EnvPlan = match build_plan(req) {
+        Result.Ok { value: p } => p,
+        Result.Err { error: _ } => { assert false; trusted_plan(empty_profile()) }
+    }
+    assert plan.resolved.env.len() == 3u64
+    let saw_db_secret: bool = false
+    let saw_override: bool = false
+    let saw_node: bool = false
+    for i: u64 in 0u64..plan.resolved.env.len() {
+        let e = plan.resolved.env[i]
+        if e.key == "NODE_ENV" {
+            match e.value {
+                mill.env.EnvValue.Literal { value } => assert value == "test",
+                _ => assert false,
+            }
+            saw_node = true
+        }
+        if e.key == "API_BASE" {
+            match e.value {
+                mill.env.EnvValue.Literal { value } => assert value == "https://override.example",
+                _ => assert false,
+            }
+            saw_override = true
+        }
+        if e.key == "DATABASE_URL" {
+            match e.value {
+                mill.env.EnvValue.Secret { name } => assert name == SECRET_NAME,
+                _ => assert false,
+            }
+            saw_db_secret = true
+        }
+    }
+    assert saw_node && saw_override && saw_db_secret
+    assert plan.masked_env.len() == 3u64
+    let masked_has_placeholder: bool = false
+    for line in plan.masked_env.clone() {
+        assert !line.contains(SECRET_VALUE)
+        if line.contains("DATABASE_URL") && line.contains("***") { masked_has_placeholder = true }
+    }
+    assert masked_has_placeholder
+    // Secret references stay names only; resolution never invents values.
+    assert plan.resolved.secrets.len() == 1u64 && plan.resolved.secrets[0u64] == SECRET_NAME
+}
+
+test "explicit empty profile succeeds while a non-explicit plan is rejected" {
+    let empty: mill.env.Profile = empty_profile()
+    let req: PlanRequest = request_for(empty, true, "default_branch",
+        Vec.new<str>(), Vec.new<str>(), true)
+    match build_plan(req) {
+        Result.Ok { value: plan } => {
+            assert plan.resolved.env.len() == 0u64
+            assert plan.masked_env.len() == 0u64
+            assert plan.cache_key is Option.Some { .. }
+        }
+        Result.Err { error: _ } => assert false,
+    }
+    let bad: PlanRequest = request_for(empty_profile(), true, "default_branch",
+        Vec.new<str>(), Vec.new<str>(), false)
+    assert build_plan(bad) == Result.Err { error: PlanError.NotExplicit }
+}
+
+test "ready lifecycle runs workspace, prepare, services, start, healthcheck in order and caches only trusted prepare" {
+    let plan: EnvPlan = trusted_plan(full_profile())
+    let rt: FakeRuntime = fake_runtime_new()
+    let out: RunOutcome = run_environment(mut rt, plan.clone(), secret_values())
+    match out {
+        RunOutcome.Ready { info } => {
+            assert info.job_id == "job_1" && info.attempt == 1u64
+            assert info.lifecycle.phase == mill.env.Phase.Running
+            assert !info.lifecycle.cleaned
+            assert info.cache_key is Option.Some { .. }
+            assert info.cache_seeded
+            assert info.logs.len() == 4u64
+            for line in info.logs.clone() { assert !line.contains(SECRET_VALUE) }
+        }
+        _ => assert false,
+    }
+    assert rt.events.len() == 5u64
+    assert rt.events[0u64] == "workspace"
+    assert rt.events[1u64] == "prepare"
+    assert rt.events[2u64] == "services"
+    assert rt.events[3u64] == "start"
+    assert rt.events[4u64] == "healthcheck"
+    assert rt.cleanup_count == 0u64
+    // Cleanup after ready is exactly once; a second call is a no-op.
+    let cleaned: Option<mill.env.Lifecycle> = cleanup_after_ready(mut rt, "job_1", 1u64,
+        mill.env.Lifecycle { phase: mill.env.Phase.Running, cleaned: false })
+    assert cleaned is Option.Some { .. }
+    let again: Option<mill.env.Lifecycle> = cleanup_after_ready(mut rt, "job_1", 1u64,
+        mill.env.Lifecycle { phase: mill.env.Phase.Running, cleaned: true })
+    assert again is Option.None
+    assert rt.cleanup_count == 1u64
+    assert rt.events[5u64] == "cleanup"
+}
+
+test "failure at workspace, prepare, services, start and healthcheck stops forward work and cleans exactly once" {
+    // workspace
+    let rt_ws: FakeRuntime = fake_runtime_new()
+    rt_ws.fail_at = "workspace"
+    let out_ws: RunOutcome = run_environment(mut rt_ws, trusted_plan(full_profile()), secret_values())
+    match out_ws {
+        RunOutcome.EnvironmentFailed { failing_step_class, lifecycle, .. } => {
+            assert failing_step_class == "workspace"
+            assert lifecycle.phase == mill.env.Phase.EnvironmentFailed && lifecycle.cleaned
+        }
+        _ => assert false,
+    }
+    assert rt_ws.events == ["workspace", "cleanup"].to_vec()
+    assert rt_ws.cleanup_count == 1u64
+
+    // prepare
+    let rt_p: FakeRuntime = fake_runtime_new()
+    rt_p.fail_at = "prepare"
+    let out_p: RunOutcome = run_environment(mut rt_p, trusted_plan(full_profile()), secret_values())
+    match out_p {
+        RunOutcome.EnvironmentFailed { failing_step_class, lifecycle, .. } => {
+            assert failing_step_class == "prepare"
+            assert lifecycle.phase == mill.env.Phase.EnvironmentFailed && lifecycle.cleaned
+        }
+        _ => assert false,
+    }
+    assert rt_p.events == ["workspace", "prepare", "cleanup"].to_vec()
+    assert rt_p.cleanup_count == 1u64
+    assert !rt_p.events[0u64].contains("healthcheck")
+
+    // services
+    let rt_sv: FakeRuntime = fake_runtime_new()
+    rt_sv.fail_at = "services"
+    let out_sv: RunOutcome = run_environment(mut rt_sv, trusted_plan(full_profile()), secret_values())
+    match out_sv {
+        RunOutcome.EnvironmentFailed { failing_step_class, .. } => assert failing_step_class == "services",
+        _ => assert false,
+    }
+    assert rt_sv.events == ["workspace", "prepare", "services", "cleanup"].to_vec()
+    assert rt_sv.cleanup_count == 1u64
+
+    // start
+    let rt_st: FakeRuntime = fake_runtime_new()
+    rt_st.fail_at = "start"
+    let out_st: RunOutcome = run_environment(mut rt_st, trusted_plan(full_profile()), secret_values())
+    match out_st {
+        RunOutcome.EnvironmentFailed { failing_step_class, .. } => assert failing_step_class == "start",
+        _ => assert false,
+    }
+    assert rt_st.events == ["workspace", "prepare", "services", "start", "cleanup"].to_vec()
+    assert rt_st.cleanup_count == 1u64
+
+    // healthcheck (trusted plan must not seed cache on failure)
+    let rt_h: FakeRuntime = fake_runtime_new()
+    rt_h.fail_at = "healthcheck"
+    let out_h: RunOutcome = run_environment(mut rt_h, trusted_plan(full_profile()), secret_values())
+    match out_h {
+        RunOutcome.EnvironmentFailed { failing_step_class, lifecycle, .. } => {
+            assert failing_step_class == "healthcheck"
+            assert lifecycle.phase == mill.env.Phase.EnvironmentFailed && lifecycle.cleaned
+        }
+        _ => assert false,
+    }
+    assert rt_h.events == ["workspace", "prepare", "services", "start", "healthcheck", "cleanup"].to_vec()
+    assert rt_h.cleanup_count == 1u64
+}
+
+test "cancellation at any setup phase kills, cleans once and returns Cancelled" {
+    for stage in ["prepare", "start", "healthcheck"].to_vec() {
+        let rt: FakeRuntime = fake_runtime_new()
+        rt.cancel_at = stage.clone()
+        let out: RunOutcome = run_environment(mut rt, trusted_plan(full_profile()), secret_values())
+        match out {
+            RunOutcome.Cancelled { lifecycle, logs: _ } => {
+                assert lifecycle.phase == mill.env.Phase.Cancelled && lifecycle.cleaned
+            }
+            _ => assert false,
+        }
+        assert rt.killed_count == 1u64
+        assert rt.cleanup_count == 1u64
+        assert rt.events[rt.events.len() - 1u64] == "cleanup"
+        assert rt.events[rt.events.len() - 2u64] == "kill"
+        // No stage exec or model call after cancellation.
+        assert rt.exec_count == 0u64
+        for ev in rt.events.clone() { assert !ev.starts_with("exec:") }
+    }
+}
+
+test "timeouts fail closed with timeout step class, kill and cleanup once, no forward work" {
+    let rt_t: FakeRuntime = fake_runtime_new()
+    rt_t.timeout_at = "prepare"
+    let out_t: RunOutcome = run_environment(mut rt_t, trusted_plan(full_profile()), secret_values())
+    match out_t {
+        RunOutcome.EnvironmentFailed { failing_step_class, lifecycle, .. } => {
+            assert failing_step_class == "prepare_timeout"
+            assert lifecycle.phase == mill.env.Phase.EnvironmentFailed && lifecycle.cleaned
+        }
+        _ => assert false,
+    }
+    assert rt_t.killed_count == 1u64 && rt_t.cleanup_count == 1u64
+    assert rt_t.events == ["workspace", "prepare", "kill", "cleanup"].to_vec()
+    assert rt_t.exec_count == 0u64
+
+    let rt_h: FakeRuntime = fake_runtime_new()
+    rt_h.timeout_at = "healthcheck"
+    let out_h: RunOutcome = run_environment(mut rt_h, trusted_plan(full_profile()), secret_values())
+    match out_h {
+        RunOutcome.EnvironmentFailed { failing_step_class, .. } => assert failing_step_class == "healthcheck_timeout",
+        _ => assert false,
+    }
+    assert rt_h.cleanup_count == 1u64 && rt_h.exec_count == 0u64
+}
+
+test "no model/stage exec happens before healthcheck and success cleans up exactly once" {
+    let plan: EnvPlan = trusted_plan(full_profile())
+    let rt: FakeRuntime = fake_runtime_new()
+    let out: RunOutcome = run_with_stage(mut rt, plan.clone(), secret_values())
+    match out {
+        RunOutcome.Ready { info } => {
+            assert info.lifecycle.cleaned
+            assert info.cache_seeded
+        }
+        _ => assert false,
+    }
+    assert rt.exec_count == 1u64
+    assert rt.cleanup_count == 1u64
+    // Last four events: healthcheck, exec:stage, cleanup.
+    assert rt.events[rt.events.len() - 3u64] == "healthcheck"
+    assert rt.events[rt.events.len() - 2u64] == "exec:stage"
+    assert rt.events[rt.events.len() - 1u64] == "cleanup"
+
+    // Healthcheck failure never executes the stage/model call.
+    let rt_f: FakeRuntime = fake_runtime_new()
+    rt_f.fail_at = "healthcheck"
+    let out_f: RunOutcome = run_with_stage(mut rt_f, plan, secret_values())
+    match out_f {
+        RunOutcome.EnvironmentFailed { failing_step_class, .. } => assert failing_step_class == "healthcheck",
+        _ => assert false,
+    }
+    assert rt_f.exec_count == 0u64
+    assert rt_f.cleanup_count == 1u64
+    for ev in rt_f.events.clone() { assert !ev.starts_with("exec:") }
+}
+
+test "missing or out-of-plan secrets fail closed before runtime or lease work" {
+    let req_missing: PlanRequest = request_for(full_profile(), true, "default_branch",
+        Vec.new<str>(), [SECRET_NAME].to_vec(), true)
+    match build_plan(req_missing) {
+        Result.Err { error } => assert error == PlanError.MissingSecret { name: SECRET_NAME.clone() },
+        Result.Ok { .. } => assert false,
+    }
+    let req_unplanned: PlanRequest = request_for(full_profile(), true, "default_branch",
+        [SECRET_NAME].to_vec(), Vec.new<str>(), true)
+    match build_plan(req_unplanned) {
+        Result.Err { error } => assert error == PlanError.SecretNotInInjectionPlan { name: SECRET_NAME.clone() },
+        Result.Ok { .. } => assert false,
+    }
+    // Available list does not substitute for the per-job injection plan.
+    let bad_name: PlanRequest = request_for(literal_profile(), true, "default_branch",
+        Vec.new<str>(), ["worker:ghp_placeholder"].to_vec(), true)
+    assert build_plan(bad_name) == Result.Err { error: PlanError.InvalidSecretName }
+    // Missing local value at injection time also fails closed before any runtime step.
+    let plan: EnvPlan = trusted_plan(full_profile())
+    let rt: FakeRuntime = fake_runtime_new()
+    let out: RunOutcome = run_environment(mut rt, plan, Vec.new<mill.env.SecretValue>())
+    match out {
+        RunOutcome.EnvironmentFailed { failing_step_class, lifecycle, .. } => {
+            assert failing_step_class == "secret_injection"
+            assert lifecycle.cleaned && rt.cleanup_count == 1u64
+        }
+        _ => assert false,
+    }
+    assert rt.events == ["cleanup"].to_vec()
+}
+
+test "untrusted profile secrets fail closed and untrusted profiles never write cache" {
+    let req: PlanRequest = request_for(full_profile(), false, "pr_head",
+        [SECRET_NAME].to_vec(), [SECRET_NAME].to_vec(), true)
+    assert build_plan(req) == Result.Err { error: PlanError.UntrustedProfileSecret }
+
+    let plan: EnvPlan = literal_plan(false, "pr_head")
+    assert plan.cache_key is Option.None
+    let rt: FakeRuntime = fake_runtime_new()
+    let out: RunOutcome = run_environment(mut rt, plan, Vec.new<mill.env.SecretValue>())
+    match out {
+        RunOutcome.Ready { info } => {
+            assert !info.cache_seeded
+            assert info.cache_key is Option.None
+        }
+        _ => assert false,
+    }
+    assert rt.exec_count == 0u64
+    // Trusted profile computes a cache key; matching inputs derive the same key and a
+    // different image digest cannot reuse it.
+    let p_trusted: EnvPlan = trusted_plan(full_profile())
+    let wanted: mill.env.CacheInputs = cache_inputs("sha256:img")
+    assert p_trusted.cache_key == Option.Some { value: mill.env.cache_key(wanted.clone()) }
+    let other: mill.env.CacheInputs = cache_inputs("sha256:other")
+    assert mill.env.cache_key(other) != mill.env.cache_key(wanted)
+}
+
+test "logs are scrubbed of secret values on success and failure and never leak in masked env" {
+    let plan: EnvPlan = trusted_plan(full_profile())
+    let rt: FakeRuntime = fake_runtime_new()
+    rt.direct_logs = ["setup used ${SECRET_VALUE} in output"].to_vec()
+    let out: RunOutcome = run_environment(mut rt, plan.clone(), secret_values())
+    match out {
+        RunOutcome.Ready { info } => {
+            assert info.logs.len() == 8u64
+            let scrubbed: bool = false
+            for line in info.logs.clone() {
+                assert !line.contains(SECRET_VALUE)
+                if line.contains("***") { scrubbed = true }
+            }
+            assert scrubbed
+            for line in info.masked_env.clone() {
+                assert !line.contains(SECRET_VALUE)
+                assert !line.contains(SECRET_NAME)
+            }
+        }
+        _ => assert false,
+    }
+    let rt_f: FakeRuntime = fake_runtime_new()
+    rt_f.fail_at = "start"
+    rt_f.direct_logs = ["failed with ${SECRET_VALUE}"].to_vec()
+    let out_f: RunOutcome = run_environment(mut rt_f, plan, secret_values())
+    match out_f {
+        RunOutcome.EnvironmentFailed { logs, .. } => {
+            assert logs.len() == 6u64
+            for line in logs.clone() {
+                assert !line.contains(SECRET_VALUE)
+                assert line.contains("***")
+            }
+        }
+        _ => assert false,
+    }
+}
+
+test "profile bounds and trust/source validation reject malformed plans" {
+    let bad_steps: mill.env.Profile = full_profile()
+    bad_steps.prepare = [""].to_vec()
+    let req_bad = request_for(bad_steps, true, "default_branch",
+        [SECRET_NAME].to_vec(), [SECRET_NAME].to_vec(), true)
+    assert build_plan(req_bad) == Result.Err { error: PlanError.InvalidProfile }
+
+    let bad_key: mill.env.Profile = literal_profile()
+    bad_key.env = [mill.env.literal_entry("1BAD", "x")].to_vec()
+    let req_key = request_for(bad_key, true, "default_branch",
+        Vec.new<str>(), Vec.new<str>(), true)
+    assert build_plan(req_key) == Result.Err { error: PlanError.InvalidProfile }
+
+    let bad_literal: mill.env.Profile = literal_profile()
+    bad_literal.env = [mill.env.literal_entry("API_KEY", "ghp_placeholder-token-value")].to_vec()
+    let req_lit = request_for(bad_literal, true, "default_branch",
+        Vec.new<str>(), Vec.new<str>(), true)
+    assert build_plan(req_lit) == Result.Err { error: PlanError.InvalidProfile }
+
+    let req_source = request_for(literal_profile(), true, "other",
+        Vec.new<str>(), Vec.new<str>(), true)
+    assert build_plan(req_source) == Result.Err { error: PlanError.InvalidTrustSource }
+    let req_trusted_empty = request_for(literal_profile(), true, "",
+        Vec.new<str>(), Vec.new<str>(), true)
+    assert build_plan(req_trusted_empty) == Result.Err { error: PlanError.InvalidTrustSource }
+    let bad_job: PlanRequest = request_for(literal_profile(), true, "default_branch",
+        Vec.new<str>(), Vec.new<str>(), true)
+    bad_job.attempt = 0u64
+    assert build_plan(bad_job) == Result.Err { error: PlanError.InvalidJob }
+}
+
+test "explicit layer override cannot turn a secret reference into a literal expansion" {
+    // A lower-priority layer literal cannot replace the repo profile's secret reference; the
+    // explicit profile layer wins and the value stays a reference (no implicit expansion).
+    let req: PlanRequest = request_for(full_profile(), true, "default_branch",
+        [SECRET_NAME].to_vec(), [SECRET_NAME].to_vec(), true)
+    req.layers = [[mill.env.literal_entry("DATABASE_URL", "postgres://localhost/test")].to_vec()].to_vec()
+    match build_plan(req) {
+        Result.Ok { value: plan } => {
+            let saw_secret: bool = false
+            for e in plan.resolved.env.clone() {
+                if e.key == "DATABASE_URL" {
+                    match e.value {
+                        mill.env.EnvValue.Secret { name } => {
+                            assert name == SECRET_NAME
+                            saw_secret = true
+                        }
+                        _ => assert false,
+                    }
+                }
+            }
+            assert saw_secret
+            assert plan.resolved.secrets.len() == 1u64
+        }
+        Result.Err { error: _ } => assert false,
+    }
+    // Layer values are validated too: secret-shaped literals are rejected.
+    let bad: PlanRequest = request_for(literal_profile(), true, "default_branch",
+        Vec.new<str>(), Vec.new<str>(), true)
+    let aws_like: str = "AKIA"
+    aws_like.push("AAAAAAAAAAAAAAAA")
+    bad.layers = [[mill.env.literal_entry("RAW", aws_like)].to_vec()].to_vec()
+    assert build_plan(bad) == Result.Err { error: PlanError.InvalidProfile }
+}
+
+test "runner outcomes conform to env.Lifecycle advance transitions for success, failure, timeout and cancel" {
+    let base: mill.env.Lifecycle = mill.env.new_lifecycle()
+    let prepare_ok: mill.env.Lifecycle = mill.env.advance(base, mill.env.LifecycleAction.PrepareOk) ?? base
+    let start_ok: mill.env.Lifecycle = mill.env.advance(prepare_ok, mill.env.LifecycleAction.StartOk) ?? prepare_ok
+    let health_ok: mill.env.Lifecycle = mill.env.advance(start_ok, mill.env.LifecycleAction.HealthcheckOk) ?? start_ok
+    assert health_ok.phase == mill.env.Phase.Running
+    let rt_ok: FakeRuntime = fake_runtime_new()
+    match run_environment(mut rt_ok, trusted_plan(full_profile()), secret_values()) {
+        RunOutcome.Ready { info } => assert info.lifecycle == health_ok,
+        _ => assert false,
+    }
+    let failed_step: mill.env.Lifecycle = mill.env.advance(prepare_ok, mill.env.LifecycleAction.StartFail) ?? prepare_ok
+    let failed_clean: mill.env.Lifecycle = mill.env.advance(failed_step, mill.env.LifecycleAction.Cleanup) ?? failed_step
+    let rt_fail: FakeRuntime = fake_runtime_new()
+    rt_fail.fail_at = "start"
+    match run_environment(mut rt_fail, trusted_plan(full_profile()), secret_values()) {
+        RunOutcome.EnvironmentFailed { lifecycle, .. } => assert lifecycle == failed_clean,
+        _ => assert false,
+    }
+    let cancelled_mid: mill.env.Lifecycle = mill.env.advance(prepare_ok, mill.env.LifecycleAction.Cancel) ?? prepare_ok
+    let cancelled_clean: mill.env.Lifecycle = mill.env.advance(cancelled_mid, mill.env.LifecycleAction.Cleanup) ?? cancelled_mid
+    let rt_cancel: FakeRuntime = fake_runtime_new()
+    rt_cancel.cancel_at = "healthcheck"
+    match run_environment(mut rt_cancel, trusted_plan(full_profile()), secret_values()) {
+        RunOutcome.Cancelled { lifecycle, .. } => assert lifecycle == cancelled_clean,
+        _ => assert false,
+    }
+}
+
+test "services and start timeouts are classified and clean up once without healthcheck" {
+    let rt_sv: FakeRuntime = fake_runtime_new()
+    rt_sv.timeout_at = "services"
+    match run_environment(mut rt_sv, trusted_plan(full_profile()), secret_values()) {
+        RunOutcome.EnvironmentFailed { failing_step_class, lifecycle, .. } => {
+            assert failing_step_class == "services_timeout"
+            assert lifecycle.cleaned && lifecycle.phase == mill.env.Phase.EnvironmentFailed
+        }
+        _ => assert false,
+    }
+    assert rt_sv.events == ["workspace", "prepare", "services",
+        "kill", "cleanup"].to_vec()
+    assert rt_sv.cleanup_count == 1u64 && rt_sv.exec_count == 0u64
+
+    let rt_st: FakeRuntime = fake_runtime_new()
+    rt_st.timeout_at = "start"
+    match run_environment(mut rt_st, trusted_plan(full_profile()), secret_values()) {
+        RunOutcome.EnvironmentFailed { failing_step_class, .. } => {
+            assert failing_step_class == "start_timeout"
+        }
+        _ => assert false,
+    }
+    assert rt_st.events == ["workspace", "prepare", "services",
+        "start", "kill", "cleanup"].to_vec()
+    assert rt_st.cleanup_count == 1u64 && rt_st.exec_count == 0u64
+}
+
+test "stage exec failure after readiness reports failure with cleanup once and no secret leak" {
+    let plan: EnvPlan = trusted_plan(full_profile())
+    let rt: FakeRuntime = fake_runtime_new()
+    rt.fail_at = "exec"
+    match run_with_stage(mut rt, plan, secret_values()) {
+        RunOutcome.EnvironmentFailed { failing_step_class, logs, lifecycle } => {
+            assert failing_step_class == "stage"
+            assert lifecycle.cleaned
+            for line in logs { assert !line.contains(SECRET_VALUE) }
+        }
+        _ => assert false,
+    }
+    assert rt.exec_count == 1u64
+    assert rt.cleanup_count == 1u64
+    assert rt.events[rt.events.len() - 1u64] == "cleanup"
+}
+
+test "cache key is computed only for trusted profiles and isolates every cache dimension" {
+    let base_inputs: mill.env.CacheInputs = cache_inputs("sha256:img")
+    let base_key: str = mill.env.cache_key(base_inputs.clone())
+    let trusted_req: PlanRequest = request_for(literal_profile(), true, "default_branch",
+        Vec.new<str>(), Vec.new<str>(), true)
+    let untrusted_req: PlanRequest = request_for(literal_profile(), false, "pr_head",
+        Vec.new<str>(), Vec.new<str>(), true)
+    match build_plan(trusted_req) {
+        Result.Ok { value: plan } => assert plan.cache_key == Option.Some { value: base_key.clone() },
+        Result.Err { error: _ } => assert false,
+    }
+    match build_plan(untrusted_req) {
+        Result.Ok { value: plan } => assert plan.cache_key is Option.None,
+        Result.Err { error: _ } => assert false,
+    }
+    let other_inputs: mill.env.CacheInputs = mill.env.cache_inputs(
+        "Weftsh/other", "ws_b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "arm64", "sha256:other",
+    )
+    assert mill.env.cache_key(other_inputs) != base_key
+    // An untrusted run with the same cache inputs never exposes a key or Ready cache flag.
+    let plan: EnvPlan = literal_plan(false, "pr_head")
+    assert plan.cache_key is Option.None
+    let rt: FakeRuntime = fake_runtime_new()
+    match run_environment(mut rt, plan, Vec.new<mill.env.SecretValue>()) {
+        RunOutcome.Ready { info } => {
+            assert info.cache_key is Option.None && !info.cache_seeded
+        }
+        _ => assert false,
+    }
+}

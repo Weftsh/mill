@@ -9,12 +9,17 @@ depends_on: [ADR-0001, ADR-0002, ADR-0009, ADR-0010, ADR-0024, TRD-03, TRD-04, T
 
 # ADR-0018: Worker runtime WebSocket protocol (v1 first slice)
 
-> Follow-up: `ADR-0024` bumps the wire protocol to **v2** (coordinated worker+gateway
-> rollout; v1 frames are rejected as `unsupported_version`) and adds the metadata-only
+> Follow-ups: `ADR-0024` bumps the wire protocol to **v2** (coordinated worker+gateway
+> rollout; older frames are rejected as `unsupported_version`) and adds the metadata-only
 > lease-bound job payload (head SHA, release/repo/environment, ordered model chain, budget
 > reservation, per-job caps, secret-reference names/booleans, shared strict secret-ref
 > validation) plus atomic claim budget admission and completion/expiry reservation
-> close/settle. The v1 slice below remains the transport/auth/lease-fencing foundation.
+> close/settle. `ADR-0025` bumps the protocol to **v3** (v1/v2 rejected) adding environment
+> profile source/trust/approval metadata and sorted environment-profile secret names, the
+> `0009_environment_profile_metadata.sql` metadata tables/columns, and the worker
+> environment-profile runner (`src/env_runner.blood` + `src/env_runner_verify.blood`) driven
+> by the shim before `lease_start`. The v1 slice below remains the transport/auth/lease-fencing
+> foundation.
 
 ## Context
 
@@ -184,8 +189,10 @@ shim, metadata-only logs/DB scan and cleanup. Added to the required CI `postgres
 ## Pending
 
 Real sandbox/OpenCode runtime adapter and container/cgroup/network enforcement; worker
-credential broker and model/CLI secret refs; environment profile prepare/start/healthcheck
-runner integration; full reconnect reconciliation
+credential broker and model/CLI secret refs; real environment profile content/source fetch
+and secret value resolution (protocol v3 metadata + `FakeRuntime`/`SpyRuntime` runner slice
+landed in `ADR-0025`; the real rootless adapter and GitHub fork/approval ingestion remain
+pending); full reconnect reconciliation
 (durable local state surviving process restart, in-flight work reattachment, worker usage
 reporting); authenticated enrollment/rotation/revocation API and owner pause/remove flow;
 production non-loopback Postgres wiring and gateway TLS-termination deployment; periodic
