@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.intake_config_store
+
+test "intake configuration SQL is workspace scoped, bounded and metadata only" {
+    for sql in [
+        SQL_LOCK_WORKSPACE, SQL_ACTOR_ROLE, SQL_LOCK_MAPPING, SQL_UPSERT_STAGE, SQL_DELETE_TIER,
+        SQL_INSERT_MODEL, SQL_LIST_REPOS, SQL_LIST_STAGES, SQL_LIST_MODELS,
+    ] {
+        assert sql.contains("$1")
+        assert !sql.contains("metadata") && !sql.contains("settings") && !sql.contains("credential")
+    }
+    assert SQL_LOCK_MAPPING.contains("workspace_id = $1 AND project_id = $2 AND repo_id = $3")
+    assert SQL_DELETE_TIER.contains("workspace_id = $1 AND project_id = $2 AND repo_id = $3 AND tier = $4")
+    assert SQL_LIST_REPOS.ends_with("LIMIT 101")
+    assert SQL_LIST_STAGES.ends_with("LIMIT 1601") && SQL_LIST_STAGES.contains("WHERE c.workspace_id = $1")
+    assert SQL_LIST_MODELS.ends_with("LIMIT 19201") && SQL_LIST_MODELS.contains("WHERE m.workspace_id = $1")
+    assert MAX_REPOS == 100u64 && MAX_STAGE_ROWS == 1600u64 && MAX_MODEL_ROWS == 19200u64
+}
