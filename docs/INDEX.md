@@ -10,7 +10,7 @@ Read [`AGENTS.md`](../AGENTS.md) first. Then load only the context packet and ca
 | [`STATUS.md`](STATUS.md) | Current state, milestone, open questions |
 | [`GLOSSARY.md`](GLOSSARY.md) | Shared terms |
 | [`TRACEABILITY.md`](TRACEABILITY.md) | Requirements → design → invariants |
-| [`process/agent-workflow.md`](process/agent-workflow.md) | Sonnet reviewer/merger and GLM-5.3 QA flow, verdict format, merge guard |
+| [`process/agent-workflow.md`](process/agent-workflow.md) | Kimi K3.1 Pro reviewer, GLM-5.3 QA and Sonnet merger flow, verdict format, merge guard |
 | [`process/lessons.md`](process/lessons.md) | Append-only solved-mistake log and the rule each became |
 
 ## Operations
