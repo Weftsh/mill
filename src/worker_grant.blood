@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.worker_grant
+
+// Pure policy for `POST /worker/lease-grant` (ADR-0027, ADR-0021, ADR-0011, INV-SEC-3).
+//
+// Decides whether an authenticated worker may be told what GitHub App grant its active lease
+// would receive: repository, role permissions and an expiry ceiling. It is metadata only: no
+// token, JWT, key material or secret reference is produced, and nothing is signed or minted.
+// No I/O and no clock reads; `mill.worker_grant_store` supplies the facts.
+
+pub const PATH: str = "/worker/lease-grant"
+pub const MAX_REQUEST_BYTES: u64 = 4096u64
+pub const MAX_ATTEMPT: u64 = 2147483647u64
+pub const MAX_CONNECTION_EPOCH: u64 = 9000000000000000000u64
+
+@derive(Eq, Show)
+pub struct GrantRequest {
+    pub worker_id: str,
+    pub connection_epoch: u64,
+    pub job_id: str,
+    pub attempt: u64,
+    pub repo: str,
+}
+
+/// Strict request body: a JSON object with exactly `worker_id`, `connection_epoch`, `job_id`,
+/// `attempt` and `repo`. Unknown, duplicate, missing or mistyped fields are rejected. The
+/// workspace and server come from authentication, never from the body; the role comes from the
+/// leased stage.
+pub fn parse_request(body: [u8]) -> Option<GrantRequest> {
+    if body.len() == 0u64 || body.len() > MAX_REQUEST_BYTES { return Option.None }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => return Option.None,
+    }
+    let root = doc.root()
+    if !root.is_object() { return Option.None }
+    let fields = root.fields()
+    let worker_id: Option<str> = Option.None
+    let epoch: Option<u64> = Option.None
+    let job_id: Option<str> = Option.None
+    let attempt: Option<u64> = Option.None
+    let repo: Option<str> = Option.None
+    loop {
+        match fields.next(root) {
+            Option.Some { value: f } => {
+                let key: str = f.key_str()
+                if key == "worker_id" {
+                    if worker_id is Option.Some { value: _ } { return Option.None }
+                    let .Some { value: v } = f.value.as_str() else { return Option.None }
+                    worker_id = Option.Some { value: v }
+                } else if key == "connection_epoch" {
+                    if epoch is Option.Some { value: _ } { return Option.None }
+                    let .Some { value: v } = f.value.as_u64() else { return Option.None }
+                    epoch = Option.Some { value: v }
+                } else if key == "job_id" {
+                    if job_id is Option.Some { value: _ } { return Option.None }
+                    let .Some { value: v } = f.value.as_str() else { return Option.None }
+                    job_id = Option.Some { value: v }
+                } else if key == "attempt" {
+                    if attempt is Option.Some { value: _ } { return Option.None }
+                    let .Some { value: v } = f.value.as_u64() else { return Option.None }
+                    attempt = Option.Some { value: v }
+                } else if key == "repo" {
+                    if repo is Option.Some { value: _ } { return Option.None }
+                    let .Some { value: v } = f.value.as_str() else { return Option.None }
+                    repo = Option.Some { value: v }
+                } else {
+                    return Option.None
+                }
+            }
+            Option.None => break,
+        }
+    }
+    let .Some { value: w } = worker_id else { return Option.None }
+    let .Some { value: e } = epoch else { return Option.None }
+    let .Some { value: j } = job_id else { return Option.None }
+    let .Some { value: a } = attempt else { return Option.None }
+    let .Some { value: r } = repo else { return Option.None }
+    if !mill.worker.id_ok(w.clone()) || !mill.worker.id_ok(j.clone())
+        || !mill.github_app_credentials.repo_ok(r.clone())
+        || e < 1u64 || e > MAX_CONNECTION_EPOCH || a < 1u64 || a > MAX_ATTEMPT {
+        return Option.None
+    }
+    Option.Some { value: GrantRequest {
+        worker_id: w, connection_epoch: e, job_id: j, attempt: a, repo: r,
+    } }
+}
+
+/// Stored job stage names. Unknown names have no role (fail closed).
+pub fn stage_from_name(name: str) -> Option<mill.scheduler.Stage> {
+    let stage: mill.scheduler.Stage = match name {
+        "coordinator" => mill.scheduler.Stage.Coordinator,
+        "merger" => mill.scheduler.Stage.Merger,
+        "issue_checker" => mill.scheduler.Stage.IssueChecker,
+        "deploy_watcher" => mill.scheduler.Stage.DeployWatcher,
+        "release_watcher" => mill.scheduler.Stage.ReleaseWatcher,
+        "releaser" => mill.scheduler.Stage.Releaser,
+        "questions" => mill.scheduler.Stage.Questions,
+        "scoreboard" => mill.scheduler.Stage.Scoreboard,
+        "builder" => mill.scheduler.Stage.Builder,
+        "fixer" => mill.scheduler.Stage.Fixer,
+        "error_fixer" => mill.scheduler.Stage.ErrorFixer,
+        "reviewer" => mill.scheduler.Stage.Reviewer,
+        "qa_tester" => mill.scheduler.Stage.QaTester,
+        "planner" => mill.scheduler.Stage.Planner,
+        "design_explorer" => mill.scheduler.Stage.DesignExplorer,
+        "gardener" => mill.scheduler.Stage.Gardener,
+        _ => return Option.None,
+    }
+    Option.Some { value: stage }
+}
+
+pub fn role_name(role: mill.broker.Role) -> str {
+    match (role) {
+        mill.broker.Role.Build => "build",
+        mill.broker.Role.Qa => "qa",
+        mill.broker.Role.Review => "review",
+        mill.broker.Role.Merge => "merge",
+        mill.broker.Role.Ops => "ops",
+    }
+}
+
+pub fn role_for_stage_name(name: str) -> Option<str> {
+    let .Some { value: stage } = stage_from_name(name) else { return Option.None }
+    Option.Some { value: role_name(mill.broker.role_for_stage(stage)) }
+}
+
+/// Job and repository facts that decide whether repository code may get any credential.
+/// `from_fork` must already be bound to the job's current head (None when unclassified or
+/// stale).
+@derive(Eq, Show)
+pub struct TrustFacts {
+    pub kind: str,
+    pub head_sha: Option<str>,
+    pub from_fork: Option<bool>,
+    pub profile_source: Option<str>,
+    pub profile_source_commit: Option<str>,
+    pub profile_trusted: bool,
+    pub approval_sha: Option<str>,
+}
+
+/// ADR-0011: fork, unclassified and stale-classification PR jobs get nothing, and neither does
+/// a PR head carrying an environment change that no human approved at that head. Issue and
+/// schedule jobs run default-branch code. Unknown kinds are untrusted.
+pub fn job_trusted(facts: TrustFacts) -> bool {
+    if facts.kind == "issue" || facts.kind == "schedule" { return true }
+    if facts.kind != "pr" { return false }
+    if !(facts.from_fork == Option.Some { value: false }) { return false }
+    let .Some { value: head } = facts.head_sha.clone() else { return false }
+    let pr_head_profile: bool = facts.profile_source == Option.Some { value: "pr_head" }
+    // A PR-head profile without a recorded source commit cannot be ruled out for this head.
+    let covers_head: bool = match facts.profile_source_commit.clone() {
+        Option.Some { value: commit } => commit == head,
+        Option.None => true,
+    }
+    let approved: bool = facts.profile_trusted && facts.approval_sha == Option.Some { value: head }
+    !(pr_head_profile && covers_head && !approved)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GrantPermission {
+    pub name: str,
+    pub access: str,
+}
+
+pub fn permissions_for_role(role: str) -> Option<Vec<GrantPermission>> {
+    let .Some { value: pairs } = mill.github_app_manifest.role_permissions(role) else {
+        return Option.None
+    }
+    let out: Vec<GrantPermission> = Vec.new<GrantPermission>()
+    for i: u64 in 0u64..pairs.len() {
+        let (name, access) = pairs[i]
+        out.push(GrantPermission { name: name.clone(), access: access.clone() })
+    }
+    Option.Some { value: out }
+}
+
+/// Canonical ledger encoding of a permission set.
+pub fn permissions_text(perms: Vec<GrantPermission>) -> str {
+    let out: str = ""
+    for i: u64 in 0u64..perms.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(perms[i].name.clone())
+        out.push(":")
+        out.push(perms[i].access.clone())
+    }
+    out
+}
+
+/// What would be granted for this lease right now.
+@derive(Eq, Show)
+pub struct GrantPlan {
+    pub role: str,
+    pub app_id: u64,
+    pub installation_id: u64,
+    pub repo: str,
+    pub permissions: str,
+    pub expires_at: u64,
+}
+
+/// One stored ledger row.
+@derive(Eq, Show)
+pub struct StoredIssue {
+    pub role: str,
+    pub app_id: u64,
+    pub installation_id: u64,
+    pub repo: str,
+    pub permissions: str,
+    pub expires_at: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum LedgerState {
+    Empty,
+    Live,
+    Lapsed,
+    Mismatch,
+}
+
+/// A stored row stays replayable only while it still describes the same grant, does not
+/// outlive the lease and has not elapsed. It is never extended or replaced.
+pub fn ledger_state(stored: Option<StoredIssue>, plan: GrantPlan, lease_expires_at: u64, now: u64) -> LedgerState {
+    let .Some { value: row } = stored else { return LedgerState.Empty }
+    if row.role != plan.role || row.app_id != plan.app_id || row.installation_id != plan.installation_id
+        || row.repo != plan.repo || row.permissions != plan.permissions
+        || row.expires_at > lease_expires_at {
+        return LedgerState.Mismatch
+    }
+    if row.expires_at <= now { return LedgerState.Lapsed }
+    LedgerState.Live
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct GateInput {
+    pub server_current: bool,
+    pub lease_held: bool,
+    pub lease_unexpired: bool,
+    pub lease_acked: bool,
+    pub job_live: bool,
+    pub repo_matches: bool,
+    pub job_trusted: bool,
+    pub stage_known: bool,
+    pub app_installed: bool,
+    pub ledger: LedgerState,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Verdict {
+    LeaseUnavailable,
+    Denied,
+    Lapsed,
+    Issue,
+    Replay,
+}
+
+/// The gate. Lease binding is checked first so a caller that does not hold the lease learns
+/// nothing about policy, installation or ledger state.
+pub fn decide(input: GateInput) -> Verdict {
+    if !input.server_current || !input.lease_held || !input.lease_unexpired
+        || !input.lease_acked || !input.job_live || !input.repo_matches {
+        return Verdict.LeaseUnavailable
+    }
+    if !input.job_trusted || !input.stage_known || !input.app_installed { return Verdict.Denied }
+    match input.ledger {
+        LedgerState.Empty => Verdict.Issue,
+        LedgerState.Live => Verdict.Replay,
+        LedgerState.Lapsed => Verdict.Lapsed,
+        LedgerState.Mismatch => Verdict.Denied,
+    }
+}
+
+/// Response body. `token_issued` is always false: this endpoint never carries a credential.
+@derive(Eq, Show, std.Json)
+pub struct GrantMetadata {
+    pub job_id: str,
+    pub attempt: u64,
+    pub repo: str,
+    pub role: str,
+    pub permissions: Vec<GrantPermission>,
+    pub expires_at: u64,
+    pub token_issued: bool,
+}
+
+@derive(Eq, Show)
+pub enum GrantOutcome {
+    Granted { grant: GrantMetadata },
+    LeaseUnavailable,
+    Denied,
+    Lapsed,
+}
+
+pub fn outcome_status(outcome: GrantOutcome) -> u16 {
+    match outcome {
+        GrantOutcome.Granted { grant: _ } => 200u16,
+        GrantOutcome.LeaseUnavailable => 409u16,
+        GrantOutcome.Denied => 403u16,
+        GrantOutcome.Lapsed => 409u16,
+    }
+}
+
+pub fn outcome_error(outcome: GrantOutcome) -> str {
+    match outcome {
+        GrantOutcome.Granted { grant: _ } => "",
+        GrantOutcome.LeaseUnavailable => "lease_unavailable",
+        GrantOutcome.Denied => "grant_denied",
+        GrantOutcome.Lapsed => "grant_expired",
+    }
+}

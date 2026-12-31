@@ -1,0 +1,361 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.worker_grant
+
+// Verification for the lease-grant gate (ADR-0027, INV-SEC-3, ADR-0011): an exhaustive model
+// with mutants and ReachTracker anti-vacuity, exhaustive equivalence with `decide`, and direct
+// tests of parsing, trust, ledger and projection rules.
+
+priv const HEAD: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const OTHER: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const FACTS: u16 = 9u16
+priv const ALL_FACTS: u16 = 511u16
+
+/// `bits` holds the nine boolean gate facts in `GateInput` field order.
+priv fn has(bits: u16, i: u16) -> bool {
+    (bits >> i) & 1u16 == 1u16
+}
+
+priv fn ledger_of(code: u8) -> LedgerState {
+    if code == 0u8 {
+        LedgerState.Empty
+    } else if code == 1u8 {
+        LedgerState.Live
+    } else if code == 2u8 {
+        LedgerState.Lapsed
+    } else {
+        LedgerState.Mismatch
+    }
+}
+
+priv fn input_of(bits: u16, ledger: u8) -> GateInput {
+    GateInput {
+        server_current: has(bits, 0u16),
+        lease_held: has(bits, 1u16),
+        lease_unexpired: has(bits, 2u16),
+        lease_acked: has(bits, 3u16),
+        job_live: has(bits, 4u16),
+        repo_matches: has(bits, 5u16),
+        job_trusted: has(bits, 6u16),
+        stage_known: has(bits, 7u16),
+        app_installed: has(bits, 8u16),
+        ledger: ledger_of(ledger),
+    }
+}
+
+/// Independent restatement of the gate. `bug` 1..=9 ignores fact `bug - 1`; 10 issues again
+/// over a live row; 11 replays a lapsed row; 12 replays a row that no longer matches.
+priv fn m_decide(bug: u8, bits: u16, ledger: u8) -> Verdict {
+    let ignored: u16 = if bug >= 1u8 && bug <= 9u8 { 1u16 << (bug - 1u8).to_u16() } else { 0u16 }
+    let seen: u16 = bits | ignored
+    for i: u16 in 0u16..6u16 {
+        if !has(seen, i) { return Verdict.LeaseUnavailable }
+    }
+    for i: u16 in 6u16..FACTS {
+        if !has(seen, i) { return Verdict.Denied }
+    }
+    if ledger == 0u8 { return Verdict.Issue }
+    if ledger == 1u8 { return if bug == 10u8 { Verdict.Issue } else { Verdict.Replay } }
+    if ledger == 2u8 { return if bug == 11u8 { Verdict.Replay } else { Verdict.Lapsed } }
+    if bug == 12u8 { Verdict.Replay } else { Verdict.Denied }
+}
+
+@derive(Copy)
+struct GrantModel {
+    pub bug: u8,
+}
+
+/// `rows` counts ledger inserts for the one lease (saturating at 2); `broken` records which
+/// property a response violated (0 none).
+@derive(Copy, Eq, Hash)
+struct GrantState {
+    pub bits: u16,
+    pub ledger: u8,
+    pub rows: u8,
+    pub broken: u8,
+}
+
+@derive(Copy, Eq, Hash)
+enum GrantAct {
+    Request,
+    Flip { fact: u16 },
+    Lapse,
+    Reconfigure,
+}
+
+impl verify.Named<GrantAct> for GrantModel {
+    fn action_name(_m: Self, a: GrantAct) -> str {
+        match a {
+            GrantAct.Request => "request",
+            GrantAct.Flip { .. } => "flip fact",
+            GrantAct.Lapse => "ceiling lapses",
+            GrantAct.Reconfigure => "grant facts change",
+        }
+    }
+}
+
+impl verify.Model<GrantState, GrantAct> for GrantModel {
+    fn init(_m: Self, mut out: Vec<GrantState>) {
+        for bits: u16 in 0u16..512u16 {
+            out.push(GrantState { bits: bits, ledger: 0u8, rows: 0u8, broken: 0u8 })
+        }
+    }
+
+    fn actions(_m: Self, _s: GrantState, mut out: Vec<GrantAct>) {
+        out.push(GrantAct.Request)
+        out.push(GrantAct.Lapse)
+        out.push(GrantAct.Reconfigure)
+        for fact: u16 in 0u16..FACTS {
+            out.push(GrantAct.Flip { fact: fact })
+        }
+    }
+
+    fn step(m: Self, s: GrantState, a: GrantAct) -> Option<GrantState> {
+        let n: GrantState = s
+        match a {
+            GrantAct.Request => {
+                let verdict: Verdict = m_decide(m.bug, s.bits, s.ledger)
+                if verdict == Verdict.Issue || verdict == Verdict.Replay {
+                    for i: u16 in 0u16..FACTS {
+                        if !has(s.bits, i) { n.broken = (i + 1u16).to_u8() }
+                    }
+                    if verdict == Verdict.Replay && s.ledger == 2u8 { n.broken = 11u8 }
+                    if verdict == Verdict.Replay && s.ledger == 3u8 { n.broken = 12u8 }
+                }
+                if verdict == Verdict.Issue {
+                    n.rows = if s.rows < 2u8 { s.rows + 1u8 } else { 2u8 }
+                    if n.rows > 1u8 { n.broken = 10u8 }
+                    n.ledger = 1u8
+                }
+                Option.Some { value: n }
+            }
+            GrantAct.Flip { fact } => {
+                n.bits = s.bits ^ (1u16 << fact)
+                Option.Some { value: n }
+            }
+            GrantAct.Lapse => {
+                if s.ledger != 1u8 { return Option.None }
+                n.ledger = 2u8
+                Option.Some { value: n }
+            }
+            GrantAct.Reconfigure => {
+                if s.ledger == 0u8 || s.ledger == 3u8 { return Option.None }
+                n.ledger = 3u8
+                Option.Some { value: n }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: GrantState, mut broken: Vec<verify.FailureId>) {
+        if s.broken == 1u8 { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("stale-server-granted"))) }
+        if s.broken == 2u8 { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("unheld-lease-granted"))) }
+        if s.broken == 3u8 { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("expired-lease-granted"))) }
+        if s.broken == 4u8 { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("unacked-lease-granted"))) }
+        if s.broken == 5u8 { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("dead-job-granted"))) }
+        if s.broken == 6u8 { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("wrong-repo-granted"))) }
+        if s.broken == 7u8 { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("untrusted-job-granted"))) }
+        if s.broken == 8u8 { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("unknown-stage-granted"))) }
+        if s.broken == 9u8 { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("uninstalled-app-granted"))) }
+        if s.broken == 10u8 { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("second-ledger-row"))) }
+        if s.broken == 11u8 { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("lapsed-grant-replayed"))) }
+        if s.broken == 12u8 { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("changed-grant-replayed"))) }
+    }
+}
+
+test "INV-SEC-3: exhaustive lease grant gate model is proved" {
+    let found = verify.spec<GrantModel, GrantState, GrantAct>(GrantModel { bug: 0u8 })
+        .try_explore(.{ name: "lease_grant" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+}
+
+priv fn grant_break(label: str, bug: u8, kind: str) -> verify.BreakVerdict {
+    let proof = verify.spec<GrantModel, GrantState, GrantAct>(GrantModel { bug: bug })
+        .try_explore(.{ name: "lease_grant_mutant" }).verdict
+    verify.breaks(label, proof, op: .Some("INV-SEC-3"), kind: .Some(verify.FailureKind.Custom(kind.clone())))
+}
+
+test "INV-SEC-3 mutations: every binding, trust, installation and ledger mutant is caught" {
+    verify.assert_all_break([
+        grant_break("stale-server-granted", 1u8, "stale-server-granted"),
+        grant_break("unheld-lease-granted", 2u8, "unheld-lease-granted"),
+        grant_break("expired-lease-granted", 3u8, "expired-lease-granted"),
+        grant_break("unacked-lease-granted", 4u8, "unacked-lease-granted"),
+        grant_break("dead-job-granted", 5u8, "dead-job-granted"),
+        grant_break("wrong-repo-granted", 6u8, "wrong-repo-granted"),
+        grant_break("untrusted-job-granted", 7u8, "untrusted-job-granted"),
+        grant_break("unknown-stage-granted", 8u8, "unknown-stage-granted"),
+        grant_break("uninstalled-app-granted", 9u8, "uninstalled-app-granted"),
+        grant_break("second-ledger-row", 10u8, "second-ledger-row"),
+        grant_break("lapsed-grant-replayed", 11u8, "lapsed-grant-replayed"),
+        grant_break("changed-grant-replayed", 12u8, "changed-grant-replayed"),
+    ])
+}
+
+test "INV-SEC-3: decide matches the gate model on every input" {
+    let checked: u64 = 0u64
+    for bits: u16 in 0u16..512u16 {
+        for ledger: u8 in 0u8..4u8 {
+            assert decide(input_of(bits, ledger)) == m_decide(0u8, bits, ledger)
+            checked = checked + 1u64
+        }
+    }
+    assert checked == 2048u64
+}
+
+priv fn gate_reach_body(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    for _i: u64 in 0u64..64u64 {
+        let bits: u16 = if t.pick(2u64) == 0u64 { ALL_FACTS } else { t.pick(512u64).to_u16() }
+        let ledger: u8 = t.pick(4u64).to_u8()
+        let got: Verdict = decide(input_of(bits, ledger))
+        if got != m_decide(0u8, bits, ledger) {
+            return verify.Check.fail("lease_grant_reach", verify.FailureKind.Custom("grant-drift"), "implementation/model disagree")
+        }
+        match got {
+            Verdict.LeaseUnavailable => rt.sometimes("unavailable", true),
+            Verdict.Denied => {
+                rt.sometimes("denied_policy", bits != ALL_FACTS)
+                rt.sometimes("denied_mismatch", ledger == 3u8)
+            }
+            Verdict.Lapsed => rt.sometimes("lapsed", true),
+            Verdict.Issue => rt.sometimes("issued", true),
+            Verdict.Replay => rt.sometimes("replayed", true),
+        }
+    }
+    verify.Check.Pass
+}
+
+test "INV-SEC-3 anti-vacuity: the implementation walk reaches every verdict" {
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "unavailable")
+    reach.expect(.Sometimes, "denied_policy")
+    reach.expect(.Sometimes, "denied_mismatch")
+    reach.expect(.Sometimes, "lapsed")
+    reach.expect(.Sometimes, "issued")
+    reach.expect(.Sometimes, "replayed")
+    let proof = verify.simulate_with(
+        "lease_grant_reach",
+        verify.CampaignOptions { seed: 47u64, trials: 256u64, shrink_replays: 64u64 },
+        mut reach,
+        gate_reach_body,
+    )
+    proof.assert_ok()
+    reach.assert_all()
+}
+
+priv fn facts(kind: str, from_fork: Option<bool>) -> TrustFacts {
+    TrustFacts {
+        kind: kind.clone(), head_sha: Option.Some { value: HEAD.clone() }, from_fork: from_fork,
+        profile_source: Option.None, profile_source_commit: Option.None,
+        profile_trusted: false, approval_sha: Option.None,
+    }
+}
+
+priv fn pr_head_facts(commit: Option<str>, trusted: bool, approval: Option<str>) -> TrustFacts {
+    TrustFacts {
+        kind: "pr", head_sha: Option.Some { value: HEAD.clone() },
+        from_fork: Option.Some { value: false },
+        profile_source: Option.Some { value: "pr_head" }, profile_source_commit: commit.clone(),
+        profile_trusted: trusted, approval_sha: approval.clone(),
+    }
+}
+
+test "ADR-0011: fork, unclassified and unapproved PR heads are untrusted" {
+    let same_repo: Option<bool> = Option.Some { value: false }
+    assert job_trusted(facts("issue", Option.None))
+    assert job_trusted(facts("schedule", Option.None))
+    assert job_trusted(facts("pr", same_repo))
+    assert !job_trusted(facts("pr", Option.Some { value: true }))
+    assert !job_trusted(facts("pr", Option.None))
+    assert !job_trusted(facts("push", same_repo))
+    let head: Option<str> = Option.Some { value: HEAD.clone() }
+    let other: Option<str> = Option.Some { value: OTHER.clone() }
+    assert !job_trusted(pr_head_facts(head.clone(), false, Option.None))
+    assert !job_trusted(pr_head_facts(Option.None, false, Option.None))
+    assert !job_trusted(pr_head_facts(head.clone(), true, other.clone()))
+    assert !job_trusted(pr_head_facts(head.clone(), false, head.clone()))
+    assert job_trusted(pr_head_facts(head.clone(), true, head.clone()))
+    assert job_trusted(pr_head_facts(other, false, Option.None))
+}
+
+test "request parsing accepts exactly the five bounded fields" {
+    let ok: str = "{\"worker_id\":\"w1\",\"connection_epoch\":3,\"job_id\":\"job_1\",\"attempt\":1,\"repo\":\"Weftsh/mill\"}"
+    assert parse_request(ok) == Option.Some { value: GrantRequest {
+        worker_id: "w1", connection_epoch: 3u64, job_id: "job_1", attempt: 1u64, repo: "Weftsh/mill",
+    } }
+    let bad: [str; 10] = [
+        "",
+        "[]",
+        "{\"worker_id\":\"w1\",\"connection_epoch\":3,\"job_id\":\"job_1\",\"attempt\":1}",
+        "{\"worker_id\":\"w1\",\"connection_epoch\":3,\"job_id\":\"job_1\",\"attempt\":1,\"repo\":\"Weftsh/mill\",\"role\":\"merge\"}",
+        "{\"worker_id\":\"w1\",\"connection_epoch\":3,\"job_id\":\"job_1\",\"attempt\":1,\"repo\":\"Weftsh/mill\",\"repo\":\"Weftsh/other\"}",
+        "{\"worker_id\":\"w1\",\"connection_epoch\":\"3\",\"job_id\":\"job_1\",\"attempt\":1,\"repo\":\"Weftsh/mill\"}",
+        "{\"worker_id\":\"w1\",\"connection_epoch\":0,\"job_id\":\"job_1\",\"attempt\":1,\"repo\":\"Weftsh/mill\"}",
+        "{\"worker_id\":\"w1\",\"connection_epoch\":3,\"job_id\":\"job_1\",\"attempt\":2147483648,\"repo\":\"Weftsh/mill\"}",
+        "{\"worker_id\":\"w 1\",\"connection_epoch\":3,\"job_id\":\"job_1\",\"attempt\":1,\"repo\":\"Weftsh/mill\"}",
+        "{\"worker_id\":\"w1\",\"connection_epoch\":3,\"job_id\":\"job_1\",\"attempt\":1,\"repo\":\"a/b/c\"}",
+    ]
+    for body in bad {
+        assert parse_request(body) is Option.None
+    }
+}
+
+test "stage roles follow the broker mapping and permissions follow the manifest matrix" {
+    for name in mill.worker_job.MODEL_STAGES {
+        assert stage_from_name(name) is Option.Some { value: _ }
+    }
+    for name in mill.worker_job.SCRIPT_STAGES {
+        assert stage_from_name(name) is Option.Some { value: _ }
+    }
+    assert role_for_stage_name("builder") == Option.Some { value: "build" }
+    assert role_for_stage_name("qa_tester") == Option.Some { value: "qa" }
+    assert role_for_stage_name("reviewer") == Option.Some { value: "review" }
+    assert role_for_stage_name("merger") == Option.Some { value: "merge" }
+    assert role_for_stage_name("releaser") == Option.Some { value: "ops" }
+    assert role_for_stage_name("Builder") is Option.None
+    assert role_for_stage_name("") is Option.None
+    let .Some { value: review } = permissions_for_role("review") else { assert false; return }
+    assert permissions_text(review) == "metadata:read,contents:read,pull_requests:write,issues:write"
+    assert permissions_for_role("admin") is Option.None
+}
+
+priv fn plan() -> GrantPlan {
+    GrantPlan {
+        role: "build", app_id: 11u64, installation_id: 22u64, repo: "Weftsh/mill",
+        permissions: "metadata:read", expires_at: 500u64,
+    }
+}
+
+priv fn row(app_id: u64, repo: str, permissions: str, expires_at: u64) -> Option<StoredIssue> {
+    Option.Some { value: StoredIssue {
+        role: "build", app_id: app_id, installation_id: 22u64, repo: repo.clone(),
+        permissions: permissions.clone(), expires_at: expires_at,
+    } }
+}
+
+test "a stored grant is replayed only unchanged, inside the lease and before its ceiling" {
+    let lease: u64 = 1000u64
+    assert ledger_state(Option.None, plan(), lease, 100u64) == LedgerState.Empty
+    assert ledger_state(row(11u64, "Weftsh/mill", "metadata:read", 400u64), plan(), lease, 100u64) == LedgerState.Live
+    assert ledger_state(row(11u64, "Weftsh/mill", "metadata:read", 400u64), plan(), lease, 400u64) == LedgerState.Lapsed
+    assert ledger_state(row(12u64, "Weftsh/mill", "metadata:read", 400u64), plan(), lease, 100u64) == LedgerState.Mismatch
+    assert ledger_state(row(11u64, "Weftsh/other", "metadata:read", 400u64), plan(), lease, 100u64) == LedgerState.Mismatch
+    assert ledger_state(row(11u64, "Weftsh/mill", "contents:write", 400u64), plan(), lease, 100u64) == LedgerState.Mismatch
+    assert ledger_state(row(11u64, "Weftsh/mill", "metadata:read", 1001u64), plan(), lease, 100u64) == LedgerState.Mismatch
+}
+
+test "responses are metadata only and refusals use fixed labels" {
+    let grant: GrantMetadata = GrantMetadata {
+        job_id: "job_1", attempt: 1u64, repo: "Weftsh/mill", role: "build",
+        permissions: permissions_for_role("build") ?? Vec.new<GrantPermission>(),
+        expires_at: 500u64, token_issued: false,
+    }
+    let text: str = std.json.encode(grant.clone())
+    assert text.contains("\"token_issued\":false") && text.contains("\"expires_at\":500")
+    assert !text.contains("secret-ref://") && !text.contains("kms://") && !text.contains("installation")
+    assert outcome_status(GrantOutcome.Granted { grant: grant }) == 200u16
+    assert outcome_status(GrantOutcome.LeaseUnavailable) == 409u16
+    assert outcome_status(GrantOutcome.Denied) == 403u16
+    assert outcome_status(GrantOutcome.Lapsed) == 409u16
+    assert outcome_error(GrantOutcome.LeaseUnavailable) == "lease_unavailable"
+    assert outcome_error(GrantOutcome.Denied) == "grant_denied"
+    assert outcome_error(GrantOutcome.Lapsed) == "grant_expired"
+}

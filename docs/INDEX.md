@@ -83,6 +83,7 @@ Read [`AGENTS.md`](../AGENTS.md) first. Then load only the context packet and ca
 | [`adr/0024-worker-job-payload-and-budget-admission.md`](adr/0024-worker-job-payload-and-budget-admission.md) | Worker protocol v2 lease-bound metadata payload and atomic claim budget admission |
 | [`adr/0025-server-registration-and-hosted-server-limit.md`](adr/0025-server-registration-and-hosted-server-limit.md) | Authenticated metadata-only server registration and hosted plan server-limit enforcement |
 | [`adr/0026-environment-profile-runner.md`](adr/0026-environment-profile-runner.md) | Environment profile metadata, protocol v3 and worker lifecycle runner |
+| [`adr/0027-worker-lease-grant-metadata.md`](adr/0027-worker-lease-grant-metadata.md) | Lease-bound GitHub App grant metadata endpoint and replay ledger; no token minting |
 
 ## Invariants and context packets
 
