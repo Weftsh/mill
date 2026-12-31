@@ -64,7 +64,8 @@ MARKER_STRIPE_CUSTOMER = "cus_UICONSOLEMARKER123"
 MARKER_STRIPE_SUBSCRIPTION = "sub_UICONSOLEMARKER123"
 MARKER_CHECKOUT_SESSION = "cs_ui_success_marker_never_render"
 UI_WS_NAME = "UI <script>alert(\"ws\")</script> & \"quoted\""
-UI_PROJECT_NAME = "<script>alert('proj')</script>"
+UI_CONTROL_CHARS = ("\u061c", "\u2028", "\u2029", "\u202e", "\u200b", "\u2066", "\u2069", "\u00ad")
+UI_PROJECT_NAME = "<script>alert('proj')</script>" + "".join(UI_CONTROL_CHARS) + "end"
 UI_SERVER_NAME = "<img src=x onerror=alert(1)>"
 UI_JOB_STAGE = "<script>alert('stage')</script>"
 UI_JOB_KEY = "Weftsh/webui:issue:42:<script>alert('key')</script>:web"
@@ -751,6 +752,7 @@ INSERT INTO workspace_billing (workspace_id, stripe_customer_id, stripe_subscrip
             f"/api/workspaces/{ws_a}/jobs?project_id=proj_a1&project_id=proj_a2",
             f"/api/workspaces/{ws_a}/jobs?unknown=1",
             f"/api/workspaces/{ws_a}/jobs?project_id=",
+            f"/api/workspaces/{ws_a}/usage?project_id=",
             f"/api/workspaces/{ws_a}/jobs?project_id=bad%0Aid",
             f"/api/workspaces/{ws_a}/jobs?project_id=%ff",
             f"/api/workspaces/{ws_a}/jobs?project_id=bad%C2%85id",
@@ -1409,11 +1411,12 @@ INSERT INTO workspace_billing (workspace_id, stripe_customer_id, stripe_subscrip
         )
         status, _, web_projects_html, web_projects_raw = get_html("/w/ws_console_web/projects", token=token_web)
         record(
-            status == 200 and "&lt;script&gt;alert(&#39;proj&#39;)&lt;/script&gt;" in web_projects_html
+            status == 200 and "&lt;script&gt;alert(&#39;proj&#39;)&lt;/script&gt;  end" in web_projects_html
             and "<script>alert" not in web_projects_html
             and UI_PROJECT_NAME not in web_projects_html
+            and not any(ch in web_projects_html for ch in UI_CONTROL_CHARS)
             and MARKER_PROJECT_CREDS.encode() not in web_projects_raw,
-            "projects page escapes hostile project metadata",
+            "projects page escapes hostile project metadata and strips U+061C/U+2028/U+2029 and bidi/format controls",
         )
         status, _, no_proj_html, _ = get_html("/w/ws_console_a/projects", token=token_b)
         record(status == 404 and "<h1>Workspace not found</h1>" in no_proj_html,
@@ -1448,6 +1451,26 @@ INSERT INTO workspace_billing (workspace_id, stripe_customer_id, stripe_subscrip
             "/w/ws_console_a/jobs?project_id=proj_a1&state=failed", token=token_owner,
         )
         record(status == 200 and "No jobs match." in empty_jobs, "jobs page renders empty match state")
+        status, headers, nojs_jobs, _ = get_html(
+            "/w/ws_console_a/jobs?project_id=&state=&limit=", token=token_owner,
+        )
+        record(
+            status == 200 and html_headers_ok(headers)
+            and nojs_jobs == jobs_html
+            and "job_a_queued" in nojs_jobs
+            and "<h1>Invalid request</h1>" not in nojs_jobs,
+            "jobs HTML page treats empty no-JS filter fields as absent and renders default results",
+        )
+        status, headers, mixed_jobs, _ = get_html(
+            "/w/ws_console_a/jobs?project_id=&state=queued&limit=5", token=token_owner,
+        )
+        record(
+            status == 200 and html_headers_ok(headers)
+            and "job_a_queued" in mixed_jobs and "job_a_running" not in mixed_jobs
+            and "Showing 1 jobs (limit 5)." in mixed_jobs
+            and 'action="/w/ws_console_a/jobs?state=queued&amp;limit=5"' in mixed_jobs,
+            "jobs HTML page drops only empty filter fields while keeping valid filters",
+        )
         status, _, bad_jobs, _ = get_html("/w/ws_console_a/jobs?state=bogus", token=token_owner)
         status2, _, cross_jobs, _ = get_html("/w/ws_console_a/jobs?project_id=proj_b1", token=token_owner)
         status3, _, malformed_jobs, _ = get_html("/w/ws_console_a/jobs?limit=%ZZ", token=token_owner)
@@ -1458,6 +1481,25 @@ INSERT INTO workspace_billing (workspace_id, stripe_customer_id, stripe_subscrip
             and "job_b_one" not in cross_jobs
             and "job_" not in malformed_jobs,
             "jobs page invalid query/malformed escape 400 and cross-tenant project filter 404",
+        )
+        status, _, unknown_empty_jobs, _ = get_html(
+            "/w/ws_console_a/jobs?bogus=", token=token_owner,
+        )
+        status2, _, dup_empty_jobs, _ = get_html(
+            "/w/ws_console_a/jobs?limit=&limit=5", token=token_owner,
+        )
+        status3, _, dup_empty_state_jobs, _ = get_html(
+            "/w/ws_console_a/jobs?state=&state=queued", token=token_owner,
+        )
+        record(
+            status == 400 and status2 == 400 and status3 == 400
+            and "<h1>Invalid request</h1>" in unknown_empty_jobs
+            and "<h1>Invalid request</h1>" in dup_empty_jobs
+            and "<h1>Invalid request</h1>" in dup_empty_state_jobs
+            and "job_a_queued" not in unknown_empty_jobs
+            and "job_a_queued" not in dup_empty_jobs
+            and "job_a_queued" not in dup_empty_state_jobs,
+            "jobs HTML page rejects unknown and duplicate empty filter keys with fixed 400",
         )
         status, _, web_jobs_html, _ = get_html("/w/ws_console_web/jobs", token=token_web)
         record(
@@ -1527,6 +1569,15 @@ INSERT INTO workspace_billing (workspace_id, stripe_customer_id, stripe_subscrip
             and f'action="/w/ws_console_a/usage?project_id=proj_a1&amp;from={day1}&amp;to={day1}"' in filtered_usage,
             "usage page reflects project/date filters with scoped totals",
         )
+        status, headers, nojs_usage, _ = get_html(
+            "/w/ws_console_a/usage?project_id=&from=&to=", token=token_owner,
+        )
+        record(
+            status == 200 and html_headers_ok(headers)
+            and nojs_usage == usage_html
+            and "<h1>Invalid request</h1>" not in nojs_usage,
+            "usage HTML page treats empty no-JS filter fields as absent and renders default results",
+        )
         status, _, trunc_usage, _ = get_html("/w/ws_console_many/usage", token=token_many)
         record(
             status == 200
@@ -1541,6 +1592,23 @@ INSERT INTO workspace_billing (workspace_id, stripe_customer_id, stripe_subscrip
             and status2 == 404 and "<h1>Workspace not found</h1>" in cross_usage
             and "job_b_one" not in cross_usage,
             "usage page invalid date 400 and cross-tenant project filter 404",
+        )
+        status, _, unknown_empty_usage, _ = get_html(
+            "/w/ws_console_a/usage?bogus=", token=token_owner,
+        )
+        status2, _, unsupported_empty_usage, _ = get_html(
+            "/w/ws_console_a/usage?limit=", token=token_owner,
+        )
+        status3, _, dup_empty_usage, _ = get_html(
+            "/w/ws_console_a/usage?from=&from=2026-12-20", token=token_owner,
+        )
+        record(
+            status == 400 and status2 == 400 and status3 == 400
+            and "<h1>Invalid request</h1>" in unknown_empty_usage
+            and "<h1>Invalid request</h1>" in unsupported_empty_usage
+            and "<h1>Invalid request</h1>" in dup_empty_usage
+            and "Project A1" not in unsupported_empty_usage,
+            "usage HTML page rejects unknown, unsupported and duplicate empty filter keys with fixed 400",
         )
         status, _, web_usage_html, web_usage_raw = get_html("/w/ws_console_web/usage", token=token_web)
         record(
@@ -1665,6 +1733,9 @@ INSERT INTO workspace_billing (workspace_id, stripe_customer_id, stripe_subscrip
         )
         status, headers, js_raw = browser.raw("GET", "/assets/console.js")
         js_text = js_raw.decode("utf-8", errors="replace")
+        billing_map_at = js_text.find("if (code === 'billing_config') { return 'Billing is not configured right now.'; }")
+        store_map_at = js_text.find("if (code === 'store_unavailable') { return 'The service is temporarily unavailable.'; }")
+        unavailable_at = js_text.find("if (status === 503) { return 'The service is temporarily unavailable.'; }")
         record(
             status == 200 and asset_headers_ok(headers, "text/javascript; charset=utf-8", JS_CSP)
             and "fetch(endpoint, {" in js_text
@@ -1678,12 +1749,14 @@ INSERT INTO workspace_billing (workspace_id, stripe_customer_id, stripe_subscrip
             and "parsed.protocol === 'https:'" in js_text
             and "parsed.protocol === 'http:' && isLoopbackHost(window.location.hostname)" in js_text
             and "already_subscribed" in js_text and "billing_config" in js_text
+            and billing_map_at != -1 and store_map_at != -1 and unavailable_at != -1
+            and billing_map_at < unavailable_at and store_map_at < unavailable_at
             and "textContent" in js_text
             and not any(x in js_text for x in (
                 "innerHTML", "outerHTML", "document.write", "eval(", "document.cookie",
                 "localStorage", "console.log", "session_id", "Origin", "Cookie", "Set-Cookie",
             )),
-            "GET /assets/console.js serves trusted fetch/redirect/logout glue with no forbidden APIs or session data",
+            "GET /assets/console.js serves trusted fetch/redirect/logout glue with prioritised billing error mapping and no forbidden APIs or session data",
         )
         record(
             all(marker not in js_text and marker not in css_text_s for marker in (
@@ -1711,6 +1784,8 @@ INSERT INTO workspace_billing (workspace_id, stripe_customer_id, stripe_subscrip
             )):
                 pages_ok = False
             if "<script src=\"/assets/console.js\" defer></script>" not in page:
+                pages_ok = False
+            if any(ch in page for ch in UI_CONTROL_CHARS):
                 pages_ok = False
         record(pages_ok, "all rendered HTML pages have external assets only, no inline handlers/styles and no source/secret markers")
         post_status, _, post_raw = browser.raw("POST", "/w/ws_console_a/overview", token=token_owner)
