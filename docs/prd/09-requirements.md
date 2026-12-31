@@ -1,8 +1,8 @@
 ---
 id: PRD-09
 status: active
-summary: Canonical requirement IDs PRD-1 to PRD-37.
-requirements: [PRD-1, PRD-2, PRD-3, PRD-4, PRD-5, PRD-6, PRD-7, PRD-8, PRD-9, PRD-10, PRD-11, PRD-12, PRD-13, PRD-14, PRD-15, PRD-16, PRD-17, PRD-18, PRD-19, PRD-20, PRD-21, PRD-22, PRD-23, PRD-24, PRD-25, PRD-26, PRD-27, PRD-28, PRD-29, PRD-30, PRD-31, PRD-32, PRD-33, PRD-34, PRD-35, PRD-36, PRD-37]
+summary: Canonical requirement IDs PRD-1 to PRD-38.
+requirements: [PRD-1, PRD-2, PRD-3, PRD-4, PRD-5, PRD-6, PRD-7, PRD-8, PRD-9, PRD-10, PRD-11, PRD-12, PRD-13, PRD-14, PRD-15, PRD-16, PRD-17, PRD-18, PRD-19, PRD-20, PRD-21, PRD-22, PRD-23, PRD-24, PRD-25, PRD-26, PRD-27, PRD-28, PRD-29, PRD-30, PRD-31, PRD-32, PRD-33, PRD-34, PRD-35, PRD-36, PRD-37, PRD-38]
 depends_on: [TRACEABILITY]
 ---
 

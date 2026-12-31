@@ -586,13 +586,17 @@ priv fn auth_smoke() -> bool {
     let state: str = mill.auth.hex_token([0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8])
     let url = mill.auth.authorize_redirect(cfg, mill.auth.hex_token([1u8; 32]))
     let cookie = mill.auth.session_cookie(cfg, "a")
+    let cookie_ok: bool = match cookie {
+        Option.Some { value: c } => c.contains("HttpOnly") && c.contains("Secure"),
+        Option.None => false,
+    }
     !state.is_empty()
         && url.starts_with(mill.auth.DEFAULT_AUTHORIZE_URL)
         && url.contains("scope=read%3Auser")
         && mill.auth.login_ok("octocat")
         && mill.auth.workspace_name_ok("Smoke workspace")
         && mill.auth.role_at_least("owner", "admin")
-        && cookie.is_none()
+        && cookie_ok
 }
 
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {

@@ -35,7 +35,7 @@ Run the local gates (Blood check/lint/test/build smoke plus rule and tooling che
 ./scripts/gates.sh
 ```
 
-CI runs the `blood`, `rules` and `postgres` jobs on every pull request and push to `main`. The `postgres` job uses an ephemeral `postgres:16` service container with CI-only trust auth (no production secrets) and runs all five integration suites against it:
+CI runs the `blood`, `rules` and `postgres` jobs on every pull request and push to `main`; the repository ruleset `main-protection` requires all three checks and `scripts/agents/merge_pr.py` requires them too. The `postgres` job uses an ephemeral `postgres:16` service container with CI-only trust auth (no production secrets) and runs all six integration suites against it:
 
 ```sh
 WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_schema.py
@@ -43,6 +43,7 @@ WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_s
 WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_http.py
 WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_budget_usage.py
 WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_stripe_webhook.py
+WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_auth.py
 ```
 
 Each script creates and drops its own temporary schema; credentials stay in the environment and output is redacted.
@@ -64,7 +65,9 @@ Local integration test (needs a disposable local Postgres; credentials stay in e
 WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_http.py
 ```
 
-See [`docs/trd/03-control-plane.md`](docs/trd/03-control-plane.md) for the security boundary, routes, status mapping and pending production hardening.
+Hosted console auth adds GitHub OAuth App login and workspace membership routes (`GET /auth/github/login`, `GET /auth/github/callback`, `POST /auth/logout`, `GET /api/me`, `GET/POST /api/workspaces`, `GET /api/workspaces/{id}`) with env-only auth config (`GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET`, `WEFT_OAUTH_REDIRECT_URI` or `WEFT_PUBLIC_URL`, `WEFT_SESSION_SECRET`, optional `WEFT_SESSION_TTL_SECS`, `WEFT_CONSOLE_URL`, and `WEFT_DEV_LOCAL=1` only for local loopback mocks); see [`docs/adr/0015-github-oauth-console-login.md`](docs/adr/0015-github-oauth-console-login.md). Auth configuration missing/invalid fails closed on auth routes only (`503`) while existing health/job-hook/jobs/Stripe routes keep working.
+
+See [`docs/trd/03-control-plane.md`](docs/trd/03-control-plane.md) for the security boundary, routes, status mapping and pending production hardening. Protected gate files changed by the auth slice (`.github/workflows/ci.yml`, `scripts/ci/check_rules.py`) require human owner approval on the current head (`ADR-0008`/`INV-GATE-1`/`R-14`); the merge guard does not enforce that approval itself.
 
 ## Local budget/usage persistence test
 
