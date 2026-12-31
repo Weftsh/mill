@@ -127,7 +127,7 @@ HTTPS terminated at Caddy/nginx/Cloudflare (`R-13`).
   contract/integration tests (`INV-META-1`, `INV-SEC-4`).
 - Pending work: login/callback rate limiting and abuse controls, expired nonce/session row
   purge or retention policy (rows currently expire logically but are not deleted), workspace
-  invites/member management UI/API, additional roles/ownership transfer, multi-session/device
+  invites (member listing, role change and removal exist, `ADR-0020`), additional roles, multi-session/device
   management, session/account revocation and deletion/export flows, SSO/enterprise/GitHub
   org/team mapping, profile/login-change history, last-seen retention policy, audit-event
   logging beyond route/status, production HTTPS termination/edge configuration, production
