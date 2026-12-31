@@ -205,12 +205,12 @@ decision uses the next free number, ADR-0020.
 - Member management verification: `src/members_verify.blood` (5 tests),
   `src/members_store_verify.blood` (2 tests), 3 more renderer/script tests and 35 more
   `postgres_console_read.py` checks (189 in total: 83 read-API, 71 hosted UI, 35 members),
-  including a held-lock check and races across two service processes. Blood total is now 431
-  tests (394 main-module, 27 broker, 10 console); 46 routes. The counts above describe the
+  including a held-lock check and races across two service processes. Blood total is now 439
+  tests (402 main-module, 27 broker, 10 console); 46 routes. The counts above describe the
   earlier slice. These are tests, not proofs.
 - Server form verification: 3 more renderer/script tests (`console_web_verify` 41) and 13 more
   `postgres_console_read.py` checks (202 in total: 83 read-API, 71 hosted UI, 35 members, 13
-  server form). Blood total is 434 tests (397 main-module, 27 broker, 10 console). Tests, not
+  server form). Blood total is 442 tests (405 main-module, 27 broker, 10 console). Tests, not
   proofs. The script is checked by text assertions; no browser runs in CI.
 - Pending: member invites, checkout/portal multi-step polish and rate limiting,
   logout UX polish, budget reservation detail/PostHog/needs-a-person/

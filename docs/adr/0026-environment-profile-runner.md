@@ -84,9 +84,7 @@ boundaries until the real rootless sandbox/OpenCode adapter and credential broke
   resolution (validated reference names up to 256 bytes and env-runner support for a
   combined injection-plan union up to 128 names from the two 64-name lists); it exposes
   masked rendering (`render_masked`) and computes `cache_key` only for trusted profiles. Log
-  scrubbing collects all occurrences of every secret as byte intervals, merges overlapping/
-  adjacent intervals and redacts each merged span with `***`, so arbitrary partial overlaps
-  (for example `abc123XYZ789` and `XYZ789tail`) leave no suffix. The shim's
+  scrubbing is described below. The shim's
   `work_item_env_plan` validates both wire lists but puts only explicit
   `environment_secret_refs` in the profile injection plan; model/review/QA token
   `secret_refs` stay excluded from profile injection until the real credential broker/sandbox
@@ -126,11 +124,11 @@ boundaries until the real rootless sandbox/OpenCode adapter and credential broke
   contain no secret refs/values. The shim profile is explicit and empty because profile
   script content is not stored in this slice; real worker checkout/default-branch fetch and
   secret value resolution remain pending.
-- **Tests/evidence:** offline Blood 431 tests (new `env_runner_verify` 19 tests —
+- **Tests/evidence:** offline Blood 439 tests (new `env_runner_verify` 21 tests —
   including arbitrary-overlap + UTF-8-boundary-safe truncation scrub regressions —
   `worker_shim_verify` 10 tests — including model/review/QA token refs filtered out of
   `environment_secret_refs` in the profile injection plan while safe env refs remain —
-  `worker_job_verify` 5, `worker_verify` 6; existing counts updated), `postgres_schema.py`
+  `worker_job_verify` 5, `worker_verify` 6, `log_scrub_verify` 6; existing counts updated), `postgres_schema.py`
   27 checks (34 tables, 397 required columns, 416 scanned columns; populated legacy
   0008->0009 upgrade/backfill normalization, environment metadata
   coherence/trust/approval, job fork-status constraints, secret-ref grammar, composite FK/cascade), and
@@ -148,6 +146,22 @@ boundaries until the real rootless sandbox/OpenCode adapter and credential broke
   lease_start) plus failure-on-rebuild environment_failed cleanup, metadata-only env log/DB
   scans).
 
+## Log scrubbing (amended for multi-line secrets)
+
+The first version scrubbed line by line, so a multi-line secret (for example a PEM key) was not
+redacted. `src/log_scrub.blood` replaces it:
+
+- The runner collects raw log lines from every step (and the stage) and scrubs them once, as one
+  stream with CR and LF removed from both logs and secrets. A secret split across lines, chunks,
+  steps or line-ending styles is found.
+- Redacted bytes are those in a whole secret, in any 16-byte run of a secret, in a whole line
+  (8 bytes or more, trimmed) of a multi-line secret, or in a secret's first or last 8 bytes or
+  more at the start or end of a line or chunk. Overlaps merge into one `***`, widened to whole
+  UTF-8 characters. Each input line yields one output line.
+- Redaction runs before the 512-byte line truncation and the 64-line cap.
+- Bounds: 4096 chunks, 256 KiB of log text, 128 secrets, 16 KiB per secret, 64 KiB of secrets.
+  Over any bound, every log line is replaced by one "withheld" marker.
+
 ## Consequence / limitations
 
 - `environment_secret_refs` are names only; the worker secret store/credential broker still
@@ -160,9 +174,16 @@ boundaries until the real rootless sandbox/OpenCode adapter and credential broke
 - No prepare cache persistence or snapshot storage exists; only cache key/seed decisions are
   computed (trusted prepare only), with `base_hash` still required to be the full checked-out
   source-tree digest when persistence lands.
-- **Known gap, log scrubbing:** redaction is line by line, so a multi-line secret (for example
-  a PEM key) printed across several log lines is not redacted. This must be fixed before the
-  credential broker supplies real values.
+- **Log scrubbing is defense in depth.** It does not detect encoded or transformed values
+  (base64, URL or JSON `\uXXXX` escapes, reversed or spaced-out text), fragments under 16 bytes
+  from the middle of a secret, or cut ends under 8 bytes of the whole secret. Such a middle
+  fragment stays visible whether it is inside a line, a whole line by itself between unrelated
+  lines, or part of an inner line of a multi-line secret that is prefixed and cut to 8-15 bytes
+  (the 8-byte rules cover only complete lines and the start and end of the whole secret). A line
+  shorter than 8 bytes of a multi-line secret is caught only next to the rest of the secret. Over-redaction is possible
+  where log text shares a 16-byte run or a whole line with a secret.
+- Unscrubbed step logs are held in worker memory until the run ends; the runtime adapter must
+  bound what it returns.
 - A stored PR-head row replaces the repo's one profile row, so other jobs in that repo get an
   empty profile. Its approval is bound to the head SHA, not to a PR number.
 - Stored trust metadata (including job fork status) is fixture/test only: no GitHub fork

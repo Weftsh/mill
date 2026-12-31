@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.log_scrub
+
+// Verification for worker log redaction (INV-ENV-2): example tests, bound tests and a seeded
+// property with anti-vacuity expectations and mutant scrubbers. Contract/property evidence
+// only; no `.Proved` model. All secret-looking values below are made up.
+
+priv const HEADER: str = "-----BEGIN FAKE TEST BLOCK-----"
+priv const FOOTER: str = "-----END FAKE TEST BLOCK-----"
+priv const BODY_A: str = "FAKEAAAA1111BBBB2222CCCC3333DDDD"
+priv const BODY_B: str = "FAKEEEEE4444FFFF5555GGGG6666HHHH"
+priv const TAIL_LINE: str = "FAKEZZ99"
+
+priv fn block(eol: str) -> str {
+    "${HEADER}${eol}${BODY_A}${eol}${BODY_B}${eol}${TAIL_LINE}${eol}${FOOTER}${eol}"
+}
+
+priv fn all_text(chunks: Vec<str>) -> str {
+    let out: str = ""
+    for chunk in chunks { out.push(chunk) }
+    out
+}
+
+priv fn scrub_one(secret: str, chunks: Vec<str>) -> Vec<str> {
+    redact_chunks(chunks, [secret.clone()].to_vec())
+}
+
+test "multi-line secret is redacted split by lines, by chunks and across line-ending styles" {
+    let eols: Vec<str> = ["\n", "\r\n"].to_vec()
+    for stored in eols.clone() {
+        let secret: str = block(stored)
+        for printed in eols {
+            // One chunk holding the whole block: one marker, surrounding text kept.
+            let whole: str = "before${printed}${block(printed)}after"
+            assert scrub_one(secret, [whole].to_vec())
+                == ["before${printed}***${printed}after"].to_vec()
+        }
+        // One chunk per line, without terminators.
+        let lines: Vec<str> = ["before", HEADER, BODY_A, BODY_B, TAIL_LINE, FOOTER, "after"].to_vec()
+        assert scrub_one(secret, lines)
+            == ["before", "***", "***", "***", "***", "***", "after"].to_vec()
+        // Arbitrary chunk boundaries, including between CR and LF.
+        let text: str = block("\r\n")
+        for cut: u64 in 0u64..text.len() {
+            let parts: Vec<str> = [text[0u64..cut].clone(), text[cut..text.len()].clone()].to_vec()
+            let out: str = all_text(scrub_one(secret, parts))
+            assert !out.contains("FAKE") && !out.contains("-----")
+        }
+    }
+}
+
+test "partial leading and trailing lines, prefixes and truncation do not leak" {
+    let secret: str = block("\n")
+    // Output starts part-way through the key and ends part-way through it.
+    let head_cut: Vec<str> = [BODY_A[20u64..32u64].clone(), BODY_B, "done"].to_vec()
+    assert scrub_one(secret.clone(), head_cut) == ["***", "***", "done"].to_vec()
+    let tail_cut: Vec<str> = ["start", BODY_A, BODY_B[0u64..9u64].clone()].to_vec()
+    assert scrub_one(secret.clone(), tail_cut) == ["start", "***", "***"].to_vec()
+    // Per-line prefixes and indentation; the 8-byte last body line is matched on its own.
+    let prefixed: Vec<str> = ["[12:00] ${BODY_A}", "    ${BODY_B}", "[12:01] ${TAIL_LINE} ok"].to_vec()
+    assert scrub_one(secret.clone(), prefixed) == ["[12:00] ***", "    ***", "[12:01] *** ok"].to_vec()
+    // Escaped newlines inside one printed string.
+    let escaped: str = "key=${BODY_A}\\n${BODY_B}\\n${TAIL_LINE}\\n"
+    assert scrub_one(secret.clone(), [escaped].to_vec()) == ["key=***\\n***\\n***\\n"].to_vec()
+    // A single-line secret cut at either end of a line, down to MIN_FRAGMENT bytes.
+    let token: str = "fake-token-0123456789"
+    assert scrub_one(token.clone(), ["x=fake-tok", "en ok"].to_vec()) == ["x=***", "en ok"].to_vec()
+    assert scrub_one(token.clone(), ["x=fake-tok"].to_vec()) == ["x=***"].to_vec()
+    assert scrub_one(token.clone(), ["23456789 ok"].to_vec()) == ["*** ok"].to_vec()
+    // Below MIN_FRAGMENT is left alone (documented limit).
+    assert scrub_one(token, ["x=fake-to"].to_vec()) == ["x=fake-to"].to_vec()
+}
+
+test "the last line of a multi-line secret without a trailing newline is redacted on its own" {
+    let secret: str = "${BODY_A}\n${TAIL_LINE}"
+    // Text on both sides, so neither the start nor the end matching can account for it.
+    assert scrub_one(secret, ["[12:00] ${TAIL_LINE} ok"].to_vec()) == ["[12:00] *** ok"].to_vec()
+}
+
+test "overlapping multi-line secrets redact their union and keep UTF-8 whole" {
+    let first: str = "fake-é-alpha-line-0001\nfake-😀-shared-line-0002\n"
+    let second: str = "fake-😀-shared-line-0002\nfake-ß-omega-line-0003\n"
+    let chunks: Vec<str> = ["é: fake-é-alpha-line-0001", "fake-😀-shared-line-0002",
+        "fake-ß-omega-line-0003 ü"].to_vec()
+    assert redact_chunks(chunks, [first, second].to_vec()) == ["é: ***", "***", "*** ü"].to_vec()
+    // é (C3 A9) and ĩ (C4 A9) share their second byte, so a window starts inside ĩ; é and è
+    // (C3 A8) share their first, so a window ends inside è. Both widen to the whole character.
+    assert scrub_one("é234567890123456", ["ĩ234567890123456 ok"].to_vec()) == ["*** ok"].to_vec()
+    assert scrub_one("123456789012345é", ["123456789012345è ok"].to_vec()) == ["*** ok"].to_vec()
+}
+
+priv fn repeated(unit: str, n: u64) -> str {
+    let out: str = ""
+    for _i: u64 in 0u64..n { out.push(unit) }
+    out
+}
+
+test "exceeding any bound withholds every line" {
+    let withheld: Vec<str> = [WITHHELD].to_vec()
+    let secret: str = "fake-bound-secret-0001"
+    let chunks: Vec<str> = Vec.filled<str>(MAX_CHUNKS, "ok")
+    assert scrub_one(secret.clone(), chunks.clone()).len() == MAX_CHUNKS
+    chunks.push("ok")
+    assert scrub_one(secret.clone(), chunks) == withheld
+
+    let block16k: str = repeated("abcdefgh", 2048u64)
+    assert block16k.len() == MAX_SECRET_BYTES
+    let stream: Vec<str> = Vec.filled<str>(16u64, block16k.clone())
+    assert scrub_one(secret.clone(), stream.clone()).len() == 16u64
+    stream.push("x")
+    assert scrub_one(secret.clone(), stream) == withheld
+
+    assert scrub_one(block16k.clone(), ["ok"].to_vec()) == ["ok"].to_vec()
+    assert scrub_one("${block16k}x", ["ok"].to_vec()) == withheld
+
+    let total: Vec<str> = Vec.filled<str>(4u64, block16k)
+    assert redact_chunks(["ok"].to_vec(), total.clone()) == ["ok"].to_vec()
+    total.push("x")
+    assert redact_chunks(["ok"].to_vec(), total) == withheld
+
+    let many: Vec<str> = Vec.filled<str>(MAX_SECRETS, secret.clone())
+    assert redact_chunks(["ok"].to_vec(), many.clone()) == ["ok"].to_vec()
+    many.push(secret)
+    assert redact_chunks(["ok"].to_vec(), many) == withheld
+}
+
+// --- Property: oracle, mutants and generator --------------------------------
+
+priv fn flat(text: str) -> str {
+    text.replace("\r", "").replace("\n", "")
+}
+
+/// Independent brute-force leak check of scrubbed output against the documented rules.
+priv fn leaks(out: Vec<str>, secret: str) -> bool {
+    let joined: str = flat(all_text(out.clone()))
+    let key: str = flat(secret.clone())
+    if joined.contains(key) { return true }
+    let n: u64 = key.len()
+    if n >= WINDOW {
+        for at: u64 in 0u64..(n - WINDOW + 1u64) {
+            if !key.is_char_boundary(at) || !key.is_char_boundary(at + WINDOW) { continue }
+            if joined.contains(key[at..(at + WINDOW)].clone()) { return true }
+        }
+    }
+    if secret.contains("\n") {
+        for line in secret.lines() {
+            let text: str = line.trim()
+            if text.len() >= MIN_FRAGMENT && joined.contains(text) { return true }
+        }
+    }
+    for chunk in out {
+        for segment in chunk.replace("\r", "\n").split("\n") {
+            for len: u64 in MIN_FRAGMENT..WINDOW {
+                if len >= n { break }
+                if key.is_char_boundary(len) && segment.ends_with(key[0u64..len].clone()) { return true }
+                if key.is_char_boundary(n - len) && segment.starts_with(key[(n - len)..n].clone()) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Mutant: the previous line-by-line scrubber.
+priv fn line_by_line(chunks: Vec<str>, secret: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for chunk in chunks { out.push(chunk.replace(secret, "***")) }
+    out
+}
+
+/// Mutant: joins the stream and normalizes line endings but matches whole secrets only.
+priv fn whole_only(chunks: Vec<str>, secret: str) -> Vec<str> {
+    [flat(all_text(chunks)).replace(flat(secret), "***")].to_vec()
+}
+
+/// Mutant: joins the stream but does not normalize CR/LF.
+priv fn raw_join(chunks: Vec<str>, secret: str) -> Vec<str> {
+    [all_text(chunks).replace(secret, "***")].to_vec()
+}
+
+priv fn fake_word(mut t: std.Tape, len: u64) -> str {
+    let alphabet: Vec<str> = ["A", "B", "C", "D", "E", "F", "G", "H", "K", "M", "N", "P",
+        "0", "1", "2", "3", "4", "5", "6", "7", "+", "/"].to_vec()
+    let out: str = ""
+    for _i: u64 in 0u64..len { out.push(alphabet[t.pick(alphabet.len())].clone()) }
+    out
+}
+
+priv fn floor_boundary(text: str, at: u64) -> u64 {
+    let out: u64 = at
+    while !text.is_char_boundary(out) { out -= 1u64 }
+    out
+}
+
+test "INV-ENV-2 property: split, cut and prefixed multi-line secrets never leak" {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    let cases: Vec<str> = ["multibyte", "single_line", "crlf_mismatch", "split", "cut_head",
+        "cut_tail", "prefixed", "lines", "input_leaks", "line_by_line_caught",
+        "whole_only_caught", "raw_join_caught"].to_vec()
+    for name in cases { rt.expect(.Sometimes, name) }
+
+    verify.property(name: "env_log_redaction", seed: 91u64, trials: 400u64) { mut t =>
+        let eols: Vec<str> = ["\n", "\r\n"].to_vec()
+        let stored: str = eols[t.pick(2u64)].clone()
+        let printed: str = eols[t.pick(2u64)].clone()
+        let multibyte: bool = t.pick(4u64) == 0u64
+        let single: bool = t.pick(4u64) == 0u64
+        let body: Vec<str> = Vec.new<str>()
+        if single {
+            body.push(fake_word(mut t, 16u64 + t.pick(40u64)))
+        } else {
+            body.push(HEADER.clone())
+            let count: u64 = 1u64 + t.pick(4u64)
+            for _i: u64 in 0u64..count {
+                let line: str = fake_word(mut t, 20u64 + t.pick(30u64))
+                if multibyte { line.push("é😀") }
+                body.push(line)
+            }
+            body.push(fake_word(mut t, 1u64 + t.pick(30u64)))
+            body.push(FOOTER.clone())
+        }
+        let secret: str = if single { body[0u64].clone() } else { std.text.join(body.clone(), stored.clone()) }
+
+        let prefixed: bool = t.pick(4u64) == 0u64
+        let shown: Vec<str> = Vec.new<str>()
+        for line in body {
+            shown.push(if prefixed { "[job] ${line}" } else { line.clone() })
+        }
+        let text: str = std.text.join(shown, printed.clone())
+        let from: u64 = 0u64
+        let to: u64 = text.len()
+        if t.pick(4u64) == 0u64 { from = floor_boundary(text, t.pick(text.len())) }
+        if t.pick(4u64) == 0u64 { to = floor_boundary(text, from + t.pick(to - from + 1u64)) }
+        let payload: str = "alpha step begins${printed}${text[from..to]}${printed}omega step ends"
+
+        // Either one chunk per line, or cuts at arbitrary character boundaries.
+        let by_line: bool = t.pick(3u64) == 0u64
+        let chunks: Vec<str> = Vec.new<str>()
+        if by_line {
+            chunks = payload.replace("\r\n", "\n").split("\n")
+        } else {
+            let start: u64 = 0u64
+            while start < payload.len() {
+                let end: u64 = start + 1u64 + t.pick(48u64)
+                if end >= payload.len() { end = payload.len() } else { end = floor_boundary(payload, end) }
+                if end <= start { end = start + 1u64; while !payload.is_char_boundary(end) { end += 1u64 } }
+                chunks.push(payload[start..end].clone())
+                start = end
+            }
+        }
+
+        let out: Vec<str> = redact_chunks(chunks.clone(), [secret.clone()].to_vec())
+        assert out.len() == chunks.len()
+        assert !leaks(out.clone(), secret.clone())
+        // Unrelated text survives, so withholding or blanking everything would not pass.
+        let joined: str = flat(all_text(out))
+        assert joined.starts_with("alpha step begins") && joined.ends_with("omega step ends")
+
+        rt.sometimes("multibyte", multibyte && !single)
+        rt.sometimes("single_line", single)
+        rt.sometimes("crlf_mismatch", !single && stored != printed)
+        rt.sometimes("split", !by_line && chunks.len() > 2u64)
+        rt.sometimes("cut_head", from > 0u64)
+        rt.sometimes("cut_tail", to < text.len())
+        rt.sometimes("prefixed", prefixed)
+        rt.sometimes("lines", by_line)
+        rt.sometimes("input_leaks", leaks(chunks.clone(), secret.clone()))
+        rt.sometimes("line_by_line_caught", leaks(line_by_line(chunks.clone(), secret.clone()), secret.clone()))
+        rt.sometimes("whole_only_caught", leaks(whole_only(chunks.clone(), secret.clone()), secret.clone()))
+        rt.sometimes("raw_join_caught", leaks(raw_join(chunks.clone(), secret.clone()), secret.clone()))
+        true
+    }
+    rt.assert_all()
+}

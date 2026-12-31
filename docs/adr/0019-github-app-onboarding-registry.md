@@ -140,7 +140,7 @@ stored, returned or logged in the control plane.
 
 ## Verification
 
-Offline Blood tests (`./scripts/gates.sh`, 431 tests total): `src/github_apps_verify.blood` 4
+Offline Blood tests (`./scripts/gates.sh`, 439 tests total): `src/github_apps_verify.blood` 4
 tests (hosted env config/IDs/slugs/refs/URL rules, install state digest/cookie/URL/callback
 strict query parsing, deterministic per-role manifests with no secret fields, strict
 registration body allowlist and metadata views) and `src/github_apps_store_verify.blood` 2 tests

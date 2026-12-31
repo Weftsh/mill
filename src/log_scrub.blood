@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.log_scrub
+
+// Secret redaction for worker logs (INV-ENV-2, ADR-0026). Pure; defense in depth.
+//
+// The chunks are scrubbed as one stream with CR and LF removed from both the stream and the
+// secrets, so a secret split across lines, chunks or line-ending styles is still found. A byte
+// is redacted when it is part of:
+//   - a whole secret;
+//   - a `WINDOW`-byte run of a secret (partial, prefixed, indented or truncated output);
+//   - a whole line of a multi-line secret that is at least `MIN_FRAGMENT` bytes;
+//   - a secret's start or end of at least `MIN_FRAGMENT` bytes that begins or ends a line or
+//     chunk.
+// Encoded forms (base64, URL escapes and so on) and shorter fragments are not detected.
+//
+// Work and memory are bounded. When a bound is exceeded no log content is returned.
+
+pub const WINDOW: u64 = 16u64
+pub const MIN_FRAGMENT: u64 = 8u64
+pub const MAX_CHUNKS: u64 = 4096u64
+pub const MAX_STREAM_BYTES: u64 = 262144u64
+pub const MAX_SECRETS: u64 = 128u64
+pub const MAX_SECRET_BYTES: u64 = 16384u64
+pub const MAX_SECRETS_TOTAL_BYTES: u64 = 65536u64
+pub const WITHHELD: str = "[logs withheld: redaction bound exceeded]"
+
+/// Up to `WINDOW` bytes packed into two words.
+@derive(Copy, Eq, Hash)
+struct Gram {
+    hi: u64,
+    lo: u64,
+    len: u64,
+}
+
+struct Needles {
+    anywhere: Set<Gram>,
+    heads: Set<Gram>,
+    tails: Set<Gram>,
+}
+
+priv fn is_break(b: u8) -> bool { b == 10u8 || b == 13u8 }
+
+priv fn is_blank(b: u8) -> bool { b == 32u8 || b == 9u8 }
+
+priv fn is_continuation(b: u8) -> bool { (b & 0xC0u8) == 0x80u8 }
+
+priv fn gram(bytes: Vec<u8>, at: u64, len: u64) -> Gram {
+    let hi: u64 = 0u64
+    let lo: u64 = 0u64
+    for i: u64 in 0u64..len {
+        if i < 8u64 {
+            hi = (hi << 8u64) | bytes[at + i].to_u64()
+        } else {
+            lo = (lo << 8u64) | bytes[at + i].to_u64()
+        }
+    }
+    Gram { hi: hi, lo: lo, len: len }
+}
+
+priv fn add_line(mut needles: Needles, line: Vec<u8>) {
+    let from: u64 = 0u64
+    let to: u64 = line.len()
+    while from < to && is_blank(line[from]) { from += 1u64 }
+    while to > from && is_blank(line[to - 1u64]) { to -= 1u64 }
+    // Longer lines are already covered by their windows.
+    if to - from >= MIN_FRAGMENT && to - from < WINDOW {
+        let _ = needles.anywhere.insert(gram(line, from, to - from))
+    }
+}
+
+priv fn add_secret(mut needles: Needles, secret: str) {
+    let flat: Vec<u8> = Vec.new<u8>()
+    let line: Vec<u8> = Vec.new<u8>()
+    let multiline: bool = false
+    for i: u64 in 0u64..secret.len() {
+        let b: u8 = secret.byte(i)
+        if is_break(b) {
+            multiline = true
+            add_line(mut needles, line)
+            line.clear()
+        } else {
+            flat.push(b)
+            line.push(b)
+        }
+    }
+    if multiline { add_line(mut needles, line) }
+    let n: u64 = flat.len()
+    if n == 0u64 { return }
+    if n < WINDOW {
+        let _ = needles.anywhere.insert(gram(flat, 0u64, n))
+    } else {
+        for at: u64 in 0u64..(n - WINDOW + 1u64) {
+            let _ = needles.anywhere.insert(gram(flat, at, WINDOW))
+        }
+    }
+    for len: u64 in MIN_FRAGMENT..WINDOW {
+        if len < n {
+            let _ = needles.heads.insert(gram(flat, 0u64, len))
+            let _ = needles.tails.insert(gram(flat, n - len, len))
+        }
+    }
+}
+
+priv fn within_bounds(chunks: Vec<str>, secrets: Vec<str>) -> bool {
+    if chunks.len() > MAX_CHUNKS || secrets.len() > MAX_SECRETS { return false }
+    let secret_bytes: u64 = 0u64
+    for i: u64 in 0u64..secrets.len() {
+        let n: u64 = secrets[i].len()
+        if n > MAX_SECRET_BYTES { return false }
+        secret_bytes += n
+    }
+    if secret_bytes > MAX_SECRETS_TOTAL_BYTES { return false }
+    let stream_bytes: u64 = 0u64
+    for i: u64 in 0u64..chunks.len() {
+        let n: u64 = chunks[i].len()
+        if n > MAX_STREAM_BYTES - stream_bytes { return false }
+        stream_bytes += n
+    }
+    true
+}
+
+priv fn cover(mut covered: Vec<bool>, from: u64, to: u64) {
+    for i: u64 in from..to { covered[i] = true }
+}
+
+/// Redacts the secrets' fragments at the two ends of the segment `stream[from..to]`.
+priv fn cover_edges(mut covered: Vec<bool>, needles: Needles, stream: Vec<u8>, from: u64, to: u64) {
+    for len: u64 in MIN_FRAGMENT..WINDOW {
+        if len > to - from { break }
+        if needles.tails.contains(gram(stream, from, len)) { cover(mut covered, from, from + len) }
+        if needles.heads.contains(gram(stream, to - len, len)) { cover(mut covered, to - len, to) }
+    }
+}
+
+/// Returns one output string per input chunk with every detected secret byte replaced; each
+/// run of redacted bytes becomes `***`. Returns only `WITHHELD` when a bound is exceeded.
+pub fn redact_chunks(chunks: Vec<str>, secrets: Vec<str>) -> Vec<str> {
+    if secrets.len() == 0u64 { return chunks.clone() }
+    if !within_bounds(chunks, secrets) { return [WITHHELD].to_vec() }
+
+    let needles: Needles = Needles {
+        anywhere: Set.new<Gram>(), heads: Set.new<Gram>(), tails: Set.new<Gram>(),
+    }
+    for i: u64 in 0u64..secrets.len() { add_secret(mut needles, secrets[i].clone()) }
+
+    let stream: Vec<u8> = Vec.new<u8>()
+    let segments: Vec<u64> = Vec.new<u64>()
+    segments.push(0u64)
+    for c: u64 in 0u64..chunks.len() {
+        for i: u64 in 0u64..chunks[c].len() {
+            let b: u8 = chunks[c].byte(i)
+            if is_break(b) {
+                segments.push(stream.len())
+            } else {
+                stream.push(b)
+            }
+        }
+        segments.push(stream.len())
+    }
+
+    let n: u64 = stream.len()
+    let covered: Vec<bool> = Vec.filled<bool>(n, false)
+    for at: u64 in 0u64..n {
+        let hi: u64 = 0u64
+        let lo: u64 = 0u64
+        for i: u64 in 0u64..WINDOW {
+            if at + i >= n { break }
+            if i < 8u64 {
+                hi = (hi << 8u64) | stream[at + i].to_u64()
+            } else {
+                lo = (lo << 8u64) | stream[at + i].to_u64()
+            }
+            if needles.anywhere.contains(Gram { hi: hi, lo: lo, len: i + 1u64 }) {
+                cover(mut covered, at, at + i + 1u64)
+            }
+        }
+    }
+    for s: u64 in 1u64..segments.len() {
+        cover_edges(mut covered, needles, stream, segments[s - 1u64], segments[s])
+    }
+    // Never cut a UTF-8 code point in half.
+    for i: u64 in 1u64..n {
+        if covered[i - 1u64] && is_continuation(stream[i]) { covered[i] = true }
+    }
+    let back: u64 = n
+    while back > 1u64 {
+        back -= 1u64
+        if covered[back] && is_continuation(stream[back]) { covered[back - 1u64] = true }
+    }
+
+    let out: Vec<str> = Vec.new<str>()
+    let at: u64 = 0u64
+    for c: u64 in 0u64..chunks.len() {
+        let kept: std.bytes.Bytes = std.bytes.Bytes.new()
+        let redacting: bool = false
+        for i: u64 in 0u64..chunks[c].len() {
+            let b: u8 = chunks[c].byte(i)
+            if is_break(b) {
+                // A line break inside a redacted run goes with it.
+                if !(at > 0u64 && at < n && covered[at - 1u64] && covered[at]) {
+                    kept.push_byte(b)
+                    redacting = false
+                }
+            } else {
+                if covered[at] {
+                    if !redacting { kept.push_str("***") }
+                    redacting = true
+                } else {
+                    kept.push_byte(b)
+                    redacting = false
+                }
+                at += 1u64
+            }
+        }
+        match (try kept.to_str()) {
+            Result.Ok { value } => out.push(value),
+            Result.Err { error: _ } => return [WITHHELD].to_vec(),
+        }
+    }
+    out
+}
