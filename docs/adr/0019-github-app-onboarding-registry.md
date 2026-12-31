@@ -147,7 +147,7 @@ registration body allowlist and metadata views) and `src/github_apps_store_verif
 (parameterized workspace-scoped metadata-only SQL and transactional lock/consume/conflict
 ordering). `src/http_service_verify.blood` route table updated to 42 routes. Schema harness
 `scripts/testing/postgres_schema.py` applies `0001`-`0008` and passes 26 checks (33 tables,
-382 required columns, pending/active semantics, strict ref backstop, unique workspace/app id,
+383 required columns, pending/active semantics, strict ref backstop, unique workspace/app id,
 unique active installation and cascades). `scripts/testing/postgres_github_apps.py` creates a
 temporary schema, starts loopback mock GitHub install pages and a local
 `mill.http_service.main`, and passes 71 checks covering auth matrix, CSRF/body caps,

@@ -26,13 +26,15 @@ boundaries until the real rootless sandbox/OpenCode adapter and credential broke
 - **Migration `0009_environment_profile_metadata.sql` (metadata only):** `repo_environment_meta`
   gains `profile_id`, `profile_source` (`default_branch|pr_head` or null), `source_commit`
   (40-hex or null), `trusted boolean NOT NULL DEFAULT false`, `approval_sha` (40-hex or
-  null), `cache_key` (64-hex or null) and nullable `pr_from_fork` (NULL = fork status
-  unknown, treated fail-closed for PR jobs); constraints require profile version/hash/source
+  null) and `cache_key` (64-hex or null). Fork status is a property of one pull request at one
+  head, so it is stored on `job`, never per repository: nullable `pr_from_fork` with
+  `pr_from_fork_head_sha` (both set or both null, PR jobs only). Claim honors it only while the
+  bound SHA equals `job.head_sha`; unknown and stale are treated as fork. Constraints require profile version/hash/source
   coherence, trusted ⇒ profile present, `(profile_source='pr_head' AND trusted) =
   (approval_sha IS NOT NULL)` (so `!trusted ⇒ approval_sha IS NULL` and a trusted PR head
   always carries an approval SHA). Before adding the constraints the migration normalizes
   pre-0009 rows safely: a coherent legacy version+hash row becomes untrusted
-  `default_branch` metadata with `pr_from_fork` NULL, and an incoherent half-row is cleared
+  `default_branch` metadata, legacy jobs stay unclassified, and an incoherent half-row is cleared
   to an empty profile (trusted false, source/hash/version null). New
   `repo_environment_secret_ref (workspace_id, project_id, repo_id, position 0..63,
   ref_name)` has ordered PK, unique `(repo meta, ref_name)`, composite `(workspace_id,
@@ -63,10 +65,12 @@ boundaries until the real rootless sandbox/OpenCode adapter and credential broke
   requires the stored approval SHA to equal the job's current PR head and non-fork trust via
   the shared `mill.env` trust policy (`new_trust_head`/`push_trust`/`review_trust`/
   `trust_policy`/`approval_on_current_head`) and receives an empty profile secret list.
-  Fork PRs (`pr_from_fork=true`) and PRs with unknown fork status (`pr_from_fork` NULL) never
-  receive profile secret names: a trusted default-branch profile keeps its metadata but gets
-  empty `environment_secret_refs`, and a stored PR-head profile for a fork falls back to an
-  empty untrusted profile. Invalid stored profile hash or overlong version metadata falls
+  Fork PRs and PRs whose fork status is unknown or stale for the job's head are untrusted: a
+  default-branch profile keeps its version/hash/source but is emitted with
+  `environment_profile_trusted=false` (so the runner writes no prepare cache) and empty
+  `environment_secret_refs`, and a stored PR-head profile falls back to an empty untrusted
+  profile. Only a PR job classified same-repo at its current head can take a PR-head profile;
+  issue and schedule jobs never do. Invalid stored profile hash or overlong version metadata falls
   back to an empty untrusted profile with no profile secrets (job still receives
   `lease_granted`); invalid stored profile secret refs fail the claim closed (`lease_none
   empty`) with zero job/lease/slot/budget mutation. Stored trust metadata is a fixture/test
@@ -127,13 +131,14 @@ boundaries until the real rootless sandbox/OpenCode adapter and credential broke
   `worker_shim_verify` 10 tests — including model/review/QA token refs filtered out of
   `environment_secret_refs` in the profile injection plan while safe env refs remain —
   `worker_job_verify` 5, `worker_verify` 6; existing counts updated), `postgres_schema.py`
-  26 checks (33 tables, 382 required columns, 401 scanned columns; populated legacy
+  26 checks (33 tables, 383 required columns, 402 scanned columns; populated legacy
   0008->0009 upgrade/backfill normalization, environment metadata
-  coherence/trust/approval/`pr_from_fork`, secret-ref grammar, composite FK/cascade), and
-  `postgres_worker.py` 157 checks (133 v2-era updated to v3 + 24 new: default-branch
+  coherence/trust/approval, job fork-status constraints, secret-ref grammar, composite FK/cascade), and
+  `postgres_worker.py` 162 checks (133 v2-era updated to v3 + 29 new: default-branch
   source/trust/approval/ordered sorted env refs including a 256-byte ref, approved PR-head
-  empty env secrets, same-repo PR profile refs, fork PR and unknown-fork PR empty profile
-  refs, fork PR-head fallback empty profile, untrusted/mismatched approval/untrusted
+  empty env secrets; same-repo, fork, unclassified and stale-head PR jobs queued together in
+  one repo for both default-branch and PR-head profiles, plus a non-PR job at the approved
+  SHA; untrusted/mismatched approval/untrusted
   default-branch/absent/overlong-version/invalid-hash fallback to empty untrusted profile,
   invalid stored ref `lease_none empty` with zero mutation/no wire leak,
   `environment_failed` completion from acked-not-started with
@@ -155,9 +160,14 @@ boundaries until the real rootless sandbox/OpenCode adapter and credential broke
 - No prepare cache persistence or snapshot storage exists; only cache key/seed decisions are
   computed (trusted prepare only), with `base_hash` still required to be the full checked-out
   source-tree digest when persistence lands.
-- Stored trust metadata (including `pr_from_fork`) is fixture/test only: no GitHub fork
+- **Known gap, log scrubbing:** redaction is line by line, so a multi-line secret (for example
+  a PEM key) printed across several log lines is not redacted. This must be fixed before the
+  credential broker supplies real values.
+- A stored PR-head row replaces the repo's one profile row, so other jobs in that repo get an
+  empty profile. Its approval is bound to the head SHA, not to a PR number.
+- Stored trust metadata (including job fork status) is fixture/test only: no GitHub fork
   detector or human approval ingestion, no default-branch profile lookup/fetch separate from
-  a stored PR-head row. Unknown fork status (`pr_from_fork` NULL) fails closed for PR jobs.
+  a stored PR-head row. Nothing writes job fork status yet, so every real PR job fails closed.
 - Protocol v3 is breaking for older workers/gateways; there is no v2 compatibility shim.
 - Protected gate paths `scripts/testing/postgres_schema.py` and
   `scripts/testing/postgres_worker.py` change under `R-14`, so merge requires human owner

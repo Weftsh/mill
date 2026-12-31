@@ -135,7 +135,7 @@ non-human role bot identities; canonical/trigger label set validation; issue/PR 
 trigger role-label consistency; and a hostile-string sweep. Local Postgres suites on the merged
 branch (`origin/main` `0fd0369`, including this helper, console budget-state API/page PR #40,
 owner-approval merge guard PR #38, GitHub App onboarding PR #41 and console releases view PR #43) pass: schema 26, store 46, http 34, budget/usage 23, Stripe 34,
-auth 68, checkout 59, billing portal 63, console_read 154, worker 157 and github_apps 71;
+auth 68, checkout 59, billing portal 63, console_read 154, worker 162 and github_apps 71;
 42 routes (36 main + 5 onboarding). This slice itself adds no migration, dependency or protected
 gate/workflow/checker change; the merged onboarding slice includes its own migration and gate
 updates.
