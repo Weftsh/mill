@@ -52,6 +52,8 @@ pub const MSG_INVALID_REQUEST: str = "The request is not valid."
 pub const MSG_UNAVAILABLE: str = "The service is temporarily unavailable."
 pub const MSG_OWNER_BILLING_NOTE: str = "Only the workspace owner can start checkout or manage billing."
 pub const MSG_MEMBERS_READ_ONLY: str = "Only the workspace owner can change roles or remove members."
+pub const MSG_SERVERS_READ_ONLY: str = "Only a workspace owner or admin can register servers."
+pub const MSG_SERVER_OFFLINE_NOTE: str = "A new server is listed as offline. Connecting a worker to it is not available yet."
 pub const MSG_BREAKDOWN_TRUNCATED: str = "Showing the first 200 breakdown rows; totals cover all matching usage."
 pub const MSG_ROLLOUTS_TRUNCATED: str = "Showing the first 200 server rollout rows ordered by server id; additional workspace rollouts may be omitted."
 
@@ -806,6 +808,26 @@ $table_section
     workspace_shell(workspace, "jobs", "Jobs", content)
 }
 
+// `maxlength` counts UTF-16 units, so 400 never truncates a 200-scalar name; the API enforces 200.
+priv fn server_register_form(workspace_id: str) -> html.Html {
+    let endpoint: str = "/api/workspaces/${encode_path_segment(workspace_id)}/servers"
+    let note: str = MSG_SERVER_OFFLINE_NOTE
+    (html.strict"""
+<section class="panel">
+<h2>Register a server</h2>
+<p class="muted">$note</p>
+<form id="register-server-form" data-register-server data-endpoint="$endpoint">
+<p class="field">
+<label for="server-name">Server name</label>
+<input id="server-name" name="name" type="text" maxlength="400" autocomplete="off" required>
+</p>
+<button type="submit" class="button">Register server</button>
+<p id="server-message" class="status" role="status" aria-live="polite"></p>
+</form>
+</section>
+""") ?? html.Html.empty()
+}
+
 pub fn servers_page(
     workspace: mill.auth_store.WorkspaceRow,
     servers: mill.console_read.ServersResponse,
@@ -855,7 +877,17 @@ pub fn servers_page(
     } else {
         cards
     }
-    workspace_shell(workspace, "servers", "Servers", content)
+    let register: html.Html = if mill.auth.role_at_least(workspace.role.clone(), "admin") {
+        server_register_form(workspace.id.clone())
+    } else {
+        let text: str = MSG_SERVERS_READ_ONLY
+        (html.strict"<p class=\"notice\">$text</p>") ?? html.Html.empty()
+    }
+    let page_content: html.Html = (html.strict"""
+$register
+$content
+""") ?? html.Html.empty()
+    workspace_shell(workspace, "servers", "Servers", page_content)
 }
 
 pub fn usage_page(
@@ -1519,6 +1551,9 @@ pub fn console_css_text() -> str {
     out.push("#create-workspace-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--s4); }\n")
     out.push("#create-workspace-form .field { flex: 1 1 260px; max-width: 420px; }\n")
     out.push("#create-workspace-form .status { flex-basis: 100%; }\n")
+    out.push("#register-server-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--s4); }\n")
+    out.push("#register-server-form .field { flex: 1 1 260px; max-width: 420px; }\n")
+    out.push("#register-server-form .status { flex-basis: 100%; }\n")
     out.push(".stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: var(--s4); }\n")
     out.push(".stats > div { display: flex; flex-direction: column; gap: var(--s3); min-width: 0; padding: var(--s5) 18px; border: 1px solid var(--line); border-radius: var(--r-stat); background: var(--surface); }\n")
     out.push(".stats dt { color: var(--ink-3); font: 500 12px/1.3 var(--font-ui); letter-spacing: .01em; }\n")
@@ -1590,6 +1625,8 @@ pub fn console_css_text() -> str {
     out.push("  .stats > div { padding: var(--s4); }\n")
     out.push("  .filter-form .field, #create-workspace-form .field { flex-basis: 100%; max-width: none; }\n")
     out.push("  .filter-form .button, #create-workspace-form .button { width: 100%; }\n")
+    out.push("  #register-server-form .field { flex-basis: 100%; max-width: none; }\n")
+    out.push("  #register-server-form .button { width: 100%; }\n")
     out.push("  .data-table th, .data-table td { padding: 9px 10px; }\n")
     out.push("  .billing-actions .button { width: 100%; margin: 0 0 var(--s3); }\n")
     out.push("}\n")
@@ -1756,6 +1793,37 @@ pub fn console_js_text() -> str {
     out.push("    button.disabled = false;\n")
     out.push("  });\n")
     out.push("}\n")
+    out.push("function serverErrorMessage(status, code) {\n")
+    out.push("  if (status === 400) { return 'Enter a name of 1 to 200 characters, not only spaces and without control characters.'; }\n")
+    out.push("  if (status === 403) { return 'Only a workspace owner or admin can register servers.'; }\n")
+    out.push("  if (status === 409 && code === 'server_limit') { return 'This workspace has reached its server limit.'; }\n")
+    out.push("  if (status === 409 && code === 'server_name_taken') { return 'A server with that name already exists in this workspace.'; }\n")
+    out.push("  return errorMessage(status, code);\n")
+    out.push("}\n")
+    out.push("function registerServer(form) {\n")
+    out.push("  const endpoint = form.getAttribute('data-endpoint') || '';\n")
+    out.push("  if (endpoint.indexOf('..') !== -1 || !/^\\/api\\/workspaces\\/[^\\/?#]+\\/servers$/.test(endpoint)) {\n")
+    out.push("    setMessage('server-message', errorMessage(400, 'bad_request'));\n")
+    out.push("    return;\n")
+    out.push("  }\n")
+    out.push("  const input = form.querySelector('input[name=\"name\"]');\n")
+    out.push("  const button = form.querySelector('button[type=\"submit\"]');\n")
+    out.push("  const name = input ? input.value : '';\n")
+    out.push("  if (name.trim().length === 0) { setMessage('server-message', 'Enter a server name.'); return; }\n")
+    out.push("  if (button) { button.disabled = true; }\n")
+    out.push("  setMessage('server-message', '');\n")
+    out.push("  postJson(endpoint, JSON.stringify({ name: name })).then(readJson).then(function (result) {\n")
+    out.push("    if (!result.ok) {\n")
+    out.push("      setMessage('server-message', serverErrorMessage(result.status, result.data.error));\n")
+    out.push("      if (button) { button.disabled = false; }\n")
+    out.push("      return;\n")
+    out.push("    }\n")
+    out.push("    window.location.reload();\n")
+    out.push("  }).catch(function () {\n")
+    out.push("    setMessage('server-message', 'The service is temporarily unavailable.');\n")
+    out.push("    if (button) { button.disabled = false; }\n")
+    out.push("  });\n")
+    out.push("}\n")
     out.push("function logout() {\n")
     out.push("  postJson('/auth/logout', '{}').then(function () {\n")
     out.push("    window.location.assign('/');\n")
@@ -1793,6 +1861,11 @@ pub fn console_js_text() -> str {
     out.push("  if (form.hasAttribute('data-create-workspace')) {\n")
     out.push("    event.preventDefault();\n")
     out.push("    createWorkspace(form);\n")
+    out.push("    return;\n")
+    out.push("  }\n")
+    out.push("  if (form.hasAttribute('data-register-server')) {\n")
+    out.push("    event.preventDefault();\n")
+    out.push("    registerServer(form);\n")
     out.push("    return;\n")
     out.push("  }\n")
     out.push("  if (form.hasAttribute('data-filter-form')) {\n")
