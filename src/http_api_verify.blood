@@ -453,6 +453,31 @@ test "reply mapping and metadata-only response bodies" {
     assert error_code(422u16) == "invalid_trigger"
     assert error_code(503u16) == "store_unavailable"
 
+    assert error_body_code("billing_config").error == "billing_config"
+    let session_body: CheckoutSessionBody = checkout_session_body(mill.checkout.CheckoutSession {
+        id: "cs_test_1",
+        url: "https://checkout.stripe.com/c/pay/cs_test_1",
+        expires_at: Option.Some { value: 1900000000u64 },
+    })
+    let session_json: str = std.json.encode(session_body)
+    assert session_json.contains("\"id\":\"cs_test_1\"")
+    assert session_json.contains("\"url\":\"https://checkout.stripe.com/c/pay/cs_test_1\"")
+    assert session_json.contains("\"expires_at\":1900000000")
+    assert !session_json.contains("secret")
+    let checkout_env = RawEnv {
+        stripe_secret_key: Option.Some { value: "local-stripe-secret-placeholder" },
+        stripe_price_hosted_base: Option.Some { value: "price_test_hosted_base" },
+        weft_console_url: Option.Some { value: "https://console.example" },
+        ..valid_env()
+    }
+    let checkout_cfg: ServiceConfig = expect_config(parse_config(checkout_env))
+    assert checkout_cfg.checkout_config.is_some()
+    let bad_checkout_env = RawEnv {
+        weft_console_url: Option.Some { value: "https://console.example" },
+        ..valid_env()
+    }
+    assert expect_config(parse_config(bad_checkout_env)).checkout_config.is_none()
+
     let health_json: str = std.json.encode(health_body())
     assert health_json.contains("\"status\":\"ok\"")
     assert health_json.contains("\"metadata_only\":true")

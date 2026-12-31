@@ -527,9 +527,6 @@ FROM generate_series(1, 205) AS g(i);
             f"/api/workspaces/{ws_a}/usage",
             f"/api/workspaces/{ws_a}/overview",
         ]
-        route_prefix = {
-            "/projects": 11, "/jobs": 12, "/servers": 13, "/usage": 14, "/overview": 15,
-        }
 
         def get_json(path: str, token: str | None, expected: int = 200) -> tuple[int, dict[str, str], Any, bytes]:
             status, headers, raw = browser.raw("GET", path, token=token)
@@ -1009,14 +1006,14 @@ FROM generate_series(1, 205) AS g(i);
         log_text = log_path.read_text(encoding="utf-8", errors="replace")
         log_ok = (
             rc in (0, 143, -15)
-            and "weft-http route=11 status=200" in log_text
             and "weft-http route=12 status=200" in log_text
             and "weft-http route=13 status=200" in log_text
             and "weft-http route=14 status=200" in log_text
             and "weft-http route=15 status=200" in log_text
-            and "weft-http route=11 status=401" in log_text
-            and "weft-http route=11 status=404" in log_text
-            and "weft-http route=12 status=400" in log_text
+            and "weft-http route=16 status=200" in log_text
+            and "weft-http route=12 status=401" in log_text
+            and "weft-http route=12 status=404" in log_text
+            and "weft-http route=13 status=400" in log_text
             and "postgres://" not in log_text
             and "Cookie" not in log_text and "Set-Cookie" not in log_text
             and "Authorization" not in log_text and "Bearer" not in log_text

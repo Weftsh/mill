@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.checkout_store
+
+// Offline verification for the read-only checkout context SQL contract: compile-time constant
+// with positional parameters, workspace + authenticated user scoping, LEFT JOIN billing metadata
+// only and no writes/secrets. Live Postgres behavior is exercised by
+// scripts/testing/postgres_checkout.py.
+
+test "checkout store SQL is parameterized, tenant-scoped and metadata-only" {
+    let sql: str = SQL_CHECKOUT_CONTEXT
+    assert sql.contains("$1")
+    assert sql.contains("$2::bigint")
+    assert !sql.contains("$${")
+    assert !sql.contains("ws_a") && !sql.contains("ws_b")
+    let lowered: str = sql.lower()
+    assert !lowered.contains("drop table")
+    assert !lowered.contains("insert ") && !lowered.contains("update ") && !lowered.contains("delete ")
+    for forbidden in [
+        "email", "card", "raw_body", "payload", "secret", "password", "token", "cookie",
+        "bearer", "customer_name", "signature",
+    ] {
+        assert !lowered.contains(forbidden)
+    }
+    assert sql.contains("workspace_member") && sql.contains("wm.github_user_id = $2::bigint")
+    assert sql.contains("workspace_billing") && sql.contains("b.workspace_id = w.id")
+    assert sql.contains("LEFT JOIN")
+    assert sql.contains("WHERE w.id = $1")
+    assert sql.contains("stripe_customer_id") && sql.contains("stripe_subscription_id")
+    assert sql.contains("w.plan") && sql.contains("wm.role") && sql.contains("b.status")
+}

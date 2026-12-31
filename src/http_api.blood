@@ -32,6 +32,7 @@ pub const AUTH_LOGOUT_PATH: str = "/auth/logout"
 pub const API_ME_PATH: str = "/api/me"
 pub const API_WORKSPACES_PATH: str = "/api/workspaces"
 pub const API_WORKSPACE_PATTERN: str = "/api/workspaces/{id}"
+pub const API_WORKSPACE_CHECKOUT_PATTERN: str = "/api/workspaces/{id}/billing/checkout"
 
 @derive(Eq)
 pub struct RawEnv {
@@ -56,6 +57,10 @@ pub struct RawEnv {
     pub github_oauth_authorize_url: Option<str> = Option.None,
     pub github_oauth_token_url: Option<str> = Option.None,
     pub github_oauth_user_url: Option<str> = Option.None,
+    pub stripe_secret_key: Option<str> = Option.None,
+    pub stripe_price_hosted_base: Option<str> = Option.None,
+    pub stripe_price_hosted_extra_server: Option<str> = Option.None,
+    pub stripe_api_base: Option<str> = Option.None,
 }
 
 // Secret fields deliberately have no `Show` derive: logs and error paths must never format a
@@ -75,6 +80,7 @@ pub struct ServiceConfig {
     pub hook_path: str,
     pub stripe_webhook_secret: Option<str>,
     pub auth_config: Option<mill.auth.AuthConfig> = Option.None,
+    pub checkout_config: Option<mill.checkout.CheckoutConfig> = Option.None,
 }
 
 @derive(Copy, Eq, Show)
@@ -160,6 +166,13 @@ pub struct WorkspacesBody {
 @derive(Eq, Show, std.Json)
 pub struct CreateWorkspaceBody {
     pub name: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CheckoutSessionBody {
+    pub id: str,
+    pub url: str,
+    pub expires_at: Option<u64>,
 }
 
 @derive(Eq, Show)
@@ -265,6 +278,17 @@ priv fn normalize_token(move token: Option<str>) -> Option<str> {
 }
 
 pub fn parse_config(move env: RawEnv) -> Result<ServiceConfig, ConfigError> {
+    let checkout_config: Option<mill.checkout.CheckoutConfig> = match mill.checkout.parse_checkout_config(mill.checkout.CheckoutRawEnv {
+        secret_key: env.stripe_secret_key.clone(),
+        base_price: env.stripe_price_hosted_base.clone(),
+        extra_server_price: env.stripe_price_hosted_extra_server.clone(),
+        console_url: env.weft_console_url.clone(),
+        api_base: env.stripe_api_base.clone(),
+        dev_local: env.weft_dev_local.clone(),
+    }) {
+        Result.Ok { value } => Option.Some { value: value },
+        Result.Err { error: _ } => Option.None,
+    }
     let auth_config: Option<mill.auth.AuthConfig> = match mill.auth.parse_auth_config(mill.auth.AuthRawEnv {
         client_id: env.github_oauth_client_id.clone(),
         client_secret: env.github_oauth_client_secret.clone(),
@@ -362,6 +386,7 @@ pub fn parse_config(move env: RawEnv) -> Result<ServiceConfig, ConfigError> {
         hook_path: hook_path,
         stripe_webhook_secret: normalize_token(env.stripe_webhook_secret),
         auth_config: auth_config,
+        checkout_config: checkout_config,
     } }
 }
 
@@ -545,6 +570,10 @@ pub fn error_body(status: u16) -> ErrorBody {
     ErrorBody { error: error_code(status) }
 }
 
+pub fn error_body_code(code: str) -> ErrorBody {
+    ErrorBody { error: code.clone() }
+}
+
 pub fn job_view(move row: mill.store.JobRow) -> JobView {
     JobView {
         id: row.id,
@@ -581,4 +610,12 @@ pub fn workspaces_body(move rows: Vec<mill.auth_store.WorkspaceRow>) -> Workspac
         out.push(workspace_view(row))
     }
     WorkspacesBody { workspaces: out }
+}
+
+pub fn checkout_session_body(move session: mill.checkout.CheckoutSession) -> CheckoutSessionBody {
+    CheckoutSessionBody {
+        id: session.id,
+        url: session.url,
+        expires_at: session.expires_at,
+    }
 }

@@ -611,8 +611,9 @@ def main() -> int:
                 "pre-posting a delivery id in one project cannot suppress another project's trigger",
             )
 
-            # Non-loopback database hosts must fail closed before the test-only local crypto
-            # layers are used, without echoing the URL or token.
+            # Non-loopback database hosts must fail closed before any connection attempt (the
+            # local/dev entrypoint wires audited crypto.awslc and tls.awslc and has no test-only
+            # crypto layers), without echoing the URL or token.
             for bad_url, expected_error in [
                 ("postgres://user@192.0.2.1:5432/db", "NonLoopbackDatabase"),
                 ("postgres://user@localhost:5432/db?host=192.0.2.1", "InvalidDatabaseUrl"),

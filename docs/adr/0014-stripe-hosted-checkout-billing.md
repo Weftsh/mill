@@ -21,10 +21,10 @@ raw payloads.
 ## Decision
 
 - **Checkout:** use Stripe Hosted Checkout for hosted subscriptions; Weft Factory never
-  handles card numbers or stores PII. Creating a Checkout Session (`POST /billing/checkout`
-  or similar) is pending a Stripe secret-key reference and a thin stateless SDK/HTTP bridge;
-  no Stripe SDK dependency is pinned in this slice. The control plane stores no card, email,
-  customer name, raw payload or secret-value columns.
+  handles card numbers or stores PII. Checkout Session creation is implemented in `ADR-0016`
+  (`POST /api/workspaces/{workspace_id}/billing/checkout`) with a thin stateless Blood HTTPS
+  client and host-only `STRIPE_SECRET_KEY`; no Stripe SDK dependency is pinned. The control
+  plane stores no card, email, customer name, raw payload or secret-value columns.
 - **Webhook route:** `POST /webhooks/stripe` in the control-plane HTTP service. Read the exact
   raw body (cap 256 KiB), require header `Stripe-Signature` and env
   `STRIPE_WEBHOOK_SECRET`; missing/empty/whitespace-only configuration fails closed `503`
@@ -62,8 +62,8 @@ raw payloads.
   when identifiable) — never from top-level invoice `period_end` (Stripe documents that as the
   invoice-item attachment window, not the service period) or top-level `current_period_end`.
   Invoice events must resolve a subscription id (one-off subscription-less invoices are
-  rejected `400` malformed rather than changing billing status). Checkout-session creation,
-  when added, must pin this API version and send workspace metadata. Nested
+  rejected `400` malformed rather than changing billing status). Checkout-session creation
+  (`ADR-0016`) pins this API version and sends workspace metadata. Nested
   subscription-details metadata continues to supply workspace/plan/quantity hints.
 - **Event mapping:** `checkout.session.completed` -> `active`; `customer.subscription.created`/
   `updated` -> mapped Stripe status (`active`/`trialing` -> `active`, `past_due`/`unpaid`/
@@ -106,12 +106,13 @@ raw payloads.
   idempotency, ordering, cross-workspace mismatch, metadata-only storage/logs and HTTP +
   Postgres integration (`scripts/testing/postgres_stripe_webhook.py`). No new `.Proved` model
   is claimed; these are contract/integration tests (`INV-BILL-1`).
-- Pending work: checkout-session creation route and Stripe secret-key handling (thin
-  stateless bridge, no domain logic), provisioning/enforcement of hosted plan server limits
-  from `workspace_billing.server_quantity`/`plan`, cancellation/refund handling beyond the
-  listed events, tax/receipt flows and rate limiting. The local HTTP service serves plaintext
-  loopback HTTP only and its root entrypoint wires audited `crypto.awslc` (HMAC) and audited
-  `tls.awslc` (TLS 1.3 for outbound GitHub OAuth HTTPS and Postgres TLS when negotiated), with
+- Pending work: provisioning/enforcement of hosted plan server limits from
+  `workspace_billing.server_quantity`/`plan`, Customer Portal/cancellation/refund handling
+  beyond the listed events, pending-checkout reconciliation, tax/receipt flows and rate
+  limiting (checkout creation is covered by `ADR-0016`). The local HTTP service serves
+  plaintext loopback HTTP only and its root entrypoint wires audited `crypto.awslc` (HMAC) and
+  audited `tls.awslc` (TLS 1.3 for outbound GitHub OAuth/Stripe Checkout HTTPS and Postgres
+  TLS when negotiated), with
   no `tls.Disabled` layer; local loopback Postgres tests use a server with SSL off. Production
   HTTPS terminates at Caddy/nginx/Cloudflare. This local/dev service rejects non-loopback database
   hosts; production non-loopback Postgres wiring remains pending and must require TLS explicitly

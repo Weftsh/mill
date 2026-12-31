@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.checkout_store
+
+// Read-only Postgres context for Stripe Hosted Checkout Session creation (ADR-0016, TRD-11,
+// migration 0005_console_auth.sql latest). Every SQL statement is a compile-time constant with
+// positional parameters ($1, $2) and is tenant-scoped by both `workspace_id` and the
+// authenticated `github_user_id`. No checkout state is written and no card/PII/secret columns
+// exist or are read.
+
+pub const SQL_CHECKOUT_CONTEXT: str = "SELECT w.plan, wm.role, b.status, b.stripe_customer_id, b.stripe_subscription_id FROM workspace w JOIN workspace_member wm ON wm.workspace_id = w.id AND wm.github_user_id = $2::bigint LEFT JOIN workspace_billing b ON b.workspace_id = w.id WHERE w.id = $1"
+
+@derive(Eq, Show)
+pub struct CheckoutContext {
+    pub workspace_id: str,
+    pub plan: str,
+    pub role: str,
+    pub billing_status: Option<str>,
+    pub stripe_customer_id: Option<str>,
+    pub stripe_subscription_id: Option<str>,
+}
+
+priv fn text_cell(cell: Option<Vec<u8>>) -> Option<str> {
+    match cell {
+        Option.Some { value } => {
+            let parsed: Option<str> = try {
+                Option.Some { value: std.bytes.to_str(value.view_of())? }
+            } catch {
+                std.Malformed { .. } => Option.None,
+            }
+            parsed
+        }
+        Option.None => Option.None,
+    }
+}
+
+priv fn text_or_empty(cell: Option<Vec<u8>>) -> str {
+    match text_cell(cell) {
+        Option.Some { value } => value,
+        Option.None => "",
+    }
+}
+
+priv fn user_id_ok(value: u64) -> bool {
+    value > 0u64 && value <= mill.auth.MAX_USER_ID
+}
+
+/// Loads plan, caller role and metadata-only billing state for one workspace. Non-member and
+/// missing workspace both return None so the HTTP layer fails closed with a non-enumerating
+/// 404; insufficient roles are returned with their actual role so HTTP can map them to 403.
+pub fn load_checkout_context(
+    mut conn: pg.Conn,
+    github_user_id: u64,
+    workspace_id: str,
+) -> Option<CheckoutContext> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !user_id_ok(github_user_id) || !mill.auth.workspace_id_ok(workspace_id.clone()) {
+        return Option.None
+    }
+    let result: pg.QueryResult = conn.query(SQL_CHECKOUT_CONTEXT, [
+        pg.Param.text(workspace_id.clone()),
+        pg.Param.text("${github_user_id}"),
+    ], 0u64, pg.PrepareMode.None)?
+    if result.rows.len() == 0u64 { return Option.None }
+    let row = result.rows[0u64]
+    let plan: str = text_or_empty(row[0u64].clone())
+    let role: str = text_or_empty(row[1u64].clone())
+    let billing_status: Option<str> = text_cell(row[2u64].clone())
+    let stripe_customer_id: Option<str> = text_cell(row[3u64].clone())
+    let stripe_subscription_id: Option<str> = text_cell(row[4u64].clone())
+    if !mill.billing.plan_ok(plan.clone()) || !mill.auth.role_ok(role.clone()) {
+        fail pg.Error.Protocol("workspace checkout context is invalid")
+    }
+    match billing_status {
+        Option.Some { value: status } => {
+            if !mill.billing.status_ok(status.clone()) {
+                fail pg.Error.Protocol("workspace_billing status is invalid")
+            }
+        }
+        Option.None => (),
+    }
+    match stripe_customer_id {
+        Option.Some { value: id } => {
+            if !mill.billing.stripe_id_ok(id.clone()) {
+                fail pg.Error.Protocol("workspace_billing customer id is invalid")
+            }
+        }
+        Option.None => (),
+    }
+    match stripe_subscription_id {
+        Option.Some { value: id } => {
+            if !mill.billing.stripe_id_ok(id.clone()) {
+                fail pg.Error.Protocol("workspace_billing subscription id is invalid")
+            }
+        }
+        Option.None => (),
+    }
+    Option.Some { value: CheckoutContext {
+        workspace_id: workspace_id.clone(),
+        plan: plan,
+        role: role,
+        billing_status: billing_status,
+        stripe_customer_id: stripe_customer_id,
+        stripe_subscription_id: stripe_subscription_id,
+    } }
+}
