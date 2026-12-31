@@ -106,6 +106,19 @@ decision uses the next free number, ADR-0020.
   POST to `/auth/logout` then `/`; workspace creation and filter-empty pruning. It never uses
   `innerHTML`, `outerHTML`, `document.write`, `eval`, `document.cookie`, `localStorage` or
   `console.log`, never renders metadata into JS source, and never sets `Origin`/`Cookie` headers.
+- **Visual system.** Server-rendered pages share a fixed trusted CSS design system in
+  `/assets/console.css`: white surfaces with 1 px hairline borders, a soft tinted 260 px workspace
+  sidebar that becomes a horizontally scrolling nav row below 900 px (navigation is never hidden),
+  compact stat cards for counts/usage/billing, 38 px controls, soft status pills
+  (`tone-ok`/`tone-wait`/`tone-bad`/`tone-track`/`tone-neutral`) that always keep the written
+  status word, scrollable table wrappers with right-aligned tabular numbers, visible
+  `:focus-visible` (inset on the narrow nav row), hover, disabled and reduced-motion states, and a
+  system font stack (`Geist` and `Inter` when available; no external font/CDN fetch). Money and
+  numeric values stay unbroken and fully visible at every width using length-aware adaptive stat
+  sizing and 310px minimum total columns while long project/server metadata wraps safely; the
+  active and focused nav items are revealed in the narrow scroll row on load/resize/focus using
+  small DOM/CSSOM glue only. Markup keeps all existing routes, query forms, labels, numbers, dates, IDs and JS
+  hooks; no inline styles/scripts/handlers are added and the CSP remains strict.
 - **Response and error policy.** HTML responses send `Content-Type: text/html; charset=utf-8`,
   `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
   `X-Frame-Options: DENY`, and CSP `default-src 'none'; script-src 'self'; style-src 'self';
@@ -131,17 +144,19 @@ decision uses the next free number, ADR-0020.
 - The hosted console is a small Blood/HTML/vanilla-JS slice with no new native or Node dependency
   and no database migration. Metadata views inherit the existing API tenant, query and no-store
   guarantees.
-- Verification: pure renderer tests in `src/console_web_verify.blood` (32 tests: pages/links/
+- Verification: pure renderer tests in `src/console_web_verify.blood` (35 tests: pages/links/
   forms, owner vs admin/member billing controls, budget caps/uncapped/labels/filter/escaping,
   estimated labels, large decimal/date overflow-safe formatting, empty/error states, hostile
   metadata escaping, covered bidi/format/line-separator stripping (including U+061C,
-  U+2028/U+2029), local URL/path safety, JS asset contract/message-order/forbidden APIs, CSS,
-  CSP/header constants, no source/card/secret content, updates/releases rendering/filtering/
-  escaping/empty/truncation states) plus `src/console_read_verify.blood` (11 tests including
-  budgets/releases query and DTO validation), `src/console_read_store_verify.blood` (4 tests
-  including budget/release SQL allowlist/scoping/order), `src/http_service_verify.blood`
-  route/header/asset assertions (42 routes; hosted UI/budget/release ids 19-33 and 39-40) and the
-  extended `scripts/testing/postgres_console_read.py` (154 real-service checks: 83 read-API checks
+  U+2028/U+2029), local URL/path safety, JS asset contract/message-order/forbidden APIs, CSS
+  tokens/focus/responsive rules, status-pill words plus tone classes, responsive shell/table
+  wrappers/action hierarchy, CSP/header constants, no source/card/secret content,
+  updates/releases rendering/filtering/escaping/empty/truncation states) plus
+  `src/console_read_verify.blood` (11 tests including budgets/releases query and DTO validation),
+  `src/console_read_store_verify.blood` (4 tests including budget/release SQL
+  allowlist/scoping/order), `src/http_service_verify.blood` route/header/asset assertions (42
+  routes; hosted UI/budget/release ids 19-33 and 39-40) and the extended
+  `scripts/testing/postgres_console_read.py` (154 real-service checks: 83 read-API checks
   including budgets/releases auth/404/strict query/allowlist/exact-string/large-value/tenant/
   project-filter/workspace-rollout checks plus 71 hosted-UI checks covering session/redirects,
   workspace list/create form, overview/projects/jobs/servers/usage/budgets/releases/billing
@@ -151,14 +166,15 @@ decision uses the next free number, ADR-0020.
   order, releases metadata/rollout/truncation/filter/escaping checks and repeated-DST-hour UTC ordering checks in a temporary `America/New_York` database, hostile metadata escaping
   (including U+061C/U+2028/U+2029 and the covered bidi/format controls), metadata-only logs and
   cleanup). No new `.Proved` model is claimed; these are contract/integration tests (`INV-META-1`,
-  `INV-SEC-4`, `INV-UPD-1`/`INV-UPD-2` read-view inputs only). No new migration/index and no gate
-  scripts, workflow or checker files are changed; `scripts/testing/postgres_console_read.py` is a
-  protected `scripts/testing/**` path and requires human owner approval on the exact current head
-  (`R-14`, `INV-GATE-1`). 408 Blood tests total (371 main-module including worker 6, worker_job 5,
-  worker_store 2, worker_gateway 3, worker_shim 10, worker_it 1, console_read 11,
-  console_read_store 4 and console_web 32, plus `github_app_manifest` 14 and GitHub App
-  onboarding/credential 20; plus 27 broker and 10 console); checker 85 self-tests and merge guard
-  116 tests pass.
+  `INV-SEC-4`, `INV-UPD-1`/`INV-UPD-2` read-view inputs only). No new migration/index, dependency,
+  route or gate/workflow/checker file is changed by the visual-polish slice, and
+  `scripts/testing/postgres_console_read.py` is unchanged here (154 checks) and remains a
+  protected `scripts/testing/**` path for any future edit requiring human owner approval on the
+  exact current head (`R-14`, `INV-GATE-1`). 411 Blood tests total (374 main-module including
+  env_runner 19, server_register 4, server_register_store 2, worker 6, worker_job 5, worker_store 2,
+  worker_gateway 3, worker_shim 10, worker_it 1, console_read 11, console_read_store 4 and
+  console_web 35, plus `github_app_manifest` 14 and GitHub App onboarding/credential 20; plus 27
+  broker and 10 console); checker 85 self-tests and merge guard 116 tests pass.
 - Pending: invite/member management UI, checkout/portal multi-step polish and rate limiting,
   logout UX polish, budget reservation detail/PostHog/needs-a-person/
   environment-profile views once backed by APIs, release approval/rollback actions and live
