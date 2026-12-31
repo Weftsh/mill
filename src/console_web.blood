@@ -3,8 +3,8 @@ namespace mill.console_web
 
 // Pure server-rendered HTML for the hosted metadata-only console (TRD-12, ADR-0020,
 // ADR-0001, INV-META-1, INV-SEC-4). No sockets, Postgres or environment reads live here.
-// Every metadata string passes through `display_text` (bounded scan, control/bidi/format/
-// separator stripping, line breaks normalized to spaces) and then through `html.strict`
+// Every metadata string passes through `display_text` (bounded scan, covered control/bidi/
+// format/separator stripping, line breaks normalized to spaces) and then through `html.strict`
 // templates, which escape all HTML/attribute sinks
 // and reject unsafe URLs. Dynamic attributes use `html.Attrs` and local links use
 // `html.Url.parse_local`; no `Html.raw_trusted` is applied to database or API metadata.
@@ -74,8 +74,8 @@ pub fn is_format_scalar(cp: u32) -> bool {
 }
 
 /// Bounded, UTF-8-safe display normalization for untrusted metadata: normalizes line/paragraph
-/// separators and whitespace controls to spaces, strips remaining C0/C1 and bidi/format/invisible
-/// scalars, and rejects invalid UTF-8 tails; output is bounded to MAX_DISPLAY_SCALARS scalars /
+/// separators and whitespace controls to spaces, strips remaining C0/C1 and the covered bidi/format
+/// scalars in `is_format_scalar`, and rejects invalid UTF-8 tails; output is bounded to MAX_DISPLAY_SCALARS scalars /
 /// MAX_DISPLAY_BYTES bytes with an ellipsis. Output is plain text, still escaped by `html.strict`
 /// at every sink.
 pub fn display_text(value: str) -> str {

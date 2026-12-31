@@ -1482,6 +1482,25 @@ INSERT INTO workspace_billing (workspace_id, stripe_customer_id, stripe_subscrip
             and "job_" not in malformed_jobs,
             "jobs page invalid query/malformed escape 400 and cross-tenant project filter 404",
         )
+        status, _, unknown_empty_jobs, _ = get_html(
+            "/w/ws_console_a/jobs?bogus=", token=token_owner,
+        )
+        status2, _, dup_empty_jobs, _ = get_html(
+            "/w/ws_console_a/jobs?limit=&limit=5", token=token_owner,
+        )
+        status3, _, dup_empty_state_jobs, _ = get_html(
+            "/w/ws_console_a/jobs?state=&state=queued", token=token_owner,
+        )
+        record(
+            status == 400 and status2 == 400 and status3 == 400
+            and "<h1>Invalid request</h1>" in unknown_empty_jobs
+            and "<h1>Invalid request</h1>" in dup_empty_jobs
+            and "<h1>Invalid request</h1>" in dup_empty_state_jobs
+            and "job_a_queued" not in unknown_empty_jobs
+            and "job_a_queued" not in dup_empty_jobs
+            and "job_a_queued" not in dup_empty_state_jobs,
+            "jobs HTML page rejects unknown and duplicate empty filter keys with fixed 400",
+        )
         status, _, web_jobs_html, _ = get_html("/w/ws_console_web/jobs", token=token_web)
         record(
             status == 200 and "&lt;script&gt;alert(&#39;stage&#39;)&lt;/script&gt;" in web_jobs_html
@@ -1573,6 +1592,23 @@ INSERT INTO workspace_billing (workspace_id, stripe_customer_id, stripe_subscrip
             and status2 == 404 and "<h1>Workspace not found</h1>" in cross_usage
             and "job_b_one" not in cross_usage,
             "usage page invalid date 400 and cross-tenant project filter 404",
+        )
+        status, _, unknown_empty_usage, _ = get_html(
+            "/w/ws_console_a/usage?bogus=", token=token_owner,
+        )
+        status2, _, unsupported_empty_usage, _ = get_html(
+            "/w/ws_console_a/usage?limit=", token=token_owner,
+        )
+        status3, _, dup_empty_usage, _ = get_html(
+            "/w/ws_console_a/usage?from=&from=2026-12-20", token=token_owner,
+        )
+        record(
+            status == 400 and status2 == 400 and status3 == 400
+            and "<h1>Invalid request</h1>" in unknown_empty_usage
+            and "<h1>Invalid request</h1>" in unsupported_empty_usage
+            and "<h1>Invalid request</h1>" in dup_empty_usage
+            and "Project A1" not in unsupported_empty_usage,
+            "usage HTML page rejects unknown, unsupported and duplicate empty filter keys with fixed 400",
         )
         status, _, web_usage_html, web_usage_raw = get_html("/w/ws_console_web/usage", token=token_web)
         record(

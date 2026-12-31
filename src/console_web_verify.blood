@@ -580,7 +580,7 @@ test "display_text bounds long and multibyte metadata and invalid UTF-8 safely" 
     assert display_text("").len() == 0u64
 }
 
-test "display_text normalizes line separators and strips all hidden bidi/format controls" {
+test "display_text normalizes line separators and strips covered hidden bidi/format controls" {
     for cp in [
         0x00adu32, 0x061cu32, 0x180eu32, 0x200bu32, 0x200fu32,
         0x2028u32, 0x2029u32, 0x202au32, 0x202eu32,
