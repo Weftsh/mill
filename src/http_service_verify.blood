@@ -172,7 +172,11 @@ test "http_service HTML and asset responses carry no-store, nosniff and the cons
     assert http.Response.header(css, "X-Content-Type-Options") == Option.Some { value: "nosniff" }
     assert http.Response.header(css, "Content-Security-Policy") == Option.Some { value: mill.console_web.CSS_CSP }
     match css.body {
-        http.Body.Text(text) => assert text.contains(".workspace-card"),
+        http.Body.Text(text) => {
+            assert text.contains(".workspace-card") && text.contains(".data-table")
+            assert text.contains(".table-wrap") && text.contains(":focus-visible")
+            assert !text.contains("url(") && !text.contains("@import")
+        }
         _ => assert false,
     }
 

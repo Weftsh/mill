@@ -977,8 +977,106 @@ test "console CSS asset is a trusted static stylesheet with no external fetches"
     assert console_css_asset() == css
     assert css.contains(".workspace-card") && css.contains(".data-table")
     assert css.contains("@media (prefers-color-scheme: dark)")
+    assert css.contains(":root") && css.contains("--line:") && css.contains("--blue:")
+    assert css.contains("--font: 'Geist'") && css.contains("--font-ui: 'Inter'")
+    assert css.contains(":focus-visible")
+    assert css.contains("tabular-nums")
+    assert css.contains(".badge, .state")
+    assert css.contains(".tone-ok .badge, .tone-ok .state")
+    assert css.contains(".tone-wait .badge, .tone-wait .state")
+    assert css.contains(".tone-bad .badge, .tone-bad .state")
+    assert css.contains(".tone-track .badge, .tone-track .state")
+    assert css.contains(".table-wrap")
+    assert css.contains("@media (max-width: 900px)")
+    assert css.contains("@media (max-width: 560px)")
+    assert css.contains("@media (prefers-reduced-motion: no-preference)")
     assert !css.contains("url(") && !css.contains("@import") && !css.contains("<")
     assert !css.contains("http://") && !css.contains("https://")
+}
+
+test "status pills pair written labels with soft semantic tone classes" {
+    let overview: str = overview_page(sample_workspace(), sample_overview()).as_str().to_owned()
+    assert overview.contains("<tr class=\"tone-wait\"><td>queued</td><td>1</td></tr>")
+    assert overview.contains("<tr class=\"tone-bad\"><td>failed</td><td>1</td></tr>")
+
+    let jobs: str = jobs_page(sample_workspace(), sample_jobs_query(), sample_jobs()).as_str().to_owned()
+    assert jobs.contains("<td class=\"tone-wait\"><span class=\"state\">queued</span></td>")
+    for (state, tone) in [
+        ("succeeded", "tone-ok"),
+        ("running", "tone-track"),
+        ("failed", "tone-bad"),
+        ("timed_out", "tone-bad"),
+        ("cancelled", "tone-neutral"),
+    ] {
+        let view = sample_jobs()
+        view.jobs[0u64].state = state.clone()
+        let page: str = jobs_page(sample_workspace(), sample_jobs_query(), view).as_str().to_owned()
+        assert page.contains("<td class=\"${tone}\"><span class=\"state\">${state}</span></td>")
+    }
+
+    let servers: str = servers_page(sample_workspace(), sample_servers()).as_str().to_owned()
+    assert servers.contains("<h2 class=\"tone-ok\">worker-a <span class=\"badge\">ready</span></h2>")
+    let offline = sample_servers()
+    offline.servers[0u64].status = "offline"
+    let offline_page: str = servers_page(sample_workspace(), offline).as_str().to_owned()
+    assert offline_page.contains("<h2 class=\"tone-neutral\">worker-a <span class=\"badge\">offline</span></h2>")
+
+    let budgets: str = budgets_page(sample_workspace(), sample_budgets_query(), sample_budgets()).as_str().to_owned()
+    assert budgets.contains("<td class=\"tone-ok\"><span class=\"badge\">clear</span></td>")
+    for (gate, tone) in [("paused", "tone-wait"), ("acked", "tone-track")] {
+        let view = sample_budgets()
+        view.budgets[0u64].gate = gate.clone()
+        let page: str = budgets_page(sample_workspace(), sample_budgets_query(), view).as_str().to_owned()
+        assert page.contains("<td class=\"${tone}\"><span class=\"badge\">${gate}</span></td>")
+    }
+
+    let releases: str = releases_page(sample_workspace(), sample_releases_query(), sample_releases()).as_str().to_owned()
+    assert releases.contains("<td class=\"tone-ok\"><span class=\"state\">active</span></td>")
+    for (status, tone) in [
+        ("pending", "tone-wait"),
+        ("failed", "tone-bad"),
+        ("previous", "tone-neutral"),
+    ] {
+        let view = sample_releases()
+        view.server_releases[0u64].status = status.clone()
+        let page: str = releases_page(sample_workspace(), sample_releases_query(), view).as_str().to_owned()
+        assert page.contains("<td class=\"${tone}\"><span class=\"state\">${status}</span></td>")
+    }
+}
+
+test "pages share the responsive shell, table wrappers and action hierarchy" {
+    let overview: str = overview_page(sample_workspace(), sample_overview()).as_str().to_owned()
+    assert overview.contains("<div class=\"app\">")
+    assert overview.contains("<aside class=\"side\">")
+    assert overview.contains("<nav class=\"workspace-nav\" aria-label=\"Workspace\">")
+    assert overview.contains("<main class=\"main\">")
+    assert overview.contains("<div class=\"table-wrap\">")
+    assert overview.contains("<table class=\"data-table states-table\">")
+    let jobs: str = jobs_page(sample_workspace(), sample_jobs_query(), sample_jobs()).as_str().to_owned()
+    assert jobs.contains("<div class=\"table-wrap\">")
+    assert jobs.contains("<table class=\"data-table jobs-table\">")
+    let usage: str = usage_page(sample_workspace(), sample_usage_query(), sample_usage()).as_str().to_owned()
+    assert usage.contains("<table class=\"data-table usage-table\">")
+    let budgets: str = budgets_page(sample_workspace(), sample_budgets_query(), sample_budgets()).as_str().to_owned()
+    assert budgets.contains("<table class=\"data-table budgets-table\">")
+    let releases: str = releases_page(sample_workspace(), sample_releases_query(), sample_releases()).as_str().to_owned()
+    assert releases.contains("<table class=\"data-table releases-table\">")
+    assert releases.contains("<table class=\"data-table rollouts-table\">")
+
+    let home: str = home_page().as_str().to_owned()
+    assert home.contains("<main class=\"page auth-page\">")
+    let workspaces: str = workspaces_page([sample_workspace()].to_vec()).as_str().to_owned()
+    assert workspaces.contains("<main class=\"page\">")
+    assert workspaces.contains("class=\"button ghost\"") && workspaces.contains(">Overview</a>")
+    assert workspaces.contains("class=\"button\"") == true
+    assert workspaces.contains("<button type=\"submit\" class=\"button\">Create workspace</button>")
+    let error: str = error_page(404u16).as_str().to_owned()
+    assert error.contains("<main class=\"page\">")
+    assert error.contains("<section class=\"error-panel\">")
+    let billing: str = render_billing("owner")
+    assert billing.contains("data-billing-action=\"checkout\"") && billing.contains("data-billing-action=\"portal\"")
+    assert billing.contains("class=\"button\"") && billing.contains("class=\"button ghost\"")
+    assert billing.contains("<main class=\"main\">")
 }
 
 test "security header and content-type constants match the hosted console policy" {

@@ -340,6 +340,37 @@ priv fn bool_label(value: bool, yes: str, no: str) -> str {
     if value { yes.clone() } else { no.clone() }
 }
 
+// Soft status tones carry meaning with the written label alongside the color
+// (TRD-12 hosted console visual system; ADR-0020).
+priv fn state_tone(value: str) -> str {
+    if value == "succeeded" { "tone-ok" }
+    else if value == "queued" { "tone-wait" }
+    else if value == "leased" || value == "running" { "tone-track" }
+    else if value == "failed" || value == "timed_out" || value == "environment_failed" { "tone-bad" }
+    else { "tone-neutral" }
+}
+
+priv fn server_tone(value: str) -> str {
+    if value == "ready" { "tone-ok" }
+    else if value == "draining" { "tone-wait" }
+    else if value == "error" || value == "needs_attention" { "tone-bad" }
+    else { "tone-neutral" }
+}
+
+priv fn release_tone(value: str) -> str {
+    if value == "active" { "tone-ok" }
+    else if value == "pending" || value == "offered" || value == "staged" { "tone-wait" }
+    else if value == "failed" || value == "rolled_back" { "tone-bad" }
+    else { "tone-neutral" }
+}
+
+priv fn gate_tone(value: str) -> str {
+    if value == "clear" { "tone-ok" }
+    else if value == "paused" { "tone-wait" }
+    else if value == "acked" { "tone-track" }
+    else { "tone-neutral" }
+}
+
 priv fn layout(title: str, body: html.Html) -> html.Html {
     let clean_title: str = display_text(title)
     html.strict"""
@@ -353,9 +384,7 @@ priv fn layout(title: str, body: html.Html) -> html.Html {
 <script src="/assets/console.js" defer></script>
 </head>
 <body>
-<main class="page">
 $body
-</main>
 </body>
 </html>
 """ ?? html.Html.empty()
@@ -363,11 +392,13 @@ $body
 
 pub fn home_page() -> html.Html {
     let body: html.Html = (html.strict"""
+<main class="page auth-page">
 <section class="sign-in-card">
 <h1>Weft Factory</h1>
 <p>Sign in to manage your hosted workspaces.</p>
 <p class="sign-in"><a class="button" href="/auth/github/login">Sign in with GitHub</a></p>
 </section>
+</main>
 """) ?? html.Html.empty()
     layout("Sign in", body)
 }
@@ -389,16 +420,28 @@ fn workspace_header(workspace: mill.auth_store.WorkspaceRow, active: str) -> htm
 <header class="workspace-header">
 <p class="brand"><a href="/">Weft Factory</a></p>
 <p class="workspace-meta"><span class="workspace-name">$name</span> <span class="badge">Plan: $plan</span> <span class="badge">Role: $role</span></p>
-<button type="button" class="button ghost" data-action="logout">Sign out</button>
 </header>
 <nav class="workspace-nav" aria-label="Workspace">$overview $projects $jobs $servers $usage $budgets $releases $billing $all_link</nav>
+<div class="side-foot"><button type="button" class="button ghost" data-action="logout">Sign out</button></div>
 """ ?? html.Html.empty()
 }
 
 fn workspace_shell(workspace: mill.auth_store.WorkspaceRow, active: str, heading: str, content: html.Html) -> html.Html {
     let header: html.Html = workspace_header(workspace, active)
     let clean_heading: str = display_text(heading)
-    let body: html.Html = (html.strict"$header\n<h1 class=\"page-heading\">$clean_heading</h1>\n$content") ?? html.Html.empty()
+    let body: html.Html = (html.strict"""
+<div class="app">
+<aside class="side">
+$header
+</aside>
+<main class="main">
+<header class="page-head">
+<h1 class="page-heading">$clean_heading</h1>
+</header>
+$content
+</main>
+</div>
+""") ?? html.Html.empty()
     layout(heading, body)
 }
 
@@ -427,11 +470,13 @@ pub fn error_page(status: u16) -> html.Html {
         html.Html.empty()
     }
     let body: html.Html = (html.strict"""
+<main class="page">
 <section class="error-panel">
 <h1>$heading</h1>
 <p>$message</p>
 $action
 </section>
+</main>
 """) ?? html.Html.empty()
     layout(heading, body)
 }
@@ -449,7 +494,7 @@ pub fn workspaces_page(workspaces: Vec<mill.auth_store.WorkspaceRow>) -> html.Ht
         let name: str = display_text(row.name.clone())
         let plan: str = display_text(row.plan.clone())
         let role: str = display_text(row.role.clone())
-        let overview: html.Html = anchor("Overview", workspace_path(id.clone(), "overview"), "button")
+        let overview: html.Html = anchor("Overview", workspace_path(id.clone(), "overview"), "button ghost")
         let projects: html.Html = anchor("Projects", workspace_path(id.clone(), "projects"), "button ghost")
         let jobs: html.Html = anchor("Jobs", workspace_path(id.clone(), "jobs"), "button ghost")
         let servers: html.Html = anchor("Servers", workspace_path(id.clone(), "servers"), "button ghost")
@@ -477,6 +522,7 @@ $list
 """) ?? html.Html.empty()
     }
     let body: html.Html = (html.strict"""
+<main class="page">
 <header class="site-header">
 <h1>Workspaces</h1>
 <button type="button" class="button ghost" data-action="logout">Sign out</button>
@@ -485,12 +531,15 @@ $content
 <section class="panel">
 <h2>Create workspace</h2>
 <form id="create-workspace-form" data-create-workspace>
+<p class="field">
 <label for="workspace-name">Workspace name</label>
 <input id="workspace-name" name="name" type="text" maxlength="200" required>
+</p>
 <button type="submit" class="button">Create workspace</button>
 <p id="workspace-message" class="status" role="status" aria-live="polite"></p>
 </form>
 </section>
+</main>
 """) ?? html.Html.empty()
     layout("Workspaces", body)
 }
@@ -537,8 +586,9 @@ pub fn overview_page(
     for i: u64 in 0u64..state_count {
         let row = overview.jobs_by_state[i]
         let state: str = display_text(row.state.clone())
+        let tone: str = state_tone(state.clone())
         let count: u64 = row.count
-        let line: html.Html = (html.strict"<tr><td>$state</td><td>$count</td></tr>") ?? html.Html.empty()
+        let line: html.Html = (html.strict"<tr class=\"$tone\"><td>$state</td><td>$count</td></tr>") ?? html.Html.empty()
         states_buf.html(line)
     }
     let states_html: html.Html = states_buf.finish()
@@ -546,10 +596,12 @@ pub fn overview_page(
         (html.strict"<p class=\"empty\">No jobs yet.</p>") ?? html.Html.empty()
     } else {
         (html.strict"""
-<table class="data-table">
+<div class="table-wrap">
+<table class="data-table states-table">
 <thead><tr><th>State</th><th>Count</th></tr></thead>
 <tbody>$states_html</tbody>
 </table>
+</div>
 """) ?? html.Html.empty()
     }
     let all_time: html.Html = usage_totals_card("All-time usage", overview.usage_all_time)
@@ -686,6 +738,7 @@ $reset
         }
         let stage: str = display_text(job.stage.clone())
         let state: str = display_text(job.state.clone())
+        let tone: str = state_tone(state.clone())
         let model: str = text_or_dash(job.model)
         let provider: str = text_or_dash(job.provider)
         let error_class: str = text_or_dash(job.error_class)
@@ -700,7 +753,7 @@ $reset
 <td><code>$project_id</code> / <code>$repo_id</code></td>
 <td>$kind $number</td>
 <td>$stage</td>
-<td><span class="state">$state</span></td>
+<td class="$tone"><span class="state">$state</span></td>
 <td>$model</td>
 <td>$provider</td>
 <td>$error_class</td>
@@ -715,10 +768,12 @@ $reset
         (html.strict"<p class=\"empty\">No jobs match.</p>") ?? html.Html.empty()
     } else {
         (html.strict"""
+<div class="table-wrap">
 <table class="data-table jobs-table">
 <thead><tr><th>Job</th><th>Project / repo</th><th>Kind</th><th>Stage</th><th>State</th><th>Model</th><th>Provider</th><th>Error</th><th>Priority</th><th>Updated</th></tr></thead>
 <tbody>$rows</tbody>
 </table>
+</div>
 """) ?? html.Html.empty()
     }
     let summary: str = "Showing ${count} jobs (limit ${jobs.limit})."
@@ -743,6 +798,7 @@ pub fn servers_page(
         let id: str = display_text(server.id.clone())
         let name: str = display_text(server.name.clone())
         let status: str = display_text(server.status.clone())
+        let tone: str = server_tone(status.clone())
         let channel: str = display_text(server.channel.clone())
         let delivery_mode: str = display_text(server.delivery_mode.clone())
         let worker_version: str = text_or_dash(server.worker_version)
@@ -758,7 +814,7 @@ pub fn servers_page(
         let created: str = display_text(server.created_at.clone())
         let card: html.Html = (html.strict"""
 <article class="panel server-card">
-<h2>$name <span class="badge">$status</span></h2>
+<h2 class="$tone">$name <span class="badge">$status</span></h2>
 <p class="muted">Server id <code>$id</code> · channel <code>$channel</code> · delivery <code>$delivery_mode</code></p>
 <dl class="stats">
 <div><dt>Total slots</dt><dd>$total_slots</dd></div>
@@ -857,10 +913,12 @@ $reset
         (html.strict"<p class=\"empty\">No usage records in this range.</p>") ?? html.Html.empty()
     } else {
         (html.strict"""
+<div class="table-wrap">
 <table class="data-table usage-table">
 <thead><tr><th>Project</th><th>Stage</th><th>Model</th><th>Input tokens</th><th>Cached tokens</th><th>Output tokens</th><th>Cost</th></tr></thead>
 <tbody>$rows</tbody>
 </table>
+</div>
 """) ?? html.Html.empty()
     }
     let trunc_buf: html.Buffer = html.Buffer.new()
@@ -946,6 +1004,7 @@ $reset
         let overrun: str = format_micro_usd(row.overrun_micro_usd.clone())
         let est: str = if row.has_estimated { " (est)" } else { "" }
         let gate: str = display_text(row.gate.clone())
+        let tone: str = gate_tone(gate.clone())
         let hard_stop: str = bool_label(row.hard_stop, "hard stop", "no hard stop")
         let updated: str = display_text(row.updated_at.clone())
         let html_row: html.Html = (html.strict"""
@@ -958,7 +1017,7 @@ $reset
 <td data-micro-usd="$reserved_raw">$reserved</td>
 <td data-micro-usd="$spent_raw">$spent$est</td>
 <td data-micro-usd="$overrun_raw">$overrun</td>
-<td><span class="badge">$gate</span></td>
+<td class="$tone"><span class="badge">$gate</span></td>
 <td>$hard_stop</td>
 <td>$updated</td>
 </tr>
@@ -973,10 +1032,12 @@ $reset
         }
     } else {
         (html.strict"""
+<div class="table-wrap">
 <table class="data-table budgets-table">
 <thead><tr><th>Project</th><th>Window</th><th>Period start</th><th>Soft cap</th><th>Hard cap</th><th>Reserved</th><th>Spent</th><th>Overrun</th><th>Gate</th><th>Hard stop</th><th>Updated</th></tr></thead>
 <tbody>$rows</tbody>
 </table>
+</div>
 """) ?? html.Html.empty()
     }
     let summary: str = "Showing ${count} budgets."
@@ -1048,10 +1109,12 @@ $reset
         }
     } else {
         (html.strict"""
+<div class="table-wrap">
 <table class="data-table releases-table">
 <thead><tr><th>Version</th><th>Channel</th><th>Worker</th><th>OpenCode image</th><th>Min compatible</th><th>Manifest SHA-256</th><th>Published</th></tr></thead>
 <tbody>$rows</tbody>
 </table>
+</div>
 """) ?? html.Html.empty()
     }
     let summary: str = "Showing ${count} releases (limit ${releases.limit})."
@@ -1066,6 +1129,7 @@ $reset
         let channel: str = display_text(row.channel.clone())
         let delivery_mode: str = display_text(row.delivery_mode.clone())
         let status: str = display_text(row.status.clone())
+        let tone: str = release_tone(status.clone())
         let current_version: str = text_or_dash(row.current_version)
         let previous_version: str = text_or_dash(row.previous_version)
         let offered: str = text_or_dash(row.offered_at)
@@ -1078,9 +1142,9 @@ $reset
 <tr>
 <td>$server_name<br><span class="muted">server <code>$server_id</code></span></td>
 <td><code>$release_version</code><br><span class="muted">release $release_id</span></td>
-<td><span class="badge">$channel</span></td>
+<td class="tone-neutral"><span class="badge">$channel</span></td>
 <td>$delivery_mode</td>
-<td><span class="state">$status</span></td>
+<td class="$tone"><span class="state">$status</span></td>
 <td>current $current_version<br><span class="muted">previous $previous_version</span></td>
 <td>offered $offered<br><span class="muted">staged $staged</span></td>
 <td>activated $activated<br><span class="muted">failed $failed · $error_class</span></td>
@@ -1097,10 +1161,12 @@ $reset
         }
     } else {
         (html.strict"""
+<div class="table-wrap">
 <table class="data-table rollouts-table">
 <thead><tr><th>Server</th><th>Release</th><th>Channel</th><th>Delivery</th><th>Status</th><th>Versions</th><th>Offered / staged</th><th>Activated / failed</th><th>Updated</th></tr></thead>
 <tbody>$rollout_rows</tbody>
 </table>
+</div>
 """) ?? html.Html.empty()
     }
     let trunc_buf: html.Buffer = html.Buffer.new()
@@ -1186,76 +1252,219 @@ $actions
 
 pub fn billing_landing_page() -> html.Html {
     let body: html.Html = (html.strict"""
+<main class="page">
 <header class="site-header"><h1>Billing</h1></header>
 <section class="panel">
 <p>Billing is managed per workspace from its Billing page.</p>
-<p><a class="button" href="/workspaces">Go to workspaces</a> <a class="button ghost" href="/">Home</a></p>
+<p class="action-row"><a class="button" href="/workspaces">Go to workspaces</a> <a class="button ghost" href="/">Home</a></p>
 </section>
+</main>
 """) ?? html.Html.empty()
     layout("Billing", body)
 }
 
 pub fn billing_success_page() -> html.Html {
     let body: html.Html = (html.strict"""
+<main class="page">
 <header class="site-header"><h1>Billing success</h1></header>
 <section class="panel">
 <p>Checkout complete. Your workspace billing status will update shortly.</p>
-<p><a class="button" href="/workspaces">Go to workspaces</a> <a class="button ghost" href="/billing">Billing</a></p>
+<p class="action-row"><a class="button" href="/workspaces">Go to workspaces</a> <a class="button ghost" href="/billing">Billing</a></p>
 </section>
+</main>
 """) ?? html.Html.empty()
     layout("Billing success", body)
 }
 
 pub fn billing_cancel_page() -> html.Html {
     let body: html.Html = (html.strict"""
+<main class="page">
 <header class="site-header"><h1>Checkout canceled</h1></header>
 <section class="panel">
 <p>Checkout was canceled. No changes were made.</p>
-<p><a class="button" href="/workspaces">Go to workspaces</a> <a class="button ghost" href="/billing">Billing</a></p>
+<p class="action-row"><a class="button" href="/workspaces">Go to workspaces</a> <a class="button ghost" href="/billing">Billing</a></p>
 </section>
+</main>
 """) ?? html.Html.empty()
     layout("Checkout canceled", body)
 }
 
 pub fn console_css_text() -> str {
     let out: str = ""
-    out.push(":root { color-scheme: light dark; --bg: #f7f7f5; --fg: #1c1c1a; --muted: #5c5c57; --card: #ffffff; --border: #d9d9d3; --accent: #1f5eff; }\n")
-    out.push("@media (prefers-color-scheme: dark) { :root { --bg: #151514; --fg: #f1f1ed; --muted: #a6a6a0; --card: #1f1f1d; --border: #3a3a36; --accent: #7da2ff; } }\n")
+    out.push(":root {\n")
+    out.push("  color-scheme: light dark;\n")
+    out.push("  --bg: #ffffff; --surface: #ffffff; --column: #f9f9fb; --field: #f1f3f7; --active: #f5f5f7; --chip: #f2f4f7;\n")
+    out.push("  --side: linear-gradient(180deg, #fbf9f7, #f8f7fc);\n")
+    out.push("  --side-active: linear-gradient(90deg, #f0eeec, #ebeaef);\n")
+    out.push("  --line: #e5e7eb; --line-soft: #ebebeb; --line-deep: #d2d2d2;\n")
+    out.push("  --ink: #111111; --ink-2: #5e5e60; --ink-3: #6b7280; --ink-4: #9ca3af;\n")
+    out.push("  --link: #194afb; --blue: #194afb; --blue-hi: #3f62f3; --blue-line: #153eda;\n")
+    out.push("  --ok-bg: #e4f9eb; --ok-aa: #187a33;\n")
+    out.push("  --wait-bg: #fef3c7; --wait-aa: #a15600;\n")
+    out.push("  --bad-bg: #ffe9ea; --bad-aa: #c4262e;\n")
+    out.push("  --track-bg: #e4daf0; --track-aa: #620fbc;\n")
+    out.push("  --neutral-bg: #f2f4f7; --neutral-aa: #374151;\n")
+    out.push("  --r-stat: 16px; --r-column: 12px; --r-card: 10px; --r-box: 8px; --r-control: 6px; --r-pill: 4px;\n")
+    out.push("  --s1: 4px; --s2: 6px; --s3: 8px; --s4: 12px; --s5: 16px; --s6: 20px; --s7: 24px; --s8: 32px;\n")
+    out.push("  --raise: 0 4px 4px rgba(23, 23, 23, .04);\n")
+    out.push("  --font: 'Geist', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;\n")
+    out.push("  --font-ui: 'Inter', 'Geist', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;\n")
+    out.push("  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n")
+    out.push("}\n")
+    out.push("@media (prefers-color-scheme: dark) {\n")
+    out.push("  :root {\n")
+    out.push("    --bg: #111214; --surface: #17191d; --column: #1c1f24; --field: #22252c; --active: #20232a; --chip: #24272f;\n")
+    out.push("    --side: linear-gradient(180deg, #15161a, #17171d);\n")
+    out.push("    --side-active: linear-gradient(90deg, #24262e, #25242d);\n")
+    out.push("    --line: #2c2f36; --line-soft: #24272e; --line-deep: #3a3e47;\n")
+    out.push("    --ink: #f3f4f6; --ink-2: #c9ccd3; --ink-3: #9ca3af; --ink-4: #6b7280;\n")
+    out.push("    --link: #8aa4ff; --blue: #3b5bdb; --blue-hi: #4f6eea; --blue-line: #2f48b5;\n")
+    out.push("    --ok-bg: #12351f; --ok-aa: #86e0a6;\n")
+    out.push("    --wait-bg: #3a2a0a; --wait-aa: #f7c873;\n")
+    out.push("    --bad-bg: #3a171a; --bad-aa: #ff9da3;\n")
+    out.push("    --track-bg: #2b1d44; --track-aa: #c9adff;\n")
+    out.push("    --neutral-bg: #24272f; --neutral-aa: #e5e7eb;\n")
+    out.push("    --raise: 0 4px 4px rgba(0, 0, 0, .25);\n")
+    out.push("  }\n")
+    out.push("}\n")
     out.push("* { box-sizing: border-box; }\n")
-    out.push("body { margin: 0; background: var(--bg); color: var(--fg); font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; line-height: 1.5; }\n")
-    out.push(".page { max-width: 1100px; margin: 0 auto; padding: 24px 16px 64px; }\n")
-    out.push("a { color: var(--accent); }\n")
-    out.push("h1, h2, h3 { line-height: 1.2; }\n")
-    out.push(".site-header, .workspace-header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; margin-bottom: 16px; }\n")
-    out.push(".workspace-header .brand { font-weight: 700; margin: 0; }\n")
-    out.push(".workspace-meta { margin: 0; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }\n")
-    out.push(".workspace-name { font-weight: 600; }\n")
-    out.push(".badge { display: inline-block; border: 1px solid var(--border); border-radius: 999px; padding: 2px 10px; font-size: 0.85em; color: var(--muted); }\n")
-    out.push(".workspace-nav { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 24px; }\n")
-    out.push(".nav-link { text-decoration: none; padding: 6px 10px; border-radius: 6px; }\n")
-    out.push(".nav-link.active { background: var(--accent); color: #ffffff; }\n")
-    out.push(".panel, .workspace-card, .sign-in-card, .error-panel, .totals-card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 16px; }\n")
-    out.push(".workspace-list, .repo-list { list-style: none; padding: 0; margin: 0; }\n")
-    out.push(".workspace-card { list-style: none; }\n")
-    out.push(".card-links { display: flex; flex-wrap: wrap; gap: 8px; }\n")
-    out.push(".button { display: inline-block; border: 1px solid var(--accent); background: var(--accent); color: #ffffff; border-radius: 6px; padding: 6px 12px; text-decoration: none; cursor: pointer; font: inherit; }\n")
-    out.push(".button.ghost { background: transparent; color: var(--accent); }\n")
-    out.push(".button:disabled { opacity: 0.6; cursor: wait; }\n")
-    out.push("label { display: block; font-weight: 600; margin-bottom: 4px; }\n")
-    out.push("input, select { font: inherit; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--card); color: var(--fg); }\n")
-    out.push(".field { margin: 0 8px 8px 0; display: inline-block; }\n")
-    out.push(".filter-form { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }\n")
-    out.push(".stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin: 0; }\n")
-    out.push(".stats > div { border: 1px solid var(--border); border-radius: 8px; padding: 10px; }\n")
-    out.push(".stats dt { color: var(--muted); font-size: 0.85em; }\n")
-    out.push(".stats dd { margin: 4px 0 0; font-weight: 600; overflow-wrap: anywhere; }\n")
-    out.push(".data-table { width: 100%; border-collapse: collapse; font-size: 0.92em; }\n")
-    out.push(".data-table th, .data-table td { border-bottom: 1px solid var(--border); padding: 8px; text-align: left; vertical-align: top; overflow-wrap: anywhere; }\n")
-    out.push(".muted { color: var(--muted); }\n")
-    out.push(".notice { border-left: 4px solid var(--accent); padding: 8px 12px; background: var(--bg); }\n")
-    out.push(".status { min-height: 1.5em; color: var(--muted); }\n")
-    out.push(".empty { color: var(--muted); font-style: italic; }\n")
-    out.push("code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }\n")
+    out.push("html { background: var(--bg); }\n")
+    out.push("body { margin: 0; background: var(--bg); color: var(--ink); font: 400 14px/1.5 var(--font); -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; }\n")
+    out.push("h1, h2, h3, p, dl, dd, dt, ul { margin: 0; padding: 0; }\n")
+    out.push("ul { list-style: none; }\n")
+    out.push("a { color: var(--link); text-decoration: none; }\n")
+    out.push("a:hover { text-decoration: underline; }\n")
+    out.push("button, input, select { font: inherit; color: inherit; }\n")
+    out.push(":focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }\n")
+    out.push(".page { max-width: 1120px; margin: 0 auto; padding: 24px 24px 64px; }\n")
+    out.push(".auth-page { min-height: 100vh; display: grid; place-items: center; padding: 24px; }\n")
+    out.push(".app { display: grid; grid-template-columns: 260px minmax(0, 1fr); min-height: 100vh; }\n")
+    out.push(".side { position: sticky; top: 0; align-self: start; min-height: 100vh; background: var(--side); border-right: 1px solid var(--line-soft); padding: 20px 16px 20px; display: flex; flex-direction: column; gap: 12px; }\n")
+    out.push(".brand { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -.2px; }\n")
+    out.push(".brand a { display: flex; align-items: center; gap: 8px; color: var(--ink); text-decoration: none; }\n")
+    out.push(".brand a::before { content: 'W'; display: grid; place-items: center; width: 24px; height: 24px; border: 1px solid #1939a3; border-radius: var(--r-control); background: linear-gradient(#3b67f6, #0a51cb); color: #ffffff; font: 600 12px/1 var(--font-ui); }\n")
+    out.push(".workspace-header { display: flex; flex-direction: column; gap: 10px; }\n")
+    out.push(".workspace-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; }\n")
+    out.push(".workspace-name { width: 100%; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }\n")
+    out.push(".workspace-nav { display: flex; flex-direction: column; gap: 2px; margin: 0; }\n")
+    out.push(".nav-link { display: flex; align-items: center; height: 34px; padding: 0 10px; border-radius: var(--r-control); color: var(--ink); font-size: 14px; font-weight: 500; text-decoration: none; white-space: nowrap; }\n")
+    out.push(".nav-link:hover { background: rgba(17, 17, 17, .045); text-decoration: none; }\n")
+    out.push(".nav-link.active { background: var(--side-active); color: var(--ink); font-weight: 600; }\n")
+    out.push(".side-foot { margin-top: auto; padding-top: 16px; }\n")
+    out.push(".side-foot .button { width: 100%; }\n")
+    out.push(".main { min-width: 0; width: 100%; max-width: 1200px; padding: 24px 32px 64px; }\n")
+    out.push(".page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 20px; }\n")
+    out.push(".page-heading, .site-header h1, .error-panel h1 { font-size: 18px; line-height: 1.2; font-weight: 600; letter-spacing: -.3px; }\n")
+    out.push(".site-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 20px; }\n")
+    out.push(".site-header .button { height: 32px; min-height: 32px; padding: 0 10px; font-size: 12px; }\n")
+    out.push(".panel, .workspace-card, .sign-in-card, .error-panel, .totals-card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-card); padding: var(--s6); margin-bottom: var(--s5); }\n")
+    out.push(".panel > h2:first-child, .workspace-card h2, .project-card h2, .server-card h2 { font-size: 15px; line-height: 1.3; font-weight: 600; letter-spacing: -.1px; }\n")
+    out.push(".panel > h2:first-child { margin-bottom: var(--s4); }\n")
+    out.push(".panel p + p { margin-top: var(--s3); }\n")
+    out.push(".panel > .stats { margin-top: var(--s1); }\n")
+    out.push(".totals-card { margin-bottom: var(--s5); }\n")
+    out.push(".panel .totals-card { border: 0; border-radius: 0; padding: 0; margin: 0; background: transparent; }\n")
+    out.push(".panel .totals-card + .totals-card { margin-top: var(--s5); padding-top: var(--s5); border-top: 1px solid var(--line); }\n")
+    out.push(".totals-card h3 { margin-bottom: 10px; color: var(--ink-3); font: 600 12px/1.3 var(--font-ui); letter-spacing: .04em; text-transform: uppercase; }\n")
+    out.push(".project-card h3 { margin: var(--s5) 0 var(--s3); color: var(--ink-2); font: 600 13px/1.3 var(--font-ui); }\n")
+    out.push(".button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 36px; min-height: 36px; padding: 0 14px; border: 1px solid var(--blue-line); border-radius: var(--r-control); background: linear-gradient(var(--blue-hi), var(--blue)); color: #ffffff; font: 500 13px/1 var(--font-ui); text-decoration: none; white-space: nowrap; cursor: pointer; box-shadow: inset 0 4px 4px rgba(255, 255, 255, .19); }\n")
+    out.push(".button:hover { color: #ffffff; filter: brightness(.95); text-decoration: none; }\n")
+    out.push(".button:active { filter: brightness(.9); }\n")
+    out.push(".button:disabled { opacity: .45; cursor: not-allowed; filter: none; }\n")
+    out.push(".button.ghost { background: var(--surface); color: var(--ink); border-color: var(--line); box-shadow: none; }\n")
+    out.push(".button.ghost:hover { background: var(--active); color: var(--ink); filter: none; }\n")
+    out.push(".badge, .state { display: inline-flex; align-items: center; gap: 4px; padding: 3px 7px; border: 0; border-radius: var(--r-pill); background: var(--neutral-bg); color: var(--neutral-aa); font: 500 11px/1.35 var(--font-ui); white-space: nowrap; vertical-align: middle; }\n")
+    out.push(".state { background: var(--track-bg); color: var(--track-aa); }\n")
+    out.push(".tone-ok .badge, .tone-ok .state { background: var(--ok-bg); color: var(--ok-aa); }\n")
+    out.push(".tone-wait .badge, .tone-wait .state { background: var(--wait-bg); color: var(--wait-aa); }\n")
+    out.push(".tone-bad .badge, .tone-bad .state { background: var(--bad-bg); color: var(--bad-aa); }\n")
+    out.push(".tone-track .badge, .tone-track .state { background: var(--track-bg); color: var(--track-aa); }\n")
+    out.push(".tone-neutral .badge, .tone-neutral .state { background: var(--neutral-bg); color: var(--neutral-aa); }\n")
+    out.push(".workspace-list { display: grid; gap: var(--s4); margin-bottom: var(--s5); }\n")
+    out.push(".workspace-card { list-style: none; margin: 0; }\n")
+    out.push(".workspace-card h2 { margin-bottom: var(--s3); overflow-wrap: anywhere; }\n")
+    out.push(".card-links { display: flex; flex-wrap: wrap; gap: var(--s3); margin-top: var(--s4); }\n")
+    out.push(".card-links .button { height: 32px; min-height: 32px; padding: 0 10px; font-size: 12px; }\n")
+    out.push(".repo-list li { padding: var(--s3) 0; border-top: 1px solid var(--line-soft); font-size: 13px; }\n")
+    out.push(".repo-list li:first-child { border-top: 0; padding-top: 0; }\n")
+    out.push(".repo-list li:last-child { padding-bottom: 0; }\n")
+    out.push("label { display: block; margin-bottom: var(--s2); color: var(--ink-2); font: 500 13px/1.3 var(--font-ui); }\n")
+    out.push("input, select { width: 100%; max-width: 100%; height: 38px; padding: 0 10px; border: 1px solid var(--line); border-radius: var(--r-box); background: var(--surface); color: var(--ink); font: 400 14px/1.4 var(--font); }\n")
+    out.push("input:hover, select:hover { border-color: var(--line-deep); }\n")
+    out.push("input:focus-visible, select:focus-visible { border-color: var(--blue); outline: 2px solid var(--blue); outline-offset: 1px; }\n")
+    out.push(".field { display: flex; flex-direction: column; flex: 1 1 190px; min-width: 0; margin: 0; }\n")
+    out.push(".filter-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--s4); }\n")
+    out.push(".filter-form .field { flex: 1 1 180px; max-width: 320px; }\n")
+    out.push(".filter-form .button { height: 38px; min-height: 38px; }\n")
+    out.push("#create-workspace-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--s4); }\n")
+    out.push("#create-workspace-form .field { flex: 1 1 260px; max-width: 420px; }\n")
+    out.push("#create-workspace-form .status { flex-basis: 100%; }\n")
+    out.push(".stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: var(--s4); margin: 0; }\n")
+    out.push(".stats > div { display: flex; flex-direction: column; gap: var(--s3); min-width: 0; padding: var(--s5) 18px; border: 1px solid var(--line); border-radius: var(--r-stat); background: var(--surface); }\n")
+    out.push(".stats dt { color: var(--ink-3); font: 500 12px/1.3 var(--font-ui); letter-spacing: .01em; }\n")
+    out.push(".stats dd { margin: 0; color: var(--ink); font-size: clamp(24px, 2.6vw, 34px); line-height: 1.1; font-weight: 600; letter-spacing: -.7px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }\n")
+    out.push(".totals-card .stats > div { padding: var(--s4) 16px; border-radius: var(--r-card); }\n")
+    out.push(".totals-card .stats dd { font-size: clamp(20px, 2vw, 28px); letter-spacing: -.4px; }\n")
+    out.push(".billing-summary .stats > div { padding: var(--s4) 16px; border-radius: var(--r-card); }\n")
+    out.push(".billing-summary .stats dd { font-size: 18px; line-height: 1.25; letter-spacing: -.2px; }\n")
+    out.push(".table-wrap { width: 100%; margin-bottom: var(--s5); overflow-x: auto; border: 1px solid var(--line); border-radius: var(--r-card); background: var(--surface); }\n")
+    out.push(".data-table { width: 100%; border-collapse: collapse; font-size: 13px; }\n")
+    out.push(".jobs-table { min-width: 1000px; }\n")
+    out.push(".usage-table { min-width: 700px; }\n")
+    out.push(".budgets-table { min-width: 940px; }\n")
+    out.push(".releases-table { min-width: 900px; }\n")
+    out.push(".rollouts-table { min-width: 1040px; }\n")
+    out.push(".states-table { min-width: 0; }\n")
+    out.push(".data-table th, .data-table td { padding: 11px 12px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line-soft); overflow-wrap: break-word; }\n")
+    out.push(".data-table th { background: var(--column); border-bottom-color: var(--line); color: var(--ink-3); font: 500 12px/1.3 var(--font-ui); white-space: nowrap; }\n")
+    out.push(".data-table tbody tr:last-child td { border-bottom: 0; }\n")
+    out.push(".data-table tbody tr:hover td { background: var(--column); }\n")
+    out.push(".data-table td:first-child { color: var(--ink); font-weight: 500; }\n")
+    out.push(".data-table code { color: var(--ink); }\n")
+    out.push(".states-table td:last-child { text-align: right; font-variant-numeric: tabular-nums; }\n")
+    out.push(".states-table tr td:first-child::before { content: ''; display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: var(--ink-4); vertical-align: 1px; }\n")
+    out.push(".states-table tr.tone-ok td:first-child::before { background: var(--ok-aa); }\n")
+    out.push(".states-table tr.tone-wait td:first-child::before { background: var(--wait-aa); }\n")
+    out.push(".states-table tr.tone-bad td:first-child::before { background: var(--bad-aa); }\n")
+    out.push(".states-table tr.tone-track td:first-child::before { background: var(--track-aa); }\n")
+    out.push(".data-table td[data-micro-usd], .data-table td[data-cap-soft], .data-table td[data-cap-hard], .usage-table td:nth-child(4), .usage-table td:nth-child(5), .usage-table td:nth-child(6), .usage-table td:nth-child(7), .budgets-table td:nth-child(4), .budgets-table td:nth-child(5), .budgets-table td:nth-child(6), .budgets-table td:nth-child(7), .budgets-table td:nth-child(8) { text-align: right; font-variant-numeric: tabular-nums; }\n")
+    out.push(".muted { color: var(--ink-3); font-size: 13px; }\n")
+    out.push(".notice { padding: 10px 12px; border: 1px solid var(--line); border-left: 3px solid var(--blue); border-radius: var(--r-box); background: var(--column); color: var(--ink-2); font-size: 13px; }\n")
+    out.push(".status { min-height: 20px; margin: 0; color: var(--ink-2); font-size: 13px; }\n")
+    out.push(".empty { padding: var(--s5); border: 1px dashed var(--line); border-radius: var(--r-box); background: var(--column); color: var(--ink-3); font-size: 13px; text-align: center; }\n")
+    out.push(".error-panel { max-width: 520px; margin: 48px auto; display: flex; flex-direction: column; align-items: center; gap: var(--s4); text-align: center; }\n")
+    out.push(".error-panel p { color: var(--ink-2); }\n")
+    out.push(".action-row { display: flex; flex-wrap: wrap; gap: var(--s3); }\n")
+    out.push(".billing-actions .button { margin: 0 var(--s3) var(--s3) 0; }\n")
+    out.push(".billing-actions .status { margin-top: var(--s2); }\n")
+    out.push(".billing-actions .notice { margin: 0; }\n")
+    out.push("code { padding: 1px 4px; border-radius: var(--r-pill); background: var(--chip); color: var(--ink); font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }\n")
+    out.push("@media (max-width: 900px) {\n")
+    out.push("  .app { grid-template-columns: minmax(0, 1fr); min-height: 0; }\n")
+    out.push("  .side { position: static; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--s3) var(--s4); padding: 12px 16px; border-right: 0; border-bottom: 1px solid var(--line); }\n")
+    out.push("  .workspace-header { grid-column: 1; flex-direction: row; flex-wrap: wrap; align-items: center; gap: var(--s3); }\n")
+    out.push("  .workspace-meta { flex: 1 1 auto; }\n")
+    out.push("  .workspace-name { width: auto; }\n")
+    out.push("  .side-foot { grid-column: 2; grid-row: 1; margin: 0; padding: 0; }\n")
+    out.push("  .side-foot .button { width: auto; height: 32px; min-height: 32px; padding: 0 10px; font-size: 12px; }\n")
+    out.push("  .workspace-nav { grid-column: 1 / -1; grid-row: 2; flex-direction: row; flex-wrap: nowrap; gap: var(--s1); overflow-x: auto; padding-bottom: 2px; -webkit-overflow-scrolling: touch; }\n")
+    out.push("  .nav-link { height: 32px; }\n")
+    out.push("  .main { padding: 20px 16px 48px; }\n")
+    out.push("}\n")
+    out.push("@media (max-width: 560px) {\n")
+    out.push("  .page { padding: 16px 16px 48px; }\n")
+    out.push("  .panel, .workspace-card, .sign-in-card, .error-panel, .totals-card { padding: var(--s5); }\n")
+    out.push("  .site-header, .page-head { flex-wrap: wrap; }\n")
+    out.push("  .stats { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: var(--s3); }\n")
+    out.push("  .stats > div { padding: var(--s4); }\n")
+    out.push("  .filter-form .field, #create-workspace-form .field { flex-basis: 100%; max-width: none; }\n")
+    out.push("  .filter-form .button, #create-workspace-form .button { width: 100%; }\n")
+    out.push("  .data-table th, .data-table td { padding: 9px 10px; }\n")
+    out.push("  .billing-actions .button { width: 100%; margin: 0 0 var(--s3); }\n")
+    out.push("}\n")
+    out.push("@media (prefers-reduced-motion: no-preference) {\n")
+    out.push("  .button, .nav-link, .data-table tbody tr td, input, select { transition: background-color .15s, color .15s, border-color .15s, filter .15s; }\n")
+    out.push("}\n")
     out
 }
 
