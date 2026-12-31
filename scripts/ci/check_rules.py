@@ -662,7 +662,17 @@ def check_agent_flow(root: Path) -> list[Violation]:
         for check_name in REQUIRED_CHECK_NAMES:
             if f'"{check_name}"' not in guard:
                 out.append(Violation("R-10", guard_rel, 1, f"must require check `{check_name}`"))
-        for marker in ('"needs-fix"', "authorAssociation", "Rules impact:", "MALFORMED"):
+        for marker in (
+            '"needs-fix"',
+            "authorAssociation",
+            "Rules impact:",
+            "MALFORMED",
+            "PROTECTED_PATH_PATTERNS",
+            "Owner approval for the protected gate-file change on",
+            "previous_filename",
+            "changedFiles",
+            "weftybot",
+        ):
             if marker not in guard:
                 out.append(Violation("R-10", guard_rel, 1, f"must enforce `{marker}`"))
     guard_tests_rel = "scripts/agents/test_merge_pr.py"
@@ -681,6 +691,14 @@ def check_agent_flow(root: Path) -> list[Violation]:
             "test_empty_rules_impact_line_blocks_merge",
             "test_unsigned_newer_block_blocks_merge",
             "test_changed_signature_newer_block_blocks_merge",
+            "test_protected_file_without_owner_approval_blocks",
+            "test_owner_approval_on_current_head_passes",
+            "test_stale_owner_approval_blocks",
+            "test_owner_approval_from_bot_login_blocks",
+            "test_owner_approval_from_untrusted_author_blocks",
+            "test_truncated_file_list_fails_closed",
+            "test_multiple_protected_files_and_rename_delete",
+            "test_merge_guard_itself_is_protected",
         ):
             if required_test not in guard_tests:
                 out.append(

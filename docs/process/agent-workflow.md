@@ -87,9 +87,31 @@ In a session where custom agent IDs are not selectable, launch `general` subagen
    changes.
 7. The merge guard requires the `blood`, `rules` and `postgres` checks, plus a pull request, no
    force pushes and the review/QA verdict rules; changes land only through the guard. The repository
-   ruleset `main-protection` requires the `blood`, `rules` and `postgres` status checks. The merge
-   guard does not enforce gate-file owner approval: changes to protected gate files still require a
-   human owner approval on the current head (`ADR-0008`, `INV-GATE-1`, `R-14`).
+   ruleset `main-protection` requires the `blood`, `rules` and `postgres` status checks.
+8. **Protected gate files require human owner approval on the exact current head**
+   (`ADR-0008`, `INV-GATE-1`, `R-14`). Protected paths are the compile-time
+   `PROTECTED_PATH_PATTERNS` in `scripts/agents/merge_pr.py`, matching `TRD-08`:
+   `.github/workflows/**`, `.github/actions/**`, `.github/CODEOWNERS`, `tools/factory/**`,
+   `factory.json`, `RULES.md`, `.opencode/agents/**`, `scripts/ci/**`, `scripts/agents/**`
+   (including the guard and its tests), `scripts/gates*.sh`, `src/gate.blood`,
+   `src/gate_verify.blood`, and owner-marked label/workflow/release manifest paths
+   (`labels.yml`/`.github/labels.yml`, `release/**`, `release-manifest.json`). The guard reads
+   every page of the PR file list, counts renames by their previous path, treats deletes as gate
+   changes, and fails closed if the file list is unavailable, malformed or truncated
+   (`changedFiles` mismatch). GitHub blocks PR-author self-approval, so the owner (`hkd987`)
+   approves by posting a comment whose first non-empty line is:
+
+   ```text
+   Owner approval for the protected gate-file change on `<full 40-char head SHA>`
+   ```
+
+   An optional trailing period or short explanation after the backtick is allowed. The author
+   must be an `OWNER`, `MEMBER` or `COLLABORATOR` human; logins ending in `[bot]`, `weftybot`,
+   configured automations and untrusted authors fail closed. Stale-head, malformed, quoted,
+   mid-text, conflicting or newer-stale approvals fail closed; approvals on an older head are
+   dismissed by a new head. A real GitHub `APPROVED` review on the exact current head from a
+   trusted non-bot human is also accepted. Missing or unverifiable approval blocks both dry-run
+   and `--merge` with an explicit `blocked:` reason.
 
 ## Labels
 
