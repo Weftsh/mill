@@ -1,0 +1,1097 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+"""HTTP + Postgres integration test for the tenant-scoped metadata-only console read API.
+
+Requires WEFT_TEST_DATABASE_URL to point at a disposable local Postgres. The script creates a
+unique temporary schema, applies all db/migrations, seeds two workspaces with users, sessions,
+memberships, projects, repositories, jobs in every state, servers, and usage rows (plus JSONB
+fixture markers that must never be returned), builds `mill.http_service.main`, starts the
+service against that schema with dummy local auth configuration, and drives real HTTP requests
+for the console read routes. It verifies 401 session failures, owner/admin/member access,
+non-member/unknown-workspace and cross-tenant project 404s, strict query validation, projects /
+jobs (filters/ordering/limits/cap) / servers / usage (totals/breakdown/date/project scoping) /
+overview metadata and counts, allowlisted response keys, metadata-only logs, and temporary
+schema cleanup. No real credentials are used; output redacts the database URL and all test-only
+token/marker values.
+
+Usage:
+  WEFT_TEST_DATABASE_URL='<local Postgres connection URL>' \
+    python3 scripts/testing/postgres_console_read.py
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import http.client
+import json
+import os
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+sys.path.insert(0, str(HERE))
+
+from postgres_schema import (  # noqa: E402 - reuse the redacting psql harness
+    MIGRATIONS_DIR,
+    CheckFailure,
+    Psql,
+    redact_secrets,
+    url_redaction_hints,
+)
+
+HOST = "127.0.0.1"
+CLIENT_ID = "console-read-oauth-client-id"
+CLIENT_SECRET = "console-read-oauth-client-secret-placeholder"
+SESSION_SECRET = "console-read-session-secret-placeholder-0123456789"
+HOOK_TOKEN = "console-read-hook-credential"
+CONSOLE_URL = "/console"
+SESSION_COOKIE = "weft_session"
+MARKER_SETTINGS = "fixture-settings-marker"
+MARKER_PROJECT_CREDS = "fixture-project-creds-marker"
+MARKER_REPO_META = "fixture-repo-meta-marker"
+MARKER_SERVER_META = "fixture-server-meta-marker"
+
+AUTH_ENV_KEYS = (
+    "GITHUB_OAUTH_CLIENT_ID",
+    "GITHUB_OAUTH_CLIENT_SECRET",
+    "WEFT_OAUTH_REDIRECT_URI",
+    "WEFT_PUBLIC_URL",
+    "WEFT_SESSION_SECRET",
+    "WEFT_SESSION_TTL_SECS",
+    "WEFT_CONSOLE_URL",
+    "WEFT_DEV_LOCAL",
+    "GITHUB_OAUTH_AUTHORIZE_URL",
+    "GITHUB_OAUTH_TOKEN_URL",
+    "GITHUB_OAUTH_USER_URL",
+)
+
+FORBIDDEN_KEYS = {
+    "transcript", "transcripts", "diff", "diffs", "log", "logs", "prompt", "prompts",
+    "session", "sessions", "session_content", "content", "settings", "metadata",
+    "installation_id", "model_credential_refs", "token_ref", "build_token_ref",
+    "qa_token_ref", "review_token_ref", "merge_token_ref", "ops_token_ref", "credentials",
+    "credential", "secret", "password", "cookie", "authorization", "body", "payload",
+    "email", "avatar", "headers",
+}
+
+
+def find_blood() -> str:
+    override = os.environ.get("BLOOD")
+    if override:
+        return override
+    found = os.path.join(os.path.dirname(sys.executable), "blood")
+    if os.path.exists(found):
+        return found
+    home = Path.home() / ".blood" / "bin" / "blood"
+    if home.exists():
+        return str(home)
+    import shutil
+
+    which = shutil.which("blood")
+    if which:
+        return which
+    raise CheckFailure("blood was not found; put it on PATH or set BLOOD")
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind((HOST, 0))
+        return int(sock.getsockname()[1])
+
+
+def hmac_hex(secret: str, domain: str, token: str) -> str:
+    return hmac.new(
+        secret.encode("utf-8"),
+        f"{domain}:{token}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def sql_literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def session_digest(token: str) -> str:
+    return hmac_hex(SESSION_SECRET, "weft-console-session-v1", token)
+
+
+def scalar(psql: Psql, sql: str) -> str:
+    return psql.scalar(sql)
+
+
+def scrub_hints(psql: Psql, extra: list[str]) -> list[str]:
+    hints = list(url_redaction_hints(os.environ.get("WEFT_TEST_DATABASE_URL", "")))
+    for value in extra:
+        if value:
+            hints.append(value)
+    return hints
+
+
+def redact_with(psql: Psql, hints: list[str], text: str) -> str:
+    return redact_secrets(psql.redact(text), hints)
+
+
+class Browser:
+    def __init__(self, port: int) -> None:
+        self.port = port
+
+    def raw(
+        self,
+        method: str,
+        path: str,
+        *,
+        token: str | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        req_headers: dict[str, str] = {"Connection": "close"}
+        if headers:
+            req_headers.update(headers)
+        if token is not None:
+            req_headers["Cookie"] = f"{SESSION_COOKIE}={token}"
+        conn = http.client.HTTPConnection(HOST, self.port, timeout=15)
+        try:
+            conn.request(method, path, headers=req_headers)
+            resp = conn.getresponse()
+            data = resp.read()
+            status = resp.status
+            lower = {k.lower(): v for k, v in resp.getheaders()}
+        finally:
+            conn.close()
+        return status, lower, data
+
+
+def wait_ready(client: Browser, proc: subprocess.Popen[bytes], log_path: Path, redact) -> None:
+    deadline = time.monotonic() + 20.0
+    last = ""
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+            raise CheckFailure(f"service exited early with {proc.returncode}; logs: {redact(text)}")
+        try:
+            status, _, _ = client.raw("GET", "/healthz")
+            if status == 200:
+                return
+            last = f"status={status}"
+        except Exception as exc:  # noqa: BLE001 - startup retry
+            last = str(exc)
+        time.sleep(0.1)
+    raise CheckFailure(f"service did not become ready: {redact(last)}")
+
+
+def build_service(blood: str, binary: Path, redact) -> None:
+    build = subprocess.run(
+        [blood, "build", "mill.http_service.main", "-o", str(binary)],
+        cwd=str(ROOT), env=os.environ.copy(), text=True, capture_output=True, timeout=300,
+    )
+    if build.returncode != 0:
+        raise CheckFailure(f"blood build failed: {redact((build.stderr or build.stdout or '').strip())}")
+
+
+def service_env(url: str, schema: str, port: int) -> dict[str, str]:
+    env = os.environ.copy()
+    for key in AUTH_ENV_KEYS:
+        env.pop(key, None)
+    env.update({
+        "WEFT_DATABASE_URL": url,
+        "WEFT_DATABASE_SCHEMA": schema,
+        "FACTORY_HOOK_TOKEN": HOOK_TOKEN,
+        "WEFT_HOOK_WORKSPACE_ID": "ws_console_a",
+        "WEFT_HOOK_PROJECT_ID": "proj_a1",
+        "WEFT_HOOK_REPO_ID": "repo_a1",
+        "WEFT_HOOK_REPO": "Weftsh/console-a1",
+        "WEFT_HTTP_PORT": str(port),
+        "GITHUB_OAUTH_CLIENT_ID": CLIENT_ID,
+        "GITHUB_OAUTH_CLIENT_SECRET": CLIENT_SECRET,
+        "WEFT_OAUTH_REDIRECT_URI": f"http://{HOST}:{port}/auth/github/callback",
+        "WEFT_SESSION_SECRET": SESSION_SECRET,
+        "WEFT_CONSOLE_URL": CONSOLE_URL,
+        "WEFT_DEV_LOCAL": "1",
+    })
+    return env
+
+
+def assert_forbidden_keys(value: Any) -> bool:
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            if str(key).lower() in FORBIDDEN_KEYS:
+                return False
+            if not assert_forbidden_keys(inner):
+                return False
+        return True
+    if isinstance(value, list):
+        return all(assert_forbidden_keys(item) for item in value)
+    return True
+
+
+def job_dict(
+    job_id: str,
+    *,
+    project_id: str,
+    repo_id: str,
+    kind: str,
+    number: int | None,
+    stage: str,
+    state: str,
+    updated_at: str,
+    created_at: str,
+    head_sha: str | None = None,
+    schedule_slot: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": job_id,
+        "job_key": f"{repo_id}:{kind}:{number if number is not None else schedule_slot}:{stage}:{job_id}",
+        "project_id": project_id,
+        "repo_id": repo_id,
+        "kind": kind,
+        "number": number,
+        "stage": stage,
+        "state": state,
+        "head_sha": head_sha,
+        "priority": "normal",
+        "hold": False,
+        "model": "glm-5",
+        "provider": "vercel",
+        "error_class": None,
+        "failover_count": 0,
+        "created_at": created_at,
+        "updated_at": updated_at,
+        "queued_at": created_at,
+        "started_at": None,
+        "finished_at": None,
+    }
+
+
+def main() -> int:
+    url = os.environ.get("WEFT_TEST_DATABASE_URL")
+    if not url:
+        print(
+            "WEFT_TEST_DATABASE_URL is not set.\n"
+            "Start a disposable local Postgres and export WEFT_TEST_DATABASE_URL;\n"
+            "never commit the URL. Then rerun: python3 scripts/testing/postgres_console_read.py",
+            file=sys.stderr,
+        )
+        return 1
+
+    schema = f"weft_console_read_{os.getpid()}_{secrets.token_hex(6)}"
+    if not re.fullmatch(r"weft_console_read_[a-z0-9_]{1,64}", schema):
+        print("internal error: unsafe schema name", file=sys.stderr)
+        return 1
+
+    psql: Psql | None = None
+    created = False
+    proc: subprocess.Popen[bytes] | None = None
+    tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+    passed = 0
+    failed = 0
+    hints: list[str] = []
+
+    token_owner = secrets.token_hex(32)
+    token_admin = secrets.token_hex(32)
+    token_member = secrets.token_hex(32)
+    token_b = secrets.token_hex(32)
+    token_expired = secrets.token_hex(32)
+    token_revoked = secrets.token_hex(32)
+    token_many = secrets.token_hex(32)
+    hints.extend([
+        token_owner, token_admin, token_member, token_b, token_expired, token_revoked, token_many,
+        CLIENT_SECRET, SESSION_SECRET, HOOK_TOKEN,
+        MARKER_SETTINGS, MARKER_PROJECT_CREDS, MARKER_REPO_META, MARKER_SERVER_META,
+    ])
+
+    now_utc = datetime.now(timezone.utc)
+    day1 = (now_utc - timedelta(days=5)).date().isoformat()
+    day2 = (now_utc - timedelta(days=4)).date().isoformat()
+    day1_ts = f"{day1} 10:00:00+00"
+    day1_ts_later = f"{day1} 12:00:00+00"
+    day2_ts = f"{day2} 09:00:00+00"
+
+    owners_sha = "a" * 40
+    main_jobs = [
+        job_dict("job_a_queued", project_id="proj_a1", repo_id="repo_a1", kind="issue", number=1,
+                 stage="builder", state="queued", updated_at="2026-12-20 12:09:00+00",
+                 created_at="2026-12-20 12:09:00+00"),
+        job_dict("job_a_running", project_id="proj_a1", repo_id="repo_a1", kind="pr", number=2,
+                 stage="reviewer", state="running", updated_at="2026-12-20 12:08:00+00",
+                 created_at="2026-12-20 12:08:00+00", head_sha=owners_sha),
+        job_dict("job_a_failed", project_id="proj_a2", repo_id="repo_a3", kind="issue", number=3,
+                 stage="fixer", state="failed", updated_at="2026-12-20 12:07:00+00",
+                 created_at="2026-12-20 12:07:00+00"),
+        job_dict("job_a_timed_out", project_id="proj_a2", repo_id="repo_a3", kind="issue", number=4,
+                 stage="builder", state="timed_out", updated_at="2026-12-20 12:06:00+00",
+                 created_at="2026-12-20 12:06:00+00"),
+        job_dict("job_a_cancelled", project_id="proj_a2", repo_id="repo_a3", kind="issue", number=5,
+                 stage="builder", state="cancelled", updated_at="2026-12-20 12:05:00+00",
+                 created_at="2026-12-20 12:05:00+00"),
+        job_dict("job_a_skipped", project_id="proj_a2", repo_id="repo_a3", kind="issue", number=6,
+                 stage="builder", state="skipped", updated_at="2026-12-20 12:04:00+00",
+                 created_at="2026-12-20 12:04:00+00"),
+        job_dict("job_a_env_failed", project_id="proj_a2", repo_id="repo_a3", kind="issue", number=7,
+                 stage="builder", state="environment_failed", updated_at="2026-12-20 12:03:00+00",
+                 created_at="2026-12-20 12:03:00+00"),
+        job_dict("job_a_leased", project_id="proj_a1", repo_id="repo_a1", kind="issue", number=8,
+                 stage="builder", state="leased", updated_at="2026-12-20 12:02:00+00",
+                 created_at="2026-12-20 12:02:00+00"),
+        job_dict("job_a_succeeded", project_id="proj_a1", repo_id="repo_a1", kind="issue", number=9,
+                 stage="builder", state="succeeded", updated_at="2026-12-20 12:01:00+00",
+                 created_at="2026-12-20 12:01:00+00"),
+    ]
+
+    def insert_job_sql(job: dict[str, Any], workspace: str) -> str:
+        number = "NULL" if job["number"] is None else str(job["number"])
+        head_sha = "NULL" if job["head_sha"] is None else sql_literal(job["head_sha"])
+        return (
+            "INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage, "
+            "head_sha, state, priority, hold, model, provider, failover_count, created_at, "
+            "updated_at, queued_at) VALUES "
+            f"({sql_literal(job['id'])}, {sql_literal(workspace)}, {sql_literal(job['project_id'])}, "
+            f"{sql_literal(job['repo_id'])}, {sql_literal(job['job_key'])}, {sql_literal(job['kind'])}, "
+            f"{number}, {sql_literal(job['stage'])}, {head_sha}, {sql_literal(job['state'])}, "
+            f"'normal', false, 'glm-5', 'vercel', 0, {sql_literal(job['created_at'])}::timestamptz, "
+            f"{sql_literal(job['updated_at'])}::timestamptz, {sql_literal(job['created_at'])}::timestamptz);"
+        )
+
+    try:
+        psql = Psql(url)
+        psql.schema = schema
+        redact = lambda text: redact_with(psql, hints, text)
+        psql.run(f'CREATE SCHEMA "{schema}";', use_schema=False)
+        created = True
+        for path in sorted(MIGRATIONS_DIR.glob("*.sql")):
+            psql.run(path.read_text(encoding="utf-8"))
+
+        seed_sql = f"""
+INSERT INTO workspace (id, name, plan, settings, build_token_ref) VALUES
+    ('ws_console_a', 'Console Workspace A', 'hosted',
+     '{{"fixture":"{MARKER_SETTINGS}"}}'::jsonb, '{MARKER_SETTINGS}'),
+    ('ws_console_b', 'Console Workspace B', 'hosted', '{{}}'::jsonb, NULL),
+    ('ws_console_many', 'Console Workspace Many', 'hosted', '{{}}'::jsonb, NULL);
+
+INSERT INTO console_user (github_user_id, login) VALUES
+    (1001, 'alice'), (1002, 'adminuser'), (1003, 'memberuser'), (2001, 'bob'),
+    (2002, 'carol');
+INSERT INTO console_login_session (session_digest, github_user_id, expires_at) VALUES
+    ('{session_digest(token_owner)}', 1001, now() + interval '1 day'),
+    ('{session_digest(token_admin)}', 1002, now() + interval '1 day'),
+    ('{session_digest(token_member)}', 1003, now() + interval '1 day'),
+    ('{session_digest(token_b)}', 2001, now() + interval '1 day'),
+    ('{session_digest(token_many)}', 2002, now() + interval '1 day');
+INSERT INTO console_login_session (session_digest, github_user_id, created_at, expires_at) VALUES
+    ('{session_digest(token_expired)}', 1001, now() - interval '2 days', now() - interval '1 hour');
+INSERT INTO console_login_session (session_digest, github_user_id, expires_at, revoked_at) VALUES
+    ('{session_digest(token_revoked)}', 1001, now() + interval '1 day', now() - interval '1 minute');
+INSERT INTO workspace_member (workspace_id, github_user_id, role) VALUES
+    ('ws_console_a', 1001, 'owner'),
+    ('ws_console_a', 1002, 'admin'),
+    ('ws_console_a', 1003, 'member'),
+    ('ws_console_b', 2001, 'owner'),
+    ('ws_console_many', 2002, 'owner');
+
+INSERT INTO project (id, workspace_id, name, timezone, model_credential_refs, created_at, updated_at) VALUES
+    ('proj_a1', 'ws_console_a', 'Project A1', 'UTC',
+     '{{"fixture":"{MARKER_PROJECT_CREDS}"}}'::jsonb,
+     '2026-12-01 00:00:00+00', '2026-12-01 00:00:00+00'),
+    ('proj_a2', 'ws_console_a', 'Project A2', 'UTC', '{{}}'::jsonb,
+     '2026-12-02 00:00:00+00', '2026-12-02 00:00:00+00'),
+    ('proj_b1', 'ws_console_b', 'Project B1', 'UTC', '{{}}'::jsonb,
+     '2026-12-01 00:00:00+00', '2026-12-01 00:00:00+00'),
+    ('proj_many', 'ws_console_many', 'Project Many', 'UTC', '{{}}'::jsonb,
+     '2026-12-01 00:00:00+00', '2026-12-01 00:00:00+00');
+
+INSERT INTO repository (id, workspace_id, full_name, default_branch, installation_id, metadata, created_at, updated_at) VALUES
+    ('repo_a1', 'ws_console_a', 'Weftsh/console-a1', 'main', 'inst-a1',
+     '{{"fixture":"{MARKER_REPO_META}"}}'::jsonb,
+     '2026-12-01 00:00:00+00', '2026-12-01 00:00:00+00'),
+    ('repo_a2', 'ws_console_a', 'Weftsh/console-a2', 'develop', 'inst-a2', '{{}}'::jsonb,
+     '2026-12-01 00:00:00+00', '2026-12-01 00:00:00+00'),
+    ('repo_a3', 'ws_console_a', 'Weftsh/console-a3', 'main', NULL, '{{}}'::jsonb,
+     '2026-12-01 00:00:00+00', '2026-12-01 00:00:00+00'),
+    ('repo_b1', 'ws_console_b', 'Weftsh/console-b', 'main', NULL, '{{}}'::jsonb,
+     '2026-12-01 00:00:00+00', '2026-12-01 00:00:00+00'),
+    ('repo_many', 'ws_console_many', 'Weftsh/console-many', 'main', NULL, '{{}}'::jsonb,
+     '2026-12-01 00:00:00+00', '2026-12-01 00:00:00+00');
+
+INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
+    ('ws_console_a', 'proj_a1', 'repo_a1'),
+    ('ws_console_a', 'proj_a1', 'repo_a2'),
+    ('ws_console_a', 'proj_a2', 'repo_a3'),
+    ('ws_console_b', 'proj_b1', 'repo_b1'),
+    ('ws_console_many', 'proj_many', 'repo_many');
+
+INSERT INTO server (id, workspace_id, name, status, channel, delivery_mode, worker_version,
+    opencode_image, current_version, previous_version, total_slots, leased_slots,
+    reserved_slots, last_heartbeat_at, metadata, created_at, updated_at) VALUES
+    ('srv_a_ready', 'ws_console_a', 'worker-a', 'ready', 'stable', 'automatic', '0.0.28',
+     'ghcr.io/weft/opencode@sha256:deadbeef', '2026.12.1', '2026.11.1', 4, 1, 1,
+     '2026-12-20 12:00:00+00', '{{"fixture":"{MARKER_SERVER_META}"}}'::jsonb,
+     '2026-12-01 00:00:00+00', '2026-12-20 12:00:00+00'),
+    ('srv_a_error', 'ws_console_a', 'worker-b', 'error', 'canary', 'approve', NULL,
+     NULL, NULL, NULL, 2, 3, 0, NULL, '{{}}'::jsonb,
+     '2026-12-01 00:00:00+00', '2026-12-20 12:00:00+00'),
+    ('srv_b_ready', 'ws_console_b', 'worker-c', 'ready', 'stable', 'automatic', NULL,
+     NULL, NULL, NULL, 8, 0, 0, NULL, '{{}}'::jsonb,
+     '2026-12-01 00:00:00+00', '2026-12-20 12:00:00+00');
+"""
+        for job in main_jobs:
+            seed_sql += insert_job_sql(job, "ws_console_a") + "\n"
+        seed_sql += insert_job_sql(
+            job_dict("job_b_one", project_id="proj_b1", repo_id="repo_b1", kind="issue",
+                     number=99, stage="builder", state="queued",
+                     updated_at="2026-12-20 12:10:00+00", created_at="2026-12-20 12:10:00+00"),
+            "ws_console_b",
+        ) + "\n"
+        seed_sql += insert_job_sql(
+            job_dict("job_many", project_id="proj_many", repo_id="repo_many", kind="issue",
+                     number=1, stage="builder", state="succeeded",
+                     updated_at="2026-12-18 00:00:00+00", created_at="2026-12-18 00:00:00+00"),
+            "ws_console_many",
+        ) + "\n"
+        # 55 older terminal jobs in proj_a2 to exercise default-limit 50 and max-limit 200.
+        seed_sql += """
+INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage, state,
+    priority, hold, model, provider, failover_count, created_at, updated_at, queued_at)
+SELECT
+    'job_a_bulk_' || lpad(i::text, 3, '0'),
+    'ws_console_a', 'proj_a2', 'repo_a3',
+    'Weftsh/console-a3:issue:' || (100 + i)::text || ':builder:bulk-' || i::text,
+    'issue', 100 + i, 'builder', 'succeeded', 'normal', false, 'glm-5', 'vercel', 0,
+    TIMESTAMPTZ '2026-12-19 00:00:00+00' + (i || ' minutes')::interval,
+    TIMESTAMPTZ '2026-12-19 00:00:00+00' + (i || ' minutes')::interval,
+    TIMESTAMPTZ '2026-12-19 00:00:00+00' + (i || ' minutes')::interval
+FROM generate_series(1, 55) AS g(i);
+"""
+        seed_sql += f"""
+INSERT INTO job_usage (run_id, attempt, workspace_id, project_id, repo_id, stage, model,
+    input_tokens, cached_tokens, output_tokens, est_cost_micro_usd, billing_kind,
+    price_table_version, report_seq, estimated, recorded_at) VALUES
+    ('job_a_queued', 1, 'ws_console_a', 'proj_a1', 'repo_a1', 'builder', 'glm-5',
+     100, 10, 50, 1000, 'api', 'price-v1', 1, false, {sql_literal(day1_ts)}::timestamptz),
+    ('job_a_queued', 1, 'ws_console_a', 'proj_a1', 'repo_a1', 'reviewer', 'opus',
+     200, 20, 100, 2000, 'api', 'price-v1', 1, true, {sql_literal(day1_ts_later)}::timestamptz),
+    ('job_a_failed', 1, 'ws_console_a', 'proj_a2', 'repo_a3', 'fixer', 'glm-5',
+     300, 30, 150, 3000, 'api', 'price-v1', 1, false, {sql_literal(day2_ts)}::timestamptz),
+    ('job_a_running', 1, 'ws_console_a', 'proj_a1', 'repo_a1', 'builder', 'glm-5',
+     400, 40, 200, 4000, 'api', 'price-v1', 1, false, now() - interval '1 hour'),
+    ('job_b_one', 1, 'ws_console_b', 'proj_b1', 'repo_b1', 'builder', 'glm-5',
+     900, 90, 450, 9000, 'api', 'price-v1', 1, false, {sql_literal(day1_ts)}::timestamptz);
+INSERT INTO job_usage (run_id, attempt, workspace_id, project_id, repo_id, stage, model,
+    input_tokens, cached_tokens, output_tokens, est_cost_micro_usd, billing_kind,
+    price_table_version, report_seq, estimated, recorded_at)
+SELECT 'job_many', 1, 'ws_console_many', 'proj_many', 'repo_many', 'builder',
+    'model-' || lpad(i::text, 3, '0'), 1, 0, 1, 1, 'api', 'price-v1', 1, false,
+    TIMESTAMPTZ '2026-12-18 00:00:00+00'
+FROM generate_series(1, 205) AS g(i);
+"""
+        psql.run(seed_sql)
+
+        def record(ok: bool, name: str) -> None:
+            nonlocal passed, failed
+            if ok:
+                passed += 1
+            else:
+                failed += 1
+            print(f"{'PASS' if ok else 'FAIL'} {name}")
+
+        blood = find_blood()
+        tmp_dir = tempfile.TemporaryDirectory(prefix="weft-console-read-")
+        tmp = Path(tmp_dir.name)
+        binary = tmp / "http_service"
+        build_service(blood, binary, redact)
+        service_port = free_port()
+        log_path = tmp / "service.log"
+        log_file = log_path.open("wb")
+        proc = subprocess.Popen(
+            [str(binary)], cwd=str(ROOT),
+            env=service_env(url, schema, service_port),
+            stdout=subprocess.DEVNULL, stderr=log_file,
+        )
+        log_file.close()
+        browser = Browser(service_port)
+        wait_ready(browser, proc, log_path, redact)
+
+        ws_a = "ws_console_a"
+        ws_b = "ws_console_b"
+        routes = [
+            f"/api/workspaces/{ws_a}/projects",
+            f"/api/workspaces/{ws_a}/jobs",
+            f"/api/workspaces/{ws_a}/servers",
+            f"/api/workspaces/{ws_a}/usage",
+            f"/api/workspaces/{ws_a}/overview",
+        ]
+        route_prefix = {
+            "/projects": 11, "/jobs": 12, "/servers": 13, "/usage": 14, "/overview": 15,
+        }
+
+        def get_json(path: str, token: str | None, expected: int = 200) -> tuple[int, dict[str, str], Any, bytes]:
+            status, headers, raw = browser.raw("GET", path, token=token)
+            try:
+                parsed = json.loads(raw.decode("utf-8")) if raw else None
+            except Exception:  # noqa: BLE001
+                parsed = None
+            return status, headers, parsed, raw
+
+        # Health metadata-only check.
+        status, headers, raw = browser.raw("GET", "/healthz")
+        record(
+            status == 200 and headers.get("cache-control") == "no-store"
+            and headers.get("x-content-type-options") == "nosniff",
+            "GET /healthz is ready with metadata-only headers",
+        )
+
+        # 401 no/invalid/expired/revoked session on every console read route.
+        for path in routes:
+            for label, token in (
+                ("missing", None),
+                ("invalid", "bad"),
+                ("expired", token_expired),
+                ("revoked", token_revoked),
+            ):
+                status, headers, body, raw = get_json(path, token)
+                record(
+                    status == 401 and body == {"error": "unauthorized"}
+                    and headers.get("cache-control") == "no-store"
+                    and headers.get("x-content-type-options") == "nosniff",
+                    f"GET {path} with {label} session returns 401 metadata-only error",
+                )
+
+        # Owner/admin/member can all read; member can read every endpoint.
+        status, headers, body, _ = get_json(f"/api/workspaces/{ws_a}/overview", token_admin)
+        record(status == 200 and headers.get("cache-control") == "no-store"
+               and headers.get("x-content-type-options") == "nosniff"
+               and isinstance(body, dict) and body.get("projects") == 2,
+               "workspace admin can read overview")
+        all_member_ok = True
+        for path in routes:
+            status, headers, _, _ = get_json(path, token_member)
+            if status != 200 or headers.get("cache-control") != "no-store" \
+                    or headers.get("x-content-type-options") != "nosniff":
+                all_member_ok = False
+        record(all_member_ok, "workspace member can read projects/jobs/servers/usage/overview with no-store/nosniff")
+
+        # Non-member/unknown workspace -> non-enumerating 404.
+        nonmember_ok = True
+        for suffix in ("projects", "jobs", "servers", "usage", "overview"):
+            status, headers, body, raw = get_json(f"/api/workspaces/{ws_a}/{suffix}", token_b)
+            if status != 404 or body != {"error": "not_found"} \
+                    or headers.get("cache-control") != "no-store" \
+                    or headers.get("x-content-type-options") != "nosniff":
+                nonmember_ok = False
+            status2, _, body2, raw2 = get_json(f"/api/workspaces/{ws_b}/{suffix}", token_owner)
+            if status2 != 404 or body2 != {"error": "not_found"}:
+                nonmember_ok = False
+            status3, _, body3, _ = get_json(f"/api/workspaces/ws_missing/{suffix}", token_owner)
+            if status3 != 404 or body3 != {"error": "not_found"}:
+                nonmember_ok = False
+        record(nonmember_ok, "non-member/unknown-workspace requests return non-enumerating 404 on all read routes")
+
+        # GET only: POST is not served (404/405) without leaking data.
+        status, headers, raw = browser.raw("POST", f"/api/workspaces/{ws_a}/projects", token=token_owner)
+        record(
+            status in (404, 405) and MARKER_SETTINGS.encode() not in raw and b"proj_a1" not in raw,
+            "console read routes are GET-only (POST rejected without data)",
+        )
+
+        # Strict query validation.
+        bad_queries = [
+            f"/api/workspaces/{ws_a}/projects?limit=1",
+            f"/api/workspaces/{ws_a}/servers?x=1",
+            f"/api/workspaces/{ws_a}/overview?project_id=proj_a1",
+            f"/api/workspaces/{ws_a}/jobs?state=bogus",
+            f"/api/workspaces/{ws_a}/jobs?limit=0",
+            f"/api/workspaces/{ws_a}/jobs?limit=201",
+            f"/api/workspaces/{ws_a}/jobs?limit=abc",
+            f"/api/workspaces/{ws_a}/jobs?limit=1&limit=2",
+            f"/api/workspaces/{ws_a}/jobs?project_id=proj_a1&project_id=proj_a2",
+            f"/api/workspaces/{ws_a}/jobs?unknown=1",
+            f"/api/workspaces/{ws_a}/jobs?project_id=",
+            f"/api/workspaces/{ws_a}/jobs?project_id=bad%0Aid",
+            f"/api/workspaces/{ws_a}/jobs?limit=1&&state=queued",
+            f"/api/workspaces/{ws_a}/usage?from=2026-02-30",
+            f"/api/workspaces/{ws_a}/usage?from=2026-12-21&to=2026-12-20",
+            f"/api/workspaces/{ws_a}/usage?from=2026-12-20&from=2026-12-20",
+            f"/api/workspaces/{ws_a}/usage?state=queued",
+            f"/api/workspaces/{ws_a}/usage?project_id=proj_a1&unknown=1",
+        ]
+        bad_ok = True
+        for path in bad_queries:
+            status, headers, body, raw = get_json(path, token_owner)
+            if status != 400 or body != {"error": "bad_request"} \
+                    or headers.get("cache-control") != "no-store" \
+                    or headers.get("x-content-type-options") != "nosniff":
+                bad_ok = False
+        record(bad_ok, "unknown/duplicate/empty/malformed query parameters return strict 400")
+        status, _, raw = browser.raw("GET", f"/api/workspaces/{ws_a}/jobs?limit=%ZZ", token=token_owner)
+        record(
+            status == 400 and len(raw) < 64 and b"proj_" not in raw and b"job_" not in raw,
+            "malformed URL escape is rejected 400 at the HTTP boundary without data",
+        )
+
+        # Cross-tenant project filters fail closed 404 with no leak.
+        for suffix in ("jobs", "usage"):
+            status, headers, body, raw = get_json(
+                f"/api/workspaces/{ws_a}/{suffix}?project_id=proj_b1", token_owner,
+            )
+            record(
+                status == 404 and body == {"error": "not_found"}
+                and b"job_b_one" not in raw and b"proj_b1" not in raw,
+                f"{suffix} with cross-tenant project_id returns 404 without leak",
+            )
+            status, _, body, raw = get_json(
+                f"/api/workspaces/{ws_a}/{suffix}?project_id=proj_missing", token_owner,
+            )
+            record(status == 404 and body == {"error": "not_found"} and b"job_" not in raw,
+                   f"{suffix} with unknown project_id returns 404 without leak")
+
+        # Projects/repos metadata allowlist.
+        status, headers, body, raw = get_json(f"/api/workspaces/{ws_a}/projects", token_owner)
+        expected_projects = {
+            "workspace_id": ws_a,
+            "projects": [
+                {
+                    "id": "proj_a1",
+                    "name": "Project A1",
+                    "timezone": "UTC",
+                    "repos": [
+                        {"id": "repo_a1", "full_name": "Weftsh/console-a1", "default_branch": "main"},
+                        {"id": "repo_a2", "full_name": "Weftsh/console-a2", "default_branch": "develop"},
+                    ],
+                },
+                {
+                    "id": "proj_a2",
+                    "name": "Project A2",
+                    "timezone": "UTC",
+                    "repos": [
+                        {"id": "repo_a3", "full_name": "Weftsh/console-a3", "default_branch": "main"},
+                    ],
+                },
+            ],
+        }
+        record(
+            status == 200 and headers.get("cache-control") == "no-store"
+            and headers.get("x-content-type-options") == "nosniff"
+            and body == expected_projects and body is not None
+            and set(body.keys()) == {"workspace_id", "projects"}
+            and all(set(p.keys()) == {"id", "name", "timezone", "repos"} for p in body["projects"])
+            and all(set(r.keys()) == {"id", "full_name", "default_branch"}
+                    for p in body["projects"] for r in p["repos"])
+            and assert_forbidden_keys(body)
+            and all(marker.encode() not in raw for marker in (
+                MARKER_SETTINGS, MARKER_PROJECT_CREDS, MARKER_REPO_META, MARKER_SERVER_META,
+            )),
+            "projects response is ordered metadata-only allowlist with repos and no markers",
+        )
+        status, _, body, raw = get_json(f"/api/workspaces/{ws_b}/projects", token_b)
+        record(
+            status == 200 and body is not None
+            and body.get("workspace_id") == ws_b
+            and len(body.get("projects", [])) == 1
+            and body["projects"][0]["id"] == "proj_b1"
+            and [r["id"] for r in body["projects"][0]["repos"]] == ["repo_b1"]
+            and b"ws_console_a" not in raw and b"proj_a1" not in raw,
+            "projects for workspace B contain only B projects/repos",
+        )
+
+        # Jobs list: allowlist, ordering, filters, limits/cap and tenant scope.
+        status, headers, body, raw = get_json(f"/api/workspaces/{ws_a}/jobs", token_owner)
+        expected_ids = psql.rows(
+            "SELECT id FROM job WHERE workspace_id = 'ws_console_a' "
+            "ORDER BY updated_at DESC, created_at DESC, id ASC LIMIT 50;"
+        )
+        resp_ids = [job["id"] for job in body.get("jobs", [])] if isinstance(body, dict) else []
+        job_keys = {
+            "id", "job_key", "project_id", "repo_id", "kind", "number", "stage", "state",
+            "head_sha", "priority", "hold", "model", "provider", "error_class",
+            "failover_count", "created_at", "updated_at", "queued_at", "started_at", "finished_at",
+        }
+        record(
+            status == 200 and headers.get("cache-control") == "no-store"
+            and headers.get("x-content-type-options") == "nosniff"
+            and isinstance(body, dict)
+            and set(body.keys()) == {"workspace_id", "project_id", "state", "limit", "jobs"}
+            and body["workspace_id"] == ws_a and body["project_id"] is None
+            and body["state"] is None and body["limit"] == 50
+            and len(resp_ids) == 50 and resp_ids == expected_ids
+            and all(set(job.keys()) == job_keys for job in body["jobs"])
+            and all(job["project_id"] in ("proj_a1", "proj_a2") for job in body["jobs"])
+            and "job_b_one" not in raw.decode("utf-8", errors="replace")
+            and assert_forbidden_keys(body),
+            "jobs default limit returns 50 newest workspace jobs in deterministic order with allowlisted metadata",
+        )
+        status, _, body, raw = get_json(f"/api/workspaces/{ws_a}/jobs?limit=200", token_owner)
+        record(
+            status == 200 and isinstance(body, dict) and len(body.get("jobs", [])) == 64
+            and body.get("limit") == 200
+            and "job_b_one" not in raw.decode("utf-8", errors="replace"),
+            "jobs limit=200 returns all 64 workspace jobs and no cross-workload rows",
+        )
+        status, _, body, _ = get_json(f"/api/workspaces/{ws_a}/jobs?limit=1", token_owner)
+        record(status == 200 and len(body.get("jobs", [])) == 1 and body["jobs"][0]["id"] == "job_a_queued",
+               "jobs limit=1 returns the newest job")
+        status, _, body, _ = get_json(
+            f"/api/workspaces/{ws_a}/jobs?project_id=proj_a1&limit=200", token_owner,
+        )
+        record(
+            status == 200 and body.get("project_id") == "proj_a1"
+            and [j["id"] for j in body.get("jobs", [])] == [
+                "job_a_queued", "job_a_running", "job_a_leased", "job_a_succeeded",
+            ],
+            "jobs project_id filter is workspace/project scoped and ordered",
+        )
+        status, _, body, _ = get_json(f"/api/workspaces/{ws_a}/jobs?state=failed", token_owner)
+        record(
+            status == 200 and body.get("state") == "failed"
+            and [j["id"] for j in body.get("jobs", [])] == ["job_a_failed"],
+            "jobs state filter returns only failed workspace jobs",
+        )
+        status, _, body, _ = get_json(
+            f"/api/workspaces/{ws_a}/jobs?project_id=proj_a2&state=succeeded&limit=200", token_owner,
+        )
+        record(
+            status == 200 and len(body.get("jobs", [])) == 55
+            and all(j["project_id"] == "proj_a2" and j["state"] == "succeeded"
+                    and j["id"].startswith("job_a_bulk_") for j in body["jobs"]),
+            "jobs project_id+state combined filter returns only matching rows",
+        )
+        status, _, body, _ = get_json(
+            f"/api/workspaces/{ws_a}/jobs?project_id=proj_a1&state=failed", token_owner,
+        )
+        record(status == 200 and body.get("jobs") == [], "jobs combined filter with no match returns empty list")
+
+        # Servers metadata allowlist and computed occupancy.
+        status, headers, body, raw = get_json(f"/api/workspaces/{ws_a}/servers", token_owner)
+        expected_servers = [
+            {
+                "id": "srv_a_ready", "name": "worker-a", "status": "ready", "channel": "stable",
+                "delivery_mode": "automatic", "worker_version": "0.0.28",
+                "opencode_image": "ghcr.io/weft/opencode@sha256:deadbeef",
+                "current_version": "2026.12.1", "previous_version": "2026.11.1",
+                "total_slots": 4, "leased_slots": 1, "reserved_slots": 1, "free_slots": 3,
+                "last_heartbeat_at": "2026-12-20 12:00:00+00",
+                "created_at": "2026-12-01 00:00:00+00", "updated_at": "2026-12-20 12:00:00+00",
+            },
+            {
+                "id": "srv_a_error", "name": "worker-b", "status": "error", "channel": "canary",
+                "delivery_mode": "approve", "worker_version": None, "opencode_image": None,
+                "current_version": None, "previous_version": None,
+                "total_slots": 2, "leased_slots": 3, "reserved_slots": 0, "free_slots": 0,
+                "last_heartbeat_at": None,
+                "created_at": "2026-12-01 00:00:00+00", "updated_at": "2026-12-20 12:00:00+00",
+            },
+        ]
+        server_keys = {
+            "id", "name", "status", "channel", "delivery_mode", "worker_version",
+            "opencode_image", "current_version", "previous_version", "total_slots",
+            "leased_slots", "reserved_slots", "free_slots", "last_heartbeat_at",
+            "created_at", "updated_at",
+        }
+        record(
+            status == 200 and headers.get("cache-control") == "no-store"
+            and headers.get("x-content-type-options") == "nosniff"
+            and isinstance(body, dict) and set(body.keys()) == {"workspace_id", "servers"}
+            and body["workspace_id"] == ws_a and body["servers"] == expected_servers
+            and all(set(s.keys()) == server_keys for s in body["servers"])
+            and assert_forbidden_keys(body)
+            and MARKER_SERVER_META.encode() not in raw
+            and b"token_ref" not in raw and b"metadata" not in raw,
+            "servers response is sorted explicit metadata with computed free_slots and no metadata/token refs",
+        )
+        status, _, body, raw = get_json(f"/api/workspaces/{ws_b}/servers", token_b)
+        record(
+            status == 200 and isinstance(body, dict) and len(body.get("servers", [])) == 1
+            and body["servers"][0]["id"] == "srv_b_ready" and body["servers"][0]["free_slots"] == 8
+            and b"srv_a" not in raw,
+            "servers for workspace B contain only B server",
+        )
+
+        # Usage aggregation: totals/breakdown/date/project scoping and no cross-tenant leak.
+        status, headers, body, raw = get_json(f"/api/workspaces/{ws_a}/usage", token_owner)
+        expected_totals = {
+            "input_tokens": "1000", "cached_tokens": "100", "output_tokens": "500",
+            "cost_micro_usd": "10000", "estimated": True, "records": 4,
+        }
+        expected_breakdown = [
+            {
+                "project_id": "proj_a1", "stage": "builder", "model": "glm-5",
+                "input_tokens": "500", "cached_tokens": "50", "output_tokens": "250",
+                "cost_micro_usd": "5000", "estimated": False,
+            },
+            {
+                "project_id": "proj_a1", "stage": "reviewer", "model": "opus",
+                "input_tokens": "200", "cached_tokens": "20", "output_tokens": "100",
+                "cost_micro_usd": "2000", "estimated": True,
+            },
+            {
+                "project_id": "proj_a2", "stage": "fixer", "model": "glm-5",
+                "input_tokens": "300", "cached_tokens": "30", "output_tokens": "150",
+                "cost_micro_usd": "3000", "estimated": False,
+            },
+        ]
+        breakdown_keys = {
+            "project_id", "stage", "model", "input_tokens", "cached_tokens",
+            "output_tokens", "cost_micro_usd", "estimated",
+        }
+        record(
+            status == 200 and headers.get("cache-control") == "no-store"
+            and headers.get("x-content-type-options") == "nosniff"
+            and isinstance(body, dict)
+            and set(body.keys()) == {
+                "workspace_id", "project_id", "from", "to", "totals",
+                "breakdown", "breakdown_limit", "breakdown_truncated",
+            }
+            and body["workspace_id"] == ws_a and body["project_id"] is None
+            and body["from"] is None and body["to"] is None
+            and body["totals"] == expected_totals
+            and body["breakdown"] == expected_breakdown
+            and body["breakdown_limit"] == 200 and body["breakdown_truncated"] is False
+            and all(set(row.keys()) == breakdown_keys for row in body["breakdown"])
+            and all(isinstance(body["totals"][k], str) and body["totals"][k].isdigit()
+                    for k in ("input_tokens", "cached_tokens", "output_tokens", "cost_micro_usd"))
+            and all(isinstance(row[k], str) and row[k].isdigit()
+                    for row in body["breakdown"]
+                    for k in ("input_tokens", "cached_tokens", "output_tokens", "cost_micro_usd"))
+            and assert_forbidden_keys(body)
+            and b"ws_console_b" not in raw and b"job_b_one" not in raw
+            and b"9000" not in raw,
+            "usage returns exact integer-string totals and deterministic bounded breakdown scoped to workspace A",
+        )
+        status, _, body, _ = get_json(
+            f"/api/workspaces/{ws_a}/usage?project_id=proj_a1", token_owner,
+        )
+        record(
+            status == 200 and body.get("project_id") == "proj_a1"
+            and body.get("totals") == {
+                "input_tokens": "700", "cached_tokens": "70", "output_tokens": "350",
+                "cost_micro_usd": "7000", "estimated": True, "records": 3,
+            }
+            and [row["stage"] for row in body.get("breakdown", [])] == ["builder", "reviewer"],
+            "usage project_id filter scopes totals and breakdown",
+        )
+        status, _, body, _ = get_json(
+            f"/api/workspaces/{ws_a}/usage?from={day1}&to={day1}", token_owner,
+        )
+        record(
+            status == 200 and body.get("from") == day1 and body.get("to") == day1
+            and body.get("totals") == {
+                "input_tokens": "300", "cached_tokens": "30", "output_tokens": "150",
+                "cost_micro_usd": "3000", "estimated": True, "records": 2,
+            }
+            and len(body.get("breakdown", [])) == 2,
+            "usage UTC date-range filter is inclusive and excludes workspace B rows on the same date",
+        )
+        status, _, body, _ = get_json(
+            f"/api/workspaces/{ws_a}/usage?project_id=proj_a2&from={day1}&to={day2}", token_owner,
+        )
+        record(
+            status == 200 and body.get("totals") == {
+                "input_tokens": "300", "cached_tokens": "30", "output_tokens": "150",
+                "cost_micro_usd": "3000", "estimated": False, "records": 1,
+            }
+            and body.get("breakdown") == [expected_breakdown[2]],
+            "usage project_id+date filter returns only matching project rows",
+        )
+        status, _, body, _ = get_json(
+            f"/api/workspaces/{ws_a}/usage?from=2030-01-01&to=2030-01-02", token_owner,
+        )
+        record(
+            status == 200 and body.get("totals") == {
+                "input_tokens": "0", "cached_tokens": "0", "output_tokens": "0",
+                "cost_micro_usd": "0", "estimated": False, "records": 0,
+            } and body.get("breakdown") == [] and body.get("breakdown_truncated") is False,
+            "usage empty date range returns zero digit-string totals and empty breakdown",
+        )
+        status, _, body, raw = get_json(f"/api/workspaces/{ws_b}/usage", token_b)
+        record(
+            status == 200 and body is not None
+            and body.get("totals") == {
+                "input_tokens": "900", "cached_tokens": "90", "output_tokens": "450",
+                "cost_micro_usd": "9000", "estimated": False, "records": 1,
+            }
+            and len(body.get("breakdown", [])) == 1
+            and body["breakdown"][0]["project_id"] == "proj_b1"
+            and b"proj_a1" not in raw and b"10000" not in raw,
+            "usage for workspace B contains only B totals/breakdown",
+        )
+        status, headers, body, raw = get_json(
+            "/api/workspaces/ws_console_many/usage", token_many,
+        )
+        record(
+            status == 200 and headers.get("cache-control") == "no-store"
+            and isinstance(body, dict)
+            and body.get("totals") == {
+                "input_tokens": "205", "cached_tokens": "0", "output_tokens": "205",
+                "cost_micro_usd": "205", "estimated": False, "records": 205,
+            }
+            and len(body.get("breakdown", [])) == 200
+            and body.get("breakdown_limit") == 200
+            and body.get("breakdown_truncated") is True
+            and body["breakdown"][0]["model"] == "model-001"
+            and body["breakdown"][199]["model"] == "model-200"
+            and assert_forbidden_keys(body)
+            and len(raw) < 4096 * 20,
+            "usage breakdown is bounded to 200 rows with a truncation flag",
+        )
+
+        # Overview counts and metadata-only shape.
+        status, headers, body, raw = get_json(f"/api/workspaces/{ws_a}/overview", token_owner)
+        expected_states = [
+            {"state": "queued", "count": 1},
+            {"state": "leased", "count": 1},
+            {"state": "running", "count": 1},
+            {"state": "succeeded", "count": 56},
+            {"state": "failed", "count": 1},
+            {"state": "timed_out", "count": 1},
+            {"state": "cancelled", "count": 1},
+            {"state": "skipped", "count": 1},
+            {"state": "environment_failed", "count": 1},
+        ]
+        record(
+            status == 200 and headers.get("cache-control") == "no-store"
+            and headers.get("x-content-type-options") == "nosniff"
+            and isinstance(body, dict)
+            and set(body.keys()) == {
+                "workspace_id", "projects", "servers", "jobs_total", "jobs_by_state",
+                "usage_all_time", "usage_last_24h",
+            }
+            and body["workspace_id"] == ws_a and body["projects"] == 2
+            and body["servers"] == {
+                "total": 2, "total_slots": 6, "leased_slots": 4, "reserved_slots": 1,
+            }
+            and body["jobs_total"] == 64 and body["jobs_by_state"] == expected_states
+            and body["usage_all_time"] == expected_totals
+            and body["usage_last_24h"] == {
+                "input_tokens": "400", "cached_tokens": "40", "output_tokens": "200",
+                "cost_micro_usd": "4000", "estimated": False, "records": 1,
+            }
+            and assert_forbidden_keys(body)
+            and all(marker.encode() not in raw for marker in (
+                MARKER_SETTINGS, MARKER_PROJECT_CREDS, MARKER_REPO_META, MARKER_SERVER_META,
+            )),
+            "overview returns deterministic project/server/job-state counts and all-time plus 24h usage",
+        )
+        status, _, body, raw = get_json(f"/api/workspaces/{ws_b}/overview", token_b)
+        record(
+            status == 200 and body is not None
+            and body.get("workspace_id") == ws_b and body.get("projects") == 1
+            and body.get("servers") == {
+                "total": 1, "total_slots": 8, "leased_slots": 0, "reserved_slots": 0,
+            }
+            and body.get("jobs_total") == 1
+            and body.get("jobs_by_state") == [{"state": "queued", "count": 1}]
+            and body.get("usage_all_time") == {
+                "input_tokens": "900", "cached_tokens": "90", "output_tokens": "450",
+                "cost_micro_usd": "9000", "estimated": False, "records": 1,
+            }
+            and body.get("usage_last_24h") == {
+                "input_tokens": "0", "cached_tokens": "0", "output_tokens": "0",
+                "cost_micro_usd": "0", "estimated": False, "records": 0,
+            }
+            and b"ws_console_a" not in raw and b"proj_a1" not in raw,
+            "overview for workspace B contains only B counts/usage",
+        )
+
+        # Stop service and verify metadata-only logs.
+        proc.terminate()
+        try:
+            rc = proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+            rc = -9
+        log_text = log_path.read_text(encoding="utf-8", errors="replace")
+        log_ok = (
+            rc in (0, 143, -15)
+            and "weft-http route=11 status=200" in log_text
+            and "weft-http route=12 status=200" in log_text
+            and "weft-http route=13 status=200" in log_text
+            and "weft-http route=14 status=200" in log_text
+            and "weft-http route=15 status=200" in log_text
+            and "weft-http route=11 status=401" in log_text
+            and "weft-http route=11 status=404" in log_text
+            and "weft-http route=12 status=400" in log_text
+            and "postgres://" not in log_text
+            and "Cookie" not in log_text and "Set-Cookie" not in log_text
+            and "Authorization" not in log_text and "Bearer" not in log_text
+            and "proj_" not in log_text and "ws_console" not in log_text
+            and "job_a_" not in log_text
+            and CLIENT_SECRET not in log_text and SESSION_SECRET not in log_text
+            and HOOK_TOKEN not in log_text
+            and all(token not in log_text for token in (
+                token_owner, token_admin, token_member, token_b, token_expired, token_revoked,
+            ))
+            and all(marker not in log_text for marker in (
+                MARKER_SETTINGS, MARKER_PROJECT_CREDS, MARKER_REPO_META, MARKER_SERVER_META,
+            ))
+        )
+        record(log_ok, "service logs are route/status only with no cookie, token, query, id, marker or DB URL")
+        proc = None
+
+        # Final DB marker and session-digest checks.
+        marker_count = scalar(
+            psql,
+            "SELECT count(*) FROM workspace WHERE settings::text LIKE '%fixture-settings-marker%';",
+        )
+        record(marker_count == "1", "fixture JSONB markers were isolated to DB fixtures and never emitted")
+        raw_tokens_in_db = 0
+        for token in (token_owner, token_admin, token_member, token_b, token_expired, token_revoked, token_many):
+            raw_tokens_in_db += int(scalar(
+                psql,
+                "SELECT count(*) FROM console_login_session WHERE session_digest = "
+                f"{sql_literal(token)};",
+            ))
+        record(
+            raw_tokens_in_db == 0
+            and scalar(psql, "SELECT count(*) FROM console_login_session WHERE session_digest !~ '^[0-9a-f]{64}$';") == "0"
+            and scalar(psql, "SELECT count(*) FROM console_login_session;") == "7"
+            and scalar(psql, "SELECT count(*) FROM console_login_session WHERE session_digest IN (" + ",".join(sql_literal(session_digest(t)) for t in (token_owner, token_admin, token_member, token_b, token_expired, token_revoked, token_many)) + ");") == "7",
+            "DB stores only keyed HMAC session digests; raw session tokens are absent",
+        )
+
+        print(f"INTEGRATION: {passed} passed, {failed} failed")
+        code = 0 if failed == 0 else 1
+    except Exception as exc:  # noqa: BLE001 - fail with a redacted message
+        message = str(exc)
+        if psql is not None:
+            message = redact_with(psql, hints, message)
+        else:
+            message = redact_secrets(message, hints)
+        print(f"FAIL: {message}")
+        code = 1
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        if tmp_dir is not None:
+            tmp_dir.cleanup()
+        if created and psql is not None:
+            try:
+                cleanup = psql.run(
+                    f'DROP SCHEMA IF EXISTS "{schema}" CASCADE;',
+                    use_schema=False, check=False, timeout=30,
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(f"FAIL cleanup temporary schema: {redact_with(psql, hints, str(exc))}")
+                code = 1
+            else:
+                if cleanup.returncode == 0:
+                    print("PASS cleanup temporary schema")
+                else:
+                    detail = redact_with(psql, hints, (cleanup.stderr or cleanup.stdout or "").strip())
+                    print(f"FAIL cleanup temporary schema: {detail}")
+                    code = 1
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

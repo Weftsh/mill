@@ -34,6 +34,11 @@ pub const ROUTE_API_ME: u32 = 7u32
 pub const ROUTE_API_WORKSPACES: u32 = 8u32
 pub const ROUTE_API_WORKSPACES_CREATE: u32 = 9u32
 pub const ROUTE_API_WORKSPACE: u32 = 10u32
+pub const ROUTE_API_WORKSPACE_PROJECTS: u32 = 11u32
+pub const ROUTE_API_WORKSPACE_JOBS: u32 = 12u32
+pub const ROUTE_API_WORKSPACE_SERVERS: u32 = 13u32
+pub const ROUTE_API_WORKSPACE_USAGE: u32 = 14u32
+pub const ROUTE_API_WORKSPACE_OVERVIEW: u32 = 15u32
 
 /// Single metadata-only log line shape: no token, URL, headers, body or payload fields.
 pub fn log_line(route: u32, status: u16) -> str {
@@ -74,6 +79,11 @@ pub fn build_routes(mut b: http.RouterBuilder, hook_path: str) fails { http.Rout
         max_body: Option.Some { value: mill.auth.MAX_WORKSPACE_BODY },
     })?
     b.add(http.Method.Get, mill.http_api.API_WORKSPACE_PATTERN, ROUTE_API_WORKSPACE)?
+    b.add(http.Method.Get, mill.console_read.PROJECTS_PATTERN, ROUTE_API_WORKSPACE_PROJECTS)?
+    b.add(http.Method.Get, mill.console_read.JOBS_PATTERN, ROUTE_API_WORKSPACE_JOBS)?
+    b.add(http.Method.Get, mill.console_read.SERVERS_PATTERN, ROUTE_API_WORKSPACE_SERVERS)?
+    b.add(http.Method.Get, mill.console_read.USAGE_PATTERN, ROUTE_API_WORKSPACE_USAGE)?
+    b.add(http.Method.Get, mill.console_read.OVERVIEW_PATTERN, ROUTE_API_WORKSPACE_OVERVIEW)?
 }
 
 priv fn execute_trigger(cfg: mill.http_api.ServiceConfig, trigger: mill.store.TriggerRequest) -> http.Response needs {
@@ -525,6 +535,44 @@ priv fn authenticate_session(
     }
 }
 
+priv fn request_query(req: http.Request) -> Option<str> {
+    let query_bytes: [u8] = req.query()
+    if query_bytes.len() > mill.console_read.MAX_QUERY_BYTES { return Option.None }
+    let text: Option<str> = try {
+        Option.Some { value: std.bytes.to_str(query_bytes)? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    text
+}
+
+/// Authenticated console workspace gate shared by all metadata read routes: valid session
+/// cookie -> 401/503, valid workspace id and any membership role (owner/admin/member) -> Ok,
+/// non-member/unknown workspace -> non-enumerating 404.
+priv fn authorize_console_workspace(
+    cfg: mill.http_api.ServiceConfig,
+    req: http.Request,
+) -> Result<str, u16> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let user: mill.auth_store.SessionUser = match authenticate_session(cfg.clone(), req) {
+        Result.Ok { value } => value,
+        Result.Err { error: status } => return Result.Err { error: status },
+    }
+    let .Some { value: workspace_id } = req.param(0u64) else {
+        return Result.Err { error: 404u16 }
+    }
+    if !mill.auth.workspace_id_ok(workspace_id.clone()) {
+        return Result.Err { error: 404u16 }
+    }
+    match store_get_workspace(cfg, user.github_user_id, workspace_id.clone()) {
+        Option.None => Result.Err { error: 503u16 },
+        Option.Some { value: Option.None } => Result.Err { error: 404u16 },
+        Option.Some { value: Option.Some { value: _ } } => Result.Ok { value: workspace_id },
+    }
+}
+
 priv fn handle_auth_login(cfg: mill.http_api.ServiceConfig, _req: http.Request) -> http.Response needs {
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
     std.sys.TlsRoots, crypto.Crypto, tls.Tls,
@@ -731,6 +779,272 @@ priv fn handle_api_workspace_get(cfg: mill.http_api.ServiceConfig, req: http.Req
     }
 }
 
+priv fn store_console_projects(
+    cfg: mill.http_api.ServiceConfig,
+    workspace_id: str,
+) -> Option<Option<mill.console_read.ProjectsResponse>> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<Option<mill.console_read.ProjectsResponse>> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let body: Option<mill.console_read.ProjectsResponse> =
+            mill.console_read_store.projects(mut conn, workspace_id.clone())?
+        Option.Some { value: body }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
+priv fn store_console_jobs(
+    cfg: mill.http_api.ServiceConfig,
+    workspace_id: str,
+    project_id: Option<str>,
+    state: Option<str>,
+    limit: u64,
+) -> Option<Option<mill.console_read.JobsResponse>> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<Option<mill.console_read.JobsResponse>> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let body: Option<mill.console_read.JobsResponse> =
+            mill.console_read_store.list_jobs(mut conn, workspace_id.clone(), project_id.clone(), state.clone(), limit)?
+        Option.Some { value: body }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
+priv fn store_console_servers(
+    cfg: mill.http_api.ServiceConfig,
+    workspace_id: str,
+) -> Option<Option<mill.console_read.ServersResponse>> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<Option<mill.console_read.ServersResponse>> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let body: Option<mill.console_read.ServersResponse> =
+            mill.console_read_store.servers(mut conn, workspace_id.clone())?
+        Option.Some { value: body }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
+priv fn store_console_usage(
+    cfg: mill.http_api.ServiceConfig,
+    workspace_id: str,
+    project_id: Option<str>,
+    from: Option<str>,
+    to: Option<str>,
+) -> Option<Option<mill.console_read.UsageResponse>> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<Option<mill.console_read.UsageResponse>> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let body: Option<mill.console_read.UsageResponse> =
+            mill.console_read_store.usage(mut conn, workspace_id.clone(), project_id.clone(), from.clone(), to.clone())?
+        Option.Some { value: body }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
+priv fn store_console_overview(
+    cfg: mill.http_api.ServiceConfig,
+    workspace_id: str,
+) -> Option<Option<mill.console_read.OverviewResponse>> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<Option<mill.console_read.OverviewResponse>> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let body: Option<mill.console_read.OverviewResponse> =
+            mill.console_read_store.overview(mut conn, workspace_id.clone())?
+        Option.Some { value: body }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
+priv fn handle_api_workspace_projects(
+    cfg: mill.http_api.ServiceConfig,
+    req: http.Request,
+) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let workspace_id: str = match authorize_console_workspace(cfg.clone(), req) {
+        Result.Ok { value } => value,
+        Result.Err { error: status } => return error_response(status),
+    }
+    let .Some { value: query } = request_query(req) else { return error_response(400u16) }
+    match mill.console_read.parse_no_query(query) {
+        Result.Ok { value: _ } => (),
+        Result.Err { error: _ } => return error_response(400u16),
+    }
+    match store_console_projects(cfg, workspace_id) {
+        Option.None => error_response(503u16),
+        Option.Some { value: Option.None } => error_response(404u16),
+        Option.Some { value: Option.Some { value: body } } => {
+            if !mill.console_read.projects_response_ok(body) { return error_response(503u16) }
+            json_response(200u16, body)
+        }
+    }
+}
+
+priv fn handle_api_workspace_jobs(
+    cfg: mill.http_api.ServiceConfig,
+    req: http.Request,
+) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let workspace_id: str = match authorize_console_workspace(cfg.clone(), req) {
+        Result.Ok { value } => value,
+        Result.Err { error: status } => return error_response(status),
+    }
+    let .Some { value: query } = request_query(req) else { return error_response(400u16) }
+    let parsed: mill.console_read.JobsQuery = match mill.console_read.parse_jobs_query(query) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => return error_response(400u16),
+    }
+    match store_console_jobs(cfg, workspace_id, parsed.project_id, parsed.state, parsed.limit) {
+        Option.None => error_response(503u16),
+        Option.Some { value: Option.None } => error_response(404u16),
+        Option.Some { value: Option.Some { value: body } } => {
+            if !mill.console_read.jobs_response_ok(body) { return error_response(503u16) }
+            json_response(200u16, body)
+        }
+    }
+}
+
+priv fn handle_api_workspace_servers(
+    cfg: mill.http_api.ServiceConfig,
+    req: http.Request,
+) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let workspace_id: str = match authorize_console_workspace(cfg.clone(), req) {
+        Result.Ok { value } => value,
+        Result.Err { error: status } => return error_response(status),
+    }
+    let .Some { value: query } = request_query(req) else { return error_response(400u16) }
+    match mill.console_read.parse_no_query(query) {
+        Result.Ok { value: _ } => (),
+        Result.Err { error: _ } => return error_response(400u16),
+    }
+    match store_console_servers(cfg, workspace_id) {
+        Option.None => error_response(503u16),
+        Option.Some { value: Option.None } => error_response(404u16),
+        Option.Some { value: Option.Some { value: body } } => {
+            if !mill.console_read.servers_response_ok(body) { return error_response(503u16) }
+            json_response(200u16, body)
+        }
+    }
+}
+
+priv fn handle_api_workspace_usage(
+    cfg: mill.http_api.ServiceConfig,
+    req: http.Request,
+) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let workspace_id: str = match authorize_console_workspace(cfg.clone(), req) {
+        Result.Ok { value } => value,
+        Result.Err { error: status } => return error_response(status),
+    }
+    let .Some { value: query } = request_query(req) else { return error_response(400u16) }
+    let parsed: mill.console_read.UsageQuery = match mill.console_read.parse_usage_query(query) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => return error_response(400u16),
+    }
+    match store_console_usage(cfg, workspace_id, parsed.project_id, parsed.from, parsed.to) {
+        Option.None => error_response(503u16),
+        Option.Some { value: Option.None } => error_response(404u16),
+        Option.Some { value: Option.Some { value: body } } => {
+            if !mill.console_read.usage_response_ok(body) { return error_response(503u16) }
+            json_response(200u16, body)
+        }
+    }
+}
+
+priv fn handle_api_workspace_overview(
+    cfg: mill.http_api.ServiceConfig,
+    req: http.Request,
+) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let workspace_id: str = match authorize_console_workspace(cfg.clone(), req) {
+        Result.Ok { value } => value,
+        Result.Err { error: status } => return error_response(status),
+    }
+    let .Some { value: query } = request_query(req) else { return error_response(400u16) }
+    match mill.console_read.parse_no_query(query) {
+        Result.Ok { value: _ } => (),
+        Result.Err { error: _ } => return error_response(400u16),
+    }
+    match store_console_overview(cfg, workspace_id) {
+        Option.None => error_response(503u16),
+        Option.Some { value: Option.None } => error_response(404u16),
+        Option.Some { value: Option.Some { value: body } } => {
+            if !mill.console_read.overview_response_ok(body) { return error_response(503u16) }
+            json_response(200u16, body)
+        }
+    }
+}
+
 layer ControlPlaneApp(move cfg: mill.http_api.ServiceConfig): http.App needs {
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
     std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls, http.Client,
@@ -756,6 +1070,11 @@ layer ControlPlaneApp(move cfg: mill.http_api.ServiceConfig): http.App needs {
             ROUTE_API_WORKSPACES => handle_api_workspaces_list(cfg, req),
             ROUTE_API_WORKSPACES_CREATE => handle_api_workspaces_create(cfg, req),
             ROUTE_API_WORKSPACE => handle_api_workspace_get(cfg, req),
+            ROUTE_API_WORKSPACE_PROJECTS => handle_api_workspace_projects(cfg, req),
+            ROUTE_API_WORKSPACE_JOBS => handle_api_workspace_jobs(cfg, req),
+            ROUTE_API_WORKSPACE_SERVERS => handle_api_workspace_servers(cfg, req),
+            ROUTE_API_WORKSPACE_USAGE => handle_api_workspace_usage(cfg, req),
+            ROUTE_API_WORKSPACE_OVERVIEW => handle_api_workspace_overview(cfg, req),
             _ => error_response(404u16),
         }
         std.sys.Stdio.eprintln(log_line(route, response.status))

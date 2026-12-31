@@ -1,0 +1,676 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.console_read
+
+// Pure policy, strict query parsing and metadata-only DTO validation for the hosted console
+// read API (TRD-03, TRD-08, TRD-11, TRD-12, ADR-0001, PRD-7, PRD-29, PRD-38).
+//
+// No sockets, Postgres or environment reads live here. Every response struct contains only
+// explicit metadata fields (ids, names, states, counts, timestamps and integer micro-USD decimal
+// strings); there are no transcript, diff, log, prompt, session-content, token-ref or secret
+// fields. Query parsing is strict: unknown, duplicate, empty or malformed parameters are
+// rejected with 400 by the HTTP handler instead of being ignored.
+
+pub const PROJECTS_PATTERN: str = "/api/workspaces/{id}/projects"
+pub const JOBS_PATTERN: str = "/api/workspaces/{id}/jobs"
+pub const SERVERS_PATTERN: str = "/api/workspaces/{id}/servers"
+pub const USAGE_PATTERN: str = "/api/workspaces/{id}/usage"
+pub const OVERVIEW_PATTERN: str = "/api/workspaces/{id}/overview"
+
+pub const MAX_ID_LEN: u64 = 128u64
+pub const MAX_QUERY_BYTES: u64 = 2048u64
+pub const DEFAULT_JOBS_LIMIT: u64 = 50u64
+pub const MIN_JOBS_LIMIT: u64 = 1u64
+pub const MAX_JOBS_LIMIT: u64 = 200u64
+pub const MAX_USAGE_BREAKDOWN: u64 = 200u64
+pub const MAX_DECIMAL_DIGITS: u64 = 38u64
+
+@derive(Copy, Eq, Show)
+pub enum QueryReject {
+    TooLong,
+    Malformed,
+    UnknownParam,
+    DuplicateParam,
+    EmptyValue,
+    InvalidProjectId,
+    InvalidState,
+    InvalidLimit,
+    InvalidDate,
+    InvalidDateRange,
+}
+
+@derive(Eq, Show)
+pub struct JobsQuery {
+    pub project_id: Option<str>,
+    pub state: Option<str>,
+    pub limit: u64,
+}
+
+@derive(Eq, Show)
+pub struct UsageQuery {
+    pub project_id: Option<str>,
+    pub from: Option<str>,
+    pub to: Option<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RepoView {
+    pub id: str,
+    pub full_name: str,
+    pub default_branch: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProjectView {
+    pub id: str,
+    pub name: str,
+    pub timezone: str,
+    pub repos: Vec<RepoView>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProjectsResponse {
+    pub workspace_id: str,
+    pub projects: Vec<ProjectView>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct JobView {
+    pub id: str,
+    pub job_key: str,
+    pub project_id: str,
+    pub repo_id: str,
+    pub kind: str,
+    pub number: Option<u64>,
+    pub stage: str,
+    pub state: str,
+    pub head_sha: Option<str>,
+    pub priority: str,
+    pub hold: bool,
+    pub model: Option<str>,
+    pub provider: Option<str>,
+    pub error_class: Option<str>,
+    pub failover_count: u64,
+    pub created_at: str,
+    pub updated_at: str,
+    pub queued_at: str,
+    pub started_at: Option<str>,
+    pub finished_at: Option<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct JobsResponse {
+    pub workspace_id: str,
+    pub project_id: Option<str>,
+    pub state: Option<str>,
+    pub limit: u64,
+    pub jobs: Vec<JobView>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ServerView {
+    pub id: str,
+    pub name: str,
+    pub status: str,
+    pub channel: str,
+    pub delivery_mode: str,
+    pub worker_version: Option<str>,
+    pub opencode_image: Option<str>,
+    pub current_version: Option<str>,
+    pub previous_version: Option<str>,
+    pub total_slots: u64,
+    pub leased_slots: u64,
+    pub reserved_slots: u64,
+    pub free_slots: u64,
+    pub last_heartbeat_at: Option<str>,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ServersResponse {
+    pub workspace_id: str,
+    pub servers: Vec<ServerView>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UsageTotals {
+    pub input_tokens: str,
+    pub cached_tokens: str,
+    pub output_tokens: str,
+    pub cost_micro_usd: str,
+    pub estimated: bool,
+    pub records: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UsageBreakdown {
+    pub project_id: str,
+    pub stage: str,
+    pub model: str,
+    pub input_tokens: str,
+    pub cached_tokens: str,
+    pub output_tokens: str,
+    pub cost_micro_usd: str,
+    pub estimated: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UsageResponse {
+    pub workspace_id: str,
+    pub project_id: Option<str>,
+    pub from: Option<str>,
+    pub to: Option<str>,
+    pub totals: UsageTotals,
+    pub breakdown: Vec<UsageBreakdown>,
+    pub breakdown_limit: u64,
+    pub breakdown_truncated: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OverviewServers {
+    pub total: u64,
+    pub total_slots: u64,
+    pub leased_slots: u64,
+    pub reserved_slots: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StateCount {
+    pub state: str,
+    pub count: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OverviewResponse {
+    pub workspace_id: str,
+    pub projects: u64,
+    pub servers: OverviewServers,
+    pub jobs_total: u64,
+    pub jobs_by_state: Vec<StateCount>,
+    pub usage_all_time: UsageTotals,
+    pub usage_last_24h: UsageTotals,
+}
+
+pub fn id_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > MAX_ID_LEN { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+    }
+    true
+}
+
+pub fn text_ok(value: str, max_len: u64) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > max_len { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+    }
+    true
+}
+
+pub fn optional_text_ok(value: Option<str>, max_len: u64) -> bool {
+    match value {
+        Option.Some { value: text } => {
+            let n: u64 = text.len()
+            if n > max_len { return false }
+            for i: u64 in 0u64..n {
+                let b: u8 = text.byte(i)
+                if b < 0x20u8 || b == 0x7fu8 { return false }
+            }
+            true
+        }
+        Option.None => true,
+    }
+}
+
+pub fn decimal_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > MAX_DECIMAL_DIGITS { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+pub fn job_state_ok(value: str) -> bool {
+    value == "queued" || value == "leased" || value == "running" || value == "succeeded"
+        || value == "failed" || value == "timed_out" || value == "cancelled"
+        || value == "skipped" || value == "environment_failed"
+}
+
+priv fn state_rank(value: str) -> u8 {
+    if value == "queued" { 0u8 }
+    else if value == "leased" { 1u8 }
+    else if value == "running" { 2u8 }
+    else if value == "succeeded" { 3u8 }
+    else if value == "failed" { 4u8 }
+    else if value == "timed_out" { 5u8 }
+    else if value == "cancelled" { 6u8 }
+    else if value == "skipped" { 7u8 }
+    else if value == "environment_failed" { 8u8 }
+    else { 255u8 }
+}
+
+pub fn kind_ok(value: str) -> bool {
+    value == "issue" || value == "pr" || value == "schedule"
+}
+
+pub fn priority_ok(value: str) -> bool {
+    value == "normal" || value == "urgent"
+}
+
+pub fn head_sha_ok(value: str) -> bool {
+    if value.len() != 40u64 { return false }
+    for i: u64 in 0u64..40u64 {
+        let b: u8 = value.byte(i)
+        let digit: bool = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !digit { return false }
+    }
+    true
+}
+
+pub fn optional_head_sha_ok(value: Option<str>) -> bool {
+    match value {
+        Option.Some { value: sha } => head_sha_ok(sha),
+        Option.None => true,
+    }
+}
+
+pub fn server_status_ok(value: str) -> bool {
+    value == "ready" || value == "offline" || value == "draining"
+        || value == "error" || value == "needs_attention"
+}
+
+pub fn channel_ok(value: str) -> bool {
+    value == "canary" || value == "stable"
+}
+
+pub fn delivery_mode_ok(value: str) -> bool {
+    value == "automatic" || value == "approve"
+}
+
+pub fn repo_full_name_ok(value: str) -> bool {
+    if value.len() == 0u64 || value.len() > 1024u64 { return false }
+    let slash: u64 = 0u64
+    for i: u64 in 0u64..value.len() {
+        let b: u8 = value.byte(i)
+        if b <= 0x20u8 || b >= 0x7fu8 { return false }
+        if b == 47u8 { slash += 1u64 }
+    }
+    if slash != 1u64 { return false }
+    if value.byte(0u64) == 47u8 || value.byte(value.len() - 1u64) == 47u8 { return false }
+    true
+}
+
+pub fn date_ok(value: str) -> bool {
+    if value.len() != 10u64 { return false }
+    if value.byte(4u64) != 45u8 || value.byte(7u64) != 45u8 { return false }
+    let year: u64 = 0u64
+    for i: u64 in 0u64..4u64 {
+        let d: u8 = value.byte(i)
+        if d < 48u8 || d > 57u8 { return false }
+        year = year * 10u64 + (d - 48u8).to_u64()
+    }
+    let month: u64 = 0u64
+    for i: u64 in 5u64..7u64 {
+        let d: u8 = value.byte(i)
+        if d < 48u8 || d > 57u8 { return false }
+        month = month * 10u64 + (d - 48u8).to_u64()
+    }
+    let day: u64 = 0u64
+    for i: u64 in 8u64..10u64 {
+        let d: u8 = value.byte(i)
+        if d < 48u8 || d > 57u8 { return false }
+        day = day * 10u64 + (d - 48u8).to_u64()
+    }
+    if year < 1u64 || month < 1u64 || month > 12u64 || day < 1u64 { return false }
+    let leap: bool = (year % 4u64 == 0u64 && year % 100u64 != 0u64) || year % 400u64 == 0u64
+    let dim: u64 = if month == 2u64 {
+        if leap { 29u64 } else { 28u64 }
+    } else if month == 4u64 || month == 6u64 || month == 9u64 || month == 11u64 {
+        30u64
+    } else {
+        31u64
+    }
+    day <= dim
+}
+
+pub fn parse_u64_digits(value: str) -> Option<u64> {
+    let n: u64 = value.len()
+    if n == 0u64 || n > 20u64 { return Option.None }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b < 48u8 || b > 57u8 { return Option.None }
+    }
+    let parsed: Option<u64> = try {
+        Option.Some { value: std.num.parse_u64(value)? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    parsed
+}
+
+pub fn parse_jobs_limit(value: str) -> Option<u64> {
+    match parse_u64_digits(value) {
+        Option.Some { value: parsed } => {
+            if parsed >= MIN_JOBS_LIMIT && parsed <= MAX_JOBS_LIMIT {
+                Option.Some { value: parsed }
+            } else {
+                Option.None
+            }
+        }
+        Option.None => Option.None,
+    }
+}
+
+/// Strict query splitter: every segment must be `key=value` with valid percent/UTF-8 escapes,
+/// non-empty keys and values, no empty segments and no control bytes. Empty input yields no pairs.
+priv fn parse_pairs(raw: str) -> Result<Vec<(str, str)>, QueryReject> {
+    if raw.len() > MAX_QUERY_BYTES { return Result.Err { error: QueryReject.TooLong } }
+    let out: Vec<(str, str)> = Vec.new()
+    if raw.len() == 0u64 { return Result.Ok { value: out } }
+    let bs: [u8] = raw
+    let n: u64 = bs.len()
+    let at: u64 = 0u64
+    loop {
+        let amp: u64 = std.bytes.find_byte(bs, at, n, 38u8)
+        if amp == at { return Result.Err { error: QueryReject.Malformed } }
+        let eq: u64 = std.bytes.find_byte(bs, at, amp, 61u8)
+        if eq >= amp || eq == at { return Result.Err { error: QueryReject.Malformed } }
+        let key: str = ""
+        let val: str = ""
+        let decoded: bool = try {
+            std.url.decode_component(raw[at..eq], mut key)?
+            std.url.decode_component(raw[eq + 1u64..amp], mut val)?
+            true
+        } catch {
+            std.Malformed { .. } => false,
+        }
+        if !decoded { return Result.Err { error: QueryReject.Malformed } }
+        if key.len() == 0u64 || key.len() > 64u64 { return Result.Err { error: QueryReject.Malformed } }
+        if val.len() > 512u64 { return Result.Err { error: QueryReject.Malformed } }
+        for i: u64 in 0u64..key.len() {
+            let b: u8 = key.byte(i)
+            if b < 0x21u8 || b > 0x7eu8 { return Result.Err { error: QueryReject.Malformed } }
+        }
+        for i: u64 in 0u64..val.len() {
+            let b: u8 = val.byte(i)
+            if b < 0x20u8 || b == 0x7fu8 { return Result.Err { error: QueryReject.Malformed } }
+        }
+        if val.len() == 0u64 { return Result.Err { error: QueryReject.EmptyValue } }
+        out.push((key, val))
+        if amp >= n { break }
+        at = amp + 1u64
+        if at >= n { return Result.Err { error: QueryReject.Malformed } }
+    }
+    Result.Ok { value: out }
+}
+
+/// Projects, servers and overview take no query parameters; any non-empty query is rejected.
+pub fn parse_no_query(raw: str) -> Result<(), QueryReject> {
+    if raw.len() > MAX_QUERY_BYTES { return Result.Err { error: QueryReject.TooLong } }
+    if raw.len() == 0u64 { return Result.Ok { value: () } }
+    Result.Err { error: QueryReject.UnknownParam }
+}
+
+pub fn parse_jobs_query(raw: str) -> Result<JobsQuery, QueryReject> {
+    let pairs: Vec<(str, str)> = parse_pairs(raw)?
+    let project_id: Option<str> = Option.None
+    let state: Option<str> = Option.None
+    let limit: u64 = DEFAULT_JOBS_LIMIT
+    let seen_project: bool = false
+    let seen_state: bool = false
+    let seen_limit: bool = false
+    for (key, value) in pairs {
+        if key == "project_id" {
+            if seen_project { return Result.Err { error: QueryReject.DuplicateParam } }
+            seen_project = true
+            if !id_ok(value.clone()) { return Result.Err { error: QueryReject.InvalidProjectId } }
+            project_id = Option.Some { value: value.clone() }
+        } else if key == "state" {
+            if seen_state { return Result.Err { error: QueryReject.DuplicateParam } }
+            seen_state = true
+            if !job_state_ok(value.clone()) { return Result.Err { error: QueryReject.InvalidState } }
+            state = Option.Some { value: value.clone() }
+        } else if key == "limit" {
+            if seen_limit { return Result.Err { error: QueryReject.DuplicateParam } }
+            seen_limit = true
+            match parse_jobs_limit(value.clone()) {
+                Option.Some { value: parsed } => limit = parsed,
+                Option.None => return Result.Err { error: QueryReject.InvalidLimit },
+            }
+        } else {
+            return Result.Err { error: QueryReject.UnknownParam }
+        }
+    }
+    Result.Ok { value: JobsQuery { project_id: project_id, state: state, limit: limit } }
+}
+
+pub fn parse_usage_query(raw: str) -> Result<UsageQuery, QueryReject> {
+    let pairs: Vec<(str, str)> = parse_pairs(raw)?
+    let project_id: Option<str> = Option.None
+    let from: Option<str> = Option.None
+    let to: Option<str> = Option.None
+    let seen_project: bool = false
+    let seen_from: bool = false
+    let seen_to: bool = false
+    for (key, value) in pairs {
+        if key == "project_id" {
+            if seen_project { return Result.Err { error: QueryReject.DuplicateParam } }
+            seen_project = true
+            if !id_ok(value.clone()) { return Result.Err { error: QueryReject.InvalidProjectId } }
+            project_id = Option.Some { value: value.clone() }
+        } else if key == "from" {
+            if seen_from { return Result.Err { error: QueryReject.DuplicateParam } }
+            seen_from = true
+            if !date_ok(value.clone()) { return Result.Err { error: QueryReject.InvalidDate } }
+            from = Option.Some { value: value.clone() }
+        } else if key == "to" {
+            if seen_to { return Result.Err { error: QueryReject.DuplicateParam } }
+            seen_to = true
+            if !date_ok(value.clone()) { return Result.Err { error: QueryReject.InvalidDate } }
+            to = Option.Some { value: value.clone() }
+        } else {
+            return Result.Err { error: QueryReject.UnknownParam }
+        }
+    }
+    match (from, to) {
+        (Option.Some { value: start }, Option.Some { value: end }) => {
+            if start > end { return Result.Err { error: QueryReject.InvalidDateRange } }
+        }
+        _ => (),
+    }
+    Result.Ok { value: UsageQuery { project_id: project_id, from: from, to: to } }
+}
+
+pub fn repo_view_ok(value: RepoView) -> bool {
+    id_ok(value.id) && repo_full_name_ok(value.full_name)
+        && text_ok(value.default_branch, 200u64)
+}
+
+pub fn project_view_ok(value: ProjectView) -> bool {
+    if !id_ok(value.id) || !text_ok(value.name, 200u64) || !text_ok(value.timezone, 64u64) {
+        return false
+    }
+    for i: u64 in 0u64..value.repos.len() {
+        if !repo_view_ok(value.repos[i]) { return false }
+    }
+    true
+}
+
+pub fn projects_response_ok(value: ProjectsResponse) -> bool {
+    if !id_ok(value.workspace_id) { return false }
+    for i: u64 in 0u64..value.projects.len() {
+        if !project_view_ok(value.projects[i]) { return false }
+    }
+    true
+}
+
+pub fn timestamp_ok(value: str) -> bool {
+    text_ok(value, 64u64)
+}
+
+pub fn optional_timestamp_ok(value: Option<str>) -> bool {
+    match value {
+        Option.Some { value: text } => timestamp_ok(text),
+        Option.None => true,
+    }
+}
+
+pub fn job_view_ok(value: JobView) -> bool {
+    if !id_ok(value.id) || !text_ok(value.job_key, 1024u64)
+        || !id_ok(value.project_id) || !id_ok(value.repo_id)
+        || !kind_ok(value.kind) || !text_ok(value.stage, 128u64)
+        || !job_state_ok(value.state) || !priority_ok(value.priority)
+        || !optional_head_sha_ok(value.head_sha)
+        || !optional_text_ok(value.model, 1024u64)
+        || !optional_text_ok(value.provider, 1024u64)
+        || !optional_text_ok(value.error_class, 1024u64)
+        || !timestamp_ok(value.created_at) || !timestamp_ok(value.updated_at)
+        || !timestamp_ok(value.queued_at)
+        || !optional_timestamp_ok(value.started_at)
+        || !optional_timestamp_ok(value.finished_at) {
+        return false
+    }
+    match value.number {
+        Option.Some { value: number } => {
+            if value.kind == "schedule" || number == 0u64 { return false }
+        }
+        Option.None => {
+            if value.kind != "schedule" { return false }
+        }
+    }
+    if value.kind == "pr" && value.head_sha is Option.None { return false }
+    if value.kind == "issue" && value.head_sha is Option.Some { value: _ } { return false }
+    true
+}
+
+pub fn jobs_response_ok(value: JobsResponse) -> bool {
+    if !id_ok(value.workspace_id) { return false }
+    match value.project_id {
+        Option.Some { value: project_id } => if !id_ok(project_id) { return false },
+        Option.None => (),
+    }
+    match value.state {
+        Option.Some { value: state } => if !job_state_ok(state) { return false },
+        Option.None => (),
+    }
+    if value.limit < MIN_JOBS_LIMIT || value.limit > MAX_JOBS_LIMIT { return false }
+    if value.jobs.len() > value.limit { return false }
+    for i: u64 in 0u64..value.jobs.len() {
+        let job = value.jobs[i]
+        if !job_view_ok(job) { return false }
+        match value.project_id {
+            Option.Some { value: project_id } => if job.project_id != project_id { return false },
+            Option.None => (),
+        }
+        match value.state {
+            Option.Some { value: state } => if job.state != state { return false },
+            Option.None => (),
+        }
+    }
+    true
+}
+
+pub fn server_view_ok(value: ServerView) -> bool {
+    if !id_ok(value.id) || !text_ok(value.name, 200u64)
+        || !server_status_ok(value.status) || !channel_ok(value.channel)
+        || !delivery_mode_ok(value.delivery_mode)
+        || !optional_text_ok(value.worker_version, 512u64)
+        || !optional_text_ok(value.opencode_image, 1024u64)
+        || !optional_text_ok(value.current_version, 512u64)
+        || !optional_text_ok(value.previous_version, 512u64)
+        || !optional_timestamp_ok(value.last_heartbeat_at)
+        || !timestamp_ok(value.created_at) || !timestamp_ok(value.updated_at) {
+        return false
+    }
+    value.free_slots == mill.slots.free_slots(value.total_slots, value.leased_slots)
+}
+
+pub fn servers_response_ok(value: ServersResponse) -> bool {
+    if !id_ok(value.workspace_id) { return false }
+    for i: u64 in 0u64..value.servers.len() {
+        if !server_view_ok(value.servers[i]) { return false }
+    }
+    true
+}
+
+pub fn usage_totals_ok(value: UsageTotals) -> bool {
+    decimal_ok(value.input_tokens) && decimal_ok(value.cached_tokens)
+        && decimal_ok(value.output_tokens) && decimal_ok(value.cost_micro_usd)
+}
+
+pub fn usage_breakdown_ok(value: UsageBreakdown) -> bool {
+    id_ok(value.project_id) && text_ok(value.stage, 128u64)
+        && text_ok(value.model, 256u64)
+        && decimal_ok(value.input_tokens) && decimal_ok(value.cached_tokens)
+        && decimal_ok(value.output_tokens) && decimal_ok(value.cost_micro_usd)
+}
+
+pub fn usage_response_ok(value: UsageResponse) -> bool {
+    if !id_ok(value.workspace_id) || !usage_totals_ok(value.totals) { return false }
+    match value.project_id {
+        Option.Some { value: project_id } => if !id_ok(project_id) { return false },
+        Option.None => (),
+    }
+    match value.from {
+        Option.Some { value: from } => if !date_ok(from) { return false },
+        Option.None => (),
+    }
+    match value.to {
+        Option.Some { value: to } => if !date_ok(to) { return false },
+        Option.None => (),
+    }
+    if value.breakdown_limit != MAX_USAGE_BREAKDOWN { return false }
+    if value.breakdown.len() > MAX_USAGE_BREAKDOWN { return false }
+    let prev_project: str = ""
+    let prev_stage: str = ""
+    let prev_model: str = ""
+    for i: u64 in 0u64..value.breakdown.len() {
+        let row = value.breakdown[i]
+        if !usage_breakdown_ok(row) { return false }
+        match value.project_id {
+            Option.Some { value: project_id } => if row.project_id != project_id { return false },
+            Option.None => (),
+        }
+        if i > 0u64 {
+            let ordered: bool = row.project_id > prev_project
+                || (row.project_id == prev_project && (row.stage > prev_stage
+                    || (row.stage == prev_stage && row.model >= prev_model)))
+            if !ordered { return false }
+        }
+        prev_project = row.project_id.clone()
+        prev_stage = row.stage.clone()
+        prev_model = row.model.clone()
+    }
+    true
+}
+
+pub fn overview_servers_ok(value: OverviewServers) -> bool {
+    value.total <= 1_000_000u64 && value.total_slots <= 1_000_000_000u64
+        && value.leased_slots <= 1_000_000_000u64
+        && value.reserved_slots <= 1_000_000_000u64
+}
+
+pub fn overview_response_ok(value: OverviewResponse) -> bool {
+    if !id_ok(value.workspace_id) || !overview_servers_ok(value.servers)
+        || !usage_totals_ok(value.usage_all_time) || !usage_totals_ok(value.usage_last_24h) {
+        return false
+    }
+    let total: u64 = 0u64
+    let previous_rank: u8 = 0u8
+    for i: u64 in 0u64..value.jobs_by_state.len() {
+        let row = value.jobs_by_state[i]
+        if !job_state_ok(row.state) { return false }
+        let rank: u8 = state_rank(row.state)
+        if i > 0u64 && rank <= previous_rank { return false }
+        previous_rank = rank
+        total += row.count
+    }
+    total == value.jobs_total
+}

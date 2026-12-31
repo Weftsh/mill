@@ -9,12 +9,12 @@ test "http_service registers health, configurable hook path, jobs, Stripe webhoo
     let b: http.RouterBuilder = http.RouterBuilder.new()
     build_routes(mut b, "/api/job-hook")?
     let router: http.Router = b.compile()?
-    assert http.Router.len(router) == 11u64
+    assert http.Router.len(router) == 16u64
 
     let custom: http.RouterBuilder = http.RouterBuilder.new()
     build_routes(mut custom, "/hooks/github")?
     let custom_router: http.Router = custom.compile()?
-    assert http.Router.len(custom_router) == 11u64
+    assert http.Router.len(custom_router) == 16u64
 }
 
 test "http_service responses and logs are metadata-only" {
@@ -48,4 +48,7 @@ test "http_service responses and logs are metadata-only" {
     assert ROUTE_AUTH_LOGIN == 4u32 && ROUTE_AUTH_CALLBACK == 5u32 && ROUTE_AUTH_LOGOUT == 6u32
     assert ROUTE_API_ME == 7u32 && ROUTE_API_WORKSPACES == 8u32 && ROUTE_API_WORKSPACE == 10u32
     assert ROUTE_API_WORKSPACES_CREATE == 9u32
+    assert ROUTE_API_WORKSPACE_PROJECTS == 11u32 && ROUTE_API_WORKSPACE_JOBS == 12u32
+    assert ROUTE_API_WORKSPACE_SERVERS == 13u32 && ROUTE_API_WORKSPACE_USAGE == 14u32
+    assert ROUTE_API_WORKSPACE_OVERVIEW == 15u32
 }

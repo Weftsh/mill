@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.console_read_store
+
+// Offline verification for the console read store SQL contract: compile-time constant
+// parameterized queries, mandatory workspace_id scoping, optional project_id filters, explicit
+// metadata-only column allowlists, deterministic ordering/limits and no content/secret columns.
+// Live Postgres behavior is exercised by scripts/testing/postgres_console_read.py.
+
+priv fn all_sql() -> Vec<str> {
+    [
+        SQL_PROJECT_EXISTS,
+        SQL_LIST_PROJECTS,
+        SQL_LIST_JOBS_PAGE,
+        SQL_LIST_SERVERS,
+        SQL_USAGE_TOTALS,
+        SQL_USAGE_BREAKDOWN,
+        SQL_OVERVIEW_PROJECT_COUNT,
+        SQL_OVERVIEW_SERVERS,
+        SQL_OVERVIEW_JOB_STATES,
+        SQL_OVERVIEW_USAGE_ALL_TIME,
+        SQL_OVERVIEW_USAGE_LAST_24H,
+    ].to_vec()
+}
+
+test "console read SQL is constant, parameterized and always workspace-scoped" {
+    for sql in all_sql() {
+        assert sql.contains("$1")
+        assert sql.contains("workspace_id = $1")
+        assert !sql.contains("$${")
+        assert !sql.contains("ws_a") && !sql.contains("ws_b")
+        let lowered: str = sql.lower()
+        assert !lowered.contains("drop table")
+        assert !lowered.contains("delete ") && !lowered.contains("update ") && !lowered.contains("insert ")
+        assert !lowered.contains(";")
+        for forbidden in [
+            "settings", "model_credential_refs", "credential", "installation_id", "metadata",
+            "transcript", "prompt", "session", "cookie", "secret", "password", "authorization",
+            "webhook", "email", "avatar", "token_ref", "build_token", "qa_token",
+            "review_token", "merge_token", "ops_token", "backstop_ref",
+        ] {
+            assert !lowered.contains(forbidden)
+        }
+    }
+    assert SQL_PROJECT_EXISTS.contains("workspace_id = $1") && SQL_PROJECT_EXISTS.contains("id = $2")
+    assert SQL_LIST_PROJECTS.contains("p.workspace_id = $1")
+    assert SQL_LIST_PROJECTS.contains("r.full_name") && SQL_LIST_PROJECTS.contains("default_branch")
+    assert SQL_LIST_PROJECTS.contains("ORDER BY p.created_at ASC, p.id ASC")
+    assert !SQL_LIST_PROJECTS.contains("r.metadata")
+}
+
+test "console read SQL scopes project filters, bounds results and keeps exact integer strings" {
+    for sql in [SQL_LIST_JOBS_PAGE, SQL_USAGE_TOTALS, SQL_USAGE_BREAKDOWN] {
+        assert sql.contains("($2::text IS NULL OR project_id = $2)")
+    }
+    assert SQL_LIST_JOBS_PAGE.contains("ORDER BY updated_at DESC, created_at DESC, id ASC")
+    assert SQL_LIST_JOBS_PAGE.contains("LIMIT $4::integer")
+    assert SQL_LIST_JOBS_PAGE.contains("number::text") && SQL_LIST_JOBS_PAGE.contains("failover_count::text")
+    assert !SQL_LIST_JOBS_PAGE.contains("delivery_id") && !SQL_LIST_JOBS_PAGE.contains("schedule_slot")
+    assert SQL_USAGE_TOTALS.contains("SUM(est_cost_micro_usd), 0)::text")
+    assert SQL_USAGE_TOTALS.contains("($3::date IS NULL OR (recorded_at AT TIME ZONE 'UTC')::date >= $3::date)")
+    assert SQL_USAGE_TOTALS.contains("($4::date IS NULL OR (recorded_at AT TIME ZONE 'UTC')::date <= $4::date)")
+    assert SQL_USAGE_BREAKDOWN.contains("GROUP BY project_id, stage, model")
+    assert SQL_USAGE_BREAKDOWN.contains("ORDER BY project_id ASC, stage ASC, model ASC")
+    assert SQL_USAGE_BREAKDOWN.contains("LIMIT $5::integer")
+    assert SQL_USAGE_TOTALS.contains("BOOL_OR(estimated)") && SQL_USAGE_BREAKDOWN.contains("BOOL_OR(estimated)")
+    assert SQL_LIST_SERVERS.contains("ORDER BY name ASC, id ASC")
+    assert SQL_LIST_SERVERS.contains("total_slots::text") && SQL_LIST_SERVERS.contains("leased_slots::text")
+    assert SQL_LIST_SERVERS.contains("reserved_slots::text")
+    assert !SQL_LIST_SERVERS.contains("current_release_id") && !SQL_LIST_SERVERS.contains("previous_release_id")
+    assert SQL_OVERVIEW_JOB_STATES.contains("GROUP BY state")
+    assert SQL_OVERVIEW_JOB_STATES.contains("ORDER BY CASE state")
+    assert SQL_OVERVIEW_USAGE_LAST_24H.contains("recorded_at >= now() - interval '24 hours'")
+    assert SQL_OVERVIEW_PROJECT_COUNT.contains("FROM project WHERE workspace_id = $1")
+    assert SQL_OVERVIEW_SERVERS.contains("FROM server WHERE workspace_id = $1")
+}
