@@ -414,8 +414,10 @@ pub fn parse_jobs_limit(value: str) -> Option<u64> {
 }
 
 /// Strict query splitter: every segment must be `key=value` with valid percent/UTF-8 escapes,
-/// non-empty keys and values, no empty segments and no control bytes. Empty input yields no pairs.
-priv fn parse_pairs(raw: str) -> Result<Vec<(str, str)>, QueryReject> {
+/// non-empty keys and values, no empty segments and no control bytes. Empty input yields no
+/// pairs. `allow_empty` is true only for HTML filter pages, where `key=` form fields are treated
+/// as absent; the JSON API keeps it false and rejects empty values.
+priv fn parse_pairs(raw: str, allow_empty: bool) -> Result<Vec<(str, str)>, QueryReject> {
     if raw.len() > MAX_QUERY_BYTES { return Result.Err { error: QueryReject.TooLong } }
     let out: Vec<(str, str)> = Vec.new()
     if raw.len() == 0u64 { return Result.Ok { value: out } }
@@ -448,8 +450,11 @@ priv fn parse_pairs(raw: str) -> Result<Vec<(str, str)>, QueryReject> {
             if b < 0x20u8 || b == 0x7fu8 { return Result.Err { error: QueryReject.Malformed } }
         }
         if has_control_scalar(val.clone()) { return Result.Err { error: QueryReject.Malformed } }
-        if val.len() == 0u64 { return Result.Err { error: QueryReject.EmptyValue } }
-        out.push((key, val))
+        if val.len() == 0u64 {
+            if !allow_empty { return Result.Err { error: QueryReject.EmptyValue } }
+        } else {
+            out.push((key, val))
+        }
         if amp >= n { break }
         at = amp + 1u64
         if at >= n { return Result.Err { error: QueryReject.Malformed } }
@@ -464,8 +469,8 @@ pub fn parse_no_query(raw: str) -> Result<(), QueryReject> {
     Result.Err { error: QueryReject.UnknownParam }
 }
 
-pub fn parse_jobs_query(raw: str) -> Result<JobsQuery, QueryReject> {
-    let pairs: Vec<(str, str)> = parse_pairs(raw)?
+fn parse_jobs_query_with(raw: str, allow_empty: bool) -> Result<JobsQuery, QueryReject> {
+    let pairs: Vec<(str, str)> = parse_pairs(raw, allow_empty)?
     let project_id: Option<str> = Option.None
     let state: Option<str> = Option.None
     let limit: u64 = DEFAULT_JOBS_LIMIT
@@ -497,8 +502,18 @@ pub fn parse_jobs_query(raw: str) -> Result<JobsQuery, QueryReject> {
     Result.Ok { value: JobsQuery { project_id: project_id, state: state, limit: limit } }
 }
 
-pub fn parse_usage_query(raw: str) -> Result<UsageQuery, QueryReject> {
-    let pairs: Vec<(str, str)> = parse_pairs(raw)?
+pub fn parse_jobs_query(raw: str) -> Result<JobsQuery, QueryReject> {
+    parse_jobs_query_with(raw, false)
+}
+
+/// HTML jobs page parser: strict like the API except empty filter form fields (`key=`) are
+/// treated as absent so no-JS submissions render defaults/all results.
+pub fn parse_jobs_page_query(raw: str) -> Result<JobsQuery, QueryReject> {
+    parse_jobs_query_with(raw, true)
+}
+
+fn parse_usage_query_with(raw: str, allow_empty: bool) -> Result<UsageQuery, QueryReject> {
+    let pairs: Vec<(str, str)> = parse_pairs(raw, allow_empty)?
     let project_id: Option<str> = Option.None
     let from: Option<str> = Option.None
     let to: Option<str> = Option.None
@@ -532,6 +547,16 @@ pub fn parse_usage_query(raw: str) -> Result<UsageQuery, QueryReject> {
         _ => (),
     }
     Result.Ok { value: UsageQuery { project_id: project_id, from: from, to: to } }
+}
+
+pub fn parse_usage_query(raw: str) -> Result<UsageQuery, QueryReject> {
+    parse_usage_query_with(raw, false)
+}
+
+/// HTML usage page parser: strict like the API except empty filter form fields (`key=`) are
+/// treated as absent so no-JS submissions render defaults/all results.
+pub fn parse_usage_page_query(raw: str) -> Result<UsageQuery, QueryReject> {
+    parse_usage_query_with(raw, true)
 }
 
 pub fn repo_view_ok(value: RepoView) -> bool {

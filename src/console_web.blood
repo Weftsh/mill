@@ -3,8 +3,9 @@ namespace mill.console_web
 
 // Pure server-rendered HTML for the hosted metadata-only console (TRD-12, ADR-0020,
 // ADR-0001, INV-META-1, INV-SEC-4). No sockets, Postgres or environment reads live here.
-// Every metadata string passes through `display_text` (bounded scan, control/bidi/format
-// stripping) and then through `html.strict` templates, which escape all HTML/attribute sinks
+// Every metadata string passes through `display_text` (bounded scan, control/bidi/format/
+// separator stripping, line breaks normalized to spaces) and then through `html.strict`
+// templates, which escape all HTML/attribute sinks
 // and reject unsafe URLs. Dynamic attributes use `html.Attrs` and local links use
 // `html.Url.parse_local`; no `Html.raw_trusted` is applied to database or API metadata.
 // The only raw-trusted values are the fixed program-controlled CSS/JS asset strings below.
@@ -60,18 +61,23 @@ pub fn local_path_ok(path: str) -> bool {
 }
 
 pub fn is_format_scalar(cp: u32) -> bool {
-    (cp >= 0x200bu32 && cp <= 0x200fu32)
+    cp == 0x00adu32
+        || cp == 0x061cu32
+        || cp == 0x180eu32
+        || (cp >= 0x200bu32 && cp <= 0x200fu32)
+        || cp == 0x2028u32 || cp == 0x2029u32
         || (cp >= 0x202au32 && cp <= 0x202eu32)
-        || (cp >= 0x2060u32 && cp <= 0x2069u32)
+        || (cp >= 0x2060u32 && cp <= 0x206fu32)
         || cp == 0xfeffu32
         || (cp >= 0xfff9u32 && cp <= 0xfffbu32)
-        || (cp >= 0xe0001u32 && cp <= 0xe007fu32)
+        || (cp >= 0xe0000u32 && cp <= 0xe007fu32)
 }
 
-/// Bounded, UTF-8-safe display normalization for untrusted metadata: strips C0/C1 controls
-/// (replacing tabs/newlines with spaces), bidi/format/invisible scalars, and invalid UTF-8
-/// tails, and bounds output to MAX_DISPLAY_SCALARS scalars / MAX_DISPLAY_BYTES bytes with an
-/// ellipsis. Output is plain text, still escaped by `html.strict` at every sink.
+/// Bounded, UTF-8-safe display normalization for untrusted metadata: normalizes line/paragraph
+/// separators and whitespace controls to spaces, strips remaining C0/C1 and bidi/format/invisible
+/// scalars, and rejects invalid UTF-8 tails; output is bounded to MAX_DISPLAY_SCALARS scalars /
+/// MAX_DISPLAY_BYTES bytes with an ellipsis. Output is plain text, still escaped by `html.strict`
+/// at every sink.
 pub fn display_text(value: str) -> str {
     let out: str = ""
     let n: u64 = value.len()
@@ -88,14 +94,19 @@ pub fn display_text(value: str) -> str {
         let end: u64 = at + d.len
         at = end
         let cp: u32 = d.c
-        let is_control: bool = cp < 0x20u32 || (cp >= 0x7fu32 && cp <= 0x9fu32)
-        let is_format: bool = is_format_scalar(cp)
-        if is_control || is_format {
-            if (cp == 0x09u32 || cp == 0x0au32 || cp == 0x0du32)
-                && count < MAX_DISPLAY_SCALARS && out.len() + 1u64 <= MAX_DISPLAY_BYTES {
+        let is_line_break: bool = cp == 0x09u32 || cp == 0x0au32 || cp == 0x0bu32
+            || cp == 0x0cu32 || cp == 0x0du32 || cp == 0x85u32
+            || cp == 0x2028u32 || cp == 0x2029u32
+        if is_line_break {
+            if count < MAX_DISPLAY_SCALARS && out.len() + 1u64 <= MAX_DISPLAY_BYTES {
                 out.push(" ")
                 count += 1u64
             }
+            continue
+        }
+        let is_control: bool = cp < 0x20u32 || (cp >= 0x7fu32 && cp <= 0x9fu32)
+        let is_format: bool = is_format_scalar(cp)
+        if is_control || is_format {
             continue
         }
         if count >= MAX_DISPLAY_SCALARS || out.len() + d.len > MAX_DISPLAY_BYTES {
@@ -1002,7 +1013,6 @@ pub fn console_js_text() -> str {
     out.push("  if (status === 403) { return 'Only the workspace owner can perform this action.'; }\n")
     out.push("  if (status === 404) { return 'The requested workspace was not found.'; }\n")
     out.push("  if (status === 400 || status === 413 || status === 415) { return 'The request is not valid.'; }\n")
-    out.push("  if (status === 503) { return 'The service is temporarily unavailable.'; }\n")
     out.push("  if (status === 409) {\n")
     out.push("    if (code === 'already_subscribed') { return 'This workspace already has an active subscription.'; }\n")
     out.push("    if (code === 'plan_not_hosted') { return 'Billing actions are only available on the hosted plan.'; }\n")
@@ -1016,6 +1026,7 @@ pub fn console_js_text() -> str {
     out.push("  }\n")
     out.push("  if (code === 'billing_config') { return 'Billing is not configured right now.'; }\n")
     out.push("  if (code === 'store_unavailable') { return 'The service is temporarily unavailable.'; }\n")
+    out.push("  if (status === 503) { return 'The service is temporarily unavailable.'; }\n")
     out.push("  return 'The request could not be completed.';\n")
     out.push("}\n")
     out.push("function postJson(endpoint, payload) {\n")
