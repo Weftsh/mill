@@ -4,10 +4,17 @@ status: Accepted
 date: 2026-12-31
 requirements: [PRD-13, PRD-29, PRD-30, PRD-37, PRD-38]
 invariants: [INV-SEC-6, INV-SLOT-2, INV-JOB-2, INV-META-1]
-depends_on: [ADR-0001, ADR-0002, ADR-0009, ADR-0010, TRD-03, TRD-04, TRD-07, TRD-08]
+depends_on: [ADR-0001, ADR-0002, ADR-0009, ADR-0010, ADR-0024, TRD-03, TRD-04, TRD-07, TRD-08]
 ---
 
 # ADR-0018: Worker runtime WebSocket protocol (v1 first slice)
+
+> Follow-up: `ADR-0024` bumps the wire protocol to **v2** (coordinated worker+gateway
+> rollout; v1 frames are rejected as `unsupported_version`) and adds the metadata-only
+> lease-bound job payload (head SHA, release/repo/environment, ordered model chain, budget
+> reservation, per-job caps, secret-reference names/booleans) plus atomic claim budget
+> admission and completion/expiry reservation close/settle. The v1 slice below remains the
+> transport/auth/lease-fencing foundation.
 
 ## Context
 
@@ -144,7 +151,8 @@ adapter, credential broker or environment profile runner.
 
 ## Verification
 
-Offline Blood tests (`./scripts/gates.sh`, 332 tests total including console/budget tests): `src/worker_verify.blood` 5,
+Offline Blood tests (`./scripts/gates.sh`, 336 tests total including console/budget tests): `src/worker_verify.blood` 5,
+`src/worker_job_verify.blood` 4 (v2 payload/ref/chain/disposition in `ADR-0024`),
 `src/worker_store_verify.blood` 2, `src/worker_gateway_verify.blood` 3,
 `src/worker_shim_verify.blood` 6, `src/worker_it_verify.blood` 1 cover strict protocol parsing,
 digest/domain separation, config fail-closed/loopback rules, session lease phases/claim
@@ -152,9 +160,10 @@ eligibility/deadline/reconnect, pending completion preservation and idempotent r
 `store_unavailable` reconnect, bounded WebSocket codec (masking, fragmentation, UTF-8,
 oversize/close codes), SpyRuntime prepare/start ordering and SQL scoping/locking. No new
 `.Proved` model is claimed (contract tests only). Live Postgres + WebSocket integration:
-`scripts/testing/postgres_worker.py` creates a temp schema applying `0001`-`0006`, builds and
+`scripts/testing/postgres_worker.py` creates a temp schema applying all sorted migrations
+(`0001`-`0006` plus `0008` currently; `0007` is reserved by the GitHub App branch), builds and
 runs the gateway/shim/sweep driver on loopback with placeholder test-only HMAC digests, and
-passes 100 checks covering handshake/auth missing/malformed/wrong/revoked/unknown generic/no
+passes 132 checks (v1 100 plus the ADR-0024 v2 payload/budget checks) covering handshake/auth missing/malformed/wrong/revoked/unknown generic/no
 leak, 101 accept-key, hello epoch/capacity/status/capabilities replacement/unsupported
 runtime/duplicate capability rejection, heartbeat freshness/revocation, claim
 priority/hold/weight/free-slot/provider+model capability filters, two-worker
@@ -177,7 +186,7 @@ shim, metadata-only logs/DB scan and cleanup. Added to the required CI `postgres
 
 Real sandbox/OpenCode runtime adapter and container/cgroup/network enforcement; worker
 credential broker and model/CLI secret refs; environment profile prepare/start/healthcheck
-runner integration; budget reservation in the job payload/claim; full reconnect reconciliation
+runner integration; full reconnect reconciliation
 (durable local state surviving process restart, in-flight work reattachment, worker usage
 reporting); authenticated enrollment/rotation/revocation API and owner pause/remove flow;
 production non-loopback Postgres wiring and gateway TLS-termination deployment; periodic

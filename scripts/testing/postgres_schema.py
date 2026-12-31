@@ -39,6 +39,7 @@ REQUIRED_TABLES = {
     "server_release",
     "release",
     "job",
+    "job_model_chain",
     "job_attempt",
     "job_usage",
     "budget_period",
@@ -100,7 +101,10 @@ REQUIRED_COLUMNS = {
         "head_sha", "schedule_slot", "state", "priority", "hold", "delivery_id",
         "release_version", "model", "provider", "error_class", "failover_count", "requeue_count",
         "max_tokens", "max_time_seconds", "created_at", "updated_at", "queued_at", "started_at",
-        "finished_at", "slot_weight",
+        "finished_at", "slot_weight", "environment_name", "budget_reserve_micro_usd",
+    },
+    "job_model_chain": {
+        "workspace_id", "project_id", "job_id", "position", "provider", "model",
     },
     "job_attempt": {
         "id", "workspace_id", "project_id", "repo_id", "job_id", "attempt", "state",
@@ -129,7 +133,7 @@ REQUIRED_COLUMNS = {
     "lease": {
         "id", "workspace_id", "project_id", "job_id", "attempt", "server_id", "worker_id",
         "state", "acquired_at", "heartbeat_at", "expires_at", "released_at", "expired_at",
-        "slot_weight", "acked_at",
+        "slot_weight", "acked_at", "budget_reservation_id",
     },
     "outbox": {
         "id", "workspace_id", "project_id", "aggregate_type", "aggregate_id", "event_type",
@@ -196,6 +200,7 @@ MONEY_COLUMNS = {
         "monthly_soft_micro_usd",
         "monthly_hard_micro_usd",
     ),
+    "job": ("budget_reserve_micro_usd",),
     "job_usage": (
         "est_cost_micro_usd", "input_rate_per_million", "cached_rate_per_million",
         "output_rate_per_million",
@@ -706,6 +711,16 @@ def run_checks(psql: Psql) -> int:
             table="server_release",
             fragments=("workspace_id", "server_id", "active"),
         )
+        require_unique_partial(
+            "lease_budget_reservation_unique_idx",
+            table="lease",
+            fragments=("workspace_id", "project_id", "budget_reservation_id", "not null"),
+        )
+        require_unique_partial(
+            "budget_reservation_one_open_per_job_idx",
+            table="budget_reservation",
+            fragments=("workspace_id", "project_id", "job_id", "state = 'open'", "job_id is not null"),
+        )
 
         constraints = psql.rows(
             "SELECT conrelid::regclass || ' :: ' || conname || ' :: ' || pg_get_constraintdef(oid) "
@@ -752,6 +767,18 @@ def run_checks(psql: Psql) -> int:
         require_constraint(
             "setup_run_meta",
             ("foreign key (workspace_id, project_id, repo_id, job_id)", "references job(workspace_id, project_id, repo_id, id)"),
+        )
+        require_constraint(
+            "job_model_chain",
+            ('primary key (workspace_id, project_id, job_id, "position")',),
+        )
+        require_constraint(
+            "job_model_chain",
+            ("foreign key (workspace_id, project_id, job_id)", "references job(workspace_id, project_id, id) on delete cascade"),
+        )
+        require_constraint(
+            "lease",
+            ("foreign key (workspace_id, project_id, budget_reservation_id)", "references budget_reservation(workspace_id, project_id, id) on delete restrict"),
         )
         fk_count = sum(1 for row in constraints if " :: " in row and "foreign key" in row.lower())
         if fk_count < 30:
@@ -1366,6 +1393,163 @@ WHERE workspace_id = 'ws_test' AND server_id = 'srv_test' AND kind = 'provider' 
         return "server digest/epoch/capacity, capability PK/kind/status/name and job/lease slot weight constraints enforced"
 
     checks.record("worker runtime metadata and capability constraints", worker_runtime_constraints)
+
+    def worker_job_payload_constraints() -> str:
+        psql.run(
+            """
+INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage,
+                 environment_name, budget_reserve_micro_usd, max_tokens, max_time_seconds)
+VALUES ('job_chain_tmp', 'ws_test', 'proj_test', 'repo_test',
+        'example/repo:issue:50:builder:chain', 'issue', 50, 'builder',
+        'node-22', 500, 100000, 600);
+INSERT INTO project (id, workspace_id, name) VALUES ('proj_chain_other', 'ws_test', 'Chain Other Project');
+INSERT INTO job_model_chain (workspace_id, project_id, job_id, position, provider, model)
+VALUES
+    ('ws_test', 'proj_test', 'job_chain_tmp', 0, 'anthropic', 'claude-sonnet'),
+    ('ws_test', 'proj_test', 'job_chain_tmp', 1, 'openai', 'gpt-5');
+"""
+        )
+        for statement, code in [
+            (
+                "INSERT INTO job_model_chain (workspace_id, project_id, job_id, position, provider, model) "
+                "VALUES ('ws_test', 'proj_test', 'job_chain_tmp', 0, 'dup', 'dup')",
+                "unique_violation",
+            ),
+            (
+                "INSERT INTO job_model_chain (workspace_id, project_id, job_id, position, provider, model) "
+                "VALUES ('ws_test', 'proj_test', 'job_chain_tmp', 64, 'p', 'm')",
+                "check_violation",
+            ),
+            (
+                "INSERT INTO job_model_chain (workspace_id, project_id, job_id, position, provider, model) "
+                "VALUES ('ws_test', 'proj_test', 'job_chain_tmp', -1, 'p', 'm')",
+                "check_violation",
+            ),
+            (
+                "INSERT INTO job_model_chain (workspace_id, project_id, job_id, position, provider, model) "
+                "VALUES ('ws_test', 'proj_test', 'job_chain_tmp', 2, '', 'm')",
+                "check_violation",
+            ),
+            (
+                "INSERT INTO job_model_chain (workspace_id, project_id, job_id, position, provider, model) "
+                "VALUES ('ws_test', 'proj_test', 'job_chain_tmp', 2, 'p', '')",
+                "check_violation",
+            ),
+            (
+                "INSERT INTO job_model_chain (workspace_id, project_id, job_id, position, provider, model) "
+                "VALUES ('ws_test', 'proj_test', 'job_chain_tmp', 2, E'bad\nprovider', 'm')",
+                "check_violation",
+            ),
+            (
+                "INSERT INTO job_model_chain (workspace_id, project_id, job_id, position, provider, model) "
+                "VALUES ('ws_test', 'proj_test', 'job_chain_tmp', 2, repeat('p', 129), 'm')",
+                "check_violation",
+            ),
+            (
+                "INSERT INTO job_model_chain (workspace_id, project_id, job_id, position, provider, model) "
+                "VALUES ('ws_test', 'proj_test', 'job_chain_tmp', 2, 'p', repeat('m', 257))",
+                "check_violation",
+            ),
+            (
+                "INSERT INTO job_model_chain (workspace_id, project_id, job_id, position, provider, model) "
+                "VALUES ('ws_other', 'proj_other', 'job_chain_tmp', 0, 'p', 'm')",
+                "foreign_key_violation",
+            ),
+            (
+                "UPDATE job SET environment_name = '' WHERE id = 'job_chain_tmp'",
+                "check_violation",
+            ),
+            (
+                "UPDATE job SET environment_name = E'bad\u0001name' WHERE id = 'job_chain_tmp'",
+                "check_violation",
+            ),
+            (
+                "UPDATE job SET environment_name = repeat('e', 201) WHERE id = 'job_chain_tmp'",
+                "check_violation",
+            ),
+            (
+                "UPDATE job SET budget_reserve_micro_usd = 0 WHERE id = 'job_chain_tmp'",
+                "check_violation",
+            ),
+            (
+                "UPDATE job SET budget_reserve_micro_usd = -1 WHERE id = 'job_chain_tmp'",
+                "check_violation",
+            ),
+            (
+                "UPDATE job SET budget_reserve_micro_usd = 9223372036854775808 WHERE id = 'job_chain_tmp'",
+                "numeric_value_out_of_range",
+            ),
+        ]:
+            psql.run(expect_failure_block(statement, code, "invalid job payload row accepted"))
+        psql.run(
+            """
+UPDATE job SET budget_reserve_micro_usd = 9223372036854775807 WHERE id = 'job_chain_tmp';
+INSERT INTO budget_reservation (
+    workspace_id, project_id, job_id, amount_micro_usd, remaining_micro_usd, recorded_micro_usd, state
+) VALUES ('ws_test', 'proj_test', 'job_chain_tmp', 500, 500, 0, 'open');
+INSERT INTO budget_reservation (
+    workspace_id, project_id, job_id, amount_micro_usd, remaining_micro_usd, recorded_micro_usd, state, closed_at
+) VALUES ('ws_test', 'proj_test', 'job_chain_tmp', 100, 0, 0, 'closed', now());
+INSERT INTO budget_reservation (
+    workspace_id, project_id, job_id, amount_micro_usd, remaining_micro_usd, recorded_micro_usd, state
+) VALUES ('ws_test', 'proj_test', NULL, 100, 100, 0, 'open'),
+         ('ws_test', 'proj_test', NULL, 100, 100, 0, 'open'),
+         ('ws_test', 'proj_chain_other', NULL, 100, 100, 0, 'open');
+UPDATE lease SET budget_reservation_id = (
+    SELECT id FROM budget_reservation
+    WHERE workspace_id = 'ws_test' AND project_id = 'proj_test'
+      AND job_id = 'job_chain_tmp' AND state = 'open'
+)
+WHERE workspace_id = 'ws_test' AND project_id = 'proj_test'
+  AND job_id = 'job_2' AND state = 'active';
+"""
+        )
+        for statement, code in [
+            (
+                "INSERT INTO budget_reservation (workspace_id, project_id, job_id, amount_micro_usd, remaining_micro_usd) "
+                "VALUES ('ws_test', 'proj_test', 'job_chain_tmp', 10, 10)",
+                "unique_violation",
+            ),
+            (
+                "INSERT INTO lease (workspace_id, project_id, job_id, attempt, server_id, expires_at, budget_reservation_id) "
+                "VALUES ('ws_test', 'proj_test', 'job_3', 1, 'srv_test', now() + interval '90 seconds', "
+                "(SELECT id FROM budget_reservation WHERE workspace_id = 'ws_test' AND project_id = 'proj_test' "
+                " AND job_id = 'job_chain_tmp' AND state = 'open'))",
+                "unique_violation",
+            ),
+            (
+                "UPDATE lease SET budget_reservation_id = "
+                "(SELECT id FROM budget_reservation WHERE workspace_id = 'ws_test' AND project_id = 'proj_chain_other' "
+                " AND job_id IS NULL LIMIT 1) "
+                "WHERE workspace_id = 'ws_test' AND project_id = 'proj_test' AND job_id = 'job_2' AND state = 'active'",
+                "foreign_key_violation",
+            ),
+            (
+                "DELETE FROM budget_reservation WHERE workspace_id = 'ws_test' AND project_id = 'proj_test' "
+                "AND job_id = 'job_chain_tmp' AND state = 'open'",
+                "foreign_key_violation",
+            ),
+        ]:
+            psql.run(expect_failure_block(statement, code, "invalid lease budget link accepted"))
+        psql.run(
+            """
+UPDATE lease SET budget_reservation_id = NULL WHERE workspace_id = 'ws_test' AND job_id = 'job_2';
+DELETE FROM budget_reservation WHERE workspace_id = 'ws_test' AND project_id IN ('proj_test', 'proj_chain_other');
+DELETE FROM project WHERE id = 'proj_chain_other' AND workspace_id = 'ws_test';
+DELETE FROM job WHERE id = 'job_chain_tmp';
+"""
+        )
+        summary = psql.scalar(
+            "SELECT "
+            "(SELECT count(*) FROM job_model_chain WHERE workspace_id = 'ws_test' AND job_id = 'job_chain_tmp') || ':' || "
+            "(SELECT count(*) FROM job WHERE id = 'job_chain_tmp') || ':' || "
+            "(SELECT count(*) FROM budget_reservation WHERE workspace_id = 'ws_test' AND project_id IN ('proj_test', 'proj_chain_other'));"
+        )
+        if summary != "0:0:0":
+            raise CheckFailure(f"worker job payload cleanup wrong: {summary}")
+        return "job model chain PK/FK/cascade/bounds, job env/budget checks, lease budget FK/restrict/unique and one-open-reservation index enforced"
+
+    checks.record("worker job payload metadata and budget reservation link constraints", worker_job_payload_constraints)
 
     def capacity_drop() -> str:
         psql.run(

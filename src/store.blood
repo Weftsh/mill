@@ -23,7 +23,7 @@ pub const SQL_NEXT_EPOCH: str = "SELECT COALESCE(MAX(l.attempt), 0) + 1 FROM lea
 pub const SQL_INSERT_LEASE: str = "INSERT INTO lease (workspace_id, project_id, job_id, attempt, server_id, worker_id, state, acquired_at, heartbeat_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, 'active', now(), now(), now() + make_interval(secs => $7::int)) RETURNING id"
 pub const SQL_MARK_LEASED: str = "UPDATE job SET state = 'leased', updated_at = now() WHERE workspace_id = $1 AND project_id = $2 AND id = $3 AND state = 'queued'"
 pub const SQL_SELECT_JOB_STATE: str = "SELECT state, requeue_count FROM job WHERE workspace_id = $1 AND project_id = $2 AND id = $3 FOR UPDATE"
-pub const SQL_FIND_ACTIVE_LEASE: str = "SELECT id, (expires_at <= now()) FROM lease WHERE workspace_id = $1 AND project_id = $2 AND job_id = $3 AND attempt = $4 AND state = 'active' FOR UPDATE"
+pub const SQL_FIND_ACTIVE_LEASE: str = "SELECT id, (expires_at <= now()), budget_reservation_id::text FROM lease WHERE workspace_id = $1 AND project_id = $2 AND job_id = $3 AND attempt = $4 AND state = 'active' FOR UPDATE"
 pub const SQL_MARK_RUNNING: str = "UPDATE job SET state = 'running', started_at = COALESCE(started_at, now()), updated_at = now() WHERE workspace_id = $1 AND project_id = $2 AND id = $3 AND state = 'leased'"
 pub const SQL_RENEW_LEASE: str = "UPDATE lease SET heartbeat_at = now(), expires_at = now() + make_interval(secs => $5::int) WHERE workspace_id = $1 AND project_id = $2 AND job_id = $3 AND attempt = $4 AND state = 'active' AND expires_at > now() AND EXISTS (SELECT 1 FROM job j WHERE j.workspace_id = lease.workspace_id AND j.project_id = lease.project_id AND j.id = lease.job_id AND j.state IN ('leased', 'running'))"
 pub const SQL_RELEASE_LEASE: str = "UPDATE lease SET state = 'released', released_at = now() WHERE id = $1 AND workspace_id = $2 AND project_id = $3 AND job_id = $4 AND state = 'active'"
@@ -907,6 +907,7 @@ pub fn complete_lease_in_tx(mut conn: pg.Conn, req: CompleteRequest) -> bool nee
     ], 0u64, pg.PrepareMode.None)?
     if lease.rows.len() != 1u64 { return false }
     let .Some { value: lease_id } = int_cell(lease.rows[0u64][0u64].clone()) else { return false }
+    let reservation_id: Option<i64> = int_cell(lease.rows[0u64][2u64].clone())
     let released: i64 = conn.exec(SQL_RELEASE_LEASE, [
         pg.Param.text("${lease_id}"),
         pg.Param.text(req.workspace_id.clone()),
@@ -914,6 +915,20 @@ pub fn complete_lease_in_tx(mut conn: pg.Conn, req: CompleteRequest) -> bool nee
         pg.Param.text(req.job_id.clone()),
     ], 0u64, pg.PrepareMode.None)?
     if !affected(released) { return false }
+    // Active->released is the single winner gate; close the lease-bound reservation
+    // exactly once and release its unused remainder (no-op for leases without one).
+    match reservation_id {
+        Option.Some { value: rid } => {
+            if rid > 0i64 {
+                let _ = mill.ledger_store.budget_close_in_tx(mut conn, mill.ledger_store.BudgetReservationRef {
+                    workspace_id: req.workspace_id.clone(),
+                    project_id: req.project_id.clone(),
+                    reservation_id: rid,
+                })?
+            }
+        }
+        Option.None => (),
+    }
     let updated: i64 = conn.exec(SQL_COMPLETE_JOB, [
         pg.Param.text(req.workspace_id.clone()),
         pg.Param.text(req.project_id.clone()),
@@ -1007,6 +1022,7 @@ priv fn expire_lease_core(mut conn: pg.Conn, req: LeaseRef, require_due: bool) -
     let .Some { value: lease_id } = int_cell(lease.rows[0u64][0u64].clone()) else {
         return ExpireOutcome.Rejected
     }
+    let reservation_id: Option<i64> = int_cell(lease.rows[0u64][2u64].clone())
     let expired: i64 = conn.exec(SQL_EXPIRE_LEASE, [
         pg.Param.text("${lease_id}"),
         pg.Param.text(req.workspace_id.clone()),
@@ -1014,6 +1030,30 @@ priv fn expire_lease_core(mut conn: pg.Conn, req: LeaseRef, require_due: bool) -
         pg.Param.text(req.job_id.clone()),
     ], 0u64, pg.PrepareMode.None)?
     if !affected(expired) { return ExpireOutcome.Rejected }
+    // Active->expired is the single winner gate; release an unstarted lease's reservation or
+    // settle an expired running attempt's remainder as estimated, exactly once.
+    match reservation_id {
+        Option.Some { value: rid } => {
+            if rid > 0i64 {
+                let disposition: mill.worker_job.ReservationDisposition =
+                    mill.worker_job.expiry_disposition(state is mill.jobs.JobState.Running)
+                let ref = mill.ledger_store.BudgetReservationRef {
+                    workspace_id: req.workspace_id.clone(),
+                    project_id: req.project_id.clone(),
+                    reservation_id: rid,
+                }
+                match disposition {
+                    mill.worker_job.ReservationDisposition.SettleEstimated => {
+                        let _ = mill.ledger_store.budget_settle_estimated_in_tx(mut conn, ref)?
+                    }
+                    mill.worker_job.ReservationDisposition.Release => {
+                        let _ = mill.ledger_store.budget_close_in_tx(mut conn, ref)?
+                    }
+                }
+            }
+        }
+        Option.None => (),
+    }
     // Released slot weight exactly once on the active->expired transition and mark the
     // ended attempt metadata. The lease UPDATE above is the single winner gate.
     let _ = conn.exec(SQL_EXPIRE_ACCOUNT_SERVER, [

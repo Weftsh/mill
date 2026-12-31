@@ -1,0 +1,344 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.worker_job
+
+// Pure lease-bound job payload validation and reservation disposition decisions (ADR-0024,
+// TRD-04, TRD-11). No sockets, Postgres or environment reads live here.
+//
+// Metadata contract: model chains and secret references carry provider/model names and
+// validated secret-reference names only. Raw credentials/tokens/PEM/JWT values are rejected
+// by the reference grammar; no prompt, transcript, diff or log content has a field.
+
+pub const MAX_MODEL_CHAIN: u64 = 64u64
+pub const MAX_SECRET_REFS: u64 = 64u64
+pub const MAX_REF_BYTES: u64 = 256u64
+pub const MAX_PROVIDER_BYTES: u64 = 128u64
+pub const MAX_MODEL_BYTES: u64 = 256u64
+pub const MAX_ENVIRONMENT_BYTES: u64 = 200u64
+pub const MAX_ENV_VERSION_BYTES: u64 = 128u64
+pub const MAX_RELEASE_VERSION_BYTES: u64 = 128u64
+pub const MAX_REPO_FULL_NAME_BYTES: u64 = 200u64
+pub const MAX_BRANCH_BYTES: u64 = 200u64
+pub const MAX_JOB_CAP: u64 = 2_147_483_647u64
+pub const MAX_MICRO_USD: u64 = 9_223_372_036_854_775_807u64
+
+pub const MODEL_STAGES: [str; 9] = [
+    "releaser", "builder", "fixer", "error_fixer", "reviewer",
+    "qa_tester", "planner", "design_explorer", "gardener",
+]
+
+pub const SCRIPT_STAGES: [str; 7] = [
+    "coordinator", "merger", "issue_checker", "deploy_watcher",
+    "release_watcher", "questions", "scoreboard",
+]
+
+@derive(Copy, Eq, Show)
+pub enum ReservationDisposition {
+    Release,
+    SettleEstimated,
+}
+
+/// Lease-end budget disposition: a completed lease always closes its reservation and
+/// releases any unused remainder; an expired lease settles the remainder as estimated
+/// spend only when the job had started (`running`), otherwise it releases it.
+pub fn reservation_disposition(lease_completed: bool, lease_elapsed: bool, job_started: bool) -> ReservationDisposition {
+    if lease_completed { return ReservationDisposition.Release }
+    if lease_elapsed && job_started { return ReservationDisposition.SettleEstimated }
+    ReservationDisposition.Release
+}
+
+pub fn expiry_disposition(job_started: bool) -> ReservationDisposition {
+    reservation_disposition(false, true, job_started)
+}
+
+priv fn control_free(value: str) -> bool {
+    let n: u64 = value.len()
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+    }
+    true
+}
+
+pub fn bounded_visible(value: str, max_len: u64) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > max_len { return false }
+    control_free(value.clone())
+}
+
+pub fn hex40_ok(value: str) -> bool {
+    if value.len() != 40u64 { return false }
+    for i: u64 in 0u64..40u64 {
+        let b: u8 = value.byte(i)
+        let digit: bool = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !digit { return false }
+    }
+    true
+}
+
+pub fn hex64_ok(value: str) -> bool {
+    if value.len() != 64u64 { return false }
+    for i: u64 in 0u64..64u64 {
+        let b: u8 = value.byte(i)
+        let digit: bool = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !digit { return false }
+    }
+    true
+}
+
+pub fn provider_name_ok(value: str) -> bool {
+    bounded_visible(value, MAX_PROVIDER_BYTES)
+}
+
+pub fn model_name_ok(value: str) -> bool {
+    bounded_visible(value, MAX_MODEL_BYTES)
+}
+
+pub fn model_ref_ok(ref: mill.worker.ModelRef) -> bool {
+    provider_name_ok(ref.provider) && model_name_ok(ref.model)
+}
+
+pub fn stage_is_model(stage: str) -> Option<bool> {
+    for name in MODEL_STAGES {
+        if stage == name { return Option.Some { value: true } }
+    }
+    for name in SCRIPT_STAGES {
+        if stage == name { return Option.Some { value: false } }
+    }
+    Option.None
+}
+
+/// Model-calling stages require a non-empty chain (1..64); deterministic script stages
+/// carry no chain. Unknown stage names fail closed.
+pub fn model_chain_ok(stage: str, chain: Vec<mill.worker.ModelRef>) -> bool {
+    let .Some { value: is_model } = stage_is_model(stage) else { return false }
+    let n: u64 = chain.len()
+    if n > MAX_MODEL_CHAIN { return false }
+    if is_model {
+        if n == 0u64 { return false }
+    } else {
+        if n != 0u64 { return false }
+    }
+    for i: u64 in 0u64..n {
+        if !model_ref_ok(chain[i]) { return false }
+        for j: u64 in 0u64..n {
+            if i < j && chain[i].provider == chain[j].provider && chain[i].model == chain[j].model {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn repo_full_name_ok(value: str) -> bool {
+    if !bounded_visible(value.clone(), MAX_REPO_FULL_NAME_BYTES) { return false }
+    let n: u64 = value.len()
+    let slash: Option<u64> = Option.None
+    let count: u64 = 0u64
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 { return false }
+        if b == 47u8 {
+            slash = Option.Some { value: i }
+            count += 1u64
+        }
+    }
+    if count != 1u64 { return false }
+    match slash {
+        Option.Some { value: pos } => pos > 0u64 && pos + 1u64 < n,
+        Option.None => false,
+    }
+}
+
+pub fn default_branch_ok(value: str) -> bool {
+    bounded_visible(value, MAX_BRANCH_BYTES)
+}
+
+pub fn release_version_ok(value: Option<str>) -> bool {
+    match value {
+        Option.Some { value: v } => bounded_visible(v, MAX_RELEASE_VERSION_BYTES),
+        Option.None => true,
+    }
+}
+
+pub fn environment_name_ok(value: Option<str>) -> bool {
+    match value {
+        Option.Some { value: v } => bounded_visible(v, MAX_ENVIRONMENT_BYTES),
+        Option.None => true,
+    }
+}
+
+pub fn environment_version_ok(value: Option<str>) -> bool {
+    match value {
+        Option.Some { value: v } => bounded_visible(v, MAX_ENV_VERSION_BYTES),
+        Option.None => true,
+    }
+}
+
+pub fn environment_hash_ok(value: Option<str>) -> bool {
+    match value {
+        Option.Some { value: v } => hex64_ok(v),
+        Option.None => true,
+    }
+}
+
+priv fn ref_suffix_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 { return false }
+    let first: u8 = value.byte(0u64)
+    let last: u8 = value.byte(n - 1u64)
+    if first == 47u8 || last == 47u8 { return false }
+    let prev_slash: bool = false
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        let allowed: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 95u8 || b == 45u8 || b == 46u8 || b == 47u8
+        if !allowed { return false }
+        if b == 47u8 && prev_slash { return false }
+        prev_slash = (b == 47u8)
+    }
+    true
+}
+
+/// A secret reference is a name/pointer in the worker secret store, never a value.
+/// Only `worker:` and `secret-ref://` names with a bounded safe path are accepted; raw
+/// PEM blocks, JWTs, bearer tokens, URLs with credentials and whitespace fail closed.
+pub fn secret_ref_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > MAX_REF_BYTES { return false }
+    if value.starts_with("worker:") {
+        return ref_suffix_ok(value[7u64..].clone())
+    }
+    if value.starts_with("secret-ref://") {
+        return ref_suffix_ok(value[13u64..].clone())
+    }
+    false
+}
+
+priv fn str_less(a: str, b: str) -> bool {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let n: u64 = if na < nb { na } else { nb }
+    for i: u64 in 0u64..n {
+        let x: u8 = a.byte(i)
+        let y: u8 = b.byte(i)
+        if x != y { return x < y }
+    }
+    na < nb
+}
+
+/// Validates and returns sorted, deduplicated reference names (cap 64), or None on any
+/// invalid reference or overflow. Order is deterministic byte order for stable payloads.
+pub fn normalize_secret_refs(raw: Vec<str>) -> Option<Vec<str>> {
+    let unique: Vec<str> = Vec.new<str>()
+    for item in raw {
+        if !secret_ref_ok(item.clone()) { return Option.None }
+        let found: bool = false
+        for existing in unique.clone() {
+            if existing == item { found = true }
+        }
+        if !found { unique.push(item.clone()) }
+        if unique.len() > MAX_SECRET_REFS { return Option.None }
+    }
+    let sorted: Vec<str> = Vec.new<str>()
+    let n: u64 = unique.len()
+    let used: Vec<bool> = Vec.new<bool>()
+    for _i: u64 in 0u64..n { used.push(false) }
+    for _i: u64 in 0u64..n {
+        let pick: u64 = 0u64
+        let have: bool = false
+        for j: u64 in 0u64..n {
+            if used[j] { continue }
+            if !have {
+                pick = j
+                have = true
+            } else if str_less(unique[j].clone(), unique[pick].clone()) {
+                pick = j
+            }
+        }
+        used[pick] = true
+        sorted.push(unique[pick].clone())
+    }
+    Option.Some { value: sorted }
+}
+
+pub fn secret_refs_ok(refs: Vec<str>) -> bool {
+    let n: u64 = refs.len()
+    if n > MAX_SECRET_REFS { return false }
+    for i: u64 in 0u64..n {
+        if !secret_ref_ok(refs[i].clone()) { return false }
+        if i > 0u64 && !str_less(refs[i - 1u64].clone(), refs[i].clone()) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn budget_amount_ok(amount: u64) -> bool {
+    amount >= 1u64 && amount <= MAX_MICRO_USD
+}
+
+pub fn reservation_id_ok(id: u64) -> bool {
+    id >= 1u64 && id <= 9_223_372_036_854_775_807u64
+}
+
+pub fn job_cap_ok(value: u64) -> bool {
+    value >= 1u64 && value <= MAX_JOB_CAP
+}
+
+pub fn head_sha_for_kind_ok(kind: str, head_sha: Option<str>) -> bool {
+    match head_sha {
+        Option.Some { value: sha } => hex40_ok(sha),
+        Option.None => kind != "pr",
+    }
+}
+
+pub fn lease_none_reason_ok(reason: str) -> bool {
+    reason == "empty" || reason == "budget_blocked"
+}
+
+/// Validates one complete `lease_granted` payload (protocol v2). Strictly metadata-only.
+pub fn lease_granted_ok(g: mill.worker.LeaseGranted) -> bool {
+    if g.v != mill.worker.PROTOCOL_VERSION || g.r#type != "lease_granted" { return false }
+    if !mill.worker.id_ok(g.job_id.clone()) || g.attempt < 1u64 { return false }
+    if g.slot_weight < 1u64 || g.slot_weight > 1024u64 { return false }
+    if !mill.worker.lease_seconds_ok(g.lease_seconds) { return false }
+    match stage_is_model(g.stage.clone()) {
+        Option.Some { value: _ } => (),
+        Option.None => return false,
+    }
+    if !mill.worker.id_ok(g.repo_id.clone()) { return false }
+    if !(g.kind == "issue" || g.kind == "pr" || g.kind == "schedule") { return false }
+    match g.number {
+        Option.Some { value: n } => if n < 1u64 || n > MAX_JOB_CAP { return false },
+        Option.None => (),
+    }
+    if g.kind == "schedule" {
+        if g.number is Option.Some { value: _ } { return false }
+    } else {
+        if g.number is Option.None { return false }
+    }
+    if !head_sha_for_kind_ok(g.kind.clone(), g.head_sha.clone()) { return false }
+    if !release_version_ok(g.release_version.clone()) { return false }
+    if !repo_full_name_ok(g.repo_full_name.clone()) { return false }
+    if !default_branch_ok(g.default_branch.clone()) { return false }
+    if !model_chain_ok(g.stage.clone(), g.model_chain.clone()) { return false }
+    match g.model {
+        Option.Some { value: m } => if !model_name_ok(m) { return false },
+        Option.None => (),
+    }
+    match g.provider {
+        Option.Some { value: p } => if !provider_name_ok(p) { return false },
+        Option.None => (),
+    }
+    if !reservation_id_ok(g.budget_reservation_id) || !budget_amount_ok(g.budget_amount_micro_usd) {
+        return false
+    }
+    if !job_cap_ok(g.max_tokens) || !job_cap_ok(g.max_time_seconds) { return false }
+    if !environment_name_ok(g.environment_name.clone()) { return false }
+    if !environment_version_ok(g.environment_profile_version.clone()) { return false }
+    if !environment_hash_ok(g.environment_profile_hash.clone()) { return false }
+    if !secret_refs_ok(g.secret_refs.clone()) { return false }
+    true
+}

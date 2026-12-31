@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.worker_job
+
+// Offline verification for pure lease-bound job payload validation and reservation
+// disposition. Live claim/complete/expiry behavior is exercised by
+// scripts/testing/postgres_worker.py.
+
+priv fn ref(provider: str, model: str) -> mill.worker.ModelRef {
+    mill.worker.ModelRef { provider: provider.clone(), model: model.clone() }
+}
+
+priv fn sample_grant() -> mill.worker.LeaseGranted {
+    let sha: str = "0123456789abcdef0123456789abcdef01234567"
+    let hash: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    mill.worker.LeaseGranted {
+        v: mill.worker.PROTOCOL_VERSION, r#type: "lease_granted", job_id: "job_1", attempt: 1u64,
+        slot_weight: 1u64, lease_seconds: 90u64, stage: "reviewer", repo_id: "repo_1",
+        kind: "pr", number: Option.Some { value: 7u64 },
+        model: Option.Some { value: "stub-model" },
+        provider: Option.Some { value: "stub-provider" },
+        head_sha: Option.Some { value: sha }, release_version: Option.Some { value: "2027.1.0" },
+        repo_full_name: "Weftsh/mill", default_branch: "main",
+        model_chain: [ref("stub-provider", "stub-model")].to_vec(),
+        budget_reservation_id: 1u64, budget_amount_micro_usd: 500u64,
+        max_tokens: 100_000u64, max_time_seconds: 600u64,
+        environment_name: Option.Some { value: "node-22" },
+        environment_profile_version: Option.Some { value: "v1" },
+        environment_profile_hash: Option.Some { value: hash },
+        secret_refs: [
+            "secret-ref://workspace/review",
+            "worker:workspace/internal/vercel-ai-gateway",
+        ].to_vec(),
+        review_token_configured: true, qa_token_configured: false,
+    }
+}
+
+test "secret references are validated names only and normalized sorted without duplicates" {
+    assert secret_ref_ok("worker:workspace/internal/vercel-ai-gateway")
+    assert secret_ref_ok("worker:projects/assetremix/posthog")
+    assert secret_ref_ok("secret-ref://workspace/review")
+    assert !secret_ref_ok("")
+    assert !secret_ref_ok("worker:")
+    assert !secret_ref_ok("worker:/leading")
+    assert !secret_ref_ok("worker:trailing/")
+    assert !secret_ref_ok("worker:double//slash")
+    assert !secret_ref_ok("plain-name")
+    assert !secret_ref_ok("https://provider.example/key")
+    assert !secret_ref_ok("Bearer abcdef")
+    let pem_like: str = "-----BEGIN "
+    pem_like.push("PRIVATE KEY-----")
+    assert !secret_ref_ok(pem_like)
+    assert !secret_ref_ok("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature")
+    assert !secret_ref_ok("worker:has space")
+    assert !secret_ref_ok("worker:has\u{1}control")
+    assert !secret_ref_ok("worker:has=equals")
+    let long_ref: str = "worker:"
+    for _i: u64 in 0u64..300u64 { long_ref.push("a") }
+    assert !secret_ref_ok(long_ref)
+
+    let raw: Vec<str> = [
+        "worker:z/last",
+        "secret-ref://workspace/review",
+        "worker:z/last",
+        "worker:a/first",
+    ].to_vec()
+    let norm: Vec<str> = match normalize_secret_refs(raw) {
+        Option.Some { value: v } => v,
+        Option.None => { assert false; Vec.new<str>() }
+    }
+    assert norm.len() == 3u64
+    assert norm[0u64] == "secret-ref://workspace/review"
+    assert norm[1u64] == "worker:a/first"
+    assert norm[2u64] == "worker:z/last"
+    assert secret_refs_ok(norm.clone())
+    assert !secret_refs_ok([ "worker:b", "worker:a" ].to_vec())
+    assert !secret_refs_ok([ "worker:a", "worker:a" ].to_vec())
+    assert !secret_refs_ok([ "raw-token-value" ].to_vec())
+    let many: Vec<str> = Vec.new<str>()
+    for i: u64 in 0u64..65u64 { many.push("worker:ref/${i}") }
+    assert normalize_secret_refs(many.clone()) is Option.None
+    let sixty_four: Vec<str> = Vec.new<str>()
+    for i: u64 in 0u64..64u64 { sixty_four.push("worker:ref/${i}") }
+    match normalize_secret_refs(sixty_four) {
+        Option.Some { value: v } => assert v.len() == 64u64,
+        Option.None => assert false,
+    }
+}
+
+test "model chain validation enforces stage semantics, bounds and unique ordered entries" {
+    assert stage_is_model("builder") == Option.Some { value: true }
+    assert stage_is_model("qa_tester") == Option.Some { value: true }
+    assert stage_is_model("merger") == Option.Some { value: false }
+    assert stage_is_model("coordinator") == Option.Some { value: false }
+    assert stage_is_model("unknown") is Option.None
+    assert model_chain_ok("builder", [ref("p", "m")].to_vec())
+    assert !model_chain_ok("builder", Vec.new<mill.worker.ModelRef>())
+    assert model_chain_ok("merger", Vec.new<mill.worker.ModelRef>())
+    assert !model_chain_ok("merger", [ref("p", "m")].to_vec())
+    assert !model_chain_ok("unknown", [ref("p", "m")].to_vec())
+    assert !model_chain_ok("builder", [ref("p", "m"), ref("p", "m")].to_vec())
+    assert !model_chain_ok("builder", [ref("", "m")].to_vec())
+    assert !model_chain_ok("builder", [ref("p", "")].to_vec())
+    assert !model_chain_ok("builder", [ref("p", "m\u{1}")].to_vec())
+    let long_provider: str = "p".repeat(129u64)
+    let ok_provider: str = "p".repeat(128u64)
+    let long_model: str = "m".repeat(257u64)
+    assert !provider_name_ok(long_provider)
+    assert provider_name_ok(ok_provider)
+    assert !model_name_ok(long_model)
+    let chain: Vec<mill.worker.ModelRef> = Vec.new<mill.worker.ModelRef>()
+    for i: u64 in 0u64..65u64 { chain.push(ref("p${i}", "m${i}")) }
+    assert !model_chain_ok("builder", chain.clone())
+    let chain64: Vec<mill.worker.ModelRef> = Vec.new<mill.worker.ModelRef>()
+    for i: u64 in 0u64..64u64 { chain64.push(ref("p${i}", "m${i}")) }
+    assert model_chain_ok("builder", chain64)
+}
+
+test "lease_granted validates exact metadata bounds, PR head_sha and no raw secret shapes" {
+    let good: mill.worker.LeaseGranted = sample_grant()
+    assert lease_granted_ok(good.clone())
+    assert hex40_ok("0123456789abcdef0123456789abcdef01234567")
+    assert !hex40_ok("0123456789ABCDEF0123456789abcdef01234567")
+    assert !hex40_ok("0123456789abcdef0123456789abcdef0123456")
+    assert hex64_ok("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    assert !hex64_ok("0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef")
+
+    let bad_v: mill.worker.LeaseGranted = good.clone()
+    bad_v.v = 1u64
+    assert !lease_granted_ok(bad_v)
+    let no_sha: mill.worker.LeaseGranted = good.clone()
+    no_sha.kind = "pr"
+    no_sha.head_sha = Option.None
+    assert !lease_granted_ok(no_sha)
+    let issue_no_sha: mill.worker.LeaseGranted = good.clone()
+    issue_no_sha.kind = "issue"
+    issue_no_sha.head_sha = Option.None
+    assert lease_granted_ok(issue_no_sha)
+    let bad_sha: mill.worker.LeaseGranted = good.clone()
+    bad_sha.head_sha = Option.Some { value: "HEAD" }
+    assert !lease_granted_ok(bad_sha)
+    let schedule: mill.worker.LeaseGranted = good.clone()
+    schedule.kind = "schedule"
+    schedule.number = Option.None
+    schedule.head_sha = Option.None
+    assert lease_granted_ok(schedule)
+    let schedule_number: mill.worker.LeaseGranted = good.clone()
+    schedule_number.kind = "schedule"
+    assert !lease_granted_ok(schedule_number)
+    let empty_chain: mill.worker.LeaseGranted = good.clone()
+    empty_chain.model_chain = Vec.new<mill.worker.ModelRef>()
+    assert !lease_granted_ok(empty_chain)
+    let script_chain: mill.worker.LeaseGranted = good.clone()
+    script_chain.stage = "merger"
+    assert !lease_granted_ok(script_chain)
+    let script_ok: mill.worker.LeaseGranted = good.clone()
+    script_ok.stage = "merger"
+    script_ok.model_chain = Vec.new<mill.worker.ModelRef>()
+    assert lease_granted_ok(script_ok)
+    let bad_repo: mill.worker.LeaseGranted = good.clone()
+    bad_repo.repo_full_name = "bad repo"
+    assert !lease_granted_ok(bad_repo)
+    let bad_branch: mill.worker.LeaseGranted = good.clone()
+    bad_branch.default_branch = ""
+    assert !lease_granted_ok(bad_branch)
+    let bad_hash: mill.worker.LeaseGranted = good.clone()
+    bad_hash.environment_profile_hash = Option.Some { value: "abc" }
+    assert !lease_granted_ok(bad_hash)
+    let bad_env: mill.worker.LeaseGranted = good.clone()
+    bad_env.environment_name = Option.Some { value: "bad\u{7}env" }
+    assert !lease_granted_ok(bad_env)
+    let unsorted_refs: mill.worker.LeaseGranted = good.clone()
+    unsorted_refs.secret_refs = [ "worker:z", "worker:a" ].to_vec()
+    assert !lease_granted_ok(unsorted_refs)
+    let raw_ref: mill.worker.LeaseGranted = good.clone()
+    raw_ref.secret_refs = [ "Bearer raw-token-value" ].to_vec()
+    assert !lease_granted_ok(raw_ref)
+    let zero_amount: mill.worker.LeaseGranted = good.clone()
+    zero_amount.budget_amount_micro_usd = 0u64
+    assert !lease_granted_ok(zero_amount)
+    let huge_amount: mill.worker.LeaseGranted = good.clone()
+    huge_amount.budget_amount_micro_usd = MAX_MICRO_USD + 1u64
+    assert !lease_granted_ok(huge_amount)
+    let zero_res: mill.worker.LeaseGranted = good.clone()
+    zero_res.budget_reservation_id = 0u64
+    assert !lease_granted_ok(zero_res)
+    let zero_tokens: mill.worker.LeaseGranted = good.clone()
+    zero_tokens.max_tokens = 0u64
+    assert !lease_granted_ok(zero_tokens)
+    let zero_time: mill.worker.LeaseGranted = good.clone()
+    zero_time.max_time_seconds = 0u64
+    assert !lease_granted_ok(zero_time)
+    let huge_cap: mill.worker.LeaseGranted = good.clone()
+    huge_cap.max_tokens = MAX_JOB_CAP + 1u64
+    assert !lease_granted_ok(huge_cap)
+    assert lease_none_reason_ok("empty") && lease_none_reason_ok("budget_blocked")
+    assert !lease_none_reason_ok("other") && !lease_none_reason_ok("")
+}
+
+test "reservation disposition releases on completion and settles only expired started work" {
+    assert reservation_disposition(true, false, false) is ReservationDisposition.Release
+    assert reservation_disposition(true, false, true) is ReservationDisposition.Release
+    assert reservation_disposition(true, true, true) is ReservationDisposition.Release
+    assert reservation_disposition(false, true, true) is ReservationDisposition.SettleEstimated
+    assert reservation_disposition(false, true, false) is ReservationDisposition.Release
+    assert reservation_disposition(false, false, true) is ReservationDisposition.Release
+    assert expiry_disposition(true) is ReservationDisposition.SettleEstimated
+    assert expiry_disposition(false) is ReservationDisposition.Release
+}

@@ -934,11 +934,22 @@ fn dispatch_message(cfg: mill.worker.GatewayConfig, orig: ConnCtx, mut sock: htt
                         let _ = send_json(mut sock, mill.worker.lease_granted(
                             job.job_id.clone(), job.attempt, job.slot_weight, job.lease_seconds,
                             job.stage.clone(), job.repo_id.clone(), job.kind.clone(), job.number,
-                            job.model.clone(), job.provider.clone()))
+                            job.model.clone(), job.provider.clone(), job.head_sha.clone(),
+                            job.release_version.clone(), job.repo_full_name.clone(),
+                            job.default_branch.clone(), job.model_chain.clone(),
+                            job.budget_reservation_id, job.budget_amount_micro_usd,
+                            job.max_tokens, job.max_time_seconds, job.environment_name.clone(),
+                            job.environment_profile_version.clone(), job.environment_profile_hash.clone(),
+                            job.secret_refs.clone(), job.review_token_configured,
+                            job.qa_token_configured))
                         (ctx, Option.None)
                     }
                     mill.worker_store.ClaimOutcome.None => {
                         let _ = send_json(mut sock, mill.worker.lease_none())
+                        (ctx, Option.None)
+                    }
+                    mill.worker_store.ClaimOutcome.BudgetBlocked => {
+                        let _ = send_json(mut sock, mill.worker.lease_none_reason("budget_blocked"))
                         (ctx, Option.None)
                     }
                     mill.worker_store.ClaimOutcome.NotReady => {

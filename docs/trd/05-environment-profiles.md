@@ -71,7 +71,7 @@ Setup and startup scripts are untrusted code (`ADR-0011`):
 
 Control plane stores metadata only: `repo_environment_meta` (profile id, version, content hash, source commit, trusted flag, approval ref, cache key), `setup_run_meta` (job, status, duration, failing step class, cache hit). Logs from setup are live-proxied and never persisted by the control plane.
 
-Job payload carries the profile version/hash, secret *names* and injection plan; the worker resolves values locally.
+Job payload carries the profile version/hash, secret *names* and injection plan; the worker resolves values locally. In the implemented protocol v2 payload (`ADR-0024`), `lease_granted` carries optional `environment_name`, `environment_profile_version`/`environment_profile_hash` (validated 64 lowercase hex) from `repo_environment_meta`, and sorted/deduped validated `secret_refs` names from project `model_credential_refs` plus configured workspace token refs (never values); jobs naming `environment_name` are not claimed unless the server reports a ready `environment` capability. The full profile runner and value resolution remain pending.
 
 ## Verification
 

@@ -7,11 +7,40 @@ namespace mill.worker_shim
 
 priv fn sample_grant() -> mill.worker.LeaseGranted {
     mill.worker.LeaseGranted {
-        v: 1u64, r#type: "lease_granted", job_id: "job_1", attempt: 1u64,
-        slot_weight: 1u64, lease_seconds: 90u64, stage: "build", repo_id: "repo_1",
+        v: mill.worker.PROTOCOL_VERSION, r#type: "lease_granted", job_id: "job_1", attempt: 1u64,
+        slot_weight: 1u64, lease_seconds: 90u64, stage: "builder", repo_id: "repo_1",
         kind: "issue", number: Option.Some { value: 1u64 },
         model: Option.Some { value: "stub-model" },
         provider: Option.Some { value: "stub-provider" },
+        head_sha: Option.None, release_version: Option.Some { value: "2027.1.0" },
+        repo_full_name: "Weftsh/mill", default_branch: "main",
+        model_chain: [mill.worker.ModelRef { provider: "stub-provider", model: "stub-model" }].to_vec(),
+        budget_reservation_id: 1u64, budget_amount_micro_usd: 500u64,
+        max_tokens: 100_000u64, max_time_seconds: 600u64,
+        environment_name: Option.Some { value: "node-22" },
+        environment_profile_version: Option.Some { value: "v1" },
+        environment_profile_hash: Option.None,
+        secret_refs: [ "worker:workspace/internal/vercel-ai-gateway" ].to_vec(),
+        review_token_configured: false, qa_token_configured: true,
+    }
+}
+
+priv fn sample_item() -> WorkItem {
+    WorkItem {
+        job_id: "job_1", attempt: 1u64, repo_id: "repo_1", stage: "builder",
+        kind: "issue", number: Option.Some { value: 1u64 },
+        model: Option.Some { value: "stub-model" },
+        provider: Option.Some { value: "stub-provider" }, slot_weight: 1u64,
+        head_sha: Option.None, release_version: Option.Some { value: "2027.1.0" },
+        repo_full_name: "Weftsh/mill", default_branch: "main",
+        model_chain: [mill.worker.ModelRef { provider: "stub-provider", model: "stub-model" }].to_vec(),
+        budget_reservation_id: 1u64, budget_amount_micro_usd: 500u64,
+        max_tokens: 100_000u64, max_time_seconds: 600u64,
+        environment_name: Option.Some { value: "node-22" },
+        environment_profile_version: Option.Some { value: "v1" },
+        environment_profile_hash: Option.None,
+        secret_refs: [ "worker:workspace/internal/vercel-ai-gateway" ].to_vec(),
+        review_token_configured: false, qa_token_configured: true,
     }
 }
 
@@ -67,7 +96,7 @@ test "reconnect hello reports active leases and validates resumed/lost leases" {
     assert refs.len() == 1u64 && refs[0].job_id == "job_1"
     // Server resumes the lease.
     let ack: mill.worker.HelloAck = mill.worker.HelloAck {
-        v: 1u64, r#type: "hello_ack", connection_epoch: 5u64, server_status: "ready",
+        v: mill.worker.PROTOCOL_VERSION, r#type: "hello_ack", connection_epoch: 5u64, server_status: "ready",
         resumed: [mill.worker.ResumedLease { job_id: "job_1", attempt: 1u64, acked: true, job_state: "leased" }].to_vec(),
         lost: Vec.new<mill.worker.ActiveLeaseRef>(),
     }
@@ -87,7 +116,7 @@ test "reconnect hello reports active leases and validates resumed/lost leases" {
     assert client_grant(mut state2, sample_grant(), 1u64)
     let _ = client_suspend_all(mut state2)
     let ack2: mill.worker.HelloAck = mill.worker.HelloAck {
-        v: 1u64, r#type: "hello_ack", connection_epoch: 6u64, server_status: "ready",
+        v: mill.worker.PROTOCOL_VERSION, r#type: "hello_ack", connection_epoch: 6u64, server_status: "ready",
         resumed: Vec.new<mill.worker.ResumedLease>(), lost: refs.clone(),
     }
     let res2: ConnResumeResult = client_apply_hello_ack(mut state2, ack2, 30u64)
@@ -99,12 +128,7 @@ test "spy runtime enforces prepare before start and records metadata events only
     let rt: SpyRuntime = spy_runtime_new(true)
     assert rt.supported()
     assert rt.runtime_supported
-    let item: WorkItem = WorkItem {
-        job_id: "job_1", attempt: 1u64, repo_id: "repo_1", stage: "build",
-        kind: "issue", number: Option.Some { value: 1u64 },
-        model: Option.Some { value: "stub-model" },
-        provider: Option.Some { value: "stub-provider" }, slot_weight: 1u64,
-    }
+    let item: WorkItem = sample_item()
     // Start before prepare is refused.
     assert !rt.start(item.clone())
     assert rt.prepare(item.clone())
@@ -113,6 +137,14 @@ test "spy runtime enforces prepare before start and records metadata events only
     assert rt.events[0] == "start:job_1:1"
     assert rt.events[1] == "prepare:job_1:1"
     assert rt.events[2] == "start:job_1:1"
+    // SpyRuntime retains the expanded metadata-only work item for inspection.
+    assert rt.prepared_items.len() == 1u64
+    let pi: WorkItem = rt.prepared_items[0u64]
+    assert pi.budget_reservation_id == 1u64 && pi.budget_amount_micro_usd == 500u64
+    assert pi.max_tokens == 100_000u64 && pi.max_time_seconds == 600u64
+    assert pi.repo_full_name == "Weftsh/mill" && pi.default_branch == "main"
+    assert pi.model_chain.len() == 1u64 && pi.secret_refs.len() == 1u64
+    assert pi.environment_name == Option.Some { value: "node-22" }
     rt.cancel(item.clone())
     assert rt.events[3] == "cancel:job_1:1"
     // take_completion requires prepared and elapsed >= complete_after_secs.
@@ -143,6 +175,37 @@ test "server messages parse strictly and metadata-only shim logs omit secrets" {
         Option.Some { value: ServerMessage.ServerError { error } } => assert error.code == "stale_epoch",
         _ => assert false,
     }
+    let grant: mill.worker.LeaseGranted = sample_grant()
+    let grant_text: str = std.json.encode(grant)
+    match parse_server_message(grant_text.clone()) {
+        Option.Some { value: ServerMessage.LeaseGranted { granted: parsed } } => {
+            assert parsed.job_id == "job_1" && parsed.attempt == 1u64
+            assert parsed.repo_full_name == "Weftsh/mill" && parsed.default_branch == "main"
+            assert parsed.model_chain.len() == 1u64
+            assert parsed.model_chain[0u64].provider == "stub-provider"
+            assert parsed.model_chain[0u64].model == "stub-model"
+            assert parsed.budget_reservation_id == 1u64 && parsed.budget_amount_micro_usd == 500u64
+            assert parsed.max_tokens == 100_000u64 && parsed.max_time_seconds == 600u64
+            assert parsed.secret_refs == [ "worker:workspace/internal/vercel-ai-gateway" ].to_vec()
+            assert parsed.review_token_configured == false && parsed.qa_token_configured == true
+        }
+        _ => assert false,
+    }
+    // Strict server parser rejects v1 frames, unknown keys and invalid metadata payloads.
+    let v1_grant: str = grant_text.replace("\"v\":2", "\"v\":1")
+    assert parse_server_message(v1_grant) is Option.None
+    let unknown_grant: str = grant_text.replace("\"job_id\":\"job_1\"", "\"job_id\":\"job_1\",\"transcript\":\"x\"")
+    assert parse_server_message(unknown_grant) is Option.None
+    let bad_ref: str = grant_text.replace(
+        "worker:workspace/internal/vercel-ai-gateway", "raw-token-value")
+    assert parse_server_message(bad_ref) is Option.None
+    let none_text: str = std.json.encode(mill.worker.lease_none_reason("budget_blocked"))
+    match parse_server_message(none_text) {
+        Option.Some { value: ServerMessage.LeaseNone } => (),
+        _ => assert false,
+    }
+    assert parse_server_message("{\"v\":2,\"type\":\"lease_none\",\"reason\":\"bogus\"}") is Option.None
+    assert parse_server_message("{\"v\":1,\"type\":\"lease_none\",\"reason\":\"budget_blocked\"}") is Option.None
     assert parse_server_message("not json") is Option.None
     assert parse_server_message("{\"v\":2,\"type\":\"lease_acked\"}") is Option.None
     assert parse_server_message("{\"v\":1,\"type\":\"unknown\"}") is Option.None
@@ -160,7 +223,7 @@ test "resumed already-running lease restarts locally after lease_acked without a
     let aborted: Vec<WorkItem> = client_suspend_all(mut state)
     assert aborted.len() == 1u64
     let ack: mill.worker.HelloAck = mill.worker.HelloAck {
-        v: 1u64, r#type: "hello_ack", connection_epoch: 7u64, server_status: "ready",
+        v: mill.worker.PROTOCOL_VERSION, r#type: "hello_ack", connection_epoch: 7u64, server_status: "ready",
         resumed: [mill.worker.ResumedLease { job_id: "job_1", attempt: 1u64, acked: true, job_state: "running" }].to_vec(),
         lost: Vec.new<mill.worker.ActiveLeaseRef>(),
     }
@@ -183,7 +246,7 @@ test "resumed already-running lease restarts locally after lease_acked without a
     assert aborted2.len() == 1u64
     assert client_resume_running(state.clone(), "job_1", 1u64)
     let ack2: mill.worker.HelloAck = mill.worker.HelloAck {
-        v: 1u64, r#type: "hello_ack", connection_epoch: 8u64, server_status: "ready",
+        v: mill.worker.PROTOCOL_VERSION, r#type: "hello_ack", connection_epoch: 8u64, server_status: "ready",
         resumed: [mill.worker.ResumedLease { job_id: "job_1", attempt: 1u64, acked: true, job_state: "running" }].to_vec(),
         lost: Vec.new<mill.worker.ActiveLeaseRef>(),
     }
@@ -220,7 +283,7 @@ test "pending completion survives store_unavailable reconnect and retries idempo
     assert client_resume_running(state.clone(), "job_1", 1u64)
     assert client_completion_pending(state.clone(), "job_1", 1u64) is Option.Some { .. }
     let ack: mill.worker.HelloAck = mill.worker.HelloAck {
-        v: 1u64, r#type: "hello_ack", connection_epoch: 9u64, server_status: "ready",
+        v: mill.worker.PROTOCOL_VERSION, r#type: "hello_ack", connection_epoch: 9u64, server_status: "ready",
         resumed: [mill.worker.ResumedLease { job_id: "job_1", attempt: 1u64, acked: true, job_state: "running" }].to_vec(),
         lost: Vec.new<mill.worker.ActiveLeaseRef>(),
     }

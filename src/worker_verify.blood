@@ -8,7 +8,7 @@ priv const TEST_SECRET: str = "unit-test-worker-auth-secret-placeholder-01234567
 priv const TEST_SERVER: str = "srv_test"
 
 priv fn hello_text() -> str {
-    "{\"v\":1,\"type\":\"hello\",\"worker_id\":\"worker-1\",\"worker_version\":\"0.1.0\",\"opencode_image\":\"ghcr.io/example/opencode@sha256:abc\",\"runtime_supported\":true,\"cores\":4,\"mem_gb\":8,\"disk_gb\":40,\"capabilities\":[{\"kind\":\"provider\",\"name\":\"anthropic\",\"status\":\"ready\"}],\"active_leases\":[{\"job_id\":\"job_1\",\"attempt\":1}]}"
+    "{\"v\":2,\"type\":\"hello\",\"worker_id\":\"worker-1\",\"worker_version\":\"0.1.0\",\"opencode_image\":\"ghcr.io/example/opencode@sha256:abc\",\"runtime_supported\":true,\"cores\":4,\"mem_gb\":8,\"disk_gb\":40,\"capabilities\":[{\"kind\":\"provider\",\"name\":\"anthropic\",\"status\":\"ready\"}],\"active_leases\":[{\"job_id\":\"job_1\",\"attempt\":1}]}"
 }
 
 priv fn heartbeat_text(extra: str) -> str {
@@ -21,7 +21,7 @@ test "protocol hello parses and rejects malformed, unknown and out-of-range fiel
         Result.Err { error: e } => {
             assert false
             ClientMessage.Heartbeat { heartbeat: Heartbeat {
-                v: 1u64, r#type: "heartbeat".clone(), worker_id: "w".clone(), connection_epoch: 1u64,
+                v: 2u64, r#type: "heartbeat".clone(), worker_id: "w".clone(), connection_epoch: 1u64,
                 runtime_supported: false, cores: 0u64, mem_gb: 0u64, disk_gb: 0u64, capabilities: Option.None,
             } }
         }
@@ -37,8 +37,8 @@ test "protocol hello parses and rejects malformed, unknown and out-of-range fiel
 
     assert parse_client_message("not json") == Result.Err { error: ProtocolError.Malformed }
     assert parse_client_message("{}") == Result.Err { error: ProtocolError.Malformed }
-    assert parse_client_message("{\"v\":2,\"type\":\"hello\"}") == Result.Err { error: ProtocolError.UnsupportedVersion }
-    assert parse_client_message("{\"v\":1,\"type\":\"bogus\"}") == Result.Err { error: ProtocolError.UnknownType }
+    assert parse_client_message("{\"v\":1,\"type\":\"hello\"}") == Result.Err { error: ProtocolError.UnsupportedVersion }
+    assert parse_client_message("{\"v\":2,\"type\":\"bogus\"}") == Result.Err { error: ProtocolError.UnknownType }
     // Unknown top-level field rejected by strict key validation.
     let unknown: str = hello_text().replace("\"worker_id\":\"worker-1\",", "\"worker_id\":\"worker-1\",\"extra\":1,")
     assert parse_client_message(unknown) == Result.Err { error: ProtocolError.UnknownField }
@@ -60,7 +60,7 @@ test "protocol hello parses and rejects malformed, unknown and out-of-range fiel
 }
 
 test "protocol heartbeat, claim, renew and complete validate strict fields and arrays" {
-    let hb: str = "{\"v\":1,\"type\":\"heartbeat\",\"worker_id\":\"worker-1\",\"connection_epoch\":3,\"runtime_supported\":true,\"cores\":4,\"mem_gb\":8,\"disk_gb\":40,\"capabilities\":null}"
+    let hb: str = "{\"v\":2,\"type\":\"heartbeat\",\"worker_id\":\"worker-1\",\"connection_epoch\":3,\"runtime_supported\":true,\"cores\":4,\"mem_gb\":8,\"disk_gb\":40,\"capabilities\":null}"
     match parse_client_message(hb) {
         Result.Ok { value: ClientMessage.Heartbeat { heartbeat } } => {
             assert heartbeat.connection_epoch == 3u64
@@ -68,22 +68,22 @@ test "protocol heartbeat, claim, renew and complete validate strict fields and a
         }
         _ => assert false,
     }
-    let claim: str = "{\"v\":1,\"type\":\"lease_claim\",\"worker_id\":\"worker-1\",\"connection_epoch\":3,\"lease_seconds\":90}"
+    let claim: str = "{\"v\":2,\"type\":\"lease_claim\",\"worker_id\":\"worker-1\",\"connection_epoch\":3,\"lease_seconds\":90}"
     match parse_client_message(claim) {
         Result.Ok { value: ClientMessage.LeaseClaim { claim: c } } => assert c.lease_seconds == 90u64,
         _ => assert false,
     }
-    let ack: str = "{\"v\":1,\"type\":\"lease_ack\",\"worker_id\":\"worker-1\",\"connection_epoch\":3,\"job_id\":\"job_1\",\"attempt\":1}"
+    let ack: str = "{\"v\":2,\"type\":\"lease_ack\",\"worker_id\":\"worker-1\",\"connection_epoch\":3,\"job_id\":\"job_1\",\"attempt\":1}"
     match parse_client_message(ack) {
         Result.Ok { value: ClientMessage.LeaseAck { ack: a } } => assert a.attempt == 1u64,
         _ => assert false,
     }
-    let start: str = "{\"v\":1,\"type\":\"lease_start\",\"worker_id\":\"worker-1\",\"connection_epoch\":3,\"job_id\":\"job_1\",\"attempt\":1}"
+    let start: str = "{\"v\":2,\"type\":\"lease_start\",\"worker_id\":\"worker-1\",\"connection_epoch\":3,\"job_id\":\"job_1\",\"attempt\":1}"
     match parse_client_message(start) {
         Result.Ok { value: ClientMessage.LeaseStart { start: s } } => assert s.job_id == "job_1",
         _ => assert false,
     }
-    let complete: str = "{\"v\":1,\"type\":\"lease_complete\",\"worker_id\":\"worker-1\",\"connection_epoch\":3,\"job_id\":\"job_1\",\"attempt\":1,\"outcome\":\"failed\",\"error_class\":\"sandbox_failed\"}"
+    let complete: str = "{\"v\":2,\"type\":\"lease_complete\",\"worker_id\":\"worker-1\",\"connection_epoch\":3,\"job_id\":\"job_1\",\"attempt\":1,\"outcome\":\"failed\",\"error_class\":\"sandbox_failed\"}"
     match parse_client_message(complete) {
         Result.Ok { value: ClientMessage.LeaseComplete { complete: c } } => {
             assert c.outcome == "failed"
@@ -106,12 +106,12 @@ test "protocol heartbeat, claim, renew and complete validate strict fields and a
     let refs: str = ""
     for _i: u64 in 0u64..64u64 { refs = "${refs}{\"job_id\":\"job_1\",\"attempt\":1}," }
     let trimmed: str = refs[0u64..refs.len() - 1u64].clone()
-    let renew_ok: str = "{\"v\":1,\"type\":\"lease_renew\",\"worker_id\":\"worker-1\",\"connection_epoch\":3,\"leases\":[${trimmed}],\"lease_seconds\":90}"
+    let renew_ok: str = "{\"v\":2,\"type\":\"lease_renew\",\"worker_id\":\"worker-1\",\"connection_epoch\":3,\"leases\":[${trimmed}],\"lease_seconds\":90}"
     match parse_client_message(renew_ok) {
         Result.Ok { value: ClientMessage.LeaseRenew { renew: r } } => assert r.leases.len() == 64u64,
         _ => assert false,
     }
-    let renew_too_many: str = "{\"v\":1,\"type\":\"lease_renew\",\"worker_id\":\"worker-1\",\"connection_epoch\":3,\"leases\":[${trimmed},{\"job_id\":\"job_1\",\"attempt\":1}],\"lease_seconds\":90}"
+    let renew_too_many: str = "{\"v\":2,\"type\":\"lease_renew\",\"worker_id\":\"worker-1\",\"connection_epoch\":3,\"leases\":[${trimmed},{\"job_id\":\"job_1\",\"attempt\":1}],\"lease_seconds\":90}"
     assert parse_client_message(renew_too_many) == Result.Err { error: ProtocolError.TooManyLeases }
 
     // Capability cap is 256.
@@ -120,7 +120,7 @@ test "protocol heartbeat, claim, renew and complete validate strict fields and a
         caps = "${caps}{\"kind\":\"provider\",\"name\":\"p${caps.len()}\",\"status\":\"ready\"},"
     }
     let caps_trimmed: str = caps[0u64..caps.len() - 1u64].clone()
-    let hello_many: str = "{\"v\":1,\"type\":\"hello\",\"worker_id\":\"w\",\"worker_version\":\"v\",\"opencode_image\":\"\",\"runtime_supported\":false,\"cores\":1,\"mem_gb\":1,\"disk_gb\":1,\"capabilities\":[${caps_trimmed}],\"active_leases\":[]}"
+    let hello_many: str = "{\"v\":2,\"type\":\"hello\",\"worker_id\":\"w\",\"worker_version\":\"v\",\"opencode_image\":\"\",\"runtime_supported\":false,\"cores\":1,\"mem_gb\":1,\"disk_gb\":1,\"capabilities\":[${caps_trimmed}],\"active_leases\":[]}"
     assert parse_client_message(hello_many) == Result.Err { error: ProtocolError.TooManyCapabilities }
 }
 
