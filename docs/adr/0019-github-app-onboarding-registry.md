@@ -96,7 +96,7 @@ stored, returned or logged in the control plane.
   performed in this slice: a future audited GitHub API/KMS verification step must turn a
   pending claim into an active `installed` binding, and nothing in this slice marks a
   callback's installation_id verified.
-- **HTTP routes (32 -> 37 after the hosted UI routes; five routes added) in `src/http_api.blood`/`src/http_service.blood`.** All workspace
+- **HTTP routes (34 -> 39 after hosted UI and budget routes; five routes added, ids 34-38) in `src/http_api.blood`/`src/http_service.blood`.** All workspace
   routes require a live console session and reuse `authorize` membership context (non-member or
   unknown workspace `404`), owner-only for mutating routes (`403` non-owner), same-origin
   `Origin` (`403`) and JSON `Content-Type` (`415`) plus handler body caps (`413`):
@@ -130,12 +130,12 @@ stored, returned or logged in the control plane.
 
 ## Verification
 
-Offline Blood tests (`./scripts/gates.sh`, 347 tests total): `src/github_apps_verify.blood` 4
+Offline Blood tests (`./scripts/gates.sh`, 352 tests total): `src/github_apps_verify.blood` 4
 tests (hosted env config/IDs/slugs/refs/URL rules, install state digest/cookie/URL/callback
 strict query parsing, deterministic per-role manifests with no secret fields, strict
 registration body allowlist and metadata views) and `src/github_apps_store_verify.blood` 2 tests
 (parameterized workspace-scoped metadata-only SQL and transactional lock/consume/conflict
-ordering). `src/http_service_verify.blood` route table updated to 37 routes. Schema harness
+ordering). `src/http_service_verify.blood` route table updated to 39 routes. Schema harness
 `scripts/testing/postgres_schema.py` applies `0001`-`0007` and passes 24 checks (31 tables,
 361 required columns, pending/active semantics, strict ref backstop, unique workspace/app id,
 unique active installation and cascades). `scripts/testing/postgres_github_apps.py` creates a
@@ -150,4 +150,4 @@ behaviour with no partial writes or lockout, pending-self-host update, metadata-
 refs, logs and DB scans with no raw state/PEM/sentinel values, and temp-schema cleanup. It runs in the required CI `postgres`
 job. Protected gate changes (`.github/workflows/ci.yml`, `scripts/ci/check_rules.py`,
 `scripts/ci/test_check_rules.py`) require human owner approval on the current head
-(`ADR-0008`/`INV-GATE-1`/`R-14`); the merge guard does not enforce gate-file owner approval.
+(`ADR-0008`/`INV-GATE-1`/`R-14`); the merge guard enforces human owner approval on the exact current head.

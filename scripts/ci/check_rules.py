@@ -662,7 +662,31 @@ def check_agent_flow(root: Path) -> list[Violation]:
         for check_name in REQUIRED_CHECK_NAMES:
             if f'"{check_name}"' not in guard:
                 out.append(Violation("R-10", guard_rel, 1, f"must require check `{check_name}`"))
-        for marker in ('"needs-fix"', "authorAssociation", "Rules impact:", "MALFORMED"):
+        for marker in (
+            '"needs-fix"',
+            "authorAssociation",
+            "Rules impact:",
+            "MALFORMED",
+            "PROTECTED_PATH_PATTERNS",
+            "scripts/testing/**",
+            "Owner approval for the protected gate-file change on",
+            "OWNER_APPROVAL_LINE",
+            "previous_filename",
+            "changedFiles",
+            "weftybot",
+            "createdAt",
+            "updatedAt",
+            "created_at",
+            "updated_at",
+            "issues/{number}/comments",
+            "author_association",
+            "includesCreatedEdit",
+            "collaborators",
+            "OWNER_LOGINS",
+            "hkd987",
+            "cannot self-approve",
+            "stale/conflicting owner-approval",
+        ):
             if marker not in guard:
                 out.append(Violation("R-10", guard_rel, 1, f"must enforce `{marker}`"))
     guard_tests_rel = "scripts/agents/test_merge_pr.py"
@@ -681,6 +705,31 @@ def check_agent_flow(root: Path) -> list[Violation]:
             "test_empty_rules_impact_line_blocks_merge",
             "test_unsigned_newer_block_blocks_merge",
             "test_changed_signature_newer_block_blocks_merge",
+            "test_protected_file_without_owner_approval_blocks",
+            "test_owner_approval_on_current_head_passes",
+            "test_stale_owner_approval_blocks",
+            "test_owner_approval_from_bot_login_blocks",
+            "test_owner_approval_from_untrusted_author_blocks",
+            "test_truncated_file_list_fails_closed",
+            "test_multiple_protected_files_and_rename_delete",
+            "test_merge_guard_itself_is_protected",
+            "test_owner_approval_refusal_suffixes_block",
+            "test_owner_approval_indented_or_quoted_blocks",
+            "test_edited_owner_approval_comment_blocks",
+            "test_owner_approval_requires_write_permission",
+            "test_stale_approval_with_current_review_blocks",
+            "test_missing_changed_files_count_fails_closed",
+            "test_testing_scripts_are_protected",
+            "test_fetch_state_permission_failure_fails_closed",
+            "test_fetch_state_permission_403_fails_closed",
+            "test_real_github_rest_comment_shape_end_to_end_allows_owner_authored_pr",
+            "test_real_rest_comment_edit_updated_at_later_blocks_end_to_end",
+            "test_stale_approval_comment_blocks_later_head_until_deleted",
+            "test_owner_admin_self_approval_with_member_association_end_to_end",
+            "test_non_owner_member_self_approval_blocks",
+            "test_non_admin_owner_login_self_approval_blocks",
+            "test_fetch_state_non_object_comment_entry_fails_closed",
+            "test_rest_untrusted_author_with_rest_shape_blocks",
         ):
             if required_test not in guard_tests:
                 out.append(

@@ -132,6 +132,24 @@ MINIMAL_FILES = {
         'RULES_IMPACT = "Rules impact:"\n'
         'ASSOCIATION = "authorAssociation"\n'
         'MALFORMED = "MALFORMED"\n'
+        "PROTECTED_PATH_PATTERNS = ()\n"
+        'OWNER_APPROVAL_PREFIX = "Owner approval for the protected gate-file change on `"\n'
+        'NON_HUMAN_LOGINS = frozenset({"weftybot"})\n'
+        'PREVIOUS = "previous_filename"\n'
+        'CHANGED = "changedFiles"\n'
+        'TESTING = "scripts/testing/**"\n'
+        'OWNER_APPROVAL_LINE = "strict"\n'
+        'CREATED = "createdAt"\n'
+        'UPDATED = "updatedAt"\n'
+        'CREATED_SNAKE = "created_at"\n'
+        'UPDATED_SNAKE = "updated_at"\n'
+        'COMMENTS_API = "issues/{number}/comments"\n'
+        'ASSOC_SNAKE = "author_association"\n'
+        'EDITED = "includesCreatedEdit"\n'
+        'PERM = "collaborators"\n'
+        'OWNER_LOGINS = "hkd987"\n'
+        'SELF = "cannot self-approve"\n'
+        'STALE = "stale/conflicting owner-approval"\n'
     ),
     "scripts/agents/test_merge_pr.py": (
         "# SPDX-License-Identifier: FSL-1.1-ALv2\n"
@@ -145,6 +163,31 @@ MINIMAL_FILES = {
         "def test_empty_rules_impact_line_blocks_merge(): pass\n"
         "def test_unsigned_newer_block_blocks_merge(): pass\n"
         "def test_changed_signature_newer_block_blocks_merge(): pass\n"
+        "def test_protected_file_without_owner_approval_blocks(): pass\n"
+        "def test_owner_approval_on_current_head_passes(): pass\n"
+        "def test_stale_owner_approval_blocks(): pass\n"
+        "def test_owner_approval_from_bot_login_blocks(): pass\n"
+        "def test_owner_approval_from_untrusted_author_blocks(): pass\n"
+        "def test_truncated_file_list_fails_closed(): pass\n"
+        "def test_multiple_protected_files_and_rename_delete(): pass\n"
+        "def test_merge_guard_itself_is_protected(): pass\n"
+        "def test_owner_approval_refusal_suffixes_block(): pass\n"
+        "def test_owner_approval_indented_or_quoted_blocks(): pass\n"
+        "def test_edited_owner_approval_comment_blocks(): pass\n"
+        "def test_owner_approval_requires_write_permission(): pass\n"
+        "def test_stale_approval_with_current_review_blocks(): pass\n"
+        "def test_missing_changed_files_count_fails_closed(): pass\n"
+        "def test_testing_scripts_are_protected(): pass\n"
+        "def test_fetch_state_permission_failure_fails_closed(): pass\n"
+        "def test_fetch_state_permission_403_fails_closed(): pass\n"
+        "def test_real_github_rest_comment_shape_end_to_end_allows_owner_authored_pr(): pass\n"
+        "def test_real_rest_comment_edit_updated_at_later_blocks_end_to_end(): pass\n"
+        "def test_stale_approval_comment_blocks_later_head_until_deleted(): pass\n"
+        "def test_owner_admin_self_approval_with_member_association_end_to_end(): pass\n"
+        "def test_non_owner_member_self_approval_blocks(): pass\n"
+        "def test_non_admin_owner_login_self_approval_blocks(): pass\n"
+        "def test_fetch_state_non_object_comment_entry_fails_closed(): pass\n"
+        "def test_rest_untrusted_author_with_rest_shape_blocks(): pass\n"
     ),
     ".opencode/agents/reviewer.md": REVIEWER,
     ".opencode/agents/qa.md": QA,
@@ -758,6 +801,67 @@ class CheckRulesTests(unittest.TestCase):
             "test_needs_fix_label_blocks_merge", "test_removed"
         )
         self.assertIn("R-10", rule_ids({"scripts/agents/test_merge_pr.py": bad}))
+
+    def test_r10_merge_guard_must_enforce_gate_file_owner_approval(self) -> None:
+        removed_markers = (
+            "PROTECTED_PATH_PATTERNS",
+            "scripts/testing/**",
+            "Owner approval for the protected gate-file change on",
+            "OWNER_APPROVAL_LINE",
+            "previous_filename",
+            "changedFiles",
+            "weftybot",
+            "createdAt",
+            "updatedAt",
+            "created_at",
+            "updated_at",
+            "issues/{number}/comments",
+            "author_association",
+            "includesCreatedEdit",
+            "collaborators",
+            "OWNER_LOGINS",
+            "hkd987",
+            "cannot self-approve",
+            "stale/conflicting owner-approval",
+        )
+        for marker in removed_markers:
+            with self.subTest(marker=marker):
+                guard = MINIMAL_FILES["scripts/agents/merge_pr.py"].replace(marker, "removed")
+                self.assertIn("R-10", rule_ids({"scripts/agents/merge_pr.py": guard}))
+
+    def test_r10_merge_guard_needs_gate_approval_regression_tests(self) -> None:
+        for test_name in (
+            "test_protected_file_without_owner_approval_blocks",
+            "test_owner_approval_on_current_head_passes",
+            "test_stale_owner_approval_blocks",
+            "test_owner_approval_from_bot_login_blocks",
+            "test_owner_approval_from_untrusted_author_blocks",
+            "test_truncated_file_list_fails_closed",
+            "test_multiple_protected_files_and_rename_delete",
+            "test_merge_guard_itself_is_protected",
+            "test_owner_approval_refusal_suffixes_block",
+            "test_owner_approval_indented_or_quoted_blocks",
+            "test_edited_owner_approval_comment_blocks",
+            "test_owner_approval_requires_write_permission",
+            "test_stale_approval_with_current_review_blocks",
+            "test_missing_changed_files_count_fails_closed",
+            "test_testing_scripts_are_protected",
+            "test_fetch_state_permission_failure_fails_closed",
+            "test_fetch_state_permission_403_fails_closed",
+            "test_real_github_rest_comment_shape_end_to_end_allows_owner_authored_pr",
+            "test_real_rest_comment_edit_updated_at_later_blocks_end_to_end",
+            "test_stale_approval_comment_blocks_later_head_until_deleted",
+            "test_owner_admin_self_approval_with_member_association_end_to_end",
+            "test_non_owner_member_self_approval_blocks",
+            "test_non_admin_owner_login_self_approval_blocks",
+            "test_fetch_state_non_object_comment_entry_fails_closed",
+            "test_rest_untrusted_author_with_rest_shape_blocks",
+        ):
+            with self.subTest(test_name=test_name):
+                bad = MINIMAL_FILES["scripts/agents/test_merge_pr.py"].replace(
+                    test_name, "test_removed"
+                )
+                self.assertIn("R-10", rule_ids({"scripts/agents/test_merge_pr.py": bad}))
 
     def test_r12_rules_doc_must_define_all_rule_ids(self) -> None:
         self.assertIn("R-12", rule_ids({"RULES.md": "# Rules\n"}))

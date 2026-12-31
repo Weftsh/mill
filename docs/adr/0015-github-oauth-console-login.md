@@ -141,4 +141,4 @@ HTTPS terminated at Caddy/nginx/Cloudflare (`R-13`).
   tests (tests use loopback HTTP mock GitHub and loopback Postgres with SSL off). This slice changes
   protected gate files (`.github/workflows/ci.yml` postgres step, `scripts/ci/check_rules.py`
   pinned digest) and requires human owner approval on the current head under `ADR-0008`,
-  `INV-GATE-1` and `R-14`; the merge guard does not itself enforce gate-file owner approval.
+  `INV-GATE-1` and `R-14`; the merge guard enforces gate-file owner approval on the exact current head.

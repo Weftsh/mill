@@ -9,12 +9,14 @@ test "http_service registers health, configurable hook path, jobs, Stripe webhoo
     let b: http.RouterBuilder = http.RouterBuilder.new()
     build_routes(mut b, "/api/job-hook")?
     let router: http.Router = b.compile()?
-    assert http.Router.len(router) == 37u64
+    assert http.Router.len(router) == 39u64
 
     let custom: http.RouterBuilder = http.RouterBuilder.new()
     build_routes(mut custom, "/hooks/github")?
     let custom_router: http.Router = custom.compile()?
-    assert http.Router.len(custom_router) == 37u64
+    assert http.Router.len(custom_router) == 39u64
+    assert mill.console_read.BUDGETS_PATTERN == "/api/workspaces/{id}/budgets"
+    assert mill.console_web.WORKSPACE_BUDGETS_PATTERN == "/w/{id}/budgets"
 }
 
 test "http_service responses and logs are metadata-only" {
@@ -61,11 +63,12 @@ test "http_service responses and logs are metadata-only" {
     assert ROUTE_BILLING == 27u32 && ROUTE_BILLING_SUCCESS == 28u32
     assert ROUTE_BILLING_CANCEL == 29u32 && ROUTE_CONSOLE_CSS == 30u32
     assert ROUTE_CONSOLE_JS == 31u32
-    assert ROUTE_API_WORKSPACE_GITHUB_APPS == 32u32
-    assert ROUTE_API_WORKSPACE_GITHUB_MANIFEST == 33u32
-    assert ROUTE_API_WORKSPACE_GITHUB_APP == 34u32
-    assert ROUTE_API_WORKSPACE_GITHUB_APP_INSTALL == 35u32
-    assert ROUTE_GITHUB_APP_INSTALL_CALLBACK == 36u32
+    assert ROUTE_API_WORKSPACE_BUDGETS == 32u32 && ROUTE_WORKSPACE_BUDGETS_PAGE == 33u32
+    assert ROUTE_API_WORKSPACE_GITHUB_APPS == 34u32
+    assert ROUTE_API_WORKSPACE_GITHUB_MANIFEST == 35u32
+    assert ROUTE_API_WORKSPACE_GITHUB_APP == 36u32
+    assert ROUTE_API_WORKSPACE_GITHUB_APP_INSTALL == 37u32
+    assert ROUTE_GITHUB_APP_INSTALL_CALLBACK == 38u32
     assert mill.http_api.API_WORKSPACE_GITHUB_APPS_PATTERN == "/api/workspaces/{id}/github/apps"
     assert mill.http_api.API_WORKSPACE_GITHUB_MANIFEST_PATTERN == "/api/workspaces/{id}/github/apps/manifest"
     assert mill.http_api.API_WORKSPACE_GITHUB_APP_PATTERN == "/api/workspaces/{id}/github/apps/{role}"
@@ -95,6 +98,7 @@ test "http_service responses and logs are metadata-only" {
         http.Body.Text(text) => assert text.contains("\"error\":\"portal_failed\""),
         _ => assert false,
     }
+
     for code in ["github_apps_config", "hosted_apps_only", "app_not_distinct", "app_installed", "app_not_registered", "installation_in_use"] {
         let r: http.Response = error_response_code(409u16, code.clone())
         match r.body {

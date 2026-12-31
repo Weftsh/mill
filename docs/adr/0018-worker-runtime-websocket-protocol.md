@@ -144,7 +144,7 @@ adapter, credential broker or environment profile runner.
 
 ## Verification
 
-Offline Blood tests (`./scripts/gates.sh`, 347 tests total on this branch): `src/worker_verify.blood` 5,
+Offline Blood tests (`./scripts/gates.sh`, 352 tests total including console/budget and GitHub App registry/credential tests): `src/worker_verify.blood` 5,
 `src/worker_store_verify.blood` 2, `src/worker_gateway_verify.blood` 3,
 `src/worker_shim_verify.blood` 6, `src/worker_it_verify.blood` 1 cover strict protocol parsing,
 digest/domain separation, config fail-closed/loopback rules, session lease phases/claim
@@ -184,5 +184,5 @@ production non-loopback Postgres wiring and gateway TLS-termination deployment; 
 gateway expiry-sweep scheduling (manual/shared `worker_it` today); rate limiting and real worker
 heartbeat/scheduler service beyond the 90s freshness check. Protected gate
 changes (`.github/workflows/ci.yml`, `scripts/ci/check_rules.py`,
-`scripts/ci/test_check_rules.py`) require human owner approval on the current head
-(`ADR-0008`/`INV-GATE-1`/`R-14`); the merge guard does not enforce that approval.
+`scripts/ci/test_check_rules.py`) require human owner approval on the exact current head
+(`ADR-0008`/`INV-GATE-1`/`R-14`), enforced by `scripts/agents/merge_pr.py`.

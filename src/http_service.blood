@@ -55,11 +55,13 @@ pub const ROUTE_BILLING_SUCCESS: u32 = 28u32
 pub const ROUTE_BILLING_CANCEL: u32 = 29u32
 pub const ROUTE_CONSOLE_CSS: u32 = 30u32
 pub const ROUTE_CONSOLE_JS: u32 = 31u32
-pub const ROUTE_API_WORKSPACE_GITHUB_APPS: u32 = 32u32
-pub const ROUTE_API_WORKSPACE_GITHUB_MANIFEST: u32 = 33u32
-pub const ROUTE_API_WORKSPACE_GITHUB_APP: u32 = 34u32
-pub const ROUTE_API_WORKSPACE_GITHUB_APP_INSTALL: u32 = 35u32
-pub const ROUTE_GITHUB_APP_INSTALL_CALLBACK: u32 = 36u32
+pub const ROUTE_API_WORKSPACE_BUDGETS: u32 = 32u32
+pub const ROUTE_WORKSPACE_BUDGETS_PAGE: u32 = 33u32
+pub const ROUTE_API_WORKSPACE_GITHUB_APPS: u32 = 34u32
+pub const ROUTE_API_WORKSPACE_GITHUB_MANIFEST: u32 = 35u32
+pub const ROUTE_API_WORKSPACE_GITHUB_APP: u32 = 36u32
+pub const ROUTE_API_WORKSPACE_GITHUB_APP_INSTALL: u32 = 37u32
+pub const ROUTE_GITHUB_APP_INSTALL_CALLBACK: u32 = 38u32
 
 /// Single metadata-only log line shape: no token, URL, headers, body or payload fields.
 pub fn log_line(route: u32, status: u16) -> str {
@@ -165,6 +167,7 @@ pub fn build_routes(mut b: http.RouterBuilder, hook_path: str) fails { http.Rout
     b.add(http.Method.Get, mill.console_read.SERVERS_PATTERN, ROUTE_API_WORKSPACE_SERVERS)?
     b.add(http.Method.Get, mill.console_read.USAGE_PATTERN, ROUTE_API_WORKSPACE_USAGE)?
     b.add(http.Method.Get, mill.console_read.OVERVIEW_PATTERN, ROUTE_API_WORKSPACE_OVERVIEW)?
+    b.add(http.Method.Get, mill.console_read.BUDGETS_PATTERN, ROUTE_API_WORKSPACE_BUDGETS)?
     b.add(http.Method.Get, mill.console_web.HOME_PATH, ROUTE_HOME)?
     b.add(http.Method.Get, mill.console_web.WORKSPACES_PATH, ROUTE_WORKSPACES_PAGE)?
     b.add(http.Method.Get, mill.console_web.WORKSPACE_OVERVIEW_PATTERN, ROUTE_WORKSPACE_OVERVIEW_PAGE)?
@@ -172,6 +175,7 @@ pub fn build_routes(mut b: http.RouterBuilder, hook_path: str) fails { http.Rout
     b.add(http.Method.Get, mill.console_web.WORKSPACE_JOBS_PATTERN, ROUTE_WORKSPACE_JOBS_PAGE)?
     b.add(http.Method.Get, mill.console_web.WORKSPACE_SERVERS_PATTERN, ROUTE_WORKSPACE_SERVERS_PAGE)?
     b.add(http.Method.Get, mill.console_web.WORKSPACE_USAGE_PATTERN, ROUTE_WORKSPACE_USAGE_PAGE)?
+    b.add(http.Method.Get, mill.console_web.WORKSPACE_BUDGETS_PATTERN, ROUTE_WORKSPACE_BUDGETS_PAGE)?
     b.add(http.Method.Get, mill.console_web.WORKSPACE_BILLING_PATTERN, ROUTE_WORKSPACE_BILLING_PAGE)?
     b.add(http.Method.Get, mill.console_web.BILLING_PATH, ROUTE_BILLING)?
     b.add(http.Method.Get, mill.console_web.BILLING_SUCCESS_PATH, ROUTE_BILLING_SUCCESS)?
@@ -1300,6 +1304,33 @@ priv fn store_console_overview(
     outcome
 }
 
+priv fn store_console_budgets(
+    cfg: mill.http_api.ServiceConfig,
+    workspace_id: str,
+    project_id: Option<str>,
+) -> Option<Option<mill.console_read.BudgetsResponse>> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<Option<mill.console_read.BudgetsResponse>> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let body: Option<mill.console_read.BudgetsResponse> =
+            mill.console_read_store.budgets(mut conn, workspace_id.clone(), project_id.clone())?
+        Option.Some { value: body }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
 priv fn handle_api_workspace_projects(
     cfg: mill.http_api.ServiceConfig,
     req: http.Request,
@@ -1425,6 +1456,32 @@ priv fn handle_api_workspace_overview(
         Option.Some { value: Option.None } => error_response(404u16),
         Option.Some { value: Option.Some { value: body } } => {
             if !mill.console_read.overview_response_ok(body) { return error_response(503u16) }
+            json_response(200u16, body)
+        }
+    }
+}
+
+priv fn handle_api_workspace_budgets(
+    cfg: mill.http_api.ServiceConfig,
+    req: http.Request,
+) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let workspace_id: str = match authorize_console_workspace(cfg.clone(), req) {
+        Result.Ok { value } => value,
+        Result.Err { error: status } => return error_response(status),
+    }
+    let .Some { value: query } = request_query(req) else { return error_response(400u16) }
+    let parsed: mill.console_read.BudgetsQuery = match mill.console_read.parse_budgets_query(query) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => return error_response(400u16),
+    }
+    match store_console_budgets(cfg, workspace_id, parsed.project_id) {
+        Option.None => error_response(503u16),
+        Option.Some { value: Option.None } => error_response(404u16),
+        Option.Some { value: Option.Some { value: body } } => {
+            if !mill.console_read.budgets_response_ok(body) { return error_response(503u16) }
             json_response(200u16, body)
         }
     }
@@ -1639,6 +1696,34 @@ priv fn handle_workspace_usage_page(
                 return html_error_response(503u16)
             }
             html_response(200u16, mill.console_web.usage_page(context.workspace, parsed, body))
+        }
+    }
+}
+
+priv fn handle_workspace_budgets_page(
+    cfg: mill.http_api.ServiceConfig,
+    req: http.Request,
+) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let context: WorkspacePageContext = match authorize_console_workspace_page(cfg.clone(), req) {
+        Result.Ok { value } => value,
+        Result.Err { error: status } => return html_error_response(status),
+    }
+    let .Some { value: query } = request_query(req) else { return html_error_response(400u16) }
+    let parsed: mill.console_read.BudgetsQuery = match mill.console_read.parse_budgets_page_query(query) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => return html_error_response(400u16),
+    }
+    match store_console_budgets(cfg, context.workspace.id.clone(), parsed.project_id.clone()) {
+        Option.None => html_error_response(503u16),
+        Option.Some { value: Option.None } => html_error_response(404u16),
+        Option.Some { value: Option.Some { value: body } } => {
+            if !mill.console_read.budgets_response_ok(body) {
+                return html_error_response(503u16)
+            }
+            html_response(200u16, mill.console_web.budgets_page(context.workspace, parsed, body))
         }
     }
 }
@@ -2228,6 +2313,7 @@ layer ControlPlaneApp(move cfg: mill.http_api.ServiceConfig): http.App needs {
             ROUTE_API_WORKSPACE_SERVERS => handle_api_workspace_servers(cfg, req),
             ROUTE_API_WORKSPACE_USAGE => handle_api_workspace_usage(cfg, req),
             ROUTE_API_WORKSPACE_OVERVIEW => handle_api_workspace_overview(cfg, req),
+            ROUTE_API_WORKSPACE_BUDGETS => handle_api_workspace_budgets(cfg, req),
             ROUTE_HOME => handle_home(cfg, req),
             ROUTE_WORKSPACES_PAGE => handle_workspaces_page(cfg, req),
             ROUTE_WORKSPACE_OVERVIEW_PAGE => handle_workspace_overview_page(cfg, req),
@@ -2235,17 +2321,18 @@ layer ControlPlaneApp(move cfg: mill.http_api.ServiceConfig): http.App needs {
             ROUTE_WORKSPACE_JOBS_PAGE => handle_workspace_jobs_page(cfg, req),
             ROUTE_WORKSPACE_SERVERS_PAGE => handle_workspace_servers_page(cfg, req),
             ROUTE_WORKSPACE_USAGE_PAGE => handle_workspace_usage_page(cfg, req),
+            ROUTE_WORKSPACE_BUDGETS_PAGE => handle_workspace_budgets_page(cfg, req),
+            ROUTE_API_WORKSPACE_GITHUB_APPS => handle_api_workspace_github_apps(cfg, req),
+            ROUTE_API_WORKSPACE_GITHUB_MANIFEST => handle_api_workspace_github_manifest(cfg, req),
+            ROUTE_API_WORKSPACE_GITHUB_APP => handle_api_workspace_github_app_register(cfg, req),
+            ROUTE_API_WORKSPACE_GITHUB_APP_INSTALL => handle_api_workspace_github_app_install(cfg, req),
+            ROUTE_GITHUB_APP_INSTALL_CALLBACK => handle_github_app_install_callback(cfg, req),
             ROUTE_WORKSPACE_BILLING_PAGE => handle_workspace_billing_page(cfg, req),
             ROUTE_BILLING => html_response(200u16, mill.console_web.billing_landing_page()),
             ROUTE_BILLING_SUCCESS => html_response(200u16, mill.console_web.billing_success_page()),
             ROUTE_BILLING_CANCEL => html_response(200u16, mill.console_web.billing_cancel_page()),
             ROUTE_CONSOLE_CSS => console_css_response(),
             ROUTE_CONSOLE_JS => console_js_response(),
-            ROUTE_API_WORKSPACE_GITHUB_APPS => handle_api_workspace_github_apps(cfg, req),
-            ROUTE_API_WORKSPACE_GITHUB_MANIFEST => handle_api_workspace_github_manifest(cfg, req),
-            ROUTE_API_WORKSPACE_GITHUB_APP => handle_api_workspace_github_app_register(cfg, req),
-            ROUTE_API_WORKSPACE_GITHUB_APP_INSTALL => handle_api_workspace_github_app_install(cfg, req),
-            ROUTE_GITHUB_APP_INSTALL_CALLBACK => handle_github_app_install_callback(cfg, req),
             _ => error_response(404u16),
         }
         std.sys.Stdio.eprintln(log_line(route, response.status))
