@@ -67,7 +67,6 @@ failed chain insert, replay, ignored payload values, PR intake and the head-of-l
 
 - Configuration rows cannot be deleted from the console (a tier list can be emptied).
 - Per-stage overrides and escalation targets (`TRD-06` step 8) are not stored.
-- A budget-blocked head job, or a configured job whose environment profile refs are invalid,
-  still blocks the jobs behind it.
-- Claim requires every chain entry to be ready on one server.
+- A configured job whose environment profile refs are invalid still blocks the jobs behind it.
+  Budget-blocked head jobs and the every-entry chain requirement are resolved by `ADR-0029`.
 - Jobs accepted before configuration existed are not backfilled.

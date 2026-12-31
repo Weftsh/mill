@@ -112,6 +112,24 @@ test "worker store lock order, fencing, claim eligibility and slot accounting ar
     assert SQL_SELECT_CLAIM_JOB.contains("rem.approval_sha")
     assert SQL_SELECT_CLAIM_JOB.contains("rem.cache_key")
     assert SQL_LOCK_CLAIM_PROJECT.contains("FOR NO KEY UPDATE")
+}
+
+test "claim scan is keyset-ordered, bounded and skips a blocked project's larger requests" {
+    assert MAX_CLAIM_CANDIDATES == 32u64
+    // The cursor is the ORDER BY key, so a later pick can only move forward in that order.
+    assert SQL_SELECT_CLAIM_JOB.contains(", j.queued_at, j.id) > ($4::int, $5::int, $6::timestamptz, $7)")
+    assert SQL_SELECT_CLAIM_JOB.contains("split_part(blocked.entry, ' ', 1) = j.project_id")
+    assert SQL_SELECT_CLAIM_JOB.contains("j.budget_reserve_micro_usd >= split_part(blocked.entry, ' ', 2)::bigint")
+    assert SQL_SELECT_CLAIM_JOB.contains("LIMIT 1 FOR UPDATE OF j SKIP LOCKED")
+}
+
+test "claim needs one ready chain entry, not every entry" {
+    // A job with no chain passes; otherwise some entry has both capabilities ready.
+    assert SQL_SELECT_CLAIM_JOB.contains("AND (NOT EXISTS (SELECT 1 FROM job_model_chain jmc")
+    assert SQL_SELECT_CLAIM_JOB.contains("OR EXISTS (SELECT 1 FROM job_model_chain jmc")
+    assert !SQL_SELECT_CLAIM_JOB.contains("OR NOT EXISTS")
+    assert SQL_CLAIM_MODEL_CHAIN.contains("c.server_id = $4 AND c.kind = 'provider' AND c.name = jmc.provider AND c.status = 'ready'")
+    assert SQL_CLAIM_MODEL_CHAIN.contains("c.server_id = $4 AND c.kind = 'model' AND c.name = jmc.model AND c.status = 'ready'")
     assert SQL_CLAIM_PROJECT_REFS.contains("jsonb_each_text")
     assert SQL_CLAIM_PROJECT_REFS.contains("LIMIT 65")
     assert SQL_CLAIM_TOKEN_CONFIG.contains("review_token_configured")

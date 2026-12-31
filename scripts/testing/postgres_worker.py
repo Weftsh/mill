@@ -2551,9 +2551,9 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 expected_reason="empty",
             )
             blocked_claim_case(
-                "model chain entry without ready provider/model capability blocks claim",
+                "model chain with no entry ready on both provider and model blocks claim",
                 "chaincap",
-                job_kwargs={"chain": [("stub-provider", "stub-model"), ("missing-provider", "missing-model")]},
+                job_kwargs={"chain": [("stub-provider", "missing-model"), ("missing-provider", "stub-model")]},
                 project_kwargs={"daily_hard": 100000, "monthly_hard": 1000000},
                 expected_reason="empty",
             )
@@ -2854,6 +2854,240 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 f"granted={granted_job} res={granted_res}",
             )
             ws_conc1.close(); ws_conc2.close()
+
+            # --- Skip over-budget candidates; any ready chain entry (ADR-0029) ---
+            ws_sk, ack_sk = hello_session(port, "srv_bgt1", CRED_BGT1, "worker-skip",
+                                          runtime_supported=True, caps=bgt_caps)
+            epoch_sk = int(ack_sk["connection_epoch"])
+            # After hello: it expires the previous section's lease, which requeues that job.
+            run_sql("UPDATE job SET hold = true WHERE workspace_id = 'ws_b';")
+
+            def sk_job(job_id: str, proj: str, repo: str, *, age: int, amount: int | None = 100,
+                       **kwargs: Any) -> None:
+                seed_job(job_id, workspace="ws_b", project=proj, repo=repo, queued_offset=age,
+                         budget_reserve_micro_usd=amount, **kwargs)
+
+            def untouched(*projects: str) -> bool:
+                names = ",".join(f"'{p}'" for p in projects)
+                return all(scalar(sql) == "0" for sql in (
+                    f"SELECT count(*) FROM lease WHERE project_id IN ({names});",
+                    f"SELECT count(*) FROM budget_reservation WHERE project_id IN ({names});",
+                    f"SELECT count(*) FROM budget_period WHERE project_id IN ({names});",
+                    f"SELECT count(*) FROM job_attempt WHERE project_id IN ({names});",
+                    f"SELECT count(*) FROM job WHERE project_id IN ({names}) AND state <> 'queued';",
+                ))
+
+            def slots_of(server_id: str) -> int:
+                return int(scalar(f"SELECT leased_slots FROM server WHERE id = '{server_id}';"))
+
+            def hold_ws_b() -> None:
+                run_sql("UPDATE job SET hold = true WHERE workspace_id = 'ws_b' AND state = 'queued';")
+
+            _w, proj_hb, repo_hb = create_fixture("skiphead", daily_hard=50, monthly_hard=1000000)
+            _w, proj_ok, repo_ok = create_fixture("skipok", daily_hard=1000000, monthly_hard=10000000)
+            sk_job("job_skip_head", proj_hb, repo_hb, age=50, priority="urgent")
+            sk_job("job_skip_ok", proj_ok, repo_ok, age=1)
+            before = slots_of("srv_bgt1")
+            resp = claim(ws_sk, "worker-skip", epoch_sk) or {}
+            record(
+                resp.get("type") == "lease_granted" and resp.get("job_id") == "job_skip_ok"
+                and untouched(proj_hb) and slots_of("srv_bgt1") == before + 1,
+                "over-budget head job is skipped and does not block another project",
+                f"resp={resp}",
+            )
+            complete_granted(ws_sk, "worker-skip", epoch_sk, "job_skip_ok")
+
+            _w, proj_nc, repo_nc = create_fixture("skipnocap", daily_hard=1000000, monthly_hard=10000000)
+            sk_job("job_skip_nocap", proj_nc, repo_nc, age=40, amount=None, stage="merger",
+                   provider="stub-provider", model="stub-model", insert_chain=False)
+            before = slots_of("srv_bgt1")
+            resp = claim(ws_sk, "worker-skip", epoch_sk) or {}
+            record(
+                resp.get("type") == "lease_none" and resp.get("reason") == "budget_blocked"
+                and untouched(proj_hb, proj_nc) and slots_of("srv_bgt1") == before,
+                "claim with only budget-blocked candidates answers budget_blocked with no mutation",
+                f"resp={resp}",
+            )
+
+            sk_job("job_skip_normal", proj_ok, repo_ok, age=30)
+            sk_job("job_skip_urgent", proj_ok, repo_ok, age=2, priority="urgent")
+            resp = claim(ws_sk, "worker-skip", epoch_sk) or {}
+            record(
+                resp.get("job_id") == "job_skip_urgent" and untouched(proj_hb, proj_nc),
+                "urgent claimable job still wins over an older normal one behind a blocked head",
+                f"resp={resp}",
+            )
+            complete_granted(ws_sk, "worker-skip", epoch_sk, "job_skip_urgent")
+            hold_ws_b()
+
+            # A paused project's backlog (more jobs than the candidate bound) costs one candidate.
+            _w, proj_bl, repo_bl = create_fixture("skipbacklog", daily_hard=200, monthly_hard=1000000)
+            for i in range(40):
+                sk_job(f"job_backlog_{i:02d}", proj_bl, repo_bl, age=500 - i, amount=300)
+            sk_job("job_backlog_small", proj_bl, repo_bl, age=20, amount=150)
+            resp = claim(ws_sk, "worker-skip", epoch_sk) or {}
+            record(
+                resp.get("job_id") == "job_backlog_small"
+                and scalar(f"SELECT count(*) FROM lease WHERE project_id = '{proj_bl}';") == "1",
+                "a blocked backlog does not use up the bound, and a smaller request of that project still fits",
+                f"resp={resp}",
+            )
+            complete_granted(ws_sk, "worker-skip", epoch_sk, "job_backlog_small")
+            hold_ws_b()
+
+            # The bound: 32 blocked projects ahead of a claimable job.
+            bound_projects = []
+            for i in range(32):
+                _w, proj_b, repo_b = create_fixture(f"bound{i:02d}", daily_hard=50, monthly_hard=1000000)
+                sk_job(f"job_bound_{i:02d}", proj_b, repo_b, age=500 - i)
+                bound_projects.append(proj_b)
+            sk_job("job_bound_ok", proj_ok, repo_ok, age=1)
+            resp = claim(ws_sk, "worker-skip", epoch_sk) or {}
+            record(
+                resp.get("type") == "lease_none" and resp.get("reason") == "budget_blocked"
+                and untouched(*bound_projects)
+                and scalar("SELECT state FROM job WHERE id = 'job_bound_ok';") == "queued",
+                "claim examines at most 32 candidates",
+                f"resp={resp}",
+            )
+            run_sql("UPDATE job SET hold = true WHERE id = 'job_bound_00';")
+            resp = claim(ws_sk, "worker-skip", epoch_sk) or {}
+            record(
+                resp.get("job_id") == "job_bound_ok",
+                "the 32nd candidate is still examined",
+                f"resp={resp}",
+            )
+            complete_granted(ws_sk, "worker-skip", epoch_sk, "job_bound_ok")
+            hold_ws_b()
+
+            # Any one chain entry with provider and model ready; the grant carries only those.
+            _w, proj_ch, repo_ch = create_fixture("anyentry", daily_hard=1000000, monthly_hard=10000000)
+            sk_job("job_anyentry", proj_ch, repo_ch, age=1, chain=[
+                ("missing-provider", "missing-model"), ("stub-provider", "stub-model"),
+                ("stub-provider", "missing-model"), ("missing-provider", "alt-model"),
+                ("alt-provider", "alt-model")])
+            resp = claim(ws_sk, "worker-skip", epoch_sk) or {}
+            record(
+                resp.get("type") == "lease_granted" and resp.get("job_id") == "job_anyentry"
+                and resp.get("model_chain") == [
+                    {"provider": "stub-provider", "model": "stub-model"},
+                    {"provider": "alt-provider", "model": "alt-model"}]
+                and scalar("SELECT count(*) FROM job_model_chain WHERE job_id = 'job_anyentry';") == "5",
+                "one ready chain entry claims and the grant carries only ready entries in order",
+                f"resp={resp}",
+            )
+            complete_granted(ws_sk, "worker-skip", epoch_sk, "job_anyentry")
+
+            # A skipped candidate's job and project locks are released while the scan goes on.
+            _w, proj_lk, repo_lk = create_fixture("locknext", daily_hard=1000000, monthly_hard=10000000)
+            sk_job("job_lock_blocked", proj_hb, repo_hb, age=60)
+            sk_job("job_lock_next", proj_lk, repo_lk, age=1)
+            assert psql is not None
+            holder = threading.Thread(target=run_sql, args=(
+                f"BEGIN; SELECT 1 FROM project WHERE id = '{proj_lk}' FOR UPDATE; "
+                "SELECT pg_sleep(3); COMMIT;",))
+            holder.start()
+            time.sleep(1.0)
+            lock_result: list[dict[str, Any]] = []
+            claimer = threading.Thread(
+                target=lambda: lock_result.append(claim(ws_sk, "worker-skip", epoch_sk) or {}))
+            claimer.start()
+            waiting = False
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not waiting:
+                waiting = scalar(
+                    "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+                    "AND query LIKE 'SELECT 1 FROM project WHERE workspace_id%';") != "0"
+                time.sleep(0.05)
+            probe = psql.run(
+                f"BEGIN; SELECT 1 FROM project WHERE id = '{proj_hb}' FOR UPDATE NOWAIT; "
+                "SELECT 1 FROM job WHERE id = 'job_lock_blocked' FOR UPDATE NOWAIT; ROLLBACK;",
+                check=False)
+            holder.join(10)
+            claimer.join(10)
+            record(
+                waiting and probe.returncode == 0
+                and bool(lock_result) and lock_result[0].get("job_id") == "job_lock_next",
+                "a skipped candidate keeps no job or project lock",
+                f"waiting={waiting} probe={probe.returncode} resp={lock_result}",
+            )
+            complete_granted(ws_sk, "worker-skip", epoch_sk, "job_lock_next")
+            hold_ws_b()
+
+            # Two servers whose candidate orders cross two projects: X,Y on one and Y,X on the other.
+            _w, proj_x, repo_x = create_fixture("crossx", daily_hard=500, monthly_hard=1000000)
+            _w, proj_y, repo_y = create_fixture("crossy", daily_hard=500, monthly_hard=1000000)
+            one = [("stub-provider", "stub-model")]
+            two = [("alt-provider", "alt-model")]
+            sk_job("job_cross_x_big", proj_x, repo_x, age=40, amount=1000, chain=one)
+            sk_job("job_cross_y_big", proj_y, repo_y, age=30, amount=1000, chain=two)
+            sk_job("job_cross_y_ok", proj_y, repo_y, age=20, chain=one)
+            sk_job("job_cross_x_ok", proj_x, repo_x, age=10, chain=two)
+            run_sql(
+                "CREATE FUNCTION cross_slow() RETURNS trigger LANGUAGE plpgsql AS "
+                "$$ BEGIN PERFORM pg_sleep(0.4); RETURN NEW; END $$; "
+                "CREATE TRIGGER cross_slow_trg AFTER INSERT ON budget_period FOR EACH ROW "
+                f"WHEN (NEW.project_id IN ('{proj_x}', '{proj_y}')) EXECUTE FUNCTION cross_slow();"
+            )
+            ws_x1, ack_x1 = hello_session(port, "srv_bgt1", CRED_BGT1, "worker-cross1", caps=default_caps())
+            ws_x2, ack_x2 = hello_session(port, "srv_bgt2", CRED_BGT2, "worker-cross2",
+                                          caps=default_caps("alt-provider", "alt-model"))
+            cross: list[dict[str, Any] | None] = [None, None]
+
+            def cross_claim(idx: int, ws: RawWS, worker: str, epoch: int) -> None:
+                ws.send_json({"v": 3, "type": "lease_claim", "worker_id": worker,
+                              "connection_epoch": epoch, "lease_seconds": 90})
+                cross[idx] = ws.recv_json(10.0)
+
+            threads = [
+                threading.Thread(target=cross_claim, args=(0, ws_x1, "worker-cross1", int(ack_x1["connection_epoch"]))),
+                threading.Thread(target=cross_claim, args=(1, ws_x2, "worker-cross2", int(ack_x2["connection_epoch"]))),
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(15)
+            run_sql("DROP TRIGGER cross_slow_trg ON budget_period; DROP FUNCTION cross_slow();")
+            record(
+                [(r or {}).get("job_id") for r in cross] == ["job_cross_y_ok", "job_cross_x_ok"],
+                "crossed candidate orders over two projects grant both without deadlock",
+                f"resp={cross}",
+            )
+            complete_granted(ws_x1, "worker-cross1", int(ack_x1["connection_epoch"]), "job_cross_y_ok")
+            complete_granted(ws_x2, "worker-cross2", int(ack_x2["connection_epoch"]), "job_cross_x_ok")
+            hold_ws_b()
+
+            # Concurrent claims behind a blocked head lease one job exactly once.
+            sk_job("job_race_blocked", proj_hb, repo_hb, age=60)
+            sk_job("job_race_ok", proj_ok, repo_ok, age=1)
+            race: list[dict[str, Any] | None] = [None, None]
+            sessions = []
+            for server_id, cred, worker in (("srv_bgt1", CRED_BGT1, "worker-race1"),
+                                            ("srv_bgt2", CRED_BGT2, "worker-race2")):
+                ws_r, ack_r = hello_session(port, server_id, cred, worker, caps=bgt_caps)
+                sessions.append((ws_r, worker, int(ack_r["connection_epoch"])))
+
+            def race_claim(idx: int) -> None:
+                race[idx] = claim(*sessions[idx])
+
+            threads = [threading.Thread(target=race_claim, args=(idx,)) for idx in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(10)
+            record(
+                sorted((r or {}).get("type", "") for r in race) == ["lease_granted", "lease_none"]
+                and scalar("SELECT count(*) FROM lease WHERE job_id = 'job_race_ok';") == "1"
+                and scalar("SELECT count(*) FROM lease WHERE job_id = 'job_race_blocked';") == "0"
+                and all((r or {}).get("reason") == "budget_blocked" for r in race
+                        if (r or {}).get("type") == "lease_none"),
+                "concurrent claims behind a blocked head lease the next job exactly once",
+                f"resp={race}",
+            )
+            for ws_r, _worker, _epoch in sessions:
+                ws_r.close()
+            ws_sk.close(); ws_x1.close(); ws_x2.close()
+            hold_ws_b()
 
             # 26. Unexpected reservation state during completion fails closed/rolled back.
             run_sql("UPDATE job SET hold = true WHERE workspace_id = 'ws_b' AND state = 'queued';")

@@ -98,7 +98,8 @@ priv fn tier_named(name: str) -> Option<mill.routing.Tier> {
 }
 
 /// Routing inputs for one repo: the listed providers are the selected ones. Server readiness is
-/// not known at intake; claim requires ready provider and model capabilities for every entry.
+/// not known at intake; claim needs at least one entry with a ready provider and model and hands
+/// the worker only the ready entries (ADR-0029).
 pub fn routing_inputs(rows: Vec<ModelRow>, codex_first: bool) -> Option<mill.routing.Inputs> {
     if rows.len() > MAX_PRESET_ROWS { return Option.None }
     let providers: Vec<mill.routing.ProviderState> = []
