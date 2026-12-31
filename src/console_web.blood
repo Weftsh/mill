@@ -560,11 +560,11 @@ fn usage_totals_card(title: str, totals: mill.console_read.UsageTotals) -> html.
 <section class="totals-card">
 <h3>$clean_title</h3>
 <dl class="stats">
-<div><dt>Input tokens</dt><dd data-tokens="$raw_input">$input_tokens</dd></div>
-<div><dt>Cached tokens</dt><dd data-tokens="$raw_cached">$cached_tokens</dd></div>
-<div><dt>Output tokens</dt><dd data-tokens="$raw_output">$output_tokens</dd></div>
-<div><dt>Cost</dt><dd data-micro-usd="$raw_cost">$cost $est</dd></div>
-<div><dt>Records</dt><dd>$records</dd></div>
+<div><dt>Input tokens</dt><dd data-tokens="$raw_input"><span class="money">$input_tokens</span></dd></div>
+<div><dt>Cached tokens</dt><dd data-tokens="$raw_cached"><span class="money">$cached_tokens</span></dd></div>
+<div><dt>Output tokens</dt><dd data-tokens="$raw_output"><span class="money">$output_tokens</span></dd></div>
+<div><dt>Cost</dt><dd data-micro-usd="$raw_cost"><span class="money">$cost</span> <span class="est">$est</span></dd></div>
+<div><dt>Records</dt><dd><span class="money">$records</span></dd></div>
 </dl>
 </section>
 """ ?? html.Html.empty()
@@ -932,14 +932,14 @@ $reset
 <section class="panel">
 $form
 </section>
-<section class="panel">
+<section class="panel usage-totals">
 <h2>Totals</h2>
 <dl class="stats">
-<div><dt>Input tokens</dt><dd data-tokens="$totals_raw_input">$totals_input</dd></div>
-<div><dt>Cached tokens</dt><dd data-tokens="$totals_raw_cached">$totals_cached</dd></div>
-<div><dt>Output tokens</dt><dd data-tokens="$totals_raw_output">$totals_output</dd></div>
-<div><dt>Cost</dt><dd data-micro-usd="$totals_raw_cost">$totals_cost $totals_est</dd></div>
-<div><dt>Records</dt><dd>$totals_records</dd></div>
+<div><dt>Input tokens</dt><dd data-tokens="$totals_raw_input"><span class="money">$totals_input</span></dd></div>
+<div><dt>Cached tokens</dt><dd data-tokens="$totals_raw_cached"><span class="money">$totals_cached</span></dd></div>
+<div><dt>Output tokens</dt><dd data-tokens="$totals_raw_output"><span class="money">$totals_output</span></dd></div>
+<div><dt>Cost</dt><dd data-micro-usd="$totals_raw_cost"><span class="money">$totals_cost</span> <span class="est">$totals_est</span></dd></div>
+<div><dt>Records</dt><dd><span class="money">$totals_records</span></dd></div>
 </dl>
 </section>
 <section class="panel">
@@ -1312,13 +1312,15 @@ pub fn console_css_text() -> str {
     out.push("  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n")
     out.push("}\n")
     out.push("@media (prefers-color-scheme: dark) {\n")
+    // dark-mode primary gradient top (#4a66df) keeps white label text at 4.93:1
+
     out.push("  :root {\n")
     out.push("    --bg: #111214; --surface: #17191d; --column: #1c1f24; --field: #22252c; --active: #20232a; --chip: #24272f;\n")
     out.push("    --side: linear-gradient(180deg, #15161a, #17171d);\n")
     out.push("    --side-active: linear-gradient(90deg, #24262e, #25242d);\n")
     out.push("    --line: #2c2f36; --line-soft: #24272e; --line-deep: #3a3e47;\n")
     out.push("    --ink: #f3f4f6; --ink-2: #c9ccd3; --ink-3: #9ca3af; --ink-4: #6b7280;\n")
-    out.push("    --link: #8aa4ff; --blue: #3b5bdb; --blue-hi: #4f6eea; --blue-line: #2f48b5;\n")
+    out.push("    --link: #8aa4ff; --blue: #3b5bdb; --blue-hi: #4a66df; --blue-line: #2f48b5;\n")
     out.push("    --ok-bg: #12351f; --ok-aa: #86e0a6;\n")
     out.push("    --wait-bg: #3a2a0a; --wait-aa: #f7c873;\n")
     out.push("    --bad-bg: #3a171a; --bad-aa: #ff9da3;\n")
@@ -1342,7 +1344,7 @@ pub fn console_css_text() -> str {
     out.push(".side { position: sticky; top: 0; align-self: start; min-height: 100vh; background: var(--side); border-right: 1px solid var(--line-soft); padding: 20px 16px 20px; display: flex; flex-direction: column; gap: 12px; }\n")
     out.push(".brand { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -.2px; }\n")
     out.push(".brand a { display: flex; align-items: center; gap: 8px; color: var(--ink); text-decoration: none; }\n")
-    out.push(".brand a::before { content: 'W'; display: grid; place-items: center; width: 24px; height: 24px; border: 1px solid #1939a3; border-radius: var(--r-control); background: linear-gradient(#3b67f6, #0a51cb); color: #ffffff; font: 600 12px/1 var(--font-ui); }\n")
+    out.push(".brand a::before { content: 'W' / ''; display: grid; place-items: center; width: 24px; height: 24px; border: 1px solid #1939a3; border-radius: var(--r-control); background: linear-gradient(#3b67f6, #0a51cb); color: #ffffff; font: 600 12px/1 var(--font-ui); }\n")
     out.push(".workspace-header { display: flex; flex-direction: column; gap: 10px; }\n")
     out.push(".workspace-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; }\n")
     out.push(".workspace-name { width: 100%; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }\n")
@@ -1350,6 +1352,7 @@ pub fn console_css_text() -> str {
     out.push(".nav-link { display: flex; align-items: center; height: 34px; padding: 0 10px; border-radius: var(--r-control); color: var(--ink); font-size: 14px; font-weight: 500; text-decoration: none; white-space: nowrap; }\n")
     out.push(".nav-link:hover { background: rgba(17, 17, 17, .045); text-decoration: none; }\n")
     out.push(".nav-link.active { background: var(--side-active); color: var(--ink); font-weight: 600; }\n")
+    out.push(".nav-link:focus-visible { outline-offset: -2px; }\n")
     out.push(".side-foot { margin-top: auto; padding-top: 16px; }\n")
     out.push(".side-foot .button { width: 100%; }\n")
     out.push(".main { min-width: 0; width: 100%; max-width: 1200px; padding: 24px 32px 64px; }\n")
@@ -1359,13 +1362,16 @@ pub fn console_css_text() -> str {
     out.push(".site-header .button { height: 32px; min-height: 32px; padding: 0 10px; font-size: 12px; }\n")
     out.push(".panel, .workspace-card, .sign-in-card, .error-panel, .totals-card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-card); padding: var(--s6); margin-bottom: var(--s5); }\n")
     out.push(".panel > h2:first-child, .workspace-card h2, .project-card h2, .server-card h2 { font-size: 15px; line-height: 1.3; font-weight: 600; letter-spacing: -.1px; }\n")
+    out.push(".project-card h2, .server-card h2, .project-card p, .server-card p, .project-card li { overflow-wrap: anywhere; }\n")
     out.push(".panel > h2:first-child { margin-bottom: var(--s4); }\n")
+    out.push(".panel > * + *, .main > * + *, .page > * + * { margin-top: var(--s4); }\n")
     out.push(".panel p + p { margin-top: var(--s3); }\n")
-    out.push(".panel > .stats { margin-top: var(--s1); }\n")
+    out.push(".sign-in-card { display: flex; flex-direction: column; align-items: flex-start; gap: var(--s3); }\n")
+    out.push(".sign-in-card .sign-in { margin-top: var(--s1); }\n")
     out.push(".totals-card { margin-bottom: var(--s5); }\n")
     out.push(".panel .totals-card { border: 0; border-radius: 0; padding: 0; margin: 0; background: transparent; }\n")
     out.push(".panel .totals-card + .totals-card { margin-top: var(--s5); padding-top: var(--s5); border-top: 1px solid var(--line); }\n")
-    out.push(".totals-card h3 { margin-bottom: 10px; color: var(--ink-3); font: 600 12px/1.3 var(--font-ui); letter-spacing: .04em; text-transform: uppercase; }\n")
+    out.push(".totals-card h3 { margin-bottom: var(--s3); color: var(--ink-3); font: 600 12px/1.3 var(--font-ui); letter-spacing: .04em; text-transform: uppercase; }\n")
     out.push(".project-card h3 { margin: var(--s5) 0 var(--s3); color: var(--ink-2); font: 600 13px/1.3 var(--font-ui); }\n")
     out.push(".button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 36px; min-height: 36px; padding: 0 14px; border: 1px solid var(--blue-line); border-radius: var(--r-control); background: linear-gradient(var(--blue-hi), var(--blue)); color: #ffffff; font: 500 13px/1 var(--font-ui); text-decoration: none; white-space: nowrap; cursor: pointer; box-shadow: inset 0 4px 4px rgba(255, 255, 255, .19); }\n")
     out.push(".button:hover { color: #ffffff; filter: brightness(.95); text-decoration: none; }\n")
@@ -1399,12 +1405,15 @@ pub fn console_css_text() -> str {
     out.push("#create-workspace-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--s4); }\n")
     out.push("#create-workspace-form .field { flex: 1 1 260px; max-width: 420px; }\n")
     out.push("#create-workspace-form .status { flex-basis: 100%; }\n")
-    out.push(".stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: var(--s4); margin: 0; }\n")
+    out.push(".stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: var(--s4); }\n")
     out.push(".stats > div { display: flex; flex-direction: column; gap: var(--s3); min-width: 0; padding: var(--s5) 18px; border: 1px solid var(--line); border-radius: var(--r-stat); background: var(--surface); }\n")
     out.push(".stats dt { color: var(--ink-3); font: 500 12px/1.3 var(--font-ui); letter-spacing: .01em; }\n")
-    out.push(".stats dd { margin: 0; color: var(--ink); font-size: clamp(24px, 2.6vw, 34px); line-height: 1.1; font-weight: 600; letter-spacing: -.7px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }\n")
-    out.push(".totals-card .stats > div { padding: var(--s4) 16px; border-radius: var(--r-card); }\n")
-    out.push(".totals-card .stats dd { font-size: clamp(20px, 2vw, 28px); letter-spacing: -.4px; }\n")
+    out.push(".stats dd { margin: 0; color: var(--ink); font-size: clamp(24px, 2.6vw, 34px); line-height: 1.1; font-weight: 600; letter-spacing: -.7px; font-variant-numeric: tabular-nums; overflow-wrap: break-word; }\n")
+    out.push(".stats .money { display: inline-block; max-width: 100%; overflow-x: auto; white-space: nowrap; vertical-align: bottom; }\n")
+    out.push(".stats .est { white-space: nowrap; }\n")
+    out.push(".totals-card .stats, .usage-totals .stats { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); }\n")
+    out.push(".totals-card .stats > div, .usage-totals .stats > div { padding: var(--s4) 12px; border-radius: var(--r-card); }\n")
+    out.push(".totals-card .stats dd, .usage-totals .stats dd { font-size: clamp(20px, 2vw, 24px); letter-spacing: -.4px; }\n")
     out.push(".billing-summary .stats > div { padding: var(--s4) 16px; border-radius: var(--r-card); }\n")
     out.push(".billing-summary .stats dd { font-size: 18px; line-height: 1.25; letter-spacing: -.2px; }\n")
     out.push(".table-wrap { width: 100%; margin-bottom: var(--s5); overflow-x: auto; border: 1px solid var(--line); border-radius: var(--r-card); background: var(--surface); }\n")
@@ -1427,7 +1436,7 @@ pub fn console_css_text() -> str {
     out.push(".states-table tr.tone-wait td:first-child::before { background: var(--wait-aa); }\n")
     out.push(".states-table tr.tone-bad td:first-child::before { background: var(--bad-aa); }\n")
     out.push(".states-table tr.tone-track td:first-child::before { background: var(--track-aa); }\n")
-    out.push(".data-table td[data-micro-usd], .data-table td[data-cap-soft], .data-table td[data-cap-hard], .usage-table td:nth-child(4), .usage-table td:nth-child(5), .usage-table td:nth-child(6), .usage-table td:nth-child(7), .budgets-table td:nth-child(4), .budgets-table td:nth-child(5), .budgets-table td:nth-child(6), .budgets-table td:nth-child(7), .budgets-table td:nth-child(8) { text-align: right; font-variant-numeric: tabular-nums; }\n")
+    out.push(".data-table td[data-micro-usd], .data-table td[data-cap-soft], .data-table td[data-cap-hard], .usage-table td:nth-child(4), .usage-table td:nth-child(5), .usage-table td:nth-child(6), .usage-table td:nth-child(7), .budgets-table td:nth-child(4), .budgets-table td:nth-child(5), .budgets-table td:nth-child(6), .budgets-table td:nth-child(7), .budgets-table td:nth-child(8) { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; overflow-wrap: normal; }\n")
     out.push(".muted { color: var(--ink-3); font-size: 13px; }\n")
     out.push(".notice { padding: 10px 12px; border: 1px solid var(--line); border-left: 3px solid var(--blue); border-radius: var(--r-box); background: var(--column); color: var(--ink-2); font-size: 13px; }\n")
     out.push(".status { min-height: 20px; margin: 0; color: var(--ink-2); font-size: 13px; }\n")
@@ -1455,7 +1464,7 @@ pub fn console_css_text() -> str {
     out.push("  .page { padding: 16px 16px 48px; }\n")
     out.push("  .panel, .workspace-card, .sign-in-card, .error-panel, .totals-card { padding: var(--s5); }\n")
     out.push("  .site-header, .page-head { flex-wrap: wrap; }\n")
-    out.push("  .stats { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: var(--s3); }\n")
+    out.push("  .stats { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: var(--s3); }\n")
     out.push("  .stats > div { padding: var(--s4); }\n")
     out.push("  .filter-form .field, #create-workspace-form .field { flex-basis: 100%; max-width: none; }\n")
     out.push("  .filter-form .button, #create-workspace-form .button { width: 100%; }\n")
@@ -1582,6 +1591,20 @@ pub fn console_js_text() -> str {
     out.push("    window.location.assign('/');\n")
     out.push("  });\n")
     out.push("}\n")
+    out.push("function revealActiveNav() {\n")
+    out.push("  const nav = document.querySelector('.workspace-nav');\n")
+    out.push("  if (!nav || nav.scrollWidth <= nav.clientWidth) { return; }\n")
+    out.push("  const active = nav.querySelector('.nav-link.active');\n")
+    out.push("  if (!active) { return; }\n")
+    out.push("  const navRect = nav.getBoundingClientRect();\n")
+    out.push("  const linkRect = active.getBoundingClientRect();\n")
+    out.push("  const target = nav.scrollLeft + (linkRect.left - navRect.left) - (nav.clientWidth - linkRect.width) / 2;\n")
+    out.push("  const max = nav.scrollWidth - nav.clientWidth;\n")
+    out.push("  nav.scrollLeft = Math.max(0, Math.min(max, target));\n")
+    out.push("}\n")
+    out.push("revealActiveNav();\n")
+    out.push("window.addEventListener('load', revealActiveNav);\n")
+    out.push("window.addEventListener('resize', revealActiveNav);\n")
     out.push("document.addEventListener('submit', function (event) {\n")
     out.push("  const form = event.target;\n")
     out.push("  if (!(form instanceof HTMLFormElement)) { return; }\n")

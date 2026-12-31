@@ -112,10 +112,12 @@ decision uses the next free number, ADR-0020.
   compact stat cards for counts/usage/billing, 38 px controls, soft status pills
   (`tone-ok`/`tone-wait`/`tone-bad`/`tone-track`/`tone-neutral`) that always keep the written
   status word, scrollable table wrappers with right-aligned tabular numbers, visible
-  `:focus-visible`, hover, disabled and reduced-motion states, and a system font stack (`Geist`
-  and `Inter` when available; no external font/CDN fetch). Markup keeps all existing routes, query
-  forms, labels, numbers, dates, IDs and JS hooks; no inline styles/scripts/handlers are added and
-  the CSP remains strict.
+  `:focus-visible` (inset on the narrow nav row), hover, disabled and reduced-motion states, and a
+  system font stack (`Geist` and `Inter` when available; no external font/CDN fetch). Money and
+  numeric values stay unbroken at every width while long project/server metadata wraps safely;
+  the active nav item is revealed in the narrow scroll row on load/resize using small DOM/CSSOM
+  glue only. Markup keeps all existing routes, query forms, labels, numbers, dates, IDs and JS
+  hooks; no inline styles/scripts/handlers are added and the CSP remains strict.
 - **Response and error policy.** HTML responses send `Content-Type: text/html; charset=utf-8`,
   `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
   `X-Frame-Options: DENY`, and CSP `default-src 'none'; script-src 'self'; style-src 'self';
