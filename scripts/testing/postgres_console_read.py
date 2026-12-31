@@ -60,6 +60,18 @@ MARKER_SETTINGS = "fixture-settings-marker"
 MARKER_PROJECT_CREDS = "fixture-project-creds-marker"
 MARKER_REPO_META = "fixture-repo-meta-marker"
 MARKER_SERVER_META = "fixture-server-meta-marker"
+MARKER_STRIPE_CUSTOMER = "cus_UICONSOLEMARKER123"
+MARKER_STRIPE_SUBSCRIPTION = "sub_UICONSOLEMARKER123"
+MARKER_CHECKOUT_SESSION = "cs_ui_success_marker_never_render"
+UI_WS_NAME = "UI <script>alert(\"ws\")</script> & \"quoted\""
+UI_PROJECT_NAME = "<script>alert('proj')</script>"
+UI_SERVER_NAME = "<img src=x onerror=alert(1)>"
+UI_JOB_STAGE = "<script>alert('stage')</script>"
+UI_JOB_KEY = "Weftsh/webui:issue:42:<script>alert('key')</script>:web"
+UI_JOB_MODEL = "<b>model</b>"
+HTML_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+CSS_CSP = "default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'"
+JS_CSP = "default-src 'none'; script-src 'self'; base-uri 'none'; frame-ancestors 'none'"
 
 AUTH_ENV_KEYS = (
     "GITHUB_OAUTH_CLIENT_ID",
@@ -308,11 +320,14 @@ def main() -> int:
     token_many = secrets.token_hex(32)
     token_locale = secrets.token_hex(32)
     token_unicode = secrets.token_hex(32)
+    token_web = secrets.token_hex(32)
     hints.extend([
         token_owner, token_admin, token_member, token_b, token_expired, token_revoked,
-        token_many, token_locale, token_unicode,
+        token_many, token_locale, token_unicode, token_web,
         CLIENT_SECRET, SESSION_SECRET, HOOK_TOKEN,
         MARKER_SETTINGS, MARKER_PROJECT_CREDS, MARKER_REPO_META, MARKER_SERVER_META,
+        MARKER_STRIPE_CUSTOMER, MARKER_STRIPE_SUBSCRIPTION, MARKER_CHECKOUT_SESSION,
+        UI_WS_NAME, UI_PROJECT_NAME, UI_SERVER_NAME, UI_JOB_STAGE, UI_JOB_KEY,
     ])
 
     now_utc = datetime.now(timezone.utc)
@@ -576,6 +591,48 @@ INSERT INTO job_usage (run_id, attempt, workspace_id, project_id, repo_id, stage
      {sql_literal(day1_ts)}::timestamptz);
 """
         psql.run(seed_sql)
+        ui_seed_sql = f"""
+INSERT INTO workspace (id, name, plan, settings) VALUES
+    ('ws_console_web', {sql_literal(UI_WS_NAME)}, 'hosted', '{{}}'::jsonb);
+INSERT INTO console_user (github_user_id, login) VALUES (2005, 'webui');
+INSERT INTO console_login_session (session_digest, github_user_id, expires_at) VALUES
+    ('{session_digest(token_web)}', 2005, now() + interval '1 day');
+INSERT INTO workspace_member (workspace_id, github_user_id, role) VALUES
+    ('ws_console_web', 2005, 'owner'),
+    ('ws_console_b', 1003, 'member');
+INSERT INTO project (id, workspace_id, name, timezone, model_credential_refs, created_at, updated_at) VALUES
+    ('proj_web', 'ws_console_web', {sql_literal(UI_PROJECT_NAME)}, 'UTC',
+     '{{"fixture":"{MARKER_PROJECT_CREDS}"}}'::jsonb,
+     '2026-12-01 00:00:00+00', '2026-12-01 00:00:00+00');
+INSERT INTO repository (id, workspace_id, full_name, default_branch, metadata, created_at, updated_at) VALUES
+    ('repo_web', 'ws_console_web', 'Weftsh/webui', 'main', '{{"fixture":"{MARKER_REPO_META}"}}'::jsonb,
+     '2026-12-01 00:00:00+00', '2026-12-01 00:00:00+00');
+INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
+    ('ws_console_web', 'proj_web', 'repo_web');
+INSERT INTO server (id, workspace_id, name, status, channel, delivery_mode, worker_version,
+    opencode_image, current_version, previous_version, total_slots, leased_slots,
+    reserved_slots, last_heartbeat_at, metadata, created_at, updated_at) VALUES
+    ('srv_web', 'ws_console_web', {sql_literal(UI_SERVER_NAME)}, 'ready', 'stable', 'automatic',
+     '0.0.28', 'ghcr.io/weft/webui@sha256:feed', '2026.12.2', '2026.11.2',
+     3, 1, 0, '2026-12-20 12:00:00+00', '{{"fixture":"{MARKER_SERVER_META}"}}'::jsonb,
+     '2026-12-01 00:00:00+00', '2026-12-20 12:00:00+00');
+INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage, state,
+    priority, hold, model, provider, failover_count, created_at, updated_at, queued_at) VALUES
+    ('job_web', 'ws_console_web', 'proj_web', 'repo_web', {sql_literal(UI_JOB_KEY)}, 'issue', 42,
+     {sql_literal(UI_JOB_STAGE)}, 'failed', 'normal', false, {sql_literal(UI_JOB_MODEL)},
+     'vercel', 0, '2026-12-20 12:00:00+00', '2026-12-20 12:00:00+00', '2026-12-20 12:00:00+00');
+INSERT INTO job_usage (run_id, attempt, workspace_id, project_id, repo_id, stage, model,
+    input_tokens, cached_tokens, output_tokens, est_cost_micro_usd, billing_kind,
+    price_table_version, report_seq, estimated, recorded_at) VALUES
+    ('job_web', 1, 'ws_console_web', 'proj_web', 'repo_web', {sql_literal(UI_JOB_STAGE)},
+     {sql_literal(UI_JOB_MODEL)}, 1000000, 0, 999, 1234567890, 'api', 'price-v1', 1, true,
+     {sql_literal(day1_ts)}::timestamptz);
+INSERT INTO workspace_billing (workspace_id, stripe_customer_id, stripe_subscription_id, plan,
+    server_quantity, status, current_period_end, cancel_at_period_end, last_event_created) VALUES
+    ('ws_console_a', '{MARKER_STRIPE_CUSTOMER}', '{MARKER_STRIPE_SUBSCRIPTION}', 'hosted', 2,
+     'active', '2027-01-30 00:00:00+00', false, 1);
+"""
+        psql.run(ui_seed_sql)
 
         def record(ok: bool, name: str) -> None:
             nonlocal passed, failed
@@ -1177,6 +1234,493 @@ INSERT INTO job_usage (run_id, attempt, workspace_id, project_id, repo_id, stage
             "overview for workspace B contains only B counts/usage",
         )
 
+        # Hosted multi-tenant HTML console UI checks (ADR-0020): session/redirects,
+        # workspace picker/list/create form, metadata pages, owner-only billing controls,
+        # fixed landing/error pages, trusted assets/headers, escaping and metadata-only output.
+        ui_pages: list[str] = []
+
+        def get_html(path: str, token: str | None = None):
+            status, headers, raw = browser.raw("GET", path, token=token)
+            text = raw.decode("utf-8", errors="replace")
+            if status == 200 and headers.get("content-type", "").startswith("text/html"):
+                ui_pages.append(text)
+            return status, headers, text, raw
+
+        def html_headers_ok(headers: dict[str, str], csp: str = HTML_CSP) -> bool:
+            return (
+                headers.get("content-type", "").lower() == "text/html; charset=utf-8"
+                and headers.get("cache-control") == "no-store"
+                and headers.get("x-content-type-options") == "nosniff"
+                and headers.get("referrer-policy") == "no-referrer"
+                and headers.get("x-frame-options") == "DENY"
+                and headers.get("content-security-policy") == csp
+            )
+
+        def asset_headers_ok(headers: dict[str, str], content_type: str, csp: str) -> bool:
+            return (
+                headers.get("content-type", "").lower() == content_type.lower()
+                and headers.get("cache-control") == "no-store"
+                and headers.get("x-content-type-options") == "nosniff"
+                and headers.get("referrer-policy") == "no-referrer"
+                and headers.get("x-frame-options") == "DENY"
+                and headers.get("content-security-policy") == csp
+            )
+
+        # GET / signed out/invalid/valid: plain GitHub sign-in page, valid session 303.
+        status, headers, home_text, home_raw = get_html("/")
+        record(
+            status == 200 and html_headers_ok(headers)
+            and '<a class="button" href="/auth/github/login">Sign in with GitHub</a>' in home_text
+            and "Claude" not in home_text and "ChatGPT" not in home_text
+            and "Sign in with GitHub" in home_text
+            and not any(x in home_text for x in ("Session-Id", "OAuth", "email", "avatar")),
+            "GET / signed out renders the plain GitHub sign-in page with no-store/nosniff/CSP headers",
+        )
+        status, headers, invalid_home, _ = get_html("/", token="not-a-session-token")
+        record(
+            status == 200 and html_headers_ok(headers)
+            and 'href="/auth/github/login"' in invalid_home,
+            "GET / with an invalid session still renders the signed-out sign-in page",
+        )
+        status, headers, raw = browser.raw("GET", "/", token=token_owner)
+        record(
+            status == 303 and headers.get("location") == "/workspaces"
+            and headers.get("cache-control") == "no-store"
+            and headers.get("x-frame-options") == "DENY"
+            and headers.get("content-security-policy") == HTML_CSP
+            and b"Sign in with GitHub" not in raw,
+            "GET / with a live session redirects 303 to /workspaces with console headers",
+        )
+
+        # GET /workspaces: sign-in required, member-scoped list, create form.
+        status, headers, unauth_ws, _ = get_html("/workspaces")
+        record(
+            status == 401 and html_headers_ok(headers)
+            and "<h1>Sign in required</h1>" in unauth_ws
+            and "Please sign in to continue." in unauth_ws
+            and 'href="/auth/github/login"' in unauth_ws,
+            "GET /workspaces without a session returns 401 HTML sign-in page",
+        )
+        status, headers, ws_a_html, ws_a_raw = get_html("/workspaces", token=token_owner)
+        record(
+            status == 200 and html_headers_ok(headers)
+            and "<h1>Workspaces</h1>" in ws_a_html
+            and "Console Workspace A" in ws_a_html
+            and "Plan: hosted" in ws_a_html and "Role: owner" in ws_a_html
+            and 'href="/w/ws_console_a/overview"' in ws_a_html
+            and 'href="/w/ws_console_a/projects"' in ws_a_html
+            and 'href="/w/ws_console_a/jobs"' in ws_a_html
+            and 'href="/w/ws_console_a/servers"' in ws_a_html
+            and 'href="/w/ws_console_a/usage"' in ws_a_html
+            and 'href="/w/ws_console_a/billing"' in ws_a_html
+            and 'id="create-workspace-form"' in ws_a_html
+            and 'data-create-workspace' in ws_a_html
+            and 'id="workspace-name"' in ws_a_html
+            and "ws_console_b" not in ws_a_html
+            and b"ws_console_b" not in ws_a_raw
+            and MARKER_SETTINGS.encode() not in ws_a_raw
+            and token_owner.encode() not in ws_a_raw,
+            "GET /workspaces lists member workspaces with plan/role/links and create-workspace form",
+        )
+        status, _, ws_b_html, _ = get_html("/workspaces", token=token_b)
+        record(
+            status == 200 and "Console Workspace B" in ws_b_html
+            and "ws_console_b" in ws_b_html and "ws_console_a" not in ws_b_html,
+            "GET /workspaces for another tenant lists only its own workspace",
+        )
+        status, _, ws_web_html, _ = get_html("/workspaces", token=token_web)
+        record(
+            status == 200 and "&lt;script&gt;alert(&quot;ws&quot;)&lt;/script&gt; &amp; &quot;quoted&quot;" in ws_web_html
+            and "<script>alert" not in ws_web_html
+            and UI_WS_NAME not in ws_web_html,
+            "GET /workspaces escapes hostile workspace metadata with html.strict",
+        )
+
+        # Overview page: auth/tenant/escaping/empty query, counts/slots/jobs/usage.
+        status, headers, overview_html, overview_raw = get_html("/w/ws_console_a/overview", token=token_member)
+        record(
+            status == 200 and html_headers_ok(headers)
+            and '<h1 class="page-heading">Overview</h1>' in overview_html
+            and "<dt>Projects</dt><dd>2</dd>" in overview_html
+            and "<dt>Servers</dt><dd>2</dd>" in overview_html
+            and "<dt>Total slots</dt><dd>6</dd>" in overview_html
+            and "<dt>Leased slots</dt><dd>4</dd>" in overview_html
+            and "<dt>Reserved slots</dt><dd>1</dd>" in overview_html
+            and "<dt>Free slots</dt><dd>2</dd>" in overview_html
+            and "<td>queued</td><td>1</td>" in overview_html
+            and "All-time usage" in overview_html and "Last 24 hours usage" in overview_html
+            and "$0.010000" in overview_html and "data-micro-usd=\"10000\"" in overview_html
+            and "(est)" in overview_html
+            and all(m.encode() not in overview_raw for m in (
+                MARKER_SETTINGS, MARKER_PROJECT_CREDS, MARKER_REPO_META, MARKER_SERVER_META,
+            ))
+            and b"transcript" not in overview_raw and b"session_id" not in overview_raw,
+            "GET /w/{id}/overview renders member-scoped counts, slots, states and estimated usage",
+        )
+        admin_member_ok = True
+        for token in (token_owner, token_admin):
+            st, hd, ht, _ = get_html("/w/ws_console_a/overview", token=token)
+            if st != 200 or not html_headers_ok(hd) or "<h1 class=\"page-heading\">Overview</h1>" not in ht:
+                admin_member_ok = False
+        record(admin_member_ok, "overview page is readable by owner, admin and member roles")
+        status, headers, nonmember_html, nonmember_raw = get_html("/w/ws_console_a/overview", token=token_b)
+        status2, _, unknown_html, unknown_raw = get_html("/w/ws_missing/overview", token=token_owner)
+        record(
+            status == 404 and status2 == 404 and html_headers_ok(headers)
+            and nonmember_html == unknown_html
+            and "<h1>Workspace not found</h1>" in nonmember_html
+            and "Console Workspace A" not in nonmember_html
+            and b"proj_a1" not in nonmember_raw and b"job_a_" not in nonmember_raw
+            and b"proj_a1" not in unknown_raw,
+            "overview non-member and unknown workspace return identical non-enumerating 404 HTML",
+        )
+        status, _, _, _ = get_html("/w/ws_console_a/overview")
+        record(status == 401 and b"<h1>Sign in required</h1>" in browser.raw("GET", "/w/ws_console_a/overview")[2],
+               "workspace page routes require a live session (401 HTML)")
+        status, _, bad_query_html, _ = get_html("/w/ws_console_a/overview?x=1", token=token_owner)
+        record(
+            status == 400 and "<h1>Invalid request</h1>" in bad_query_html
+            and "The request is not valid." in bad_query_html,
+            "workspace page routes reject unexpected query parameters with fixed 400 HTML",
+        )
+        status, headers, web_overview_html, _ = get_html("/w/ws_console_web/overview", token=token_web)
+        record(
+            status == 200 and html_headers_ok(headers)
+            and "&lt;script&gt;alert(&quot;ws&quot;)&lt;/script&gt;" in web_overview_html
+            and "<script>alert" not in web_overview_html
+            and UI_WS_NAME not in web_overview_html,
+            "overview nav escapes hostile workspace name",
+        )
+
+        # Projects page: allowlist, escaping, empty/error states.
+        status, headers, projects_html, projects_raw = get_html("/w/ws_console_a/projects", token=token_owner)
+        record(
+            status == 200 and html_headers_ok(headers)
+            and '<h1 class="page-heading">Projects</h1>' in projects_html
+            and "Project A1" in projects_html and "Project A2" in projects_html
+            and "Weftsh/console-a1" in projects_html and "Weftsh/console-a2" in projects_html
+            and "<code>repo_a1</code>" in projects_html
+            and "default branch <code>develop</code>" in projects_html
+            and all(m.encode() not in projects_raw for m in (
+                MARKER_SETTINGS, MARKER_PROJECT_CREDS, MARKER_REPO_META, MARKER_SERVER_META,
+            ))
+            and b"installation_id" not in projects_raw and b"metadata" not in projects_raw,
+            "GET /w/{id}/projects renders ordered project/repo metadata with no JSONB markers",
+        )
+        status, _, web_projects_html, web_projects_raw = get_html("/w/ws_console_web/projects", token=token_web)
+        record(
+            status == 200 and "&lt;script&gt;alert(&#39;proj&#39;)&lt;/script&gt;" in web_projects_html
+            and "<script>alert" not in web_projects_html
+            and UI_PROJECT_NAME not in web_projects_html
+            and MARKER_PROJECT_CREDS.encode() not in web_projects_raw,
+            "projects page escapes hostile project metadata",
+        )
+        status, _, no_proj_html, _ = get_html("/w/ws_console_a/projects", token=token_b)
+        record(status == 404 and "<h1>Workspace not found</h1>" in no_proj_html,
+               "projects page non-member gets fixed 404")
+
+        # Jobs page: filters, deterministic list, escaping, invalid query.
+        status, headers, jobs_html, jobs_raw = get_html("/w/ws_console_a/jobs", token=token_owner)
+        record(
+            status == 200 and html_headers_ok(headers)
+            and '<h1 class="page-heading">Jobs</h1>' in jobs_html
+            and "data-filter-form" in jobs_html
+            and 'name="project_id"' in jobs_html and 'name="state"' in jobs_html
+            and 'name="limit"' in jobs_html and 'value="50"' in jobs_html
+            and "job_a_queued" in jobs_html and "job_b_one" not in jobs_html
+            and "Showing 50 jobs (limit 50)." in jobs_html
+            and b"job_b_one" not in jobs_raw and b"transcript" not in jobs_raw
+            and b"session_id" not in jobs_raw,
+            "GET /w/{id}/jobs renders filter form and deterministic default-50 metadata rows",
+        )
+        status, _, filtered_jobs, _ = get_html(
+            "/w/ws_console_a/jobs?project_id=proj_a1&state=queued&limit=5", token=token_owner,
+        )
+        record(
+            status == 200 and 'value="proj_a1"' in filtered_jobs
+            and 'value="queued"' in filtered_jobs and 'value="5"' in filtered_jobs
+            and 'action="/w/ws_console_a/jobs?project_id=proj_a1&amp;state=queued&amp;limit=5"' in filtered_jobs
+            and "job_a_queued" in filtered_jobs and "job_a_running" not in filtered_jobs
+            and "Showing 1 jobs (limit 5)." in filtered_jobs,
+            "jobs page reflects strict API query filters in form values, action and rows",
+        )
+        status, _, empty_jobs, _ = get_html(
+            "/w/ws_console_a/jobs?project_id=proj_a1&state=failed", token=token_owner,
+        )
+        record(status == 200 and "No jobs match." in empty_jobs, "jobs page renders empty match state")
+        status, _, bad_jobs, _ = get_html("/w/ws_console_a/jobs?state=bogus", token=token_owner)
+        status2, _, cross_jobs, _ = get_html("/w/ws_console_a/jobs?project_id=proj_b1", token=token_owner)
+        status3, _, malformed_jobs, _ = get_html("/w/ws_console_a/jobs?limit=%ZZ", token=token_owner)
+        record(
+            status == 400 and status2 == 404 and status3 == 400
+            and "<h1>Invalid request</h1>" in bad_jobs
+            and "<h1>Workspace not found</h1>" in cross_jobs
+            and "job_b_one" not in cross_jobs
+            and "job_" not in malformed_jobs,
+            "jobs page invalid query/malformed escape 400 and cross-tenant project filter 404",
+        )
+        status, _, web_jobs_html, _ = get_html("/w/ws_console_web/jobs", token=token_web)
+        record(
+            status == 200 and "&lt;script&gt;alert(&#39;stage&#39;)&lt;/script&gt;" in web_jobs_html
+            and "&lt;script&gt;alert(&#39;key&#39;)&lt;/script&gt;" in web_jobs_html
+            and "&lt;b&gt;model&lt;/b&gt;" in web_jobs_html
+            and "<script>alert" not in web_jobs_html
+            and UI_JOB_STAGE not in web_jobs_html and UI_JOB_KEY not in web_jobs_html,
+            "jobs page escapes hostile job stage/key/model metadata",
+        )
+
+        # Servers page: slots/metadata, no credentials/refs, escaping.
+        status, headers, servers_html, servers_raw = get_html("/w/ws_console_a/servers", token=token_owner)
+        record(
+            status == 200 and html_headers_ok(headers)
+            and '<h1 class="page-heading">Servers</h1>' in servers_html
+            and "worker-a" in servers_html and "worker-b" in servers_html
+            and "<dt>Total slots</dt><dd>4</dd>" in servers_html
+            and "<dt>Leased</dt><dd>1</dd>" in servers_html
+            and "<dt>Reserved</dt><dd>1</dd>" in servers_html
+            and "<dt>Free</dt><dd>3</dd>" in servers_html
+            and "0.0.28" in servers_html
+            and "ghcr.io/weft/opencode@sha256:deadbeef" in servers_html
+            and "2026.12.1" in servers_html and "2026.11.1" in servers_html
+            and "2026-12-20 12:00:00+00" in servers_html
+            and all(m.encode() not in servers_raw for m in (
+                MARKER_SETTINGS, MARKER_PROJECT_CREDS, MARKER_REPO_META, MARKER_SERVER_META,
+            ))
+            and b"token_ref" not in servers_raw and b"metadata" not in servers_raw
+            and b"credential" not in servers_raw,
+            "GET /w/{id}/servers renders slot/version/image/heartbeat metadata with no refs or markers",
+        )
+        status, _, web_servers_html, web_servers_raw = get_html("/w/ws_console_web/servers", token=token_web)
+        record(
+            status == 200 and "&lt;img src=x onerror=alert(1)&gt;" in web_servers_html
+            and "<img src=x onerror=alert(1)>" not in web_servers_html
+            and UI_SERVER_NAME not in web_servers_html
+            and MARKER_SERVER_META.encode() not in web_servers_raw,
+            "servers page escapes hostile server metadata",
+        )
+
+        # Usage page: exact decimals, estimates, truncation, filters, escaping.
+        status, headers, usage_html, usage_raw = get_html("/w/ws_console_a/usage", token=token_owner)
+        record(
+            status == 200 and html_headers_ok(headers)
+            and '<h1 class="page-heading">Usage</h1>' in usage_html
+            and 'data-micro-usd="10000"' in usage_html and "$0.010000" in usage_html
+            and "(est)" in usage_html
+            and 'data-tokens="1000"' in usage_html and "1,000" in usage_html
+            and "<td><code>proj_a1</code></td>" in usage_html
+            and "<td>builder</td>" in usage_html and "<td>glm-5</td>" in usage_html
+            and "Up to 200 rows." in usage_html
+            and "Showing the first 200 breakdown rows" not in usage_html
+            and all(m.encode() not in usage_raw for m in (
+                MARKER_SETTINGS, MARKER_PROJECT_CREDS, MARKER_REPO_META, MARKER_SERVER_META,
+            )),
+            "GET /w/{id}/usage renders exact decimal totals, estimates and breakdown metadata",
+        )
+        status, _, filtered_usage, _ = get_html(
+            f"/w/ws_console_a/usage?project_id=proj_a1&from={day1}&to={day1}", token=token_owner,
+        )
+        record(
+            status == 200 and 'value="proj_a1"' in filtered_usage
+            and f'value="{day1}"' in filtered_usage
+            and 'data-micro-usd="3000"' in filtered_usage and "$0.003000" in filtered_usage
+            and "Project A1" not in filtered_usage
+            and f'action="/w/ws_console_a/usage?project_id=proj_a1&amp;from={day1}&amp;to={day1}"' in filtered_usage,
+            "usage page reflects project/date filters with scoped totals",
+        )
+        status, _, trunc_usage, _ = get_html("/w/ws_console_many/usage", token=token_many)
+        record(
+            status == 200
+            and "Showing the first 200 breakdown rows; totals cover all matching usage." in trunc_usage
+            and "Up to 200 rows." in trunc_usage,
+            "usage page shows the bounded breakdown truncation notice",
+        )
+        status, _, bad_usage, _ = get_html("/w/ws_console_a/usage?from=2026-02-30", token=token_owner)
+        status2, _, cross_usage, _ = get_html("/w/ws_console_a/usage?project_id=proj_b1", token=token_owner)
+        record(
+            status == 400 and "<h1>Invalid request</h1>" in bad_usage
+            and status2 == 404 and "<h1>Workspace not found</h1>" in cross_usage
+            and "job_b_one" not in cross_usage,
+            "usage page invalid date 400 and cross-tenant project filter 404",
+        )
+        status, _, web_usage_html, web_usage_raw = get_html("/w/ws_console_web/usage", token=token_web)
+        record(
+            status == 200 and 'data-micro-usd="1234567890"' in web_usage_html
+            and "$1,234.567890" in web_usage_html and "(est)" in web_usage_html
+            and "1,000,000" in web_usage_html
+            and "&lt;script&gt;alert(&#39;stage&#39;)&lt;/script&gt;" in web_usage_html
+            and "&lt;b&gt;model&lt;/b&gt;" in web_usage_html
+            and "<script>alert" not in web_usage_html
+            and MARKER_PROJECT_CREDS.encode() not in web_usage_raw,
+            "usage page formats large exact micro-USD/token decimals and escapes hostile stage/model",
+        )
+
+        # Billing page: owner buttons vs admin/member, metadata only, missing row.
+        status, headers, billing_html, billing_raw = get_html("/w/ws_console_a/billing", token=token_owner)
+        record(
+            status == 200 and html_headers_ok(headers)
+            and '<h1 class="page-heading">Billing</h1>' in billing_html
+            and "<dt>Workspace plan</dt><dd>hosted</dd>" in billing_html
+            and "<dt>Billing plan</dt><dd>hosted</dd>" in billing_html
+            and "<dt>Subscription status</dt><dd>active</dd>" in billing_html
+            and "<dt>Server quantity</dt><dd>2</dd>" in billing_html
+            and "<dt>Current period end</dt><dd>2027-01-30 00:00 UTC</dd>" in billing_html
+            and "<dt>Cancel at period end</dt><dd>No</dd>" in billing_html
+            and "<dt>Has subscription</dt><dd>Yes</dd>" in billing_html
+            and 'data-billing-action="checkout"' in billing_html
+            and 'data-billing-action="portal"' in billing_html
+            and '>Start checkout</button>' in billing_html
+            and '>Manage billing</button>' in billing_html
+            and 'data-endpoint="/api/workspaces/ws_console_a/billing/checkout"' in billing_html
+            and 'data-endpoint="/api/workspaces/ws_console_a/billing/portal"' in billing_html
+            and 'id="billing-message"' in billing_html
+            and MARKER_STRIPE_CUSTOMER.encode() not in billing_raw
+            and MARKER_STRIPE_SUBSCRIPTION.encode() not in billing_raw
+            and b"cus_" not in billing_raw and b"sub_" not in billing_raw
+            and b"stripe" not in billing_raw.lower()
+            and b"card" not in billing_raw.lower() and b"email" not in billing_raw.lower()
+            and b"session_id" not in billing_raw,
+            "GET /w/{id}/billing for owner shows metadata and checkout/portal buttons without Stripe ids/PII",
+        )
+        non_owner_ok = True
+        for token in (token_admin, token_member):
+            st, hd, ht, raw = get_html("/w/ws_console_a/billing", token=token)
+            if (
+                st != 200 or not html_headers_ok(hd)
+                or "<dt>Subscription status</dt><dd>active</dd>" not in ht
+                or "data-billing-action" in ht
+                or ">Start checkout</button>" in ht
+                or ">Manage billing</button>" in ht
+                or "/billing/checkout" in ht or "/billing/portal" in ht
+                or "Only the workspace owner can start checkout or manage billing." not in ht
+                or MARKER_STRIPE_CUSTOMER.encode() in raw
+            ):
+                non_owner_ok = False
+        record(non_owner_ok, "billing page admin/member sees status but no owner-only checkout/portal buttons")
+        status, _, missing_billing, _ = get_html("/w/ws_console_b/billing", token=token_member)
+        record(
+            status == 200 and "<dt>Billing plan</dt><dd>none</dd>" in missing_billing
+            and "<dt>Subscription status</dt><dd>none</dd>" in missing_billing
+            and "<dt>Server quantity</dt><dd>Not set</dd>" in missing_billing
+            and "<dt>Current period end</dt><dd>Not scheduled</dd>" in missing_billing
+            and "<dt>Has subscription</dt><dd>No</dd>" in missing_billing
+            and "data-billing-action" not in missing_billing,
+            "billing page renders missing workspace_billing row as none/null with no buttons for member",
+        )
+        status, _, billing_cross, _ = get_html("/w/ws_console_a/billing", token=token_b)
+        status2, _, _, _ = get_html("/w/ws_console_a/billing")
+        record(
+            status == 404 and status2 == 401
+            and "<h1>Workspace not found</h1>" in billing_cross
+            and MARKER_STRIPE_CUSTOMER not in billing_cross,
+            "billing page non-member 404 and unauthenticated 401 without leaking Stripe ids",
+        )
+        status, _, bad_billing, _ = get_html("/w/ws_console_a/billing?x=1", token=token_owner)
+        record(status == 400 and "<h1>Invalid request</h1>" in bad_billing,
+               "billing page rejects unexpected query parameters with fixed 400")
+        status, _, web_billing, _ = get_html("/w/ws_console_web/billing", token=token_web)
+        record(
+            status == 200 and "&lt;script&gt;alert(&quot;ws&quot;)&lt;/script&gt;" in web_billing
+            and "<script>alert" not in web_billing,
+            "billing page nav escapes hostile workspace name",
+        )
+
+        # Fixed billing landing pages (never read/render/log session_id).
+        status, headers, landing_html, _ = get_html("/billing")
+        record(
+            status == 200 and html_headers_ok(headers)
+            and "<h1>Billing</h1>" in landing_html
+            and 'href="/workspaces"' in landing_html and 'href="/"' in landing_html,
+            "GET /billing renders fixed billing landing page with relative links",
+        )
+        success_path = f"/billing/success?session_id={MARKER_CHECKOUT_SESSION}"
+        status, headers, success_html, success_raw = get_html(success_path, token=token_owner)
+        record(
+            status == 200 and html_headers_ok(headers)
+            and "<h1>Billing success</h1>" in success_html
+            and "Checkout complete." in success_html
+            and 'href="/workspaces"' in success_html and 'href="/billing"' in success_html
+            and "session_id" not in success_html
+            and MARKER_CHECKOUT_SESSION.encode() not in success_raw,
+            "GET /billing/success renders fixed copy and ignores session_id",
+        )
+        status, headers, cancel_html, _ = get_html("/billing/cancel?session_id=ignored", token=token_owner)
+        record(
+            status == 200 and html_headers_ok(headers)
+            and "<h1>Checkout canceled</h1>" in cancel_html
+            and "Checkout was canceled. No changes were made." in cancel_html
+            and 'href="/workspaces"' in cancel_html and 'href="/billing"' in cancel_html
+            and "ignored" not in cancel_html,
+            "GET /billing/cancel renders fixed cancel copy with relative links",
+        )
+
+        # Trusted static assets served by Blood: headers/CSP/content and JS contract.
+        status, headers, css_raw = browser.raw("GET", "/assets/console.css")
+        css_text_s = css_raw.decode("utf-8", errors="replace")
+        record(
+            status == 200 and asset_headers_ok(headers, "text/css; charset=utf-8", CSS_CSP)
+            and ".workspace-card" in css_text_s and ".data-table" in css_text_s
+            and "url(" not in css_text_s and "@import" not in css_text_s
+            and "<script" not in css_text_s,
+            "GET /assets/console.css serves trusted CSS with asset headers/CSP and no external fetches",
+        )
+        status, headers, js_raw = browser.raw("GET", "/assets/console.js")
+        js_text = js_raw.decode("utf-8", errors="replace")
+        record(
+            status == 200 and asset_headers_ok(headers, "text/javascript; charset=utf-8", JS_CSP)
+            and "fetch(endpoint, {" in js_text
+            and "method: 'POST'" in js_text
+            and "credentials: 'same-origin'" in js_text
+            and "'Content-Type': 'application/json'" in js_text
+            and "'Accept': 'application/json'" in js_text
+            and "'/api/workspaces'" in js_text
+            and "'/auth/logout'" in js_text
+            and "window.location.assign('/')" in js_text
+            and "parsed.protocol === 'https:'" in js_text
+            and "parsed.protocol === 'http:' && isLoopbackHost(window.location.hostname)" in js_text
+            and "already_subscribed" in js_text and "billing_config" in js_text
+            and "textContent" in js_text
+            and not any(x in js_text for x in (
+                "innerHTML", "outerHTML", "document.write", "eval(", "document.cookie",
+                "localStorage", "console.log", "session_id", "Origin", "Cookie", "Set-Cookie",
+            )),
+            "GET /assets/console.js serves trusted fetch/redirect/logout glue with no forbidden APIs or session data",
+        )
+        record(
+            all(marker not in js_text and marker not in css_text_s for marker in (
+                MARKER_SETTINGS, MARKER_PROJECT_CREDS, MARKER_REPO_META, MARKER_SERVER_META,
+                MARKER_STRIPE_CUSTOMER, MARKER_STRIPE_SUBSCRIPTION, UI_WS_NAME, UI_PROJECT_NAME,
+                UI_SERVER_NAME, UI_JOB_STAGE, UI_JOB_KEY, token_owner, token_web, SESSION_SECRET,
+            )),
+            "trusted assets never contain metadata, fixtures, tokens or secrets",
+        )
+
+        # Scope/security scans over every HTML page fetched above, and GET-only behavior.
+        pages_ok = True
+        for page in ui_pages:
+            for marker in (
+                MARKER_SETTINGS, MARKER_PROJECT_CREDS, MARKER_REPO_META, MARKER_SERVER_META,
+                MARKER_STRIPE_CUSTOMER, MARKER_STRIPE_SUBSCRIPTION, MARKER_CHECKOUT_SESSION,
+                token_owner, token_admin, token_member, token_b, token_web, SESSION_SECRET,
+            ):
+                if marker in page:
+                    pages_ok = False
+            if any(x in page for x in (
+                " onclick=", " onload=", " style=", "<script>", "<script>alert",
+                "<style>", "<img", "<svg", "javascript:", "session_id", "transcript",
+                "diff", "log tail", "postgres://",
+            )):
+                pages_ok = False
+            if "<script src=\"/assets/console.js\" defer></script>" not in page:
+                pages_ok = False
+        record(pages_ok, "all rendered HTML pages have external assets only, no inline handlers/styles and no source/secret markers")
+        post_status, _, post_raw = browser.raw("POST", "/w/ws_console_a/overview", token=token_owner)
+        post_status2, _, _ = browser.raw("POST", "/assets/console.js")
+        record(
+            post_status in (404, 405) and post_status2 in (404, 405)
+            and b"proj_a1" not in post_raw and b"job_a_" not in post_raw,
+            "web console page and asset routes are GET-only",
+        )
+
         # Stop service and verify metadata-only logs.
         proc.terminate()
         try:
@@ -1196,6 +1740,25 @@ INSERT INTO job_usage (run_id, attempt, workspace_id, project_id, repo_id, stage
             and "weft-http route=14 status=401" in log_text
             and "weft-http route=14 status=404" in log_text
             and "weft-http route=15 status=400" in log_text
+            and "weft-http route=19 status=200" in log_text
+            and "weft-http route=19 status=303" in log_text
+            and "weft-http route=20 status=200" in log_text
+            and "weft-http route=20 status=401" in log_text
+            and "weft-http route=21 status=200" in log_text
+            and "weft-http route=21 status=404" in log_text
+            and "weft-http route=22 status=200" in log_text
+            and "weft-http route=23 status=200" in log_text
+            and "weft-http route=23 status=400" in log_text
+            and "weft-http route=24 status=200" in log_text
+            and "weft-http route=25 status=200" in log_text
+            and "weft-http route=25 status=404" in log_text
+            and "weft-http route=26 status=200" in log_text
+            and "weft-http route=26 status=404" in log_text
+            and "weft-http route=27 status=200" in log_text
+            and "weft-http route=28 status=200" in log_text
+            and "weft-http route=29 status=200" in log_text
+            and "weft-http route=30 status=200" in log_text
+            and "weft-http route=31 status=200" in log_text
             and "postgres://" not in log_text
             and "Cookie" not in log_text and "Set-Cookie" not in log_text
             and "Authorization" not in log_text and "Bearer" not in log_text
@@ -1208,7 +1771,11 @@ INSERT INTO job_usage (run_id, attempt, workspace_id, project_id, repo_id, stage
             ))
             and all(marker not in log_text for marker in (
                 MARKER_SETTINGS, MARKER_PROJECT_CREDS, MARKER_REPO_META, MARKER_SERVER_META,
+                MARKER_STRIPE_CUSTOMER, MARKER_STRIPE_SUBSCRIPTION, MARKER_CHECKOUT_SESSION,
+                UI_WS_NAME, UI_PROJECT_NAME, UI_SERVER_NAME, UI_JOB_STAGE, UI_JOB_KEY,
+                "session_id", "?project_id", "?state=", "?limit=", "?from=", "?to=",
             ))
+            and all(tok not in log_text for tok in (token_web,))
         )
         record(log_ok, "service logs are route/status only with no cookie, token, query, id, marker or DB URL")
         proc = None
@@ -1221,7 +1788,7 @@ INSERT INTO job_usage (run_id, attempt, workspace_id, project_id, repo_id, stage
         record(marker_count == "1", "fixture JSONB markers were isolated to DB fixtures and never emitted")
         all_tokens = (
             token_owner, token_admin, token_member, token_b, token_expired, token_revoked,
-            token_many, token_locale, token_unicode,
+            token_many, token_locale, token_unicode, token_web,
         )
         raw_tokens_in_db = 0
         for token in all_tokens:

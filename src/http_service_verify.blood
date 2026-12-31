@@ -5,16 +5,16 @@ namespace mill.http_service
 // metadata-only log line, response headers and JSON error/health bodies. The live socket +
 // Postgres integration is exercised by scripts/testing/postgres_http.py.
 
-test "http_service registers health, configurable hook path, jobs, Stripe webhook, auth, billing, checkout and console read routes" {
+test "http_service registers health, configurable hook path, jobs, Stripe webhook, auth, billing, checkout, console read and hosted web console routes" {
     let b: http.RouterBuilder = http.RouterBuilder.new()
     build_routes(mut b, "/api/job-hook")?
     let router: http.Router = b.compile()?
-    assert http.Router.len(router) == 19u64
+    assert http.Router.len(router) == 32u64
 
     let custom: http.RouterBuilder = http.RouterBuilder.new()
     build_routes(mut custom, "/hooks/github")?
     let custom_router: http.Router = custom.compile()?
-    assert http.Router.len(custom_router) == 19u64
+    assert http.Router.len(custom_router) == 32u64
 }
 
 test "http_service responses and logs are metadata-only" {
@@ -54,6 +54,13 @@ test "http_service responses and logs are metadata-only" {
     assert ROUTE_API_WORKSPACE_PROJECTS == 14u32 && ROUTE_API_WORKSPACE_JOBS == 15u32
     assert ROUTE_API_WORKSPACE_SERVERS == 16u32 && ROUTE_API_WORKSPACE_USAGE == 17u32
     assert ROUTE_API_WORKSPACE_OVERVIEW == 18u32
+    assert ROUTE_HOME == 19u32 && ROUTE_WORKSPACES_PAGE == 20u32
+    assert ROUTE_WORKSPACE_OVERVIEW_PAGE == 21u32 && ROUTE_WORKSPACE_PROJECTS_PAGE == 22u32
+    assert ROUTE_WORKSPACE_JOBS_PAGE == 23u32 && ROUTE_WORKSPACE_SERVERS_PAGE == 24u32
+    assert ROUTE_WORKSPACE_USAGE_PAGE == 25u32 && ROUTE_WORKSPACE_BILLING_PAGE == 26u32
+    assert ROUTE_BILLING == 27u32 && ROUTE_BILLING_SUCCESS == 28u32
+    assert ROUTE_BILLING_CANCEL == 29u32 && ROUTE_CONSOLE_CSS == 30u32
+    assert ROUTE_CONSOLE_JS == 31u32
     assert mill.http_api.API_WORKSPACE_BILLING_PATTERN == "/api/workspaces/{id}/billing"
     assert mill.http_api.API_WORKSPACE_CHECKOUT_PATTERN == "/api/workspaces/{id}/billing/checkout"
     assert mill.http_api.API_WORKSPACE_BILLING_PORTAL_PATTERN == "/api/workspaces/{id}/billing/portal"
@@ -76,6 +83,69 @@ test "http_service responses and logs are metadata-only" {
     assert portal_failed.status == 502u16
     match portal_failed.body {
         http.Body.Text(text) => assert text.contains("\"error\":\"portal_failed\""),
+        _ => assert false,
+    }
+}
+
+
+test "http_service HTML and asset responses carry no-store, nosniff and the console security headers" {
+    let page: http.Response = html_response(200u16, mill.console_web.home_page())
+    assert page.status == 200u16
+    assert page.content_type == "text/html; charset=utf-8"
+    assert http.Response.header(page, "Cache-Control") == Option.Some { value: "no-store" }
+    assert http.Response.header(page, "X-Content-Type-Options") == Option.Some { value: "nosniff" }
+    assert http.Response.header(page, "Referrer-Policy") == Option.Some { value: "no-referrer" }
+    assert http.Response.header(page, "X-Frame-Options") == Option.Some { value: "DENY" }
+    assert http.Response.header(page, "Content-Security-Policy") == Option.Some { value: mill.console_web.HTML_CSP }
+    match page.body {
+        http.Body.Text(text) => {
+            assert text.contains("Sign in with GitHub")
+            assert text.contains("/auth/github/login")
+        }
+        _ => assert false,
+    }
+
+    let not_found: http.Response = html_error_response(404u16)
+    assert not_found.status == 404u16
+    assert not_found.content_type == "text/html; charset=utf-8"
+    assert http.Response.header(not_found, "Content-Security-Policy") == Option.Some { value: mill.console_web.HTML_CSP }
+    match not_found.body {
+        http.Body.Text(text) => {
+            assert text.contains("Workspace not found")
+            assert !text.contains("postgres")
+        }
+        _ => assert false,
+    }
+
+    let redirect: http.Response = redirect_response(mill.console_web.WORKSPACES_PATH)
+    assert redirect.status == 303u16
+    assert http.Response.header(redirect, "Location") == Option.Some { value: "/workspaces" }
+    assert http.Response.header(redirect, "Cache-Control") == Option.Some { value: "no-store" }
+    assert http.Response.header(redirect, "X-Frame-Options") == Option.Some { value: "DENY" }
+
+    let css: http.Response = console_css_response()
+    assert css.status == 200u16
+    assert css.content_type == "text/css; charset=utf-8"
+    assert http.Response.header(css, "Cache-Control") == Option.Some { value: "no-store" }
+    assert http.Response.header(css, "X-Content-Type-Options") == Option.Some { value: "nosniff" }
+    assert http.Response.header(css, "Content-Security-Policy") == Option.Some { value: mill.console_web.CSS_CSP }
+    match css.body {
+        http.Body.Text(text) => assert text.contains(".workspace-card"),
+        _ => assert false,
+    }
+
+    let js: http.Response = console_js_response()
+    assert js.status == 200u16
+    assert js.content_type == "text/javascript; charset=utf-8"
+    assert http.Response.header(js, "Cache-Control") == Option.Some { value: "no-store" }
+    assert http.Response.header(js, "X-Content-Type-Options") == Option.Some { value: "nosniff" }
+    assert http.Response.header(js, "Content-Security-Policy") == Option.Some { value: mill.console_web.JS_CSP }
+    match js.body {
+        http.Body.Text(text) => {
+            assert text.contains("/api/workspaces")
+            assert text.contains("credentials: 'same-origin'")
+            assert !text.contains("innerHTML")
+        }
         _ => assert false,
     }
 }
