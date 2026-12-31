@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.billing_store
+
+// Transactional Postgres persistence for Stripe hosted-checkout billing metadata
+// (ADR-0014, TRD-11, PRD-37, migration 0003_billing.sql).
+//
+// Every SQL string is a compile-time constant with positional parameters ($1...). All writes
+// are workspace-scoped and run in one transaction with the Stripe event id as the idempotency
+// key. No raw webhook payload, signature header, card data, email, customer name or secret
+// value is stored; only metadata ids/plan/quantity/status/timestamps from
+// `mill.billing.BillingUpdate`.
+
+pub const SQL_LOCK_WORKSPACE: str = "SELECT id FROM workspace WHERE id = $1 FOR UPDATE"
+pub const SQL_FIND_CUSTOMER_OWNER: str = "SELECT workspace_id FROM workspace_billing WHERE stripe_customer_id = $1 AND workspace_id <> $2 LIMIT 1"
+pub const SQL_FIND_SUBSCRIPTION_OWNER: str = "SELECT workspace_id FROM workspace_billing WHERE stripe_subscription_id = $1 AND workspace_id <> $2 LIMIT 1"
+pub const SQL_SELECT_BILLING: str = "SELECT stripe_customer_id, stripe_subscription_id, plan, server_quantity::text, status, COALESCE(extract(epoch from current_period_end)::bigint::text, ''), cancel_at_period_end, last_event_created::text FROM workspace_billing WHERE workspace_id = $1 FOR UPDATE"
+pub const SQL_INSERT_WEBHOOK_EVENT: str = "INSERT INTO stripe_webhook_event (event_id, type, workspace_id, stripe_customer_id, stripe_subscription_id, object_id, status, event_created) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::bigint) ON CONFLICT (event_id) DO NOTHING RETURNING event_id"
+pub const SQL_UPSERT_BILLING: str = "INSERT INTO workspace_billing (workspace_id, stripe_customer_id, stripe_subscription_id, plan, server_quantity, status, current_period_end, cancel_at_period_end, last_event_created, updated_at) VALUES ($1, $2, $3, $4, $5::integer, $6, CASE WHEN $7 = '' THEN NULL ELSE to_timestamp($7::bigint) END, $8::boolean, $9::bigint, now()) ON CONFLICT (workspace_id) DO UPDATE SET stripe_customer_id = EXCLUDED.stripe_customer_id, stripe_subscription_id = EXCLUDED.stripe_subscription_id, plan = EXCLUDED.plan, server_quantity = EXCLUDED.server_quantity, status = EXCLUDED.status, current_period_end = EXCLUDED.current_period_end, cancel_at_period_end = EXCLUDED.cancel_at_period_end, last_event_created = EXCLUDED.last_event_created, updated_at = now()"
+
+@derive(Copy, Eq, Show)
+pub enum BillingOutcome {
+    Processed,
+    Duplicate,
+    Ignored,
+    Stale,
+}
+
+pub fn outcome_name(outcome: BillingOutcome) -> str {
+    match outcome {
+        BillingOutcome.Processed => "processed",
+        BillingOutcome.Duplicate => "duplicate",
+        BillingOutcome.Ignored | BillingOutcome.Stale => "ignored",
+    }
+}
+
+priv fn text_cell(cell: Option<Vec<u8>>) -> Option<str> {
+    match cell {
+        Option.Some { value } => {
+            let parsed: Option<str> = try {
+                Option.Some { value: std.bytes.to_str(value.view_of())? }
+            } catch {
+                std.Malformed { .. } => Option.None,
+            }
+            parsed
+        }
+        Option.None => Option.None,
+    }
+}
+
+priv fn text_or_empty(cell: Option<Vec<u8>>) -> str {
+    match text_cell(cell) {
+        Option.Some { value } => value,
+        Option.None => "",
+    }
+}
+
+priv fn parse_u64_text(text: str) -> Option<u64> {
+    if text.is_empty() { return Option.None }
+    let parsed: Option<u64> = try {
+        Option.Some { value: std.num.parse_u64(text)? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    parsed
+}
+
+priv fn bool_cell(cell: Option<Vec<u8>>) -> bool {
+    let text: str = text_or_empty(cell)
+    text == "t" || text == "true"
+}
+
+priv fn nullable_param(value: Option<str>) -> pg.Param {
+    match value {
+        Option.Some { value: text } => pg.Param.text(text),
+        Option.None => pg.Param.null(),
+    }
+}
+
+priv fn bool_text(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn period_param(value: Option<u64>) -> str {
+    match value {
+        Option.Some { value: secs } => "${secs}",
+        Option.None => "",
+    }
+}
+
+priv fn has_row(result: pg.QueryResult) -> bool {
+    result.rows.len() > 0u64
+}
+
+/// Applies one validated Stripe event update inside the caller's transaction. Locks the
+/// workspace row to serialize billing writes, verifies the workspace exists and that an
+/// incoming customer/subscription id is not already bound to another workspace, inserts the
+/// event idempotently (`ON CONFLICT DO NOTHING`), ignores older `event_created` updates without
+/// touching billing state, and otherwise upserts workspace_billing.
+pub fn apply_webhook_event_in_tx(
+    mut conn: pg.Conn,
+    update: mill.billing.BillingUpdate,
+) -> BillingOutcome needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !mill.billing.validate_update(update.clone()) {
+        return BillingOutcome.Ignored
+    }
+    let workspace_id: str = update.workspace_id.clone()
+    let lock: pg.QueryResult = conn.query(SQL_LOCK_WORKSPACE, [
+        pg.Param.text(workspace_id.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    if !has_row(lock) { return BillingOutcome.Ignored }
+
+    match update.stripe_customer_id.clone() {
+        Option.Some { value: customer_id } => {
+            let owners: pg.QueryResult = conn.query(SQL_FIND_CUSTOMER_OWNER, [
+                pg.Param.text(customer_id),
+                pg.Param.text(workspace_id.clone()),
+            ], 0u64, pg.PrepareMode.None)?
+            if has_row(owners) { return BillingOutcome.Ignored }
+        }
+        Option.None => (),
+    }
+    match update.stripe_subscription_id.clone() {
+        Option.Some { value: subscription_id } => {
+            let owners: pg.QueryResult = conn.query(SQL_FIND_SUBSCRIPTION_OWNER, [
+                pg.Param.text(subscription_id),
+                pg.Param.text(workspace_id.clone()),
+            ], 0u64, pg.PrepareMode.None)?
+            if has_row(owners) { return BillingOutcome.Ignored }
+        }
+        Option.None => (),
+    }
+
+    let inserted: pg.QueryResult = conn.query(SQL_INSERT_WEBHOOK_EVENT, [
+        pg.Param.text(update.event_id.clone()),
+        pg.Param.text(update.event_type.clone()),
+        pg.Param.text(workspace_id.clone()),
+        nullable_param(update.stripe_customer_id.clone()),
+        nullable_param(update.stripe_subscription_id.clone()),
+        pg.Param.text(update.object_id.clone()),
+        pg.Param.text(update.status.clone()),
+        pg.Param.text("${update.event_created}"),
+    ], 0u64, pg.PrepareMode.None)?
+    if !has_row(inserted) { return BillingOutcome.Duplicate }
+
+    let existing: pg.QueryResult = conn.query(SQL_SELECT_BILLING, [
+        pg.Param.text(workspace_id.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    let exists: bool = has_row(existing)
+    let existing_customer: Option<str> = if exists { text_cell(existing.rows[0u64][0u64].clone()) } else { Option.None }
+    let existing_subscription: Option<str> = if exists { text_cell(existing.rows[0u64][1u64].clone()) } else { Option.None }
+    let existing_plan: Option<str> = if exists { text_cell(existing.rows[0u64][2u64].clone()) } else { Option.None }
+    let existing_quantity: Option<u64> = if exists {
+        parse_u64_text(text_or_empty(existing.rows[0u64][3u64].clone()))
+    } else {
+        Option.None
+    }
+    let existing_period: Option<u64> = if exists {
+        let text: str = text_or_empty(existing.rows[0u64][5u64].clone())
+        if text.is_empty() { Option.None } else { parse_u64_text(text) }
+    } else {
+        Option.None
+    }
+    let existing_cancel: bool = if exists { bool_cell(existing.rows[0u64][6u64].clone()) } else { false }
+    let existing_last: u64 = if exists {
+        match parse_u64_text(text_or_empty(existing.rows[0u64][7u64].clone())) {
+            Option.Some { value: last } => last,
+            Option.None => fail pg.Error.Protocol("workspace_billing last_event_created is invalid"),
+        }
+    } else {
+        0u64
+    }
+    if exists && update.event_created < existing_last {
+        return BillingOutcome.Stale
+    }
+
+    let customer_final: Option<str> = match update.stripe_customer_id.clone() {
+        Option.Some { value: id } => Option.Some { value: id },
+        Option.None => existing_customer,
+    }
+    let subscription_final: Option<str> = match update.stripe_subscription_id.clone() {
+        Option.Some { value: id } => Option.Some { value: id },
+        Option.None => existing_subscription,
+    }
+    let plan_final: str = match update.plan.clone() {
+        Option.Some { value: p } => p,
+        Option.None => match existing_plan {
+            Option.Some { value: p } => p,
+            Option.None => mill.billing.DEFAULT_PLAN,
+        },
+    }
+    let quantity_final: u64 = match update.server_quantity {
+        Option.Some { value: q } => q,
+        Option.None => match existing_quantity {
+            Option.Some { value: q } => q,
+            Option.None => mill.billing.DEFAULT_SERVER_QUANTITY,
+        },
+    }
+    let period_final: Option<u64> = match update.current_period_end {
+        Option.Some { value: p } => Option.Some { value: p },
+        Option.None => existing_period,
+    }
+    let cancel_final: bool = match update.cancel_at_period_end {
+        Option.Some { value: c } => c,
+        Option.None => existing_cancel,
+    }
+
+    let written: i64 = conn.exec(SQL_UPSERT_BILLING, [
+        pg.Param.text(workspace_id),
+        nullable_param(customer_final),
+        nullable_param(subscription_final),
+        pg.Param.text(plan_final),
+        pg.Param.text("${quantity_final}"),
+        pg.Param.text(update.status),
+        pg.Param.text(period_param(period_final)),
+        pg.Param.text(bool_text(cancel_final)),
+        pg.Param.text("${update.event_created}"),
+    ], 0u64, pg.PrepareMode.None)?
+    if written < 1i64 {
+        fail pg.Error.Protocol("workspace_billing upsert affected no row")
+    }
+    BillingOutcome.Processed
+}
+
+/// One transaction per webhook event: event idempotency row + billing state update commit or
+/// roll back together. Callers map `Processed`/`Duplicate`/`Ignored`/`Stale` to HTTP 200.
+pub fn apply_webhook_event(
+    mut conn: pg.Conn,
+    update: mill.billing.BillingUpdate,
+) -> BillingOutcome needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !mill.billing.validate_update(update.clone()) {
+        return BillingOutcome.Ignored
+    }
+    conn.tx<BillingOutcome>(|mut c: pg.Conn| -> BillingOutcome {
+        apply_webhook_event_in_tx(mut c, update.clone())?
+    })?
+}

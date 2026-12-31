@@ -1,0 +1,895 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.billing
+
+// Stripe hosted-checkout billing webhook contract (ADR-0014, TRD-11, PRD-37).
+//
+// Pure parsing/validation/normalization plus a crypto-backed signature check. No sockets,
+// Postgres or environment reads live here; the Postgres transaction is in
+// `src/billing_store.blood` and the HTTP route in `src/http_api.blood`/`src/http_service.blood`.
+//
+// Security contract:
+// - Stripe-Signature is `t=<unix>,v1=<hex>[,v1=<hex>...]`; the signed payload is
+//   `${t}.${raw_body_bytes}` and HMAC-SHA256 is computed through the pinned `crypto` package
+//   (`crypto.hmac.sha256` over the swappable `crypto.Crypto` service) and compared in constant
+//   time with `std.crypto.ct_eq`. No hand-written HMAC/crypto exists here. Production must
+//   supply the audited AWS-LC backend (`crypto.awslc`); the local HTTP entrypoint uses the
+//   test-only `crypto.Unaudited` layer, matching the local Postgres harness.
+// - Timestamps outside `SIGNATURE_TOLERANCE_SECS` (default 300 seconds, past or future) are
+//   rejected.
+// - Only metadata is normalized and persisted: event/object/customer/subscription ids,
+//   workspace id from Stripe metadata, plan, server quantity, mapped status and timestamps.
+//   Raw bodies, customer email/name, card data, signatures and secrets are never retained.
+// - Unknown event types are ignored safely. Known event types map to billing state:
+//   checkout.session.completed -> active; customer.subscription.created/updated -> mapped
+//   subscription status; customer.subscription.deleted -> canceled; invoice.paid -> active;
+//   invoice.payment_failed -> past_due.
+// - Ordering uses the Stripe event `created` timestamp: a valid event older than the stored
+//   `last_event_created` is recorded for idempotency but does not overwrite newer state.
+//   Equal timestamps are accepted (the event id dedupe prevents replay double-effects).
+
+pub const MAX_WEBHOOK_BODY: u64 = 262144u64
+pub const SIGNATURE_TOLERANCE_SECS: u64 = 300u64
+pub const DEFAULT_PLAN: str = "hosted"
+pub const DEFAULT_SERVER_QUANTITY: u64 = 1u64
+pub const MAX_SERVER_QUANTITY: u64 = 100000u64
+
+@derive(Eq)
+pub struct ParsedSignature {
+    pub timestamp: u64,
+    pub timestamp_text: str,
+    pub signatures: Vec<str>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum VerifyOutcome {
+    ConfigMissing,
+    TooLarge,
+    MissingSignature,
+    InvalidSignature,
+    StaleTimestamp,
+    Verified,
+}
+
+@derive(Eq, Show)
+pub struct BillingUpdate {
+    pub event_id: str,
+    pub event_type: str,
+    pub event_created: u64,
+    pub workspace_id: str,
+    pub object_id: str,
+    pub stripe_customer_id: Option<str>,
+    pub stripe_subscription_id: Option<str>,
+    pub plan: Option<str>,
+    pub server_quantity: Option<u64>,
+    pub status: str,
+    pub current_period_end: Option<u64>,
+    pub cancel_at_period_end: Option<bool>,
+}
+
+@derive(Eq, Show)
+pub enum WebhookDecision {
+    Ignored { event_id: str, event_type: str },
+    Apply { update: BillingUpdate },
+}
+
+@derive(Copy, Eq, Show)
+pub enum PayloadError {
+    Malformed,
+    InvalidEventId,
+    InvalidType,
+    InvalidCreated,
+    InvalidWorkspace,
+    WorkspaceMismatch,
+    InvalidObjectId,
+    InvalidObject,
+}
+
+priv fn hex_value(byte: u8) -> Option<u8> {
+    if byte >= 48u8 && byte <= 57u8 { return Option.Some { value: byte - 48u8 } }
+    if byte >= 97u8 && byte <= 102u8 { return Option.Some { value: byte - 97u8 + 10u8 } }
+    if byte >= 65u8 && byte <= 70u8 { return Option.Some { value: byte - 65u8 + 10u8 } }
+    Option.None
+}
+
+priv fn hex_lower_char(nibble: u8) -> str {
+    match nibble {
+        0u8 => "0", 1u8 => "1", 2u8 => "2", 3u8 => "3",
+        4u8 => "4", 5u8 => "5", 6u8 => "6", 7u8 => "7",
+        8u8 => "8", 9u8 => "9", 10u8 => "a", 11u8 => "b",
+        12u8 => "c", 13u8 => "d", 14u8 => "e", _ => "f",
+    }
+}
+
+priv fn lower_hex_64(text: str) -> Option<str> {
+    if text.len() != 64u64 { return Option.None }
+    let out: str = ""
+    for i: u64 in 0u64..64u64 {
+        let b: u8 = text.byte(i)
+        let .Some { value: nibble } = hex_value(b) else { return Option.None }
+        out.push(hex_lower_char(nibble))
+    }
+    Option.Some { value: out }
+}
+
+priv fn parse_u64_text(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 20u64 { return Option.None }
+    for i: u64 in 0u64..text.len() {
+        let b: u8 = text.byte(i)
+        if b < 48u8 || b > 57u8 { return Option.None }
+    }
+    let parsed: Option<u64> = try {
+        Option.Some { value: std.num.parse_u64(text)? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    parsed
+}
+
+/// Parses a `Stripe-Signature` header with one `t=` timestamp and one or more `v1=` hex
+/// signatures. Unknown scheme keys are ignored; malformed segments, duplicate timestamps,
+/// non-decimal timestamps or malformed/absent `v1` signatures return `None`.
+pub fn parse_signature_header(header: str) -> Option<ParsedSignature> {
+    let parts: Vec<str> = header.split(",")
+    if parts.len() == 0u64 { return Option.None }
+    let timestamp: Option<u64> = Option.None
+    let timestamp_text: str = ""
+    let signatures: Vec<str> = Vec.new<str>()
+    for part in parts {
+        let item: str = part.trim()
+        if item.is_empty() { return Option.None }
+        let eq: u64 = try {
+            std.text.find(item, "=")?
+        } catch {
+            std.NotFound { .. } => return Option.None,
+        }
+        if eq == 0u64 || eq + 1u64 >= item.len() { return Option.None }
+        let key: str = item[0u64..eq]
+        let value: str = item[eq + 1u64..item.len()]
+        if key == "t" {
+            if timestamp.is_some() { return Option.None }
+            let .Some { value: parsed } = parse_u64_text(value) else { return Option.None }
+            timestamp = Option.Some { value: parsed }
+            timestamp_text = value.clone()
+        } else if key == "v1" {
+            let .Some { value: sig } = lower_hex_64(value) else { return Option.None }
+            signatures.push(sig)
+        }
+    }
+    let .Some { value: ts } = timestamp else { return Option.None }
+    if signatures.len() == 0u64 { return Option.None }
+    Option.Some { value: ParsedSignature {
+        timestamp: ts,
+        timestamp_text: timestamp_text,
+        signatures: signatures,
+    } }
+}
+
+/// Exact bytes Stripe signs: ASCII timestamp text, one `.`, then the raw request body bytes.
+pub fn signed_payload(timestamp_text: str, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for i: u64 in 0u64..timestamp_text.len() {
+        out.push(timestamp_text.byte(i))
+    }
+    out.push(46u8)
+    for i: u64 in 0u64..body.len() {
+        out.push(body[i])
+    }
+    out
+}
+
+/// Rejects timestamps older than `tolerance` seconds or more than `tolerance` seconds in the
+/// future (clock skew bound).
+pub fn timestamp_stale(timestamp: u64, now_secs: u64, tolerance: u64) -> bool {
+    if now_secs >= timestamp {
+        now_secs - timestamp > tolerance
+    } else {
+        timestamp - now_secs > tolerance
+    }
+}
+
+/// Verifies the Stripe signature over the exact raw body through the pinned `crypto` package.
+/// Missing configuration, missing/malformed header, stale timestamp and wrong HMAC all fail
+/// closed without exposing secret or signature material in the result.
+pub fn verify_signature(
+    secret: Option<str>,
+    header: Option<str>,
+    body: [u8],
+    now_secs: u64,
+) -> VerifyOutcome needs { crypto.Crypto } {
+    let .Some { value: key } = secret else { return VerifyOutcome.ConfigMissing }
+    if key.is_empty() { return VerifyOutcome.ConfigMissing }
+    if body.len() > MAX_WEBHOOK_BODY { return VerifyOutcome.TooLarge }
+    let .Some { value: raw_header } = header else { return VerifyOutcome.MissingSignature }
+    if raw_header.trim().is_empty() { return VerifyOutcome.MissingSignature }
+    let .Some { value: parsed } = parse_signature_header(raw_header) else {
+        return VerifyOutcome.InvalidSignature
+    }
+    if timestamp_stale(parsed.timestamp, now_secs, SIGNATURE_TOLERANCE_SECS) {
+        return VerifyOutcome.StaleTimestamp
+    }
+    let payload: Vec<u8> = signed_payload(parsed.timestamp_text.clone(), body)
+    let key_bytes: [u8] = key
+    let tag: Option<[u8; 32]> = try {
+        Option.Some { value: crypto.hmac.sha256(key_bytes, payload.view_of())? }
+    } catch {
+        crypto.Error.AuthFailed | crypto.Error.InputTooLong | crypto.Error.InvalidKeyLength
+        | crypto.Error.InvalidNonceLength | crypto.Error.InvalidSignatureLength
+        | crypto.Error.InvalidOutputLength | crypto.Error.InvalidParams
+        | crypto.Error.Unsupported | crypto.Error.Backend => Option.None,
+    }
+    let .Some { value: digest } = tag else { return VerifyOutcome.InvalidSignature }
+    let digest_slice: [u8] = digest
+    let expected: str = std.enc.hex_str(digest_slice)
+    let expected_bytes: [u8] = expected
+    let matched: bool = false
+    for i: u64 in 0u64..parsed.signatures.len() {
+        let candidate: str = parsed.signatures[i].clone()
+        let candidate_bytes: [u8] = candidate
+        if std.crypto.ct_eq(candidate_bytes, expected_bytes) { matched = true }
+    }
+    if matched { VerifyOutcome.Verified } else { VerifyOutcome.InvalidSignature }
+}
+
+pub fn workspace_id_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > 128u64 { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 { return false }
+    }
+    true
+}
+
+pub fn stripe_id_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > 128u64 { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8) || b == 46u8 || b == 45u8 || b == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn event_id_ok(value: str) -> bool {
+    stripe_id_ok(value)
+}
+
+pub fn event_type_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > 128u64 { return false }
+    let first: u8 = value.byte(0u64)
+    if !(first >= 97u8 && first <= 122u8) { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        let ok: bool = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+            || b == 46u8 || b == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn plan_ok(value: str) -> bool {
+    value == "hosted" || value == "self_host" || value == "enterprise"
+}
+
+pub fn status_ok(value: str) -> bool {
+    value == "active" || value == "past_due" || value == "canceled" || value == "incomplete"
+}
+
+pub fn validate_update(u: BillingUpdate) -> bool {
+    if !event_id_ok(u.event_id) || !event_type_ok(u.event_type) { return false }
+    if !workspace_id_ok(u.workspace_id) || !stripe_id_ok(u.object_id) { return false }
+    if !status_ok(u.status) { return false }
+    match u.plan {
+        Option.Some { value: p } => if !plan_ok(p) { return false },
+        Option.None => (),
+    }
+    match u.server_quantity {
+        Option.Some { value: q } => if q < 1u64 || q > MAX_SERVER_QUANTITY { return false },
+        Option.None => (),
+    }
+    match u.stripe_customer_id {
+        Option.Some { value: id } => if !stripe_id_ok(id) { return false },
+        Option.None => (),
+    }
+    match u.stripe_subscription_id {
+        Option.Some { value: id } => if !stripe_id_ok(id) { return false },
+        Option.None => (),
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// JSON event normalization (metadata only)
+// ---------------------------------------------------------------------------------------------
+
+priv fn opt_str(node: std.json.DocNode, key: str) -> Result<Option<str>, PayloadError> {
+    match node.get(key) {
+        Option.None => Result.Ok { value: Option.None },
+        Option.Some { value: child } => {
+            if child.is_null() { return Result.Ok { value: Option.None } }
+            match child.as_str() {
+                Option.Some { value: s } => Result.Ok { value: Option.Some { value: s } },
+                Option.None => Result.Err { error: PayloadError.Malformed },
+            }
+        }
+    }
+}
+
+priv fn opt_u64(node: std.json.DocNode, key: str) -> Result<Option<u64>, PayloadError> {
+    match node.get(key) {
+        Option.None => Result.Ok { value: Option.None },
+        Option.Some { value: child } => {
+            if child.is_null() { return Result.Ok { value: Option.None } }
+            match child.as_u64() {
+                Option.Some { value: n } => Result.Ok { value: Option.Some { value: n } },
+                Option.None => Result.Err { error: PayloadError.Malformed },
+            }
+        }
+    }
+}
+
+priv fn opt_bool(node: std.json.DocNode, key: str) -> Result<Option<bool>, PayloadError> {
+    match node.get(key) {
+        Option.None => Result.Ok { value: Option.None },
+        Option.Some { value: child } => {
+            if child.is_null() { return Result.Ok { value: Option.None } }
+            match child.as_bool() {
+                Option.Some { value: b } => Result.Ok { value: Option.Some { value: b } },
+                Option.None => Result.Err { error: PayloadError.Malformed },
+            }
+        }
+    }
+}
+
+priv fn opt_obj(node: std.json.DocNode, key: str) -> Result<Option<std.json.DocNode>, PayloadError> {
+    match node.get(key) {
+        Option.None => Result.Ok { value: Option.None },
+        Option.Some { value: child } => {
+            if child.is_null() { return Result.Ok { value: Option.None } }
+            if !child.is_object() { return Result.Err { error: PayloadError.Malformed } }
+            Result.Ok { value: Option.Some { value: child } }
+        }
+    }
+}
+
+priv fn require_str(node: std.json.DocNode, key: str) -> Result<str, PayloadError> {
+    match opt_str(node, key) {
+        Result.Ok { value: Option.Some { value: s } } => Result.Ok { value: s },
+        Result.Ok { value: Option.None } => Result.Err { error: PayloadError.Malformed },
+        Result.Err { error: e } => Result.Err { error: e },
+    }
+}
+
+priv struct MetaHints {
+    workspace: Option<str>,
+    plan: Option<str>,
+    quantity: Option<u64>,
+}
+
+priv fn note_workspace(hints: MetaHints, value: str) -> Result<MetaHints, PayloadError> {
+    match hints.workspace.clone() {
+        Option.None => {
+            let next: MetaHints = MetaHints {
+                workspace: Option.Some { value: value.clone() },
+                plan: hints.plan.clone(),
+                quantity: hints.quantity,
+            }
+            Result.Ok { value: next }
+        }
+        Option.Some { value: existing } => {
+            if existing != value { return Result.Err { error: PayloadError.WorkspaceMismatch } }
+            Result.Ok { value: hints.clone() }
+        }
+    }
+}
+
+priv fn note_plan(hints: MetaHints, value: str) -> Result<MetaHints, PayloadError> {
+    if !plan_ok(value) { return Result.Err { error: PayloadError.Malformed } }
+    match hints.plan.clone() {
+        Option.None => {
+            let next: MetaHints = MetaHints {
+                workspace: hints.workspace.clone(),
+                plan: Option.Some { value: value.clone() },
+                quantity: hints.quantity,
+            }
+            Result.Ok { value: next }
+        }
+        Option.Some { value: existing } => {
+            if existing != value { return Result.Err { error: PayloadError.Malformed } }
+            Result.Ok { value: hints.clone() }
+        }
+    }
+}
+
+priv fn note_quantity(hints: MetaHints, value: u64) -> Result<MetaHints, PayloadError> {
+    if value < 1u64 || value > MAX_SERVER_QUANTITY {
+        return Result.Err { error: PayloadError.Malformed }
+    }
+    match hints.quantity {
+        Option.None => {
+            let next: MetaHints = MetaHints {
+                workspace: hints.workspace.clone(),
+                plan: hints.plan.clone(),
+                quantity: Option.Some { value: value },
+            }
+            Result.Ok { value: next }
+        }
+        Option.Some { value: existing } => {
+            if existing != value { return Result.Err { error: PayloadError.Malformed } }
+            Result.Ok { value: hints.clone() }
+        }
+    }
+}
+
+/// Reads an optional metadata object. Stripe metadata values are strings; numeric quantity is
+/// accepted as a decimal string (or JSON integer defensively). Conflicting workspace/plan/
+/// quantity hints within one event fail closed.
+priv fn read_metadata(node: std.json.DocNode, hints: MetaHints) -> Result<MetaHints, PayloadError> {
+    let current: MetaHints = MetaHints {
+        workspace: hints.workspace.clone(),
+        plan: hints.plan.clone(),
+        quantity: hints.quantity,
+    }
+    match opt_obj(node, "metadata") {
+        Result.Ok { value: Option.None } => return Result.Ok { value: current },
+        Result.Err { error: e } => return Result.Err { error: e },
+        Result.Ok { value: Option.Some { value: meta } } => {
+            match opt_str(meta, "workspace_id") {
+                Result.Ok { value: Option.Some { value: ws } } => {
+                    match note_workspace(current.clone(), ws) {
+                        Result.Ok { value: next } => current = next,
+                        Result.Err { error: e } => return Result.Err { error: e },
+                    }
+                }
+                Result.Ok { value: Option.None } => (),
+                Result.Err { error: e } => return Result.Err { error: e },
+            }
+            match opt_str(meta, "plan") {
+                Result.Ok { value: Option.Some { value: plan } } => {
+                    match note_plan(current.clone(), plan) {
+                        Result.Ok { value: next } => current = next,
+                        Result.Err { error: e } => return Result.Err { error: e },
+                    }
+                }
+                Result.Ok { value: Option.None } => (),
+                Result.Err { error: e } => return Result.Err { error: e },
+            }
+            let qty_key: str = if meta.get("server_quantity").is_some() { "server_quantity" } else { "quantity" }
+            match opt_str(meta, qty_key) {
+                Result.Ok { value: Option.Some { value: raw } } => {
+                    let .Some { value: qty } = parse_u64_text(raw) else {
+                        return Result.Err { error: PayloadError.Malformed }
+                    }
+                    match note_quantity(current.clone(), qty) {
+                        Result.Ok { value: next } => current = next,
+                        Result.Err { error: e } => return Result.Err { error: e },
+                    }
+                }
+                Result.Ok { value: Option.None } => {
+                    match opt_u64(meta, qty_key) {
+                        Result.Ok { value: Option.Some { value: qty } } => {
+                            match note_quantity(current.clone(), qty) {
+                                Result.Ok { value: next } => current = next,
+                                Result.Err { error: e } => return Result.Err { error: e },
+                            }
+                        }
+                        Result.Ok { value: Option.None } => (),
+                        Result.Err { error: e } => return Result.Err { error: e },
+                    }
+                }
+                Result.Err { error: e } => return Result.Err { error: e },
+            }
+            Result.Ok { value: current }
+        }
+    }
+}
+
+priv fn finalize_hints(hints: MetaHints) -> Result<MetaHints, PayloadError> {
+    let .Some { value: ws } = hints.workspace.clone() else {
+        return Result.Err { error: PayloadError.InvalidWorkspace }
+    }
+    if !workspace_id_ok(ws) { return Result.Err { error: PayloadError.InvalidWorkspace } }
+    Result.Ok { value: hints.clone() }
+}
+
+priv fn require_object_id(obj: std.json.DocNode) -> Result<str, PayloadError> {
+    match require_str(obj, "id") {
+        Result.Ok { value: id } => {
+            if !stripe_id_ok(id) { return Result.Err { error: PayloadError.InvalidObjectId } }
+            Result.Ok { value: id }
+        }
+        Result.Err { error: e } => Result.Err { error: e },
+    }
+}
+
+priv fn require_customer(obj: std.json.DocNode) -> Result<str, PayloadError> {
+    match require_str(obj, "customer") {
+        Result.Ok { value: id } => {
+            if !stripe_id_ok(id) { return Result.Err { error: PayloadError.InvalidObjectId } }
+            Result.Ok { value: id }
+        }
+        Result.Err { error: e } => Result.Err { error: e },
+    }
+}
+
+priv fn opt_stripe_id(node: std.json.DocNode, key: str) -> Result<Option<str>, PayloadError> {
+    match opt_str(node, key) {
+        Result.Ok { value: Option.Some { value: id } } => {
+            if !stripe_id_ok(id) { return Result.Err { error: PayloadError.InvalidObjectId } }
+            Result.Ok { value: Option.Some { value: id } }
+        }
+        Result.Ok { value: Option.None } => Result.Ok { value: Option.None },
+        Result.Err { error: e } => Result.Err { error: e },
+    }
+}
+
+priv fn subscription_quantity(obj: std.json.DocNode) -> Result<Option<u64>, PayloadError> {
+    let items = match opt_obj(obj, "items") {
+        Result.Ok { value: Option.Some { value: v } } => v,
+        Result.Ok { value: Option.None } => return Result.Ok { value: Option.None },
+        Result.Err { error: e } => return Result.Err { error: e },
+    };
+    let data = match items.get("data") {
+        Option.Some { value: d } => d,
+        Option.None => return Result.Ok { value: Option.None },
+    };
+    if !data.is_array() { return Result.Err { error: PayloadError.Malformed } }
+    let first = match data.at(0u64) {
+        Option.Some { value: f } => f,
+        Option.None => return Result.Ok { value: Option.None },
+    };
+    if !first.is_object() { return Result.Err { error: PayloadError.Malformed } }
+    match opt_u64(first, "quantity") {
+        Result.Ok { value: Option.Some { value: q } } => {
+            if q < 1u64 || q > MAX_SERVER_QUANTITY {
+                return Result.Err { error: PayloadError.Malformed }
+            }
+            Result.Ok { value: Option.Some { value: q } }
+        }
+        Result.Ok { value: Option.None } => Result.Ok { value: Option.None },
+        Result.Err { error: e } => Result.Err { error: e },
+    }
+}
+
+priv fn map_subscription_status(status: str) -> Option<str> {
+    if status == "active" || status == "trialing" { return Option.Some { value: "active" } }
+    if status == "past_due" || status == "unpaid" || status == "paused" {
+        return Option.Some { value: "past_due" }
+    }
+    if status == "canceled" || status == "incomplete_expired" {
+        return Option.Some { value: "canceled" }
+    }
+    if status == "incomplete" { return Option.Some { value: "incomplete" } }
+    Option.None
+}
+
+priv fn normalize_checkout(
+    event_id: str,
+    event_type: str,
+    created: u64,
+    obj: std.json.DocNode,
+) -> Result<BillingUpdate, PayloadError> {
+    let object_id: str = match require_object_id(obj) {
+        Result.Ok { value: v } => v,
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    let customer: str = match require_customer(obj) {
+        Result.Ok { value: v } => v,
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    let subscription: str = match opt_stripe_id(obj, "subscription") {
+        Result.Ok { value: Option.Some { value: v } } => v,
+        Result.Ok { value: Option.None } => return Result.Err { error: PayloadError.InvalidObject },
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    let hints: MetaHints = MetaHints {
+        workspace: Option.None, plan: Option.None, quantity: Option.None,
+    }
+    match read_metadata(obj, hints.clone()) {
+        Result.Ok { value: v } => hints = v,
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    // client_reference_id is a second workspace hint; conflicts fail closed.
+    match opt_str(obj, "client_reference_id") {
+        Result.Ok { value: Option.Some { value: ref_id } } => {
+            match note_workspace(hints, ref_id) {
+                Result.Ok { value: v } => hints = v,
+                Result.Err { error: e } => return Result.Err { error: e },
+            }
+        }
+        Result.Ok { value: Option.None } => (),
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    match finalize_hints(hints.clone()) {
+        Result.Ok { value: v } => hints = v,
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    let plan: Option<str> = match hints.plan {
+        Option.Some { value: p } => Option.Some { value: p },
+        Option.None => Option.Some { value: DEFAULT_PLAN },
+    }
+    let period_end: Option<u64> = match opt_u64(obj, "current_period_end") {
+        Result.Ok { value: v } => v,
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    let cancel: Option<bool> = match opt_bool(obj, "cancel_at_period_end") {
+        Result.Ok { value: v } => v,
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    Result.Ok { value: BillingUpdate {
+        event_id: event_id.clone(),
+        event_type: event_type.clone(),
+        event_created: created,
+        workspace_id: match hints.workspace {
+            Option.Some { value: ws } => ws,
+            Option.None => "",
+        },
+        object_id: object_id,
+        stripe_customer_id: Option.Some { value: customer },
+        stripe_subscription_id: Option.Some { value: subscription },
+        plan: plan,
+        server_quantity: hints.quantity,
+        status: "active",
+        current_period_end: period_end,
+        cancel_at_period_end: cancel,
+    } }
+}
+
+priv fn normalize_subscription(
+    event_id: str,
+    event_type: str,
+    created: u64,
+    deleted: bool,
+    obj: std.json.DocNode,
+) -> Result<BillingUpdate, PayloadError> {
+    let object_id: str = match require_object_id(obj) {
+        Result.Ok { value: v } => v,
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    let customer: str = match require_customer(obj) {
+        Result.Ok { value: v } => v,
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    let hints: MetaHints = MetaHints {
+        workspace: Option.None, plan: Option.None, quantity: Option.None,
+    }
+    match read_metadata(obj, hints.clone()) {
+        Result.Ok { value: v } => hints = v,
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    match finalize_hints(hints.clone()) {
+        Result.Ok { value: v } => hints = v,
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    let status: str = if deleted {
+        "canceled"
+    } else {
+        let raw_status: str = match require_str(obj, "status") {
+            Result.Ok { value: v } => v,
+            Result.Err { error: e } => return Result.Err { error: e },
+        }
+        match map_subscription_status(raw_status) {
+            Option.Some { value: mapped } => mapped,
+            Option.None => return Result.Err { error: PayloadError.Malformed },
+        }
+    }
+    let quantity: Option<u64> = hints.quantity
+    if quantity.is_none() {
+        match subscription_quantity(obj) {
+            Result.Ok { value: Option.Some { value: q } } => quantity = Option.Some { value: q },
+            Result.Ok { value: Option.None } => (),
+            Result.Err { error: e } => return Result.Err { error: e },
+        }
+    }
+    let period_end: Option<u64> = match opt_u64(obj, "current_period_end") {
+        Result.Ok { value: v } => v,
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    let cancel: Option<bool> = match opt_bool(obj, "cancel_at_period_end") {
+        Result.Ok { value: v } => v,
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    Result.Ok { value: BillingUpdate {
+        event_id: event_id.clone(),
+        event_type: event_type.clone(),
+        event_created: created,
+        workspace_id: match hints.workspace {
+            Option.Some { value: ws } => ws,
+            Option.None => "",
+        },
+        object_id: object_id,
+        stripe_customer_id: Option.Some { value: customer },
+        stripe_subscription_id: Option.Some { value: object_id.clone() },
+        plan: hints.plan,
+        server_quantity: quantity,
+        status: status,
+        current_period_end: period_end,
+        cancel_at_period_end: cancel,
+    } }
+}
+
+priv fn invoice_period_end(obj: std.json.DocNode) -> Result<Option<u64>, PayloadError> {
+    match opt_u64(obj, "current_period_end") {
+        Result.Ok { value: Option.Some { value: v } } => return Result.Ok { value: Option.Some { value: v } },
+        Result.Ok { value: Option.None } => (),
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    match opt_obj(obj, "lines") {
+        Result.Ok { value: Option.None } => Result.Ok { value: Option.None },
+        Result.Err { error: e } => Result.Err { error: e },
+        Result.Ok { value: Option.Some { value: lines } } => {
+            let data = match lines.get("data") {
+                Option.Some { value: d } => d,
+                Option.None => return Result.Ok { value: Option.None },
+            };
+            let first = match data.at(0u64) {
+                Option.Some { value: f } => f,
+                Option.None => return Result.Ok { value: Option.None },
+            };
+            if !first.is_object() { return Result.Ok { value: Option.None } }
+            match opt_obj(first, "period") {
+                Result.Ok { value: Option.None } => Result.Ok { value: Option.None },
+                Result.Err { error: e } => Result.Err { error: e },
+                Result.Ok { value: Option.Some { value: period } } => opt_u64(period, "end"),
+            }
+        }
+    }
+}
+
+priv fn normalize_invoice(
+    event_id: str,
+    event_type: str,
+    created: u64,
+    paid: bool,
+    obj: std.json.DocNode,
+) -> Result<BillingUpdate, PayloadError> {
+    let object_id: str = match require_object_id(obj) {
+        Result.Ok { value: v } => v,
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    let customer: str = match require_customer(obj) {
+        Result.Ok { value: v } => v,
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    let subscription: Option<str> = match opt_stripe_id(obj, "subscription") {
+        Result.Ok { value: v } => v,
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    let hints: MetaHints = MetaHints {
+        workspace: Option.None, plan: Option.None, quantity: Option.None,
+    };
+    match read_metadata(obj, hints.clone()) {
+        Result.Ok { value: v } => hints = v,
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    match opt_obj(obj, "subscription_details") {
+        Result.Ok { value: Option.Some { value: details } } => {
+            match read_metadata(details, hints.clone()) {
+                Result.Ok { value: v } => hints = v,
+                Result.Err { error: e } => return Result.Err { error: e },
+            }
+        }
+        Result.Ok { value: Option.None } => (),
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    match opt_obj(obj, "parent") {
+        Result.Ok { value: Option.Some { value: parent } } => {
+            match opt_obj(parent, "subscription_details") {
+                Result.Ok { value: Option.Some { value: details } } => {
+                    match read_metadata(details, hints.clone()) {
+                        Result.Ok { value: v } => hints = v,
+                        Result.Err { error: e } => return Result.Err { error: e },
+                    }
+                }
+                Result.Ok { value: Option.None } => (),
+                Result.Err { error: e } => return Result.Err { error: e },
+            }
+        }
+        Result.Ok { value: Option.None } => (),
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    match finalize_hints(hints.clone()) {
+        Result.Ok { value: v } => hints = v,
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    let period_end: Option<u64> = match invoice_period_end(obj) {
+        Result.Ok { value: v } => v,
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    let status: str = if paid { "active" } else { "past_due" }
+    Result.Ok { value: BillingUpdate {
+        event_id: event_id.clone(),
+        event_type: event_type.clone(),
+        event_created: created,
+        workspace_id: match hints.workspace {
+            Option.Some { value: ws } => ws,
+            Option.None => "",
+        },
+        object_id: object_id,
+        stripe_customer_id: Option.Some { value: customer },
+        stripe_subscription_id: subscription,
+        plan: hints.plan,
+        server_quantity: hints.quantity,
+        status: status,
+        current_period_end: period_end,
+        cancel_at_period_end: Option.None,
+    } }
+}
+
+/// Parses and validates a Stripe event body into an ignored or apply decision. The signature
+/// must already have been verified over the exact raw body bytes before calling this.
+pub fn normalize_event(body: [u8]) -> Result<WebhookDecision, PayloadError> {
+    let doc: std.json.Doc = match try std.json.Doc.parse_bytes(body) {
+        Result.Ok { value: v } => v,
+        Result.Err { error: _ } => return Result.Err { error: PayloadError.Malformed },
+    }
+    let root = doc.root()
+    if !root.is_object() { return Result.Err { error: PayloadError.Malformed } }
+    let event_id: str = match require_str(root, "id") {
+        Result.Ok { value: v } => v,
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    if !event_id_ok(event_id) { return Result.Err { error: PayloadError.InvalidEventId } }
+    let event_type: str = match require_str(root, "type") {
+        Result.Ok { value: v } => v,
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    if !event_type_ok(event_type) { return Result.Err { error: PayloadError.InvalidType } }
+    let created: u64 = match opt_u64(root, "created") {
+        Result.Ok { value: Option.Some { value: v } } => v,
+        Result.Ok { value: Option.None } => return Result.Err { error: PayloadError.InvalidCreated },
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+
+    let known: bool = event_type == "checkout.session.completed"
+        || event_type == "customer.subscription.created"
+        || event_type == "customer.subscription.updated"
+        || event_type == "customer.subscription.deleted"
+        || event_type == "invoice.paid"
+        || event_type == "invoice.payment_failed"
+    if !known {
+        return Result.Ok { value: WebhookDecision.Ignored {
+            event_id: event_id.clone(),
+            event_type: event_type.clone(),
+        } }
+    }
+
+    let data = match opt_obj(root, "data") {
+        Result.Ok { value: Option.Some { value: d } } => d,
+        Result.Ok { value: Option.None } => return Result.Err { error: PayloadError.InvalidObject },
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    let obj = match opt_obj(data, "object") {
+        Result.Ok { value: Option.Some { value: o } } => o,
+        Result.Ok { value: Option.None } => return Result.Err { error: PayloadError.InvalidObject },
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    let update: Result<BillingUpdate, PayloadError> = if event_type == "checkout.session.completed" {
+        normalize_checkout(event_id.clone(), event_type.clone(), created, obj)
+    } else if event_type == "customer.subscription.created"
+        || event_type == "customer.subscription.updated"
+        || event_type == "customer.subscription.deleted" {
+        normalize_subscription(
+            event_id.clone(),
+            event_type.clone(),
+            created,
+            event_type == "customer.subscription.deleted",
+            obj,
+        )
+    } else if event_type == "invoice.paid" {
+        normalize_invoice(event_id.clone(), event_type.clone(), created, true, obj)
+    } else {
+        normalize_invoice(event_id.clone(), event_type.clone(), created, false, obj)
+    }
+    match update {
+        Result.Ok { value: u } => {
+            if !validate_update(u.clone()) { return Result.Err { error: PayloadError.Malformed } }
+            Result.Ok { value: WebhookDecision.Apply { update: u } }
+        }
+        Result.Err { error: e } => Result.Err { error: e },
+    }
+}

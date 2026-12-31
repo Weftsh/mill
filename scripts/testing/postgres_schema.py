@@ -50,6 +50,8 @@ REQUIRED_TABLES = {
     "posthog_issue_mapping",
     "repo_environment_meta",
     "setup_run_meta",
+    "workspace_billing",
+    "stripe_webhook_event",
 }
 
 REQUIRED_COLUMNS = {
@@ -138,6 +140,15 @@ REQUIRED_COLUMNS = {
         "id", "workspace_id", "project_id", "repo_id", "job_id", "server_id", "attempt",
         "purpose", "status", "exit_code", "error_class", "duration_ms", "profile_hash",
         "started_at", "finished_at", "created_at",
+    },
+    "workspace_billing": {
+        "workspace_id", "stripe_customer_id", "stripe_subscription_id", "plan",
+        "server_quantity", "status", "current_period_end", "cancel_at_period_end",
+        "last_event_created", "updated_at",
+    },
+    "stripe_webhook_event": {
+        "event_id", "type", "workspace_id", "stripe_customer_id", "stripe_subscription_id",
+        "object_id", "status", "event_created", "processed_at",
     },
 }
 
@@ -892,6 +903,126 @@ INSERT INTO job_usage (
         return "unique (run_id, attempt, model); per-attempt/model attribution"
 
     checks.record("usage idempotency and attribution", usage_uniqueness)
+
+    def billing_metadata_constraints() -> str:
+        expected_billing = (
+            "cancel_at_period_end,current_period_end,last_event_created,plan,server_quantity,"
+            "status,stripe_customer_id,stripe_subscription_id,updated_at,workspace_id"
+        )
+        expected_events = (
+            "event_created,event_id,object_id,processed_at,status,stripe_customer_id,"
+            "stripe_subscription_id,type,workspace_id"
+        )
+        billing_cols = psql.scalar(
+            "SELECT string_agg(column_name, ',' ORDER BY column_name) "
+            "FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = 'workspace_billing';"
+        )
+        event_cols = psql.scalar(
+            "SELECT string_agg(column_name, ',' ORDER BY column_name) "
+            "FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = 'stripe_webhook_event';"
+        )
+        if billing_cols != expected_billing:
+            raise CheckFailure(f"workspace_billing columns are not metadata-only: {billing_cols}")
+        if event_cols != expected_events:
+            raise CheckFailure(f"stripe_webhook_event columns are not metadata-only: {event_cols}")
+        psql.run(
+            """
+INSERT INTO workspace_billing (
+    workspace_id, stripe_customer_id, stripe_subscription_id, plan, server_quantity,
+    status, current_period_end, cancel_at_period_end, last_event_created
+) VALUES (
+    'ws_test', 'cus_test', 'sub_test', 'hosted', 3, 'active',
+    to_timestamp(1800000000), false, 1700000000
+);
+INSERT INTO stripe_webhook_event (
+    event_id, type, workspace_id, stripe_customer_id, stripe_subscription_id,
+    object_id, status, event_created
+) VALUES (
+    'evt_test', 'customer.subscription.updated', 'ws_test', 'cus_test', 'sub_test',
+    'sub_test', 'active', 1700000000
+);
+INSERT INTO stripe_webhook_event (
+    event_id, type, workspace_id, stripe_customer_id, stripe_subscription_id,
+    object_id, status, event_created
+) VALUES (
+    'evt_test', 'customer.subscription.updated', 'ws_test', 'cus_test', 'sub_test',
+    'sub_test', 'active', 1700000000
+) ON CONFLICT (event_id) DO NOTHING;
+"""
+        )
+        psql.run(expect_failure_block(
+            """
+INSERT INTO workspace_billing (workspace_id, stripe_customer_id, last_event_created)
+VALUES ('ws_other', 'cus_test', 1)
+""",
+            "unique_violation",
+            "duplicate stripe_customer_id accepted across workspaces",
+        ))
+        psql.run(expect_failure_block(
+            """
+INSERT INTO workspace_billing (workspace_id, stripe_subscription_id, last_event_created)
+VALUES ('ws_other', 'sub_test', 1)
+""",
+            "unique_violation",
+            "duplicate stripe_subscription_id accepted across workspaces",
+        ))
+        psql.run(expect_failure_block(
+            """
+INSERT INTO workspace_billing (workspace_id, status, last_event_created)
+VALUES ('ws_other', 'bogus', 1)
+""",
+            "check_violation",
+            "invalid billing status accepted",
+        ))
+        psql.run(expect_failure_block(
+            """
+INSERT INTO workspace_billing (workspace_id, server_quantity, last_event_created)
+VALUES ('ws_other', 0, 1)
+""",
+            "check_violation",
+            "zero server_quantity accepted",
+        ))
+        psql.run(expect_failure_block(
+            """
+INSERT INTO workspace_billing (workspace_id, last_event_created)
+VALUES ('ws_missing', 1)
+""",
+            "foreign_key_violation",
+            "billing row without workspace accepted",
+        ))
+        psql.run(expect_failure_block(
+            """
+INSERT INTO stripe_webhook_event (
+    event_id, type, workspace_id, object_id, status, event_created
+) VALUES ('evt_test', 'invoice.paid', 'ws_test', 'in_1', 'active', 1)
+""",
+            "unique_violation",
+            "duplicate stripe event id accepted",
+        ))
+        psql.run(expect_failure_block(
+            """
+INSERT INTO stripe_webhook_event (
+    event_id, type, workspace_id, object_id, status, event_created
+) VALUES ('evt_bad_status', 'invoice.paid', 'ws_test', 'in_1', 'bogus', 1)
+""",
+            "check_violation",
+            "invalid event status accepted",
+        ))
+        summary = psql.scalar(
+            "SELECT "
+            "(SELECT count(*) FROM workspace_billing WHERE workspace_id = 'ws_test' AND "
+            " stripe_customer_id = 'cus_test' AND stripe_subscription_id = 'sub_test' AND "
+            " plan = 'hosted' AND server_quantity = 3 AND status = 'active' AND "
+            " last_event_created = 1700000000) || ':' || "
+            "(SELECT count(*) FROM stripe_webhook_event WHERE event_id = 'evt_test');"
+        )
+        if summary != "1:1":
+            raise CheckFailure(f"billing metadata rows not stored idempotently: {summary}")
+        return "22-table metadata schema; hosted billing columns enforced with no card/PII/raw-payload fields"
+
+    checks.record("billing metadata and webhook idempotency constraints", billing_metadata_constraints)
 
     def lease_constraints() -> str:
         psql.run(

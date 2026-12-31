@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.billing_store
+
+// Offline verification for the billing store SQL contract: compile-time constants with
+// positional parameters only, workspace scoping, idempotent event insert, metadata-only columns
+// and outcome-to-response names. Live Postgres behavior is exercised by
+// scripts/testing/postgres_stripe_webhook.py.
+
+priv fn sql_constants() -> Vec<str> {
+    [
+        SQL_LOCK_WORKSPACE,
+        SQL_FIND_CUSTOMER_OWNER,
+        SQL_FIND_SUBSCRIPTION_OWNER,
+        SQL_SELECT_BILLING,
+        SQL_INSERT_WEBHOOK_EVENT,
+        SQL_UPSERT_BILLING,
+    ].to_vec()
+}
+
+test "billing store SQL is parameterized, workspace-scoped and idempotent" {
+    let all: Vec<str> = sql_constants()
+    for sql in all {
+        assert sql.contains("$1")
+        assert !sql.contains("$${")
+        assert !sql.contains("ws_a") && !sql.contains("ws_b")
+        assert !sql.lower().contains("drop table")
+    }
+    assert SQL_LOCK_WORKSPACE.contains("id = $1")
+    assert SQL_FIND_CUSTOMER_OWNER.contains("workspace_id <> $2")
+    assert SQL_FIND_SUBSCRIPTION_OWNER.contains("workspace_id <> $2")
+    assert SQL_SELECT_BILLING.contains("workspace_id = $1")
+    assert SQL_SELECT_BILLING.contains("FOR UPDATE")
+    assert SQL_INSERT_WEBHOOK_EVENT.contains("ON CONFLICT (event_id) DO NOTHING")
+    assert SQL_UPSERT_BILLING.contains("ON CONFLICT (workspace_id) DO UPDATE")
+    assert SQL_UPSERT_BILLING.contains("$9::bigint")
+    assert SQL_UPSERT_BILLING.contains("stripe_customer_id = EXCLUDED.stripe_customer_id")
+    assert SQL_UPSERT_BILLING.contains("status = EXCLUDED.status")
+}
+
+test "billing store SQL stores metadata only and outcome names are HTTP-safe" {
+    for sql in sql_constants() {
+        let lowered: str = sql.lower()
+        for forbidden in [
+            "email", "card", "raw_body", "payload", "secret", "password", "token",
+            "customer_name", "name text", "signature",
+        ] {
+            assert !lowered.contains(forbidden)
+        }
+    }
+    assert outcome_name(BillingOutcome.Processed) == "processed"
+    assert outcome_name(BillingOutcome.Duplicate) == "duplicate"
+    assert outcome_name(BillingOutcome.Ignored) == "ignored"
+    assert outcome_name(BillingOutcome.Stale) == "ignored"
+}

@@ -14,7 +14,7 @@ Weft Factory is licensed under `FSL-1.1-ALv2` (see [`LICENSE.md`](LICENSE.md)). 
 | `Weftsh/opencode-slack-notify` | MIT (v0.1.0, pinned commit `cf178e14a61a62fe3f9bbee6f8e8be7498df5612`) | Outbound Slack session notifications: OpenCode 2.7 V2 plugin, project/source scoped events, one-way incoming webhook, queue/retry, URL redaction |
 | OpenCode dependencies and npm packages | per package | Pin exact versions and record license in the release SBOM |
 
-`@octokit/*`, Postgres/pg-boss, Stripe SDK, `posthog-node`, Slack SDK, shadcn/ui, Tailwind and AWS-LC are candidates, not yet pinned. Verify each license before adding it and do not add a dependency whose license is incompatible with distributing the combined work under FSL.
+`@octokit/*`, Postgres/pg-boss, Stripe SDK, `posthog-node`, Slack SDK, shadcn/ui, Tailwind and AWS-LC are candidates, not yet pinned. Verify each license before adding it and do not add a dependency whose license is incompatible with distributing the combined work under FSL. The Stripe Hosted Checkout webhook slice (ADR-0014) adds no Stripe SDK dependency; checkout-session creation remains pending a thin stateless bridge. Signature HMAC verification uses the pinned Blood `pkg/crypto` service (MIT, already listed above); the local test entrypoint uses its test-only `crypto.Unaudited` layer and production must provide audited `crypto.awslc` once pinned.
 
 Evaluated and not adopted: `zenibako/opencode-webhooks` (MIT) is an OpenCode V1 plugin and does not run on the target OpenCode 2.7 V2 plugin API; it only reacts to OpenCode session events and cannot send control-plane digests.
 

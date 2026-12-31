@@ -17,6 +17,7 @@ priv fn valid_env() -> RawEnv {
         database_schema: Option.None,
         http_port: Option.None,
         hook_path: Option.None,
+        stripe_webhook_secret: Option.Some { value: "unit-test-placeholder" },
     }
 }
 
@@ -35,6 +36,7 @@ priv fn expect_config(move result: Result<ServiceConfig, ConfigError>) -> Servic
                 database_schema: Option.None,
                 http_port: DEFAULT_HTTP_PORT,
                 hook_path: DEFAULT_HOOK_PATH,
+                stripe_webhook_secret: Option.None,
             }
         }
     }
@@ -90,6 +92,7 @@ test "parse_config defaults, overrides and fail-closed errors" {
     assert cfg.repo_full_name == "Weftsh/mill"
     assert cfg.http_port == 8787u16
     assert cfg.hook_path == "/api/job-hook"
+    assert cfg.stripe_webhook_secret == Option.Some { value: "unit-test-placeholder" }
 
     let custom = RawEnv {
         hook_token: Option.None,
@@ -101,12 +104,14 @@ test "parse_config defaults, overrides and fail-closed errors" {
         database_schema: Option.Some { value: "weft_http_test" },
         http_port: Option.Some { value: "9001" },
         hook_path: Option.Some { value: "/hooks/job" },
+        stripe_webhook_secret: Option.None,
     }
     let parsed: ServiceConfig = expect_config(parse_config(custom))
     assert parsed.hook_token.is_none()
     assert parsed.http_port == 9001u16
     assert parsed.hook_path == "/hooks/job"
     assert parsed.database_schema == Option.Some { value: "weft_http_test" }
+    assert parsed.stripe_webhook_secret.is_none()
 
     let empty_token = RawEnv {
         hook_token: Option.Some { value: "" },
@@ -118,8 +123,10 @@ test "parse_config defaults, overrides and fail-closed errors" {
         database_schema: Option.None,
         http_port: Option.None,
         hook_path: Option.None,
+        stripe_webhook_secret: Option.Some { value: "" },
     }
-    assert expect_config(parse_config(empty_token)).hook_token.is_none()
+    assert expect_config(parse_config(empty_token.clone())).hook_token.is_none()
+    assert expect_config(parse_config(empty_token)).stripe_webhook_secret.is_none()
 
     let missing_ws = RawEnv { workspace_id: Option.None, ..valid_env() }
     assert parse_config(missing_ws) == Result.Err { error: ConfigError.MissingWorkspace }
@@ -157,13 +164,14 @@ test "parse_config defaults, overrides and fail-closed errors" {
         let env = RawEnv { http_port: Option.Some { value: bad_port.clone() }, ..valid_env() }
         assert parse_config(env) == Result.Err { error: ConfigError.InvalidPort }
     }
-    for bad_path in ["", "hooks/job", "/healthz", "/api/jobs", "/a b", "/a?b", "/hooks/{id}", "/a\"b"] {
+    for bad_path in ["", "hooks/job", "/healthz", "/api/jobs", "/webhooks/stripe", "/a b", "/a?b", "/hooks/{id}", "/a\"b"] {
         let env = RawEnv { hook_path: Option.Some { value: bad_path.clone() }, ..valid_env() }
         assert parse_config(env) == Result.Err { error: ConfigError.InvalidHookPath }
     }
     assert hook_path_ok("/hooks/job")
     assert hook_path_ok("/api/v1/job-hook")
     assert !hook_path_ok("/")
+    assert !hook_path_ok("/webhooks/stripe")
 }
 
 test "evaluate_hook authenticates before parsing and caps body size" {
@@ -286,6 +294,77 @@ test "evaluate_hook binds valid triggers to the configured context and denies ot
     let issue_text: str = body_of(issue_payload())
     let issue_bytes: [u8] = issue_text
     assert evaluate_hook(other, auth, issue_bytes) == HookDecision.Forbidden
+}
+
+test "evaluate_stripe_webhook fails closed, verifies before parse and ignores unknown events" {
+    let body: str = "{\"id\":\"evt_http_1\",\"type\":\"invoice.payment_failed\",\"created\":1700000000,\"data\":{\"object\":{\"id\":\"in_http_1\",\"customer\":\"cus_http_1\",\"subscription\":\"sub_http_1\",\"metadata\":{\"workspace_id\":\"ws_a\"}}}}"
+    let bytes: [u8] = body
+    let sig: str = "84e5861aae18e9dbe8c597e40176caa35cc8fa1a1fe6fd15df8f2728a67d242e"
+    let header: str = "t=1700000000,v1=${sig}"
+    provide { crypto.Unaudited } {
+        assert evaluate_stripe_webhook(
+            Option.None, Option.Some { value: header.clone() }, bytes, 1700000100u64,
+        ) == StripeWebhookDecision.ConfigMissing
+        assert evaluate_stripe_webhook(
+            Option.Some { value: "unit-test-placeholder" }, Option.None, bytes, 1700000100u64,
+        ) == StripeWebhookDecision.Unauthorized
+        assert evaluate_stripe_webhook(
+            Option.Some { value: "unit-test-placeholder" },
+            Option.Some { value: "t=1700000000,v1=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+            bytes,
+            1700000100u64,
+        ) == StripeWebhookDecision.Unauthorized
+        assert evaluate_stripe_webhook(
+            Option.Some { value: "unit-test-placeholder" },
+            Option.Some { value: header.clone() },
+            bytes,
+            1700000400u64,
+        ) == StripeWebhookDecision.Unauthorized
+        assert evaluate_stripe_webhook(
+            Option.Some { value: "unit-test-placeholder" },
+            Option.Some { value: header.clone() },
+            b"{not json",
+            1700000100u64,
+        ) == StripeWebhookDecision.Unauthorized
+        assert evaluate_stripe_webhook(
+            Option.Some { value: "unit-test-placeholder" },
+            Option.Some { value: "t=1700000000,v1=2775bbdbb3eb781839f04bdaeb16c0c7d7cf674a1cd5d15a27e914d868390c94" },
+            b"{not json",
+            1700000100u64,
+        ) == StripeWebhookDecision.Malformed
+        match evaluate_stripe_webhook(
+            Option.Some { value: "unit-test-placeholder" },
+            Option.Some { value: header.clone() },
+            bytes,
+            1700000100u64,
+        ) {
+            StripeWebhookDecision.Apply { update } => {
+                assert update.event_id == "evt_http_1" && update.status == "past_due"
+                assert update.workspace_id == "ws_a" && update.stripe_subscription_id == Option.Some { value: "sub_http_1" }
+            }
+            _ => assert false,
+        }
+        let unknown: str = "{\"id\":\"evt_unknown_1\",\"type\":\"customer.created\",\"created\":1700000000}"
+        let unknown_bytes: [u8] = unknown
+        let unknown_header: str = "t=1700000000,v1=04cb68d2154d557dc170d1875b236af53c4c8033f5fdebd36284d4dd60cd666c"
+        assert evaluate_stripe_webhook(
+            Option.Some { value: "unit-test-placeholder" },
+            Option.Some { value: unknown_header },
+            unknown_bytes,
+            1700000100u64,
+        ) == StripeWebhookDecision.Ignore
+        let huge: Vec<u8> = Vec.filled<u8>(MAX_HTTP_BODY + 1u64, 32u8)
+        assert evaluate_stripe_webhook(
+            Option.Some { value: "unit-test-placeholder" },
+            Option.Some { value: header },
+            huge.view_of(),
+            1700000100u64,
+        ) == StripeWebhookDecision.TooLarge
+    }
+    assert MAX_HOOK_BODY == 65536u64 && MAX_HTTP_BODY == 262144u64
+    assert mill.billing.MAX_WEBHOOK_BODY <= MAX_HTTP_BODY
+    let webhook_body: WebhookBody = stripe_webhook_body("processed")
+    assert webhook_body.status == "processed"
 }
 
 priv fn long_id(n: u64) -> str {

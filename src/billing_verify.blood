@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.billing
+
+// Offline contract tests for Stripe hosted-checkout billing: signature header parsing,
+// crypto-backed HMAC verification through the pinned crypto service, timestamp tolerance,
+// event normalization to metadata-only updates, fail-closed validation and safe ignore of
+// unknown events. No real Stripe secrets or keys are used; all fixture values are placeholders.
+// Live HTTP/Postgres behavior is exercised by scripts/testing/postgres_stripe_webhook.py.
+
+priv const FIXTURE_SECRET: str = "unit-test-placeholder"
+priv const FIXTURE_TIMESTAMP: str = "1700000000"
+priv const FIXTURE_BODY: str = "{\"id\":\"evt_fixture_1\",\"type\":\"invoice.paid\",\"created\":1700000000}"
+priv const FIXTURE_SIG: str = "28950acffade3d5a2a2d9735dd2a0200c2a5673e2dddbd158dfa1c486c791be5"
+
+priv fn empty_update() -> BillingUpdate {
+    BillingUpdate {
+        event_id: "evt_1", event_type: "invoice.paid", event_created: 1u64,
+        workspace_id: "ws_a", object_id: "in_1",
+        stripe_customer_id: Option.Some { value: "cus_1" },
+        stripe_subscription_id: Option.Some { value: "sub_1" },
+        plan: Option.Some { value: "hosted" }, server_quantity: Option.Some { value: 2u64 },
+        status: "active", current_period_end: Option.None,
+        cancel_at_period_end: Option.None,
+    }
+}
+
+priv fn expect_apply(raw: str) -> BillingUpdate {
+    let bytes: [u8] = raw
+    match normalize_event(bytes) {
+        Result.Ok { value: WebhookDecision.Apply { update } } => update,
+        _ => {
+            assert false
+            empty_update()
+        }
+    }
+}
+
+priv fn expect_ignored(raw: str) -> WebhookDecision {
+    let bytes: [u8] = raw
+    match normalize_event(bytes) {
+        Result.Ok { value: decision } => decision,
+        Result.Err { error: _ } => {
+            assert false
+            WebhookDecision.Ignored { event_id: "", event_type: "" }
+        }
+    }
+}
+
+priv fn expect_err(raw: str) -> PayloadError {
+    let bytes: [u8] = raw
+    match normalize_event(bytes) {
+        Result.Err { error: e } => e,
+        Result.Ok { value: _ } => {
+            assert false
+            PayloadError.Malformed
+        }
+    }
+}
+
+test "parse_signature_header accepts multiple v1 signatures and rejects malformed headers" {
+    let header: str = "t=${FIXTURE_TIMESTAMP},v1=${FIXTURE_SIG},v1=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,v0=ignored"
+    let parsed: ParsedSignature = match parse_signature_header(header) {
+        Option.Some { value: p } => p,
+        Option.None => {
+            assert false
+            ParsedSignature { timestamp: 0u64, timestamp_text: "", signatures: Vec.new<str>() }
+        }
+    }
+    assert parsed.timestamp == 1700000000u64
+    assert parsed.timestamp_text == FIXTURE_TIMESTAMP
+    assert parsed.signatures.len() == 2u64
+    assert parsed.signatures[0u64] == FIXTURE_SIG
+
+    let upper: str = "t=1700000000,v1=${FIXTURE_SIG.upper()}"
+    let case_parsed = parse_signature_header(upper)
+    assert case_parsed.is_some()
+    match case_parsed {
+        Option.Some { value: p } => assert p.signatures[0u64] == FIXTURE_SIG,
+        Option.None => assert false,
+    }
+
+    let spaced = parse_signature_header(" t=1700000000 , v1=${FIXTURE_SIG} ")
+    assert spaced.is_some()
+
+    for bad in [
+        "",
+        "t=1700000000",
+        "v1=${FIXTURE_SIG}",
+        "t=abc,v1=${FIXTURE_SIG}",
+        "t=1700000000,t=1700000001,v1=${FIXTURE_SIG}",
+        "t=1700000000,v1=abcd",
+        "t=1700000000,v1=zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        "t=1700000000,,v1=${FIXTURE_SIG}",
+        "t=1700000000,v1=${FIXTURE_SIG},",
+        "t=1700000000,v1=",
+        "t=1700000000,v1",
+    ] {
+        assert parse_signature_header(bad).is_none()
+    }
+}
+
+test "verify_signature checks crypto HMAC, multiple v1, tolerance and fail-closed config" {
+    let body: [u8] = FIXTURE_BODY
+    let payload: Vec<u8> = signed_payload(FIXTURE_TIMESTAMP, body)
+    let expected: [u8] = "${FIXTURE_TIMESTAMP}.${FIXTURE_BODY}"
+    assert payload.view_of() == expected
+
+    provide { crypto.Unaudited } {
+        let good_header: str = "t=${FIXTURE_TIMESTAMP},v1=${FIXTURE_SIG}"
+        assert verify_signature(
+            Option.Some { value: FIXTURE_SECRET },
+            Option.Some { value: good_header.clone() },
+            body,
+            1700000100u64,
+        ) == VerifyOutcome.Verified
+
+        // Multiple v1 signatures: any matching signature verifies (first can be wrong).
+        let multi: str = "t=${FIXTURE_TIMESTAMP},v1=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,v1=${FIXTURE_SIG}"
+        assert verify_signature(
+            Option.Some { value: FIXTURE_SECRET },
+            Option.Some { value: multi },
+            body,
+            1700000100u64,
+        ) == VerifyOutcome.Verified
+
+        // Uppercase hex in the header is normalized before constant-time comparison.
+        let upper: str = "t=${FIXTURE_TIMESTAMP},v1=${FIXTURE_SIG.upper()}"
+        assert verify_signature(
+            Option.Some { value: FIXTURE_SECRET },
+            Option.Some { value: upper },
+            body,
+            1700000100u64,
+        ) == VerifyOutcome.Verified
+
+        assert verify_signature(
+            Option.Some { value: FIXTURE_SECRET },
+            Option.Some { value: good_header.clone() },
+            b"{\"id\":\"evt_tampered\"}",
+            1700000100u64,
+        ) == VerifyOutcome.InvalidSignature
+        assert verify_signature(
+            Option.Some { value: "wrong-test-placeholder" },
+            Option.Some { value: good_header.clone() },
+            body,
+            1700000100u64,
+        ) == VerifyOutcome.InvalidSignature
+
+        // Missing/malformed header and missing/empty config fail closed.
+        assert verify_signature(
+            Option.Some { value: FIXTURE_SECRET }, Option.None, body, 1700000100u64,
+        ) == VerifyOutcome.MissingSignature
+        assert verify_signature(
+            Option.Some { value: FIXTURE_SECRET }, Option.Some { value: "   " }, body, 1700000100u64,
+        ) == VerifyOutcome.MissingSignature
+        assert verify_signature(
+            Option.Some { value: FIXTURE_SECRET }, Option.Some { value: "t=bad,v1=bad" }, body, 1700000100u64,
+        ) == VerifyOutcome.InvalidSignature
+        assert verify_signature(
+            Option.None, Option.Some { value: good_header.clone() }, body, 1700000100u64,
+        ) == VerifyOutcome.ConfigMissing
+        assert verify_signature(
+            Option.Some { value: "" }, Option.Some { value: good_header.clone() }, body, 1700000100u64,
+        ) == VerifyOutcome.ConfigMissing
+
+        // Tolerance boundary: exactly 300s past/future accepted; 301s rejected both ways.
+        assert verify_signature(
+            Option.Some { value: FIXTURE_SECRET },
+            Option.Some { value: good_header.clone() },
+            body,
+            1700000300u64,
+        ) == VerifyOutcome.Verified
+        assert verify_signature(
+            Option.Some { value: FIXTURE_SECRET },
+            Option.Some { value: good_header.clone() },
+            body,
+            1700000301u64,
+        ) == VerifyOutcome.StaleTimestamp
+        assert verify_signature(
+            Option.Some { value: FIXTURE_SECRET },
+            Option.Some { value: good_header.clone() },
+            body,
+            1699999700u64,
+        ) == VerifyOutcome.Verified
+        assert verify_signature(
+            Option.Some { value: FIXTURE_SECRET },
+            Option.Some { value: good_header.clone() },
+            body,
+            1699999699u64,
+        ) == VerifyOutcome.StaleTimestamp
+        assert timestamp_stale(1000u64, 1300u64, 300u64) == false
+        assert timestamp_stale(1000u64, 1301u64, 300u64) == true
+        assert timestamp_stale(1301u64, 1000u64, 300u64) == true
+
+        let huge: Vec<u8> = Vec.filled<u8>(MAX_WEBHOOK_BODY + 1u64, 32u8)
+        assert verify_signature(
+            Option.Some { value: FIXTURE_SECRET },
+            Option.Some { value: good_header },
+            huge.view_of(),
+            1700000100u64,
+        ) == VerifyOutcome.TooLarge
+    }
+}
+
+test "normalize_event maps checkout, subscription and invoice events to metadata-only updates" {
+    let checkout: str = r#"{
+        "id":"evt_checkout_1","type":"checkout.session.completed","created":1700000001,
+        "data":{"object":{
+            "id":"cs_test_1","customer":"cus_a","subscription":"sub_a",
+            "client_reference_id":"ws_a",
+            "customer_details":{"email":"fixture-person@example.invalid","name":"Fixture Person"},
+            "payment_method_types":["card"],"card":{"last4":"4242"},
+            "metadata":{"workspace_id":"ws_a","plan":"hosted","server_quantity":"3"}
+        }}
+    }"#
+    let co: BillingUpdate = expect_apply(checkout)
+    assert co.event_id == "evt_checkout_1" && co.event_type == "checkout.session.completed"
+    assert co.event_created == 1700000001u64 && co.workspace_id == "ws_a"
+    assert co.object_id == "cs_test_1"
+    assert co.stripe_customer_id == Option.Some { value: "cus_a" }
+    assert co.stripe_subscription_id == Option.Some { value: "sub_a" }
+    assert co.plan == Option.Some { value: "hosted" }
+    assert co.server_quantity == Option.Some { value: 3u64 }
+    assert co.status == "active"
+    assert co.current_period_end.is_none()
+    assert validate_update(co.clone())
+    let shown: str = "${co}"
+    assert !shown.contains("fixture-person") && !shown.contains("4242") && !shown.contains("email")
+    assert !shown.contains("client_reference_id") && !shown.contains("card")
+
+    let sub_updated: str = r#"{
+        "id":"evt_sub_2","type":"customer.subscription.updated","created":1700000002,
+        "data":{"object":{
+            "id":"sub_a","customer":"cus_a","status":"active",
+            "current_period_end":1800000000,"cancel_at_period_end":true,
+            "items":{"data":[{"quantity":5}]},
+            "metadata":{"workspace_id":"ws_a","plan":"hosted"}
+        }}
+    }"#
+    let su: BillingUpdate = expect_apply(sub_updated)
+    assert su.status == "active" && su.server_quantity == Option.Some { value: 5u64 }
+    assert su.current_period_end == Option.Some { value: 1800000000u64 }
+    assert su.cancel_at_period_end == Option.Some { value: true }
+    assert su.stripe_subscription_id == Option.Some { value: "sub_a" }
+
+    let sub_deleted: str = r#"{
+        "id":"evt_sub_3","type":"customer.subscription.deleted","created":1700000003,
+        "data":{"object":{
+            "id":"sub_a","customer":"cus_a","status":"active",
+            "metadata":{"workspace_id":"ws_a"}
+        }}
+    }"#
+    let sd: BillingUpdate = expect_apply(sub_deleted)
+    assert sd.status == "canceled" && sd.plan.is_none()
+    assert sd.current_period_end.is_none() && sd.cancel_at_period_end.is_none()
+
+    let invoice_paid: str = r#"{
+        "id":"evt_inv_4","type":"invoice.paid","created":1700000004,
+        "data":{"object":{
+            "id":"in_test_1","customer":"cus_a","subscription":"sub_a",
+            "current_period_end":1900000000,
+            "lines":{"data":[{"period":{"end":1900000001}}]},
+            "customer_email":"fixture-person@example.invalid",
+            "parent":{"subscription_details":{"metadata":{"workspace_id":"ws_a","plan":"hosted","server_quantity":"4"}}}
+        }}
+    }"#
+    let ip: BillingUpdate = expect_apply(invoice_paid)
+    assert ip.status == "active" && ip.workspace_id == "ws_a"
+    assert ip.current_period_end == Option.Some { value: 1900000000u64 }
+    assert ip.server_quantity == Option.Some { value: 4u64 }
+    assert ip.plan == Option.Some { value: "hosted" }
+
+    let invoice_failed: str = r#"{
+        "id":"evt_inv_5","type":"invoice.payment_failed","created":1700000005,
+        "data":{"object":{
+            "id":"in_test_2","customer":"cus_a","subscription":"sub_a",
+            "lines":{"data":[{"period":{"end":1900000005}}]},
+            "subscription_details":{"metadata":{"workspace_id":"ws_a"}}
+        }}
+    }"#
+    let ifailed: BillingUpdate = expect_apply(invoice_failed)
+    assert ifailed.status == "past_due"
+    assert ifailed.current_period_end == Option.Some { value: 1900000005u64 }
+    assert ifailed.stripe_subscription_id == Option.Some { value: "sub_a" }
+
+    // Stripe subscription status mapping.
+    for pair in [
+        ("trialing", "active"), ("past_due", "past_due"), ("unpaid", "past_due"),
+        ("incomplete", "incomplete"), ("incomplete_expired", "canceled"), ("paused", "past_due"),
+    ] {
+        let raw: str = r#"{"id":"evt_map","type":"customer.subscription.updated","created":10,"data":{"object":{"id":"sub_m","customer":"cus_m","status":"STATUS","metadata":{"workspace_id":"ws_a"}}}}"#
+        let replaced: str = raw.replace("STATUS", pair.0)
+        let update: BillingUpdate = expect_apply(replaced)
+        assert update.status == pair.1
+    }
+}
+
+test "normalize_event rejects malformed payloads and cross-workspace mismatches" {
+    assert expect_err("{not json") == PayloadError.Malformed
+    assert expect_err("[]") == PayloadError.Malformed
+    assert expect_err("null") == PayloadError.Malformed
+    assert expect_err("{\"type\":\"invoice.paid\",\"created\":1}") == PayloadError.Malformed
+    assert expect_err("{\"id\":\"evt bad\",\"type\":\"invoice.paid\",\"created\":1}") == PayloadError.InvalidEventId
+    assert expect_err("{\"id\":\"evt_ok\",\"type\":\"Invoice.Paid\",\"created\":1}") == PayloadError.InvalidType
+    assert expect_err("{\"id\":\"evt_ok\",\"type\":\"invoice.paid\"}") == PayloadError.InvalidCreated
+    assert expect_err("{\"id\":\"evt_ok\",\"type\":\"invoice.paid\",\"created\":\"1\"}") == PayloadError.Malformed
+
+    let no_ws: str = r#"{"id":"evt_x1","type":"customer.subscription.updated","created":1,"data":{"object":{"id":"sub_x","customer":"cus_x","status":"active","metadata":{}}}}"#
+    assert expect_err(no_ws) == PayloadError.InvalidWorkspace
+    let bad_ws: str = r#"{"id":"evt_x2","type":"customer.subscription.updated","created":1,"data":{"object":{"id":"sub_x","customer":"cus_x","status":"active","metadata":{"workspace_id":"ws bad"}}}}"#
+    assert expect_err(bad_ws) == PayloadError.InvalidWorkspace
+
+    // Checkout metadata workspace vs client_reference_id mismatch.
+    let mismatch_checkout: str = r#"{"id":"evt_x3","type":"checkout.session.completed","created":1,"data":{"object":{"id":"cs_x","customer":"cus_x","subscription":"sub_x","client_reference_id":"ws_b","metadata":{"workspace_id":"ws_a"}}}}"#
+    assert expect_err(mismatch_checkout) == PayloadError.WorkspaceMismatch
+
+    // Invoice top-level metadata vs nested subscription details metadata mismatch.
+    let mismatch_invoice: str = r#"{"id":"evt_x4","type":"invoice.paid","created":1,"data":{"object":{"id":"in_x","customer":"cus_x","subscription":"sub_x","metadata":{"workspace_id":"ws_a"},"parent":{"subscription_details":{"metadata":{"workspace_id":"ws_b"}}}}}}"#
+    assert expect_err(mismatch_invoice) == PayloadError.WorkspaceMismatch
+
+    let bad_plan: str = r#"{"id":"evt_x5","type":"checkout.session.completed","created":1,"data":{"object":{"id":"cs_x","customer":"cus_x","subscription":"sub_x","metadata":{"workspace_id":"ws_a","plan":"gold"}}}}"#
+    assert expect_err(bad_plan) == PayloadError.Malformed
+    let zero_qty: str = r#"{"id":"evt_x6","type":"checkout.session.completed","created":1,"data":{"object":{"id":"cs_x","customer":"cus_x","subscription":"sub_x","metadata":{"workspace_id":"ws_a","server_quantity":"0"}}}}"#
+    assert expect_err(zero_qty) == PayloadError.Malformed
+    let bad_qty: str = r#"{"id":"evt_x7","type":"checkout.session.completed","created":1,"data":{"object":{"id":"cs_x","customer":"cus_x","subscription":"sub_x","metadata":{"workspace_id":"ws_a","server_quantity":"many"}}}}"#
+    assert expect_err(bad_qty) == PayloadError.Malformed
+    let bad_customer: str = r#"{"id":"evt_x8","type":"customer.subscription.updated","created":1,"data":{"object":{"id":"sub_x","customer":"cus bad","status":"active","metadata":{"workspace_id":"ws_a"}}}}"#
+    assert expect_err(bad_customer) == PayloadError.InvalidObjectId
+    let no_customer: str = r#"{"id":"evt_x9","type":"customer.subscription.updated","created":1,"data":{"object":{"id":"sub_x","status":"active","metadata":{"workspace_id":"ws_a"}}}}"#
+    assert expect_err(no_customer) == PayloadError.Malformed
+    let no_subscription: str = r#"{"id":"evt_x10","type":"checkout.session.completed","created":1,"data":{"object":{"id":"cs_x","customer":"cus_x","metadata":{"workspace_id":"ws_a"}}}}"#
+    assert expect_err(no_subscription) == PayloadError.InvalidObject
+    let bad_status: str = r#"{"id":"evt_x11","type":"customer.subscription.updated","created":1,"data":{"object":{"id":"sub_x","customer":"cus_x","status":"mystery","metadata":{"workspace_id":"ws_a"}}}}"#
+    assert expect_err(bad_status) == PayloadError.Malformed
+    let missing_object: str = r#"{"id":"evt_x12","type":"invoice.paid","created":1,"data":{}}"#
+    assert expect_err(missing_object) == PayloadError.InvalidObject
+    let wrong_data_type: str = r#"{"id":"evt_x13","type":"invoice.paid","created":1,"data":[]}"#
+    assert expect_err(wrong_data_type) == PayloadError.Malformed
+    let wrong_metadata_type: str = r#"{"id":"evt_x14","type":"invoice.paid","created":1,"data":{"object":{"id":"in_x","customer":"cus_x","metadata":"oops"}}}"#
+    assert expect_err(wrong_metadata_type) == PayloadError.Malformed
+}
+
+test "normalize_event ignores unknown events and validate_update enforces metadata bounds" {
+    let unknown: str = r#"{"id":"evt_unknown_1","type":"customer.created","created":1700000000,"data":{"object":{"id":"cus_a","email":"fixture-person@example.invalid","card":{"last4":"4242"}}}}"#
+    match expect_ignored(unknown) {
+        WebhookDecision.Ignored { event_id, event_type } => {
+            assert event_id == "evt_unknown_1" && event_type == "customer.created"
+        }
+        _ => assert false,
+    }
+
+    let valid: BillingUpdate = empty_update()
+    assert validate_update(valid.clone())
+    let bad_ws = valid.clone()
+    bad_ws.workspace_id = ""
+    assert !validate_update(bad_ws)
+    let bad_status = valid.clone()
+    bad_status.status = "bogus"
+    assert !validate_update(bad_status)
+    let bad_plan = valid.clone()
+    bad_plan.plan = Option.Some { value: "gold" }
+    assert !validate_update(bad_plan)
+    let zero_qty = valid.clone()
+    zero_qty.server_quantity = Option.Some { value: 0u64 }
+    assert !validate_update(zero_qty)
+    let huge_qty = valid.clone()
+    huge_qty.server_quantity = Option.Some { value: MAX_SERVER_QUANTITY + 1u64 }
+    assert !validate_update(huge_qty)
+    let bad_customer = valid.clone()
+    bad_customer.stripe_customer_id = Option.Some { value: "cus bad" }
+    assert !validate_update(bad_customer)
+    let bad_event = valid.clone()
+    bad_event.event_id = "evt bad"
+    assert !validate_update(bad_event)
+    let bad_type = valid.clone()
+    bad_type.event_type = "Invoice.Paid"
+    assert !validate_update(bad_type)
+    let bad_object = valid.clone()
+    bad_object.object_id = "in bad"
+    assert !validate_update(bad_object)
+}

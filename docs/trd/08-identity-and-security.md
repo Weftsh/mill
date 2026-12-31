@@ -55,6 +55,11 @@ Protected paths: `.github/workflows/**`, `.github/actions/**`, `.github/CODEOWNE
 - Logs and session events are scrubbed of known token/key patterns before leaving the worker; scrubbing is defense in depth.
 - Issue and comment text is untrusted data. Prompt injection is expected; sandbox, egress allowlist, token scoping and gate rules are the controls, not policy text.
 
+## Hosted billing and payment data
+
+- Hosted billing uses Stripe Hosted Checkout; Weft Factory never stores card data, email, customer name, raw Stripe webhook payloads or signature headers (`ADR-0014`, `PRD-37`). Postgres tables `workspace_billing` and `stripe_webhook_event` store only Stripe ids, plan, server quantity, mapped status and timestamps.
+- `STRIPE_WEBHOOK_SECRET` is read from the process environment only, never committed, logged or stored in the database; missing configuration fails closed `503`. Signature verification happens before parsing or DB access over the exact raw body with HMAC-SHA256 via the pinned `crypto` package service (audited `crypto.awslc` backend pending; local test entrypoint uses test-only `crypto.Unaudited`). Logs contain only route/status metadata.
+
 ## Consumer subscription security
 
 - The SaaS control plane never offers “Sign in with Claude” or “Sign in with ChatGPT” OAuth, and never stores or proxies consumer subscription tokens. Hosted UI does not expose OpenCode OAuth endpoints for these subscriptions.

@@ -2,8 +2,8 @@
 id: TRD-11
 status: active
 summary: Usage ledger, attribution, project credentials, soft/hard budgets, provider backstops and segmented reports.
-requirements: [PRD-8, PRD-24, PRD-25, PRD-26, PRD-28, PRD-33]
-depends_on: [ADR-0001, ADR-0006, TRD-03, TRD-06]
+requirements: [PRD-8, PRD-24, PRD-25, PRD-26, PRD-28, PRD-33, PRD-37]
+depends_on: [ADR-0001, ADR-0005, ADR-0006, ADR-0014, TRD-03, TRD-06]
 ---
 
 # TRD: Projects, usage and budgets
@@ -17,6 +17,14 @@ depends_on: [ADR-0001, ADR-0006, TRD-03, TRD-06]
 - **Late and duplicate usage after close:** usage that arrives after a reservation is closed (for example a reconnecting worker reporting a lost attempt after `settle_estimated`) is not counted yet; the core budget ledger rejects writes to closed reservations. The usage ledger accepts late rows: the persistent store and reconnect reconciliation must attribute and deduplicate them by `(run, attempt, model)` with the same sequence-ordering, pinned-price and replacement rules and charge them to the project without bypassing its caps. Charge/cost overflow fails closed (`Rejected`) and leaves the attempt unattributed for reconciliation. Because the key is `(run_id, attempt, model)`, the persistent store must guarantee `run_id` is globally unique across workspaces (for example a UUID). The Postgres schema prototype still needs `report_seq` (and storage/derivation of the pinned price version/rates) when the live store layer lands.
 - Capture project at run start. Moving a repo between projects changes future attribution only; historical usage keeps original project.
 - Price table is versioned data in releases with effective dates; never hard-code prices in worker logic. Use integer micro-USD or decimal, no floats for money.
+
+## Stripe Hosted Checkout and billing webhook
+
+- Hosted workspaces subscribe through Stripe Hosted Checkout (`ADR-0014`, `PRD-37`). Weft Factory never stores card data, email, customer name, raw webhook payloads or secret values. Checkout-session creation (a route creating a Stripe Checkout Session with workspace metadata and interval) is pending a Stripe secret-key reference and a thin stateless SDK/HTTP bridge; no Stripe SDK dependency is pinned yet.
+- Migration `db/migrations/0003_billing.sql` adds metadata-only tables: `workspace_billing` (`workspace_id` PK/FK, unique nullable `stripe_customer_id`/`stripe_subscription_id`, `plan`, `server_quantity`, `status` in `active`/`past_due`/`canceled`/`incomplete`, `current_period_end`, `cancel_at_period_end`, `last_event_created`, `updated_at`) and `stripe_webhook_event` (`event_id` PK, `type`, `workspace_id`, customer/subscription/object ids, `status`, `event_created`, `processed_at`). No card/PII/raw-payload/secret columns exist.
+- `POST /webhooks/stripe` (body cap 256 KiB, header `Stripe-Signature`, env `STRIPE_WEBHOOK_SECRET`; missing config fails closed 503 with no secret log) verifies the raw-body signature and timestamp tolerance (300s past/future) before JSON parsing or DB access: `401` missing/wrong/stale signature, `400` bad payload/workspace metadata mismatch, `413` oversized, `503` store unavailable, `200` processed/duplicate/ignored. Signature verification uses `crypto.hmac.sha256` through the pinned `crypto` package's swappable `crypto.Crypto` service and `std.crypto.ct_eq`; production must wire audited `crypto.awslc`, while the local loopback service uses the test-only `crypto.Unaudited` layer.
+- Event mapping: `checkout.session.completed` -> `active`; `customer.subscription.created`/`updated` -> mapped status; `customer.subscription.deleted` -> `canceled`; `invoice.paid` -> `active`; `invoice.payment_failed` -> `past_due`. Workspace id comes from validated metadata (`metadata.workspace_id`, checkout `client_reference_id`, invoice nested subscription metadata); conflicts fail closed. Unknown types return 200 ignored with no mutation.
+- Transaction/idempotency: lock the workspace row, ignore incoming customer/subscription ids already bound to another workspace, insert the event id `ON CONFLICT DO NOTHING` (replay -> 200 duplicate), and upsert `workspace_billing` only when `event_created >= last_event_created`; older events are recorded but do not overwrite newer state. All billing rows are workspace-scoped. Contract/integration tests only, no new `.Proved` model; provisioning/enforcing `server_quantity`/`plan` limits from billing state and checkout creation remain pending.
 
 ## Project credentials and budgets
 
