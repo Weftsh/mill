@@ -13,6 +13,12 @@ Read [`AGENTS.md`](../AGENTS.md) first. Then load only the context packet and ca
 | [`process/agent-workflow.md`](process/agent-workflow.md) | Sonnet reviewer/QA and merger flow, verdict format, merge guard |
 | [`process/lessons.md`](process/lessons.md) | Append-only solved-mistake log and the rule each became |
 
+## Operations
+
+| Doc | Summary |
+|---|---|
+| [`ops/deployment.md`](ops/deployment.md) | Production deployment, edge TLS examples, env reference and pending hardening |
+
 ## PRD
 
 | Doc | Summary |

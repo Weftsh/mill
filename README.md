@@ -20,6 +20,7 @@ Implementation has started (Blood `0.0.28`). See [`docs/STATUS.md`](docs/STATUS.
 | Need | Read |
 |---|---|
 | Map of every document | [`docs/INDEX.md`](docs/INDEX.md) |
+| Production deployment and edge TLS | [`docs/ops/deployment.md`](docs/ops/deployment.md) |
 | Working rules for agents and contributors | [`AGENTS.md`](AGENTS.md) |
 | Product requirements | [`docs/prd/`](docs/prd/01-summary-and-goals.md) |
 | Technical design | [`docs/trd/01-architecture.md`](docs/trd/01-architecture.md) |

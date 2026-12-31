@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: FSL-1.1-ALv2
+#
+# Production edge reverse proxy example for Weft Factory (source-available,
+# FSL-1.1-ALv2). See docs/ops/deployment.md.
+#
+# Topology: the Blood HTTP service binds 127.0.0.1:8787 (plaintext loopback).
+# Caddy terminates TLS and forwards the same-origin console, API, auth and
+# webhook paths to it:
+#   /, /auth/*, /api/*, /webhooks/stripe, /healthz (plus /workspaces, /w/*,
+#   /billing, /billing/*, /assets/*)
+# All HTML, CSS, JS and JSON are served by the Blood process; there is no
+# static filesystem root or asset build directory to serve.
+#
+# No secrets live in this file. Caddy obtains and renews certificates
+# automatically for the site address. Replace the placeholder domain and ACME
+# contact, or set WEFT_DOMAIN / ACME_EMAIL in Caddy's environment.
+#
+# Validate before reloading:
+#   caddy validate --config /etc/caddy/Caddyfile
+#   systemctl reload caddy
+#
+# Requires Caddy 2.8+ (validated on 2.8.4 and 2.11.9); `request_body { max_size }`
+# is supported and enforced there. Do not remove the edge body cap.
+#
+# Logging is query-free by requirement: the app logs route/status only
+# (`weft-http route=N status=CODE`), so proxy access logs are disabled. Caddy
+# runtime/error logs include request URIs with query strings (for example on
+# upstream 502), which would leak OAuth callback `code`/`state`; the default
+# logger keeps certificate-issuance and runtime error diagnostics but filters
+# every `request>uri` to strip its query string and removes request headers.
+# Never restore an unfiltered default logger or enable proxy access logs.
+
+{
+    # Placeholder ACME contact; set ACME_EMAIL in the environment for production.
+    email {$ACME_EMAIL:ops@example.com}
+
+    # Keep default runtime/certificate-issuance/error diagnostics, but strip
+    # query strings from logged request URIs and drop request headers so OAuth
+    # `code`/`state` never reach logs.
+    log default {
+        format filter {
+            wrap json
+            fields {
+                request>uri regexp "\?.*$" ""
+                request>headers delete
+            }
+        }
+    }
+}
+
+{$WEFT_DOMAIN:mill.example.com} {
+    # Automatic HTTPS is enabled because the site address is a hostname
+    # (not http://...). Caddy redirects HTTP to HTTPS and manages certs.
+    #
+    # Disable proxy access logging explicitly; the app logs route/status only.
+    log {
+        output discard
+    }
+
+    # HSTS is enabled by default (no includeSubDomains/preload). Keep it for an
+    # HTTPS-only origin; remove or shorten it only if every path/subdomain is
+    # not HTTPS-only yet.
+    header {
+        Strict-Transport-Security "max-age=31536000"
+        -Server
+    }
+
+    # Edge ceiling above the service's 256 KiB MAX_HTTP_BODY so the app's
+    # per-route 413 responses apply: 64 KiB job hook, 8 KiB workspace create,
+    # 8 KiB checkout/portal body, 256 KiB Stripe webhook. A request over 320
+    # KiB is rejected at the edge.
+    request_body {
+        max_size 320KiB
+    }
+
+    reverse_proxy 127.0.0.1:8787 {
+        # Preserve the public host and client/proxy metadata. Caddy forwards
+        # Origin, Cookie and Set-Cookie unchanged by default; do not rewrite
+        # or strip them (the app uses same-origin Origin checks and __Host-
+        # Secure cookies).
+        header_up Host {host}
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Real-IP {remote_host}
+        # Caddy adds/appends X-Forwarded-For and X-Forwarded-Host automatically.
+
+        # No proxy cache is configured: console/API/auth responses are dynamic
+        # and carry Cache-Control: no-store from the app. Do not add a file
+        # server, response cache or header_down Cache-Control rewrite.
+
+        # Upstream timeouts (bounded; the service does synchronous per-request
+        # Postgres I/O, so keep these finite). /healthz is served by the app.
+        transport http {
+            dial_timeout 5s
+            response_header_timeout 60s
+            read_timeout 60s
+            write_timeout 60s
+        }
+    }
+
+    # Edge health check example (do not expose a separate static health file):
+    #   curl -fsS https://mill.example.com/healthz
+    # Loopback check on the host:
+    #   curl -fsS http://127.0.0.1:8787/healthz
+}
