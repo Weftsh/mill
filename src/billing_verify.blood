@@ -199,6 +199,38 @@ test "verify_signature checks crypto HMAC, multiple v1, tolerance and fail-close
             1700000100u64,
         ) == VerifyOutcome.TooLarge
     }
+
+    // The production root wires audited AWS-LC through crypto.awslc.Sys/Live; verify the same
+    // fixture HMAC agrees on that backend (test-only Unaudited above also checks the contract).
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let good_header: str = "t=${FIXTURE_TIMESTAMP},v1=${FIXTURE_SIG}"
+        assert verify_signature(
+            Option.Some { value: FIXTURE_SECRET },
+            Option.Some { value: good_header.clone() },
+            body,
+            1700000100u64,
+        ) == VerifyOutcome.Verified
+        assert verify_signature(
+            Option.Some { value: FIXTURE_SECRET },
+            Option.Some { value: good_header },
+            b"{\"id\":\"evt_tampered\"}",
+            1700000100u64,
+        ) == VerifyOutcome.InvalidSignature
+    }
+}
+
+test "signature_hex_eq compares all 64 bytes without accepting partial or malformed matches" {
+    let a: str = FIXTURE_SIG
+    let b: str = "28950acffade3d5a2a2d9735dd2a0200c2a5673e2dddbd158dfa1c486c791be5"
+    assert signature_hex_eq(a, b)
+    assert signature_hex_eq(b, a)
+    assert !signature_hex_eq(a, "38950acffade3d5a2a2d9735dd2a0200c2a5673e2dddbd158dfa1c486c791be5")
+    assert !signature_hex_eq(a, "28950acffade3d5a2a2d9735dd2a0200c2a5673e2dddbd158dfa1c486c791be4")
+    assert !signature_hex_eq(a, "28950acffade3d5a2a2d9735dd2a0200c2a5673e2dddbd158dfa1c486c791be41")
+    assert !signature_hex_eq(a, "28950acffade3d5a2a2d9735dd2a0200c2a5673e2dddbd158dfa1c486c791be")
+    assert !signature_hex_eq(a, "")
+    assert !signature_hex_eq("", "")
+    assert !signature_hex_eq(a, FIXTURE_SIG.upper())
 }
 
 test "normalize_event maps checkout, subscription and invoice events to metadata-only updates" {

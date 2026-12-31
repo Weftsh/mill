@@ -10,10 +10,11 @@ namespace mill.billing
 // Security contract:
 // - Stripe-Signature is `t=<unix>,v1=<hex>[,v1=<hex>...]`; the signed payload is
 //   `${t}.${raw_body_bytes}` and HMAC-SHA256 is computed through the pinned `crypto` package
-//   (`crypto.hmac.sha256` over the swappable `crypto.Crypto` service) and compared in constant
-//   time with `std.crypto.ct_eq`. No hand-written HMAC/crypto exists here. Production must
-//   supply the audited AWS-LC backend (`crypto.awslc`); the local HTTP entrypoint uses the
-//   test-only `crypto.Unaudited` layer, matching the local Postgres harness.
+//   (`crypto.hmac.sha256` over the swappable `crypto.Crypto` service). The runnable root
+//   entrypoint wires the audited `crypto.awslc.Sys`/`crypto.awslc.Live` backend; this module
+//   has no direct standard-library crypto dependency and no hand-written crypto primitive.
+//   Signature comparison
+//   uses a fixed-work 64-byte hex XOR/OR loop with no early exit on mismatch (`signature_hex_eq`).
 // - Timestamps outside `SIGNATURE_TOLERANCE_SECS` (default 300 seconds, past or future) are
 //   rejected.
 // - Only metadata is normalized and persisted: event/object/customer/subscription ids,
@@ -188,6 +189,22 @@ pub fn timestamp_stale(timestamp: u64, now_secs: u64, tolerance: u64) -> bool {
     }
 }
 
+/// Fixed-work comparison for two normalized 64-character lowercase hex signatures. Both
+/// lengths are checked first (lengths are public parser output); the loop then visits all 64
+/// bytes with XOR/OR accumulation and no early exit. This is a constant-time equality helper
+/// for public MAC hex strings, not a cryptographic primitive; HMAC itself comes from the
+/// pinned `crypto` package over `crypto.Crypto` (audited AWS-LC backend at the root).
+pub fn signature_hex_eq(candidate: str, expected: str) -> bool {
+    if candidate.len() != 64u64 || expected.len() != 64u64 { return false }
+    let diff: u8 = 0u8
+    for i: u64 in 0u64..64u64 {
+        let c: u8 = candidate.byte(i)
+        let e: u8 = expected.byte(i)
+        diff = diff | (c ^ e)
+    }
+    diff == 0u8
+}
+
 /// Verifies the Stripe signature over the exact raw body through the pinned `crypto` package.
 /// Missing configuration, missing/malformed header, stale timestamp and wrong HMAC all fail
 /// closed without exposing secret or signature material in the result.
@@ -221,12 +238,10 @@ pub fn verify_signature(
     let .Some { value: digest } = tag else { return VerifyOutcome.InvalidSignature }
     let digest_slice: [u8] = digest
     let expected: str = std.enc.hex_str(digest_slice)
-    let expected_bytes: [u8] = expected
     let matched: bool = false
     for i: u64 in 0u64..parsed.signatures.len() {
         let candidate: str = parsed.signatures[i].clone()
-        let candidate_bytes: [u8] = candidate
-        if std.crypto.ct_eq(candidate_bytes, expected_bytes) { matched = true }
+        if signature_hex_eq(candidate, expected) { matched = true }
     }
     if matched { VerifyOutcome.Verified } else { VerifyOutcome.InvalidSignature }
 }

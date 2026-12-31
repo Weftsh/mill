@@ -58,7 +58,7 @@ Protected paths: `.github/workflows/**`, `.github/actions/**`, `.github/CODEOWNE
 ## Hosted billing and payment data
 
 - Hosted billing uses Stripe Hosted Checkout; Weft Factory never stores card data, email, customer name, raw Stripe webhook payloads or signature headers (`ADR-0014`, `PRD-37`). Postgres tables `workspace_billing` and `stripe_webhook_event` store only Stripe ids, plan, server quantity, mapped status and timestamps.
-- `STRIPE_WEBHOOK_SECRET` is read from the process environment only, never committed, logged or stored in the database; missing configuration fails closed `503`. Signature verification happens before parsing or DB access over the exact raw body with HMAC-SHA256 via the pinned `crypto` package service (audited `crypto.awslc` backend pending; local test entrypoint uses test-only `crypto.Unaudited`). Logs contain only route/status metadata.
+- `STRIPE_WEBHOOK_SECRET` is read from the process environment only, never committed, logged or stored in the database; missing configuration fails closed `503`. Signature verification happens before parsing or DB access over the exact raw body with HMAC-SHA256 via the pinned `crypto` package service wired at the root to audited `crypto.awslc.Sys`/`crypto.awslc.Live` (AWS-LC); production modules contain no `std.crypto` primitive and signature hex comparison is a fixed-work 64-byte loop. `crypto.Unaudited` remains test-only. Logs contain only route/status metadata.
 
 ## Consumer subscription security
 

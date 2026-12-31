@@ -185,8 +185,9 @@ priv fn parse_database_url(url: str) -> Option<pg.Config> {
     parsed
 }
 
-/// Local-only service guard: the runnable entrypoint provides test-only plaintext
-/// `crypto.Unaudited`/`tls.Disabled`, so only loopback database hosts are accepted. Query-string
+/// Local-only service guard: the runnable entrypoint uses test-only plaintext `tls.Disabled`
+/// for a loopback Postgres connection (Stripe HMAC uses audited `crypto.awslc`), so only
+/// loopback database hosts are accepted. Query-string
 /// connection overrides (for example `host=`) are rejected by `pg.Config.from_url`.
 pub fn loopback_db_host(host: str) -> bool {
     host == "localhost" || host == "127.0.0.1" || host == "::1"

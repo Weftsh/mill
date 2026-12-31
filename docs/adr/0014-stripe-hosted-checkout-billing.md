@@ -33,12 +33,16 @@ raw payloads.
   cross-workspace-mismatched payload is `400`, oversized body is `413`, DB failure is `503`.
 - **Signature crypto:** parse `Stripe-Signature` (`t=`, one or more `v1=`, ignore unknown
   keys), sign `${t}.${raw_body_bytes}`, and compute HMAC-SHA256 through the pinned `crypto`
-  package (`crypto.hmac.sha256` over the swappable `crypto.Crypto` service), comparing in
-  constant time with `std.crypto.ct_eq`. No hand-written crypto/HMAC exists in first-party
-  code (`R-13`). Production must supply the audited `crypto.awslc` backend; the local
-  loopback HTTP entrypoint currently uses the test-only `crypto.Unaudited` layer, matching
-  the local Postgres harness. Pinning `crypto.awslc` (FFI approval, native library) remains
-  pending.
+  package (`crypto.hmac.sha256` over the swappable `crypto.Crypto` service). The root HTTP
+  entrypoint wires the pinned audited AWS-LC backend `provide { crypto.awslc.Sys,
+  crypto.awslc.Live }`; no `std.crypto` primitive or hand-written crypto/HMAC exists in
+  production modules (`R-13`). Signature hex strings are compared with a fixed-work 64-byte
+  XOR/OR helper (`mill.billing.signature_hex_eq`) that visits every byte without an early
+  mismatch exit; malformed signatures are rejected before comparison. `crypto.awslc` is
+  pinned in `package.blood`/`package.lock` (`allow_ffi: true`); the package README marks the
+  Blood bindings/shim early pre-alpha and unaudited (upstream AWS-LC and reference Argon2
+  are maintained separately; no FIPS claim). `crypto.Unaudited` is test-only and appears only
+  in verification files.
 - **State and idempotency:** migration `0003_billing.sql` adds metadata-only
   `workspace_billing` (`workspace_id` PK/FK, unique nullable `stripe_customer_id`/
   `stripe_subscription_id`, `plan`, `server_quantity`, `status`, `current_period_end`,
@@ -72,5 +76,7 @@ raw payloads.
 - Pending work: checkout-session creation route and Stripe secret-key handling (thin
   stateless bridge, no domain logic), provisioning/enforcement of hosted plan server limits
   from `workspace_billing.server_quantity`/`plan`, cancellation/refund handling beyond the
-  listed events, tax/receipt flows, rate limiting, and pinning the audited `crypto.awslc`
-  backend for production HMAC verification.
+  listed events, tax/receipt flows and rate limiting. The local HTTP service still serves
+  plaintext loopback HTTP and uses test-only `tls.Disabled` only for its loopback Postgres
+  connection; production HTTPS terminates at Caddy/nginx/Cloudflare and Postgres TLS/audited
+  TLS or proxy remains pending.

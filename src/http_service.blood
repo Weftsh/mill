@@ -3,12 +3,13 @@ namespace mill.http_service
 
 // Minimal control-plane HTTP service slice (docs/trd/03-control-plane.md, INV-JOB-4).
 //
-// Local/dev entrypoint: binds 127.0.0.1 only (`http.listen`), serves HTTP over plaintext
-// loopback, and uses the same test-only `crypto.Unaudited`/`tls.Disabled` layers as the local
-// Postgres integration harness only for a plaintext loopback Postgres connection (config and
-// handlers reject non-loopback database hosts before connecting). Production must terminate TLS
-// at Caddy/nginx/Cloudflare (R-13) and connect to Postgres through audited crypto/TLS layers or
-// a TLS proxy; no hand-written crypto/TLS lives here.
+// Local/dev entrypoint: binds 127.0.0.1 only (`http.listen`) and serves HTTP over plaintext
+// loopback. Stripe webhook HMAC verification uses the audited AWS-LC backend through
+// `provide { crypto.awslc.Sys, crypto.awslc.Live }`. Test-only `tls.Disabled` remains only for
+// the plaintext loopback Postgres connection (config and handlers reject non-loopback database
+// hosts before connecting). Production must terminate HTTPS at Caddy/nginx/Cloudflare (R-13)
+// and connect to Postgres through audited TLS layers or a TLS proxy; no hand-written crypto/TLS
+// lives here.
 //
 // The service is bound to exactly one configured (workspace, project, repo) context from env,
 // authenticated with one bearer secret (`FACTORY_HOOK_TOKEN`). It never guesses a context from
@@ -277,7 +278,7 @@ pub fn main() -> u8 needs {
     }
     std.sys.Stdio.eprintln("weft-http listening on http://127.0.0.1:${cfg.http_port} hook=${cfg.hook_path}")
     let server_cfg: mill.http_api.ServiceConfig = cfg.clone()
-    provide { crypto.Unaudited, tls.Disabled, ControlPlaneApp(cfg) } {
+    provide { crypto.awslc.Sys, crypto.awslc.Live, tls.Disabled, ControlPlaneApp(cfg) } {
         run_server(server_cfg)
     }
 }
