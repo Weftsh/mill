@@ -665,7 +665,7 @@ def run_checks(psql: Psql) -> int:
                 raise CheckFailure(f"missing constraint on {table}: {'; '.join(needles)}")
 
         require_constraint("job_usage", ("unique (run_id, attempt, model)",))
-        require_constraint("delivery", ("primary key (workspace_id, delivery_id)",))
+        require_constraint("delivery", ("primary key (workspace_id, scope_repo_id, delivery_id)",))
         require_constraint("project_repo", ("primary key (workspace_id, repo_id)",))
         require_constraint("job", ("foreign key (workspace_id, project_id)", "references project("))
         require_constraint("job", ("foreign key (workspace_id, repo_id)", "references repository("))
@@ -816,23 +816,24 @@ INSERT INTO delivery (
 ) VALUES (
     'delivery_1', 'ws_test', 'proj_test', 'repo_test', 'github',
     'issues', 'issues:1', repeat('c', 64), 'processed', 'job_2'
-) ON CONFLICT (workspace_id, delivery_id) DO NOTHING;
+) ON CONFLICT (workspace_id, scope_repo_id, delivery_id) DO NOTHING;
 """
         )
         psql.run(expect_failure_block(
             """
-INSERT INTO delivery (delivery_id, workspace_id, source)
-VALUES ('delivery_1', 'ws_test', 'github')
+INSERT INTO delivery (delivery_id, workspace_id, project_id, repository_id, source)
+VALUES ('delivery_1', 'ws_test', 'proj_test', 'repo_test', 'github')
 """,
             "unique_violation",
-            "duplicate delivery_id was accepted in one workspace",
+            "duplicate delivery_id was accepted in one workspace+repo",
         ))
         count = psql.scalar(
-            "SELECT count(*) FROM delivery WHERE workspace_id = 'ws_test' AND delivery_id = 'delivery_1';"
+            "SELECT count(*) FROM delivery WHERE workspace_id = 'ws_test' AND delivery_id = 'delivery_1' "
+            "AND scope_repo_id = 'repo_test';"
         )
         if count != "1":
-            raise CheckFailure(f"expected one delivery row, found {count}")
-        return "workspace-scoped delivery_id primary key + idempotent insert"
+            raise CheckFailure(f"expected one repo-scoped delivery row, found {count}")
+        return "repo-scoped delivery primary key (workspace, scope_repo_id, delivery_id) + idempotent insert"
 
     checks.record("delivery idempotency", delivery_idempotency)
 
@@ -1249,7 +1250,7 @@ VALUES ('job_cross_bad', 'ws_other', 'proj_test', 'repo_other',
         ]
         for label, statement in negatives:
             psql.run(expect_failure_block(statement, "foreign_key_violation", f"{label} was accepted"))
-        return f"{len(negatives)} cross-tenant references rejected; workspace-scoped key/delivery ids allowed"
+        return f"{len(negatives)} cross-tenant references rejected; workspace-scoped keys and repo-scoped delivery ids allowed"
 
     checks.record("cross-tenant composite FK isolation", cross_tenant_isolation)
 

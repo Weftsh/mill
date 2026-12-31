@@ -13,7 +13,7 @@ priv fn valid_env() -> RawEnv {
         project_id: Option.Some { value: "proj_a" },
         repo_id: Option.Some { value: "repo_a" },
         repo_full_name: Option.Some { value: "Weftsh/mill" },
-        database_url: Option.Some { value: "postgres://localhost:5432/db" },
+        database_url: Option.Some { value: "postgres://weft@localhost:5432/db" },
         database_schema: Option.None,
         http_port: Option.None,
         hook_path: Option.None,
@@ -97,7 +97,7 @@ test "parse_config defaults, overrides and fail-closed errors" {
         project_id: Option.Some { value: "proj_custom" },
         repo_id: Option.Some { value: "repo_custom" },
         repo_full_name: Option.Some { value: "Weftsh/other" },
-        database_url: Option.Some { value: "postgresql://localhost/db" },
+        database_url: Option.Some { value: "postgresql://weft@localhost/db" },
         database_schema: Option.Some { value: "weft_http_test" },
         http_port: Option.Some { value: "9001" },
         hook_path: Option.Some { value: "/hooks/job" },
@@ -114,7 +114,7 @@ test "parse_config defaults, overrides and fail-closed errors" {
         project_id: Option.Some { value: "proj_a" },
         repo_id: Option.Some { value: "repo_a" },
         repo_full_name: Option.Some { value: "Weftsh/mill" },
-        database_url: Option.Some { value: "postgres://localhost/db" },
+        database_url: Option.Some { value: "postgres://weft@localhost/db" },
         database_schema: Option.None,
         http_port: Option.None,
         hook_path: Option.None,
@@ -145,9 +145,39 @@ test "parse_config defaults, overrides and fail-closed errors" {
 
     let bad_repo = RawEnv { repo_full_name: Option.Some { value: "not-a-repo" }, ..valid_env() }
     assert parse_config(bad_repo) == Result.Err { error: ConfigError.InvalidRepo }
-    for bad_url in ["", "mysql://localhost/db", "postgres://bad url/db"] {
+    for ok_url in [
+        "postgres://user@127.0.0.1:55432/db",
+        "postgres://user@localhost:5432/db?sslmode=disable&connect_timeout=5",
+        "postgresql://bob@[::1]:5433/db?application_name=weft",
+    ] {
+        let env = RawEnv { database_url: Option.Some { value: ok_url.clone() }, ..valid_env() }
+        assert parse_config(env).is_ok()
+        assert database_url_loopback(ok_url)
+    }
+    for bad_url in ["", "mysql://localhost/db", "postgres://bad url/db", "postgres:///db"] {
         let env = RawEnv { database_url: Option.Some { value: bad_url.clone() }, ..valid_env() }
-        assert parse_config(env).is_err()
+        assert parse_config(env) == Result.Err { error: ConfigError.InvalidDatabaseUrl }
+    }
+    for non_loopback in [
+        "postgres://user@192.0.2.1/db",
+        "postgres://user@db.example.com:5432/db",
+        "postgres://user@10.0.0.5/db",
+        "postgres://user@0.0.0.0/db",
+        "postgres://user@[::ffff:192.0.2.1]/db",
+        "postgres://localhost@192.0.2.1/db",
+    ] {
+        let env = RawEnv { database_url: Option.Some { value: non_loopback.clone() }, ..valid_env() }
+        assert parse_config(env) == Result.Err { error: ConfigError.NonLoopbackDatabase }
+        assert !database_url_loopback(non_loopback)
+    }
+    for host_override in [
+        "postgres://user@localhost/db?host=192.0.2.1",
+        "postgres://user@localhost/db?hostaddr=192.0.2.1",
+        "postgres://user@localhost/db?sslmode=verify-ca",
+    ] {
+        let env = RawEnv { database_url: Option.Some { value: host_override.clone() }, ..valid_env() }
+        assert parse_config(env) == Result.Err { error: ConfigError.InvalidDatabaseUrl }
+        assert !database_url_loopback(host_override)
     }
     for bad_schema in ["", "bad schema", "public;DROP SCHEMA public"] {
         let env = RawEnv { database_schema: Option.Some { value: bad_schema.clone() }, ..valid_env() }
@@ -244,7 +274,7 @@ test "evaluate_hook binds valid triggers to the configured context and denies ot
             assert trigger.project_id == "proj_a"
             assert trigger.repo_id == "repo_a"
             assert trigger.delivery_id == "delivery-1"
-            assert trigger.job_id == derive_job_id("ws_a", "delivery-1")
+            assert trigger.job_id == derive_job_id("ws_a", "proj_a", "repo_a", "delivery-1")
             assert trigger.job_id.starts_with("job_")
             assert trigger.job_id.len() <= 128u64
             assert trigger.job_key == "Weftsh/mill:issue:1:builder:rule-1"
@@ -300,15 +330,16 @@ priv fn body_of(p: mill.job_hook.Payload) -> str {
 }
 
 test "derive_job_id is deterministic, bounded and context-scoped" {
-    let a: str = derive_job_id("ws_a", "delivery-1")
-    let b: str = derive_job_id("ws_a", "delivery-1")
-    let c: str = derive_job_id("ws_a", "delivery-2")
-    let d: str = derive_job_id("ws_b", "delivery-1")
+    let a: str = derive_job_id("ws_a", "proj_a", "repo_a", "delivery-1")
+    let b: str = derive_job_id("ws_a", "proj_a", "repo_a", "delivery-1")
+    let c: str = derive_job_id("ws_a", "proj_a", "repo_a", "delivery-2")
+    let d: str = derive_job_id("ws_b", "proj_b", "repo_b", "delivery-1")
+    let e: str = derive_job_id("ws_a", "proj_c", "repo_c", "delivery-1")
     assert a == b
-    assert a != c && a != d
+    assert a != c && a != d && a != e
     assert a.starts_with("job_") && a.len() == 68u64
     let max_delivery = long_id(128u64)
-    let bounded: str = derive_job_id(long_id(128u64), max_delivery)
+    let bounded: str = derive_job_id(long_id(128u64), long_id(128u64), long_id(128u64), max_delivery)
     assert bounded.len() == 68u64
 }
 
@@ -333,6 +364,8 @@ test "reply mapping and metadata-only response bodies" {
     }
     assert reply_for_accept(mill.store.AcceptResult.Rejected { reason: mill.store.RejectReason.InvalidRepo })
         == Result.Err { error: 422u16 }
+    assert reply_for_accept(mill.store.AcceptResult.Rejected { reason: mill.store.RejectReason.UnauthorizedRepo })
+        == Result.Err { error: 403u16 }
 
     assert error_code(400u16) == "bad_request"
     assert error_code(401u16) == "unauthorized"

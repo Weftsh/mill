@@ -9,7 +9,11 @@ namespace mill.http_api
 // Security boundary: one bearer secret (`FACTORY_HOOK_TOKEN`) authenticates the process's
 // configured (workspace, project, repo) binding. The binding comes only from explicit server
 // configuration, never from the request payload or unauthenticated headers; the payload `repo`
-// must match the configured full name. Multiple bindings need separate processes/ports for now.
+// must match the configured full name, and the store re-checks current project/repo ownership
+// before delivery lookup. Delivery dedupe is repo-scoped, so separate bindings in one workspace
+// do not leak job metadata or block each other. Only loopback database hosts are accepted
+// because the local entrypoint uses test-only crypto/TLS layers; multiple bindings need separate
+// processes/ports until a multi-tenant credential registry exists.
 
 pub const MAX_HOOK_BODY: u64 = 65536u64
 pub const DEFAULT_HOOK_PATH: str = "/api/job-hook"
@@ -56,6 +60,7 @@ pub enum ConfigError {
     InvalidRepoId,
     InvalidRepo,
     InvalidDatabaseUrl,
+    NonLoopbackDatabase,
     InvalidDatabaseSchema,
     InvalidPort,
     InvalidHookPath,
@@ -143,15 +148,36 @@ pub fn hook_path_ok(path: str) -> bool {
     true
 }
 
-priv fn database_url_ok(url: str) -> bool {
+priv fn parse_database_url(url: str) -> Option<pg.Config> {
     let n: u64 = url.len()
-    if n == 0u64 || n > 4096u64 { return false }
-    if !(url.starts_with("postgres://") || url.starts_with("postgresql://")) { return false }
+    if n == 0u64 || n > 4096u64 { return Option.None }
+    if !(url.starts_with("postgres://") || url.starts_with("postgresql://")) { return Option.None }
     for i: u64 in 0u64..n {
         let b: u8 = url.byte(i)
-        if b <= 0x20u8 || b == 0x7fu8 { return false }
+        if b <= 0x20u8 || b == 0x7fu8 { return Option.None }
     }
-    true
+    let parsed: Option<pg.Config> = try {
+        Option.Some { value: pg.Config.from_url(url)? }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    parsed
+}
+
+/// Local-only service guard: the runnable entrypoint provides test-only plaintext
+/// `crypto.Unaudited`/`tls.Disabled`, so only loopback database hosts are accepted. Query-string
+/// connection overrides (for example `host=`) are rejected by `pg.Config.from_url`.
+pub fn loopback_db_host(host: str) -> bool {
+    host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+pub fn database_url_loopback(url: str) -> bool {
+    match parse_database_url(url) {
+        Option.Some { value: cfg } => loopback_db_host(cfg.host),
+        Option.None => false,
+    }
 }
 
 priv fn normalize_token(move token: Option<str>) -> Option<str> {
@@ -190,7 +216,13 @@ pub fn parse_config(move env: RawEnv) -> Result<ServiceConfig, ConfigError> {
         Option.Some { value } => value,
         Option.None => return Result.Err { error: ConfigError.MissingDatabaseUrl },
     }
-    if !database_url_ok(database_url) { return Result.Err { error: ConfigError.InvalidDatabaseUrl } }
+    let db_config: pg.Config = match parse_database_url(database_url) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: ConfigError.InvalidDatabaseUrl },
+    }
+    if !loopback_db_host(db_config.host) {
+        return Result.Err { error: ConfigError.NonLoopbackDatabase }
+    }
 
     let database_schema: Option<str> = match env.database_schema {
         Option.Some { value } => {
@@ -242,16 +274,33 @@ pub fn authorized(cfg: ServiceConfig, header: Option<str>) -> bool {
     mill.job_hook.authorize(cfg.hook_token, header) == mill.job_hook.Auth.Authorized
 }
 
-/// Deterministic metadata-only job ID derived from the workspace and opaque delivery ID. Uses
-/// stdlib SHA-256 + hex encoding (no hand-written crypto) to stay within the 128-char job id
-/// limit even when the delivery ID is its maximum 128 characters.
-pub fn derive_job_id(workspace_id: str, delivery_id: str) -> str {
-    let material: str = "${workspace_id}:${delivery_id}"
+priv fn push_hex_u64(mut out: str, value: u64) {
+    let bytes: [u8; 8] = [
+        ((value >> 56u64) & 0xffu64).to_u8(),
+        ((value >> 48u64) & 0xffu64).to_u8(),
+        ((value >> 40u64) & 0xffu64).to_u8(),
+        ((value >> 32u64) & 0xffu64).to_u8(),
+        ((value >> 24u64) & 0xffu64).to_u8(),
+        ((value >> 16u64) & 0xffu64).to_u8(),
+        ((value >> 8u64) & 0xffu64).to_u8(),
+        (value & 0xffu64).to_u8(),
+    ]
+    let slice: [u8] = bytes
+    out.push(std.enc.hex_str(slice))
+}
+
+/// Deterministic metadata-only job ID derived from the workspace and opaque delivery ID with
+/// non-cryptographic wyhash mixing + hex encoding, bounded to the 128-char job id limit even for
+/// a maximum-length delivery ID. Uses no crypto primitive and no hand-written cryptography.
+pub fn derive_job_id(workspace_id: str, project_id: str, repo_id: str, delivery_id: str) -> str {
+    let material: str = "${workspace_id}:${project_id}:${repo_id}:${delivery_id}"
     let bytes: [u8] = material
-    let digest: [u8; 32] = std.crypto.sha256(bytes)
-    let digest_slice: [u8] = digest
-    let hex: str = std.enc.hex_str(digest_slice)
-    "job_${hex}"
+    let out: str = "job_"
+    push_hex_u64(mut out, std.hash.wyhash(bytes, 0u64))
+    push_hex_u64(mut out, std.hash.wyhash(bytes, 0x9e3779b97f4a7c15u64))
+    push_hex_u64(mut out, std.hash.wyhash(bytes, 0xbf58476d1ce4e5b9u64))
+    push_hex_u64(mut out, std.hash.wyhash(bytes, 0x94d049bb133111ebu64))
+    out
 }
 
 /// Authenticates, bounds, parses, validates and binds one job-hook request. Authentication runs
@@ -294,7 +343,7 @@ pub fn evaluate_hook(cfg: ServiceConfig, header: Option<str>, body: [u8]) -> Hoo
     } else {
         Option.Some { value: payload.head_sha.clone() }
     }
-    let job_id: str = derive_job_id(cfg.workspace_id, payload.delivery_id)
+    let job_id: str = derive_job_id(cfg.workspace_id, cfg.project_id, cfg.repo_id, payload.delivery_id)
 
     HookDecision.Trigger { trigger: mill.store.TriggerRequest {
         workspace_id: cfg.workspace_id.clone(),
@@ -331,7 +380,10 @@ pub fn reply_for_accept(result: mill.store.AcceptResult) -> Result<HookReply, u1
             job_id: job_id.clone(),
             job_key: job_key.clone(),
         } },
-        mill.store.AcceptResult.Rejected { reason: _ } => Result.Err { error: 422u16 },
+        mill.store.AcceptResult.Rejected { reason } => match reason {
+            mill.store.RejectReason.UnauthorizedRepo => Result.Err { error: 403u16 },
+            _ => Result.Err { error: 422u16 },
+        },
     }
 }
 

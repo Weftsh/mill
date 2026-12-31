@@ -29,7 +29,7 @@ Implementation has started (Blood `0.0.28`). See [`docs/STATUS.md`](docs/STATUS.
 
 ## Local control-plane HTTP service
 
-The minimal Blood control-plane HTTP service slice (`mill.http_service.main`) exposes `GET /healthz`, authenticated `POST /api/job-hook` (configurable via `WEFT_HOOK_PATH`, default `/api/job-hook`) and authenticated metadata-only `GET /api/jobs`. It binds `127.0.0.1` only and is local/dev HTTP; terminate TLS at Caddy/nginx/Cloudflare in production (no hand-written TLS). Configure it with env only (`FACTORY_HOOK_TOKEN`, `WEFT_HOOK_WORKSPACE_ID`, `WEFT_HOOK_PROJECT_ID`, `WEFT_HOOK_REPO_ID`, `WEFT_HOOK_REPO`, `WEFT_DATABASE_URL`, optional `WEFT_DATABASE_SCHEMA`, `WEFT_HTTP_PORT` default `8787`):
+The minimal Blood control-plane HTTP service slice (`mill.http_service.main`) exposes `GET /healthz`, authenticated `POST /api/job-hook` (configurable via `WEFT_HOOK_PATH`, default `/api/job-hook`) and authenticated metadata-only `GET /api/jobs`. It binds `127.0.0.1` only, accepts only loopback Postgres hosts (`localhost`/`127.0.0.1`/`::1`; non-loopback URLs fail closed), and is local/dev HTTP; terminate TLS at Caddy/nginx/Cloudflare in production (no hand-written TLS). Configure it with env only (`FACTORY_HOOK_TOKEN`, `WEFT_HOOK_WORKSPACE_ID`, `WEFT_HOOK_PROJECT_ID`, `WEFT_HOOK_REPO_ID`, `WEFT_HOOK_REPO`, `WEFT_DATABASE_URL`, optional `WEFT_DATABASE_SCHEMA`, `WEFT_HTTP_PORT` default `8787`):
 
 ```sh
 WEFT_DATABASE_URL='<local-postgres-url>' FACTORY_HOOK_TOKEN='<test-token>' \
