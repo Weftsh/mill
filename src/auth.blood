@@ -1,0 +1,695 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.auth
+
+// Pure hosted-console GitHub OAuth login/config/validation/HMAC digest helpers (ADR-0015,
+// TRD-03, TRD-08). No sockets, Postgres or environment reads live here; the effectful HTTP
+// handlers live in `src/http_service.blood`, the persistence in `src/auth_store.blood` and the
+// offline tests in `src/auth_verify.blood`.
+//
+// Security contract:
+// - Hosted console login is a GitHub OAuth App (`read:user` scope only, never email/avatar).
+// - Raw OAuth state nonces and session tokens are 256-bit random hex values held only in HttpOnly
+//   cookies; Postgres stores only keyed HMAC-SHA256 hex digests separated by domain strings.
+// - HMAC-SHA256 comes from the pinned `crypto` package over the swappable `crypto.Crypto`
+//   service; the root entrypoint wires audited `crypto.awslc`. No `std.crypto` primitive or
+//   hand-written crypto/TLS lives here (the state/session token string comparison is fixed-work
+//   public-length equality only, not a MAC).
+// - `WEFT_DEV_LOCAL=1` is the only mode that permits loopback HTTP OAuth endpoints and insecure
+//   loopback cookies; production requires https default GitHub endpoints and Secure cookies.
+
+pub const DEFAULT_AUTHORIZE_URL: str = "https://github.com/login/oauth/authorize"
+pub const DEFAULT_TOKEN_URL: str = "https://github.com/login/oauth/access_token"
+pub const DEFAULT_USER_URL: str = "https://api.github.com/user"
+pub const OAUTH_SCOPE: str = "read:user"
+pub const STATE_COOKIE: str = "weft_oauth_state"
+pub const SESSION_COOKIE: str = "weft_session"
+pub const SECURE_STATE_COOKIE: str = "__Host-weft_oauth_state"
+pub const SECURE_SESSION_COOKIE: str = "__Host-weft_session"
+pub const DEFAULT_CONSOLE_URL: str = "/"
+pub const NONCE_TTL_SECS: u64 = 600u64
+pub const DEFAULT_SESSION_TTL_SECS: u64 = 604800u64
+pub const MAX_SESSION_TTL_SECS: u64 = 31536000u64
+pub const MAX_OAUTH_BODY: u64 = 65536u64
+pub const MAX_WORKSPACE_BODY: u64 = 8192u64
+pub const MAX_USER_ID: u64 = 9223372036854775807u64
+pub const DOMAIN_NONCE: str = "weft-console-nonce-v1"
+pub const DOMAIN_SESSION: str = "weft-console-session-v1"
+
+@derive(Eq)
+pub struct AuthRawEnv {
+    pub client_id: Option<str> = Option.None,
+    pub client_secret: Option<str> = Option.None,
+    pub redirect_uri: Option<str> = Option.None,
+    pub public_url: Option<str> = Option.None,
+    pub session_secret: Option<str> = Option.None,
+    pub session_ttl_secs: Option<str> = Option.None,
+    pub console_url: Option<str> = Option.None,
+    pub dev_local: Option<str> = Option.None,
+    pub authorize_url: Option<str> = Option.None,
+    pub token_url: Option<str> = Option.None,
+    pub user_url: Option<str> = Option.None,
+}
+
+/// Validated auth configuration. No `Show` derive: fields include the OAuth client secret and
+/// the session HMAC key, which must never be formatted into logs or errors.
+@derive(Eq)
+pub struct AuthConfig {
+    pub client_id: str,
+    pub client_secret: str,
+    pub redirect_uri: str,
+    pub session_secret: str,
+    pub session_ttl_secs: u64,
+    pub console_url: str,
+    pub dev_local: bool,
+    pub cookie_secure: bool,
+    pub expected_origin: str,
+    pub authorize_url: str,
+    pub token_url: str,
+    pub user_url: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum AuthConfigError {
+    MissingClientId,
+    InvalidClientId,
+    MissingClientSecret,
+    InvalidClientSecret,
+    MissingRedirectUri,
+    InvalidRedirectUri,
+    MissingSessionSecret,
+    InvalidSessionSecret,
+    InvalidSessionTtl,
+    InvalidConsoleUrl,
+    InvalidAuthorizeUrl,
+    InvalidTokenUrl,
+    InvalidUserUrl,
+}
+
+@derive(Eq, Show)
+pub struct GitHubUser {
+    pub id: u64,
+    pub login: str,
+}
+
+@derive(Eq, Show)
+pub struct CallbackQuery {
+    pub code: str,
+    pub state: str,
+}
+
+pub fn hex_token(bytes: [u8]) -> str {
+    std.enc.hex_str(bytes)
+}
+
+pub fn token_hex_ok(value: str) -> bool {
+    if value.len() != 64u64 { return false }
+    for i: u64 in 0u64..64u64 {
+        let b: u8 = value.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn login_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > 39u64 { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        let alnum: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+        if i == 0u64 || i == n - 1u64 {
+            if !alnum { return false }
+        } else if !(alnum || b == 45u8) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn workspace_id_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > 128u64 { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 { return false }
+    }
+    true
+}
+
+pub fn workspace_name_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > 200u64 { return false }
+    let visible: bool = false
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+        if b != 32u8 && b != 9u8 { visible = true }
+    }
+    visible
+}
+
+pub fn role_ok(value: str) -> bool {
+    value == "owner" || value == "admin" || value == "member"
+}
+
+pub fn role_rank(value: str) -> u8 {
+    if value == "owner" { 3u8 } else if value == "admin" { 2u8 } else if value == "member" { 1u8 } else { 0u8 }
+}
+
+/// Role hierarchy helper for workspace-scoped console/billing APIs: owner >= admin >= member.
+pub fn role_at_least(role: str, required: str) -> bool {
+    let have: u8 = role_rank(role)
+    let want: u8 = role_rank(required)
+    have > 0u8 && want > 0u8 && have >= want
+}
+
+/// Fixed-work equality for equal-length public token hex strings: both lengths are checked first
+/// (lengths are public), then every byte is visited with XOR/OR and no early exit. This is not a
+/// MAC; HMAC-SHA256 digests come from the pinned `crypto` package.
+pub fn fixed_eq(candidate: str, expected: str) -> bool {
+    if candidate.len() != expected.len() { return false }
+    let n: u64 = candidate.len()
+    let diff: u8 = 0u8
+    for i: u64 in 0u64..n {
+        diff = diff | (candidate.byte(i) ^ expected.byte(i))
+    }
+    diff == 0u8
+}
+
+priv fn optional_nonempty(value: Option<str>) -> Option<str> {
+    match value {
+        Option.Some { value } => if value.is_empty() { Option.None } else { Option.Some { value: value.clone() } },
+        Option.None => Option.None,
+    }
+}
+
+priv fn visible_ascii(value: str, max_len: u64) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > max_len { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b < 0x20u8 || b >= 0x7fu8 { return false }
+    }
+    true
+}
+
+priv fn client_id_ok(value: str) -> bool {
+    if !visible_ascii(value, 128u64) { return false }
+    for i: u64 in 0u64..value.len() {
+        let b: u8 = value.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 46u8 || b == 45u8 || b == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn secret_ok(value: str) -> bool {
+    if value.len() == 0u64 || value.len() > 2048u64 { return false }
+    for i: u64 in 0u64..value.len() {
+        let b: u8 = value.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+    }
+    true
+}
+
+priv fn session_secret_ok(value: str) -> bool {
+    value.len() >= 32u64 && value.len() <= 4096u64
+}
+
+pub fn loopback_host(host: str) -> bool {
+    std.text.eq_ignore_ascii_case(host, "localhost")
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host == "[::1]"
+}
+
+priv fn parse_url_ok(value: str) -> Option<http.Url> {
+    if value.len() == 0u64 || value.len() > 1024u64 { return Option.None }
+    for i: u64 in 0u64..value.len() {
+        let b: u8 = value.byte(i)
+        if b <= 0x20u8 || b >= 0x7fu8 { return Option.None }
+    }
+    if value.contains("#") { return Option.None }
+    let parsed: Option<http.Url> = try {
+        Option.Some { value: http.parse_url(value)? }
+    } catch {
+        http.BadUrl { .. } => Option.None,
+    }
+    parsed
+}
+
+/// Production requires HTTPS; loopback HTTP is accepted only with explicit `WEFT_DEV_LOCAL=1`.
+pub fn redirect_uri_ok(value: str, dev_local: bool) -> bool {
+    match parse_url_ok(value) {
+        Option.Some { value: u } => {
+            if u.scheme is http.Scheme.Https { return true }
+            dev_local && (u.scheme is http.Scheme.Http) && loopback_host(u.host)
+        }
+        Option.None => false,
+    }
+}
+
+pub fn console_redirect_ok(value: str, dev_local: bool) -> bool {
+    if value.len() == 0u64 || value.len() > 512u64 { return false }
+    for i: u64 in 0u64..value.len() {
+        let b: u8 = value.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 || b == 0x5cu8 { return false }
+    }
+    if value.starts_with("/") {
+        if value.starts_with("//") { return false }
+        return true
+    }
+    match parse_url_ok(value) {
+        Option.Some { value: u } => {
+            if u.scheme is http.Scheme.Https { return true }
+            dev_local && (u.scheme is http.Scheme.Http) && loopback_host(u.host)
+        }
+        Option.None => false,
+    }
+}
+
+pub fn endpoint_ok(value: str, default_url: str, dev_local: bool) -> bool {
+    if value == default_url { return true }
+    if !dev_local { return false }
+    match parse_url_ok(value) {
+        Option.Some { value: u } => ((u.scheme is http.Scheme.Http) || (u.scheme is http.Scheme.Https))
+            && loopback_host(u.host),
+        Option.None => false,
+    }
+}
+
+priv fn trim_trailing_slashes(value: str) -> str {
+    let end: u64 = value.len()
+    while end > 0u64 && value.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    value[..end].clone()
+}
+
+priv fn redirect_from_public(public_url: str, dev_local: bool) -> Option<str> {
+    if public_url.contains("?") { return Option.None }
+    let u: Option<http.Url> = parse_url_ok(public_url)
+    let parsed: http.Url = match u {
+        Option.Some { value } => value,
+        Option.None => return Option.None,
+    }
+    if !(parsed.scheme is http.Scheme.Https
+        || (dev_local && (parsed.scheme is http.Scheme.Http) && loopback_host(parsed.host))) {
+        return Option.None
+    }
+    let base: str = trim_trailing_slashes(public_url)
+    if base.is_empty() { return Option.None }
+    let out: str = "${base}/auth/github/callback"
+    if redirect_uri_ok(out, dev_local) { Option.Some { value: out } } else { Option.None }
+}
+
+/// Canonical origin (`scheme://host[:port]`) of an absolute HTTP(S) URL, used for same-origin
+/// checks on session-cookie mutating requests. Options are rejected by `parse_url_ok`.
+pub fn origin_from_url(value: str) -> Option<str> {
+    match parse_url_ok(value) {
+        Option.Some { value: u } => {
+            let scheme: str = if u.scheme is http.Scheme.Https { "https" } else { "http" }
+            let host: str = u.host.lower()
+            let default_port: u16 = http.default_port(u.scheme)
+            if u.port == default_port {
+                Option.Some { value: "${scheme}://${host}" }
+            } else {
+                Option.Some { value: "${scheme}://${host}:${u.port}" }
+            }
+        }
+        Option.None => Option.None,
+    }
+}
+
+/// Same-origin check for session-cookie mutating requests: a missing, empty or mismatched
+/// `Origin` fails closed. The expected origin comes from the configured OAuth redirect URI.
+pub fn origin_matches(expected_origin: str, origin: Option<str>) -> bool {
+    match origin {
+        Option.Some { value: value } => {
+            value.len() > 0u64 && std.text.eq_ignore_ascii_case(value, expected_origin)
+        }
+        Option.None => false,
+    }
+}
+
+/// JSON request Content-Type check for session-cookie mutating JSON POSTs: accepts
+/// `application/json` case-insensitively with optional parameters (`; charset=utf-8`), rejects
+/// missing/empty/other media types.
+pub fn content_type_is_json(header: Option<str>) -> bool {
+    match header {
+        Option.Some { value: raw } => {
+            let ct: str = raw.trim().clone()
+            if ct.len() == 0u64 { return false }
+            let end: u64 = ct.find(";") ?? ct.len()
+            let media: str = ct[..end].trim().clone()
+            std.text.eq_ignore_ascii_case(media, "application/json")
+        }
+        Option.None => false,
+    }
+}
+
+/// Cookie names: production/secure cookies use the `__Host-` prefix (Secure, Path=/, no Domain,
+/// HttpOnly, SameSite=Lax). Only explicit loopback dev mode over plaintext HTTP uses the
+/// non-prefixed local names because `__Host-` requires Secure.
+pub fn state_cookie_name(cfg: AuthConfig) -> str {
+    if cfg.cookie_secure { SECURE_STATE_COOKIE.clone() } else { STATE_COOKIE.clone() }
+}
+
+pub fn session_cookie_name(cfg: AuthConfig) -> str {
+    if cfg.cookie_secure { SECURE_SESSION_COOKIE.clone() } else { SESSION_COOKIE.clone() }
+}
+
+/// Parses auth configuration from explicit env values. Missing or invalid configuration fails
+/// closed for auth routes only; the HTTP service keeps serving non-auth routes.
+pub fn parse_auth_config(move env: AuthRawEnv) -> Result<AuthConfig, AuthConfigError> {
+    let dev_local: bool = match env.dev_local {
+        Option.Some { value } => value == "1",
+        Option.None => false,
+    }
+    let client_id: str = match optional_nonempty(env.client_id) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: AuthConfigError.MissingClientId },
+    }
+    if !client_id_ok(client_id) {
+        return Result.Err { error: AuthConfigError.InvalidClientId }
+    }
+    let client_secret: str = match optional_nonempty(env.client_secret) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: AuthConfigError.MissingClientSecret },
+    }
+    if !secret_ok(client_secret) {
+        return Result.Err { error: AuthConfigError.InvalidClientSecret }
+    }
+    let redirect_uri: str = match optional_nonempty(env.redirect_uri) {
+        Option.Some { value } => value,
+        Option.None => match optional_nonempty(env.public_url) {
+            Option.Some { value: public_url } => match redirect_from_public(public_url, dev_local) {
+                Option.Some { value } => value,
+                Option.None => return Result.Err { error: AuthConfigError.InvalidRedirectUri },
+            },
+            Option.None => return Result.Err { error: AuthConfigError.MissingRedirectUri },
+        },
+    }
+    if !redirect_uri_ok(redirect_uri, dev_local) {
+        return Result.Err { error: AuthConfigError.InvalidRedirectUri }
+    }
+    let session_secret: str = match optional_nonempty(env.session_secret) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: AuthConfigError.MissingSessionSecret },
+    }
+    if !session_secret_ok(session_secret) {
+        return Result.Err { error: AuthConfigError.InvalidSessionSecret }
+    }
+    let session_ttl_secs: u64 = match env.session_ttl_secs {
+        Option.Some { value } => {
+            let parsed: u64 = try {
+                std.num.parse_u64(value)?
+            } catch {
+                std.Malformed { .. } => return Result.Err { error: AuthConfigError.InvalidSessionTtl },
+                std.Overflow { .. } => return Result.Err { error: AuthConfigError.InvalidSessionTtl },
+            }
+            if parsed == 0u64 || parsed > MAX_SESSION_TTL_SECS {
+                return Result.Err { error: AuthConfigError.InvalidSessionTtl }
+            }
+            parsed
+        }
+        Option.None => DEFAULT_SESSION_TTL_SECS,
+    }
+    let console_url: str = match env.console_url {
+        Option.Some { value } => {
+            if !console_redirect_ok(value, dev_local) {
+                return Result.Err { error: AuthConfigError.InvalidConsoleUrl }
+            }
+            value
+        }
+        Option.None => DEFAULT_CONSOLE_URL,
+    }
+    let authorize_url: str = match optional_nonempty(env.authorize_url) {
+        Option.Some { value } => {
+            if !endpoint_ok(value, DEFAULT_AUTHORIZE_URL, dev_local) {
+                return Result.Err { error: AuthConfigError.InvalidAuthorizeUrl }
+            }
+            value
+        }
+        Option.None => DEFAULT_AUTHORIZE_URL.clone(),
+    }
+    let token_url: str = match optional_nonempty(env.token_url) {
+        Option.Some { value } => {
+            if !endpoint_ok(value, DEFAULT_TOKEN_URL, dev_local) {
+                return Result.Err { error: AuthConfigError.InvalidTokenUrl }
+            }
+            value
+        }
+        Option.None => DEFAULT_TOKEN_URL.clone(),
+    }
+    let user_url: str = match optional_nonempty(env.user_url) {
+        Option.Some { value } => {
+            if !endpoint_ok(value, DEFAULT_USER_URL, dev_local) {
+                return Result.Err { error: AuthConfigError.InvalidUserUrl }
+            }
+            value
+        }
+        Option.None => DEFAULT_USER_URL.clone(),
+    }
+    let uses_http: bool = match parse_url_ok(redirect_uri) {
+        Option.Some { value: u } => u.scheme is http.Scheme.Http,
+        Option.None => false,
+    }
+    let cookie_secure: bool = !(dev_local && uses_http)
+    let expected_origin: str = match origin_from_url(redirect_uri.clone()) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: AuthConfigError.InvalidRedirectUri },
+    }
+    Result.Ok { value: AuthConfig {
+        client_id: client_id,
+        client_secret: client_secret,
+        redirect_uri: redirect_uri,
+        session_secret: session_secret,
+        session_ttl_secs: session_ttl_secs,
+        console_url: console_url,
+        dev_local: dev_local,
+        cookie_secure: cookie_secure,
+        expected_origin: expected_origin,
+        authorize_url: authorize_url,
+        token_url: token_url,
+        user_url: user_url,
+    } }
+}
+
+/// Keyed HMAC-SHA256 digest in lowercase hex over `${domain}:${token}`. The domain string
+/// separates the OAuth state-nonce key use from the console-session digest key use.
+pub fn hmac_digest(secret: str, domain: str, token: str) -> Option<str> needs { crypto.Crypto } {
+    if secret.len() < 32u64 || !token_hex_ok(token) { return Option.None }
+    let message: str = "${domain}:${token}"
+    let key_bytes: [u8] = secret
+    let msg_bytes: [u8] = message
+    let tag: Option<[u8; 32]> = try {
+        Option.Some { value: crypto.hmac.sha256(key_bytes, msg_bytes)? }
+    } catch {
+        crypto.Error.AuthFailed | crypto.Error.InputTooLong | crypto.Error.InvalidKeyLength
+        | crypto.Error.InvalidNonceLength | crypto.Error.InvalidSignatureLength
+        | crypto.Error.InvalidOutputLength | crypto.Error.InvalidParams
+        | crypto.Error.Unsupported | crypto.Error.Backend => Option.None,
+    }
+    match tag {
+        Option.Some { value: digest } => {
+            let bytes: [u8] = digest
+            Option.Some { value: std.enc.hex_str(bytes) }
+        }
+        Option.None => Option.None,
+    }
+}
+
+pub fn nonce_digest(secret: str, nonce_hex: str) -> Option<str> needs { crypto.Crypto } {
+    hmac_digest(secret, DOMAIN_NONCE, nonce_hex)
+}
+
+pub fn session_digest(secret: str, session_hex: str) -> Option<str> needs { crypto.Crypto } {
+    hmac_digest(secret, DOMAIN_SESSION, session_hex)
+}
+
+priv fn push_query_param(mut out: str, key: str, value: str) {
+    if out.contains("?") { out.push("&") } else { out.push("?") }
+    out.push(key)
+    out.push("=")
+    std.url.encode_component(mut out, value)
+}
+
+/// Builds the GitHub OAuth App authorize redirect URL with only the required metadata params.
+pub fn authorize_redirect(cfg: AuthConfig, state: str) -> str {
+    let out: str = cfg.authorize_url.clone()
+    push_query_param(mut out, "response_type", "code")
+    push_query_param(mut out, "client_id", cfg.client_id)
+    push_query_param(mut out, "redirect_uri", cfg.redirect_uri)
+    push_query_param(mut out, "scope", OAUTH_SCOPE)
+    push_query_param(mut out, "state", state)
+    out
+}
+
+pub fn state_cookie(cfg: AuthConfig, value: str) -> Option<str> {
+    http.Cookie.format(state_cookie_name(cfg.clone()), value, http.CookieOptions {
+        http_only: true,
+        secure: cfg.cookie_secure,
+        same_site: http.SameSite.Lax,
+        path: "/",
+        max_age: Option.Some { value: NONCE_TTL_SECS },
+    })
+}
+
+pub fn session_cookie(cfg: AuthConfig, value: str) -> Option<str> {
+    http.Cookie.format(session_cookie_name(cfg.clone()), value, http.CookieOptions {
+        http_only: true,
+        secure: cfg.cookie_secure,
+        same_site: http.SameSite.Lax,
+        path: "/",
+        max_age: Option.Some { value: cfg.session_ttl_secs },
+    })
+}
+
+pub fn clear_cookie(cfg: AuthConfig, name: str) -> Option<str> {
+    http.Cookie.format(name, "", http.CookieOptions {
+        http_only: true,
+        secure: cfg.cookie_secure,
+        same_site: http.SameSite.Lax,
+        path: "/",
+        max_age: Option.Some { value: 0u64 },
+    })
+}
+
+pub fn cookie_value(header: Option<str>, name: str) -> Option<str> {
+    match header {
+        Option.Some { value: h } => http.Cookie.get(h, name),
+        Option.None => Option.None,
+    }
+}
+
+pub fn cookie_token(header: Option<str>, name: str) -> Option<str> {
+    match cookie_value(header, name) {
+        Option.Some { value: token } => if token_hex_ok(token.clone()) {
+            Option.Some { value: token }
+        } else {
+            Option.None
+        },
+        Option.None => Option.None,
+    }
+}
+
+priv fn code_ok(value: str) -> bool {
+    if value.len() == 0u64 || value.len() > 512u64 { return false }
+    for i: u64 in 0u64..value.len() {
+        let b: u8 = value.byte(i)
+        if b <= 0x20u8 || b >= 0x7fu8 { return false }
+    }
+    true
+}
+
+/// Extracts exactly one `code` and one 64-hex `state` from the callback query; any GitHub
+/// `error` parameter, duplicate `code`/`state` fields or malformed values are rejected.
+pub fn parse_callback_query(query: str) -> Option<CallbackQuery> {
+    let pairs: Vec<(str, str)> = http.Form.parse(query)
+    let code_seen: u64 = 0u64
+    let state_seen: u64 = 0u64
+    let code_out: str = ""
+    let state_out: str = ""
+    for (key, value): (str, str) in pairs {
+        if key == "error" { return Option.None }
+        if key == "code" {
+            code_seen += 1u64
+            if code_seen > 1u64 || !code_ok(value.clone()) { return Option.None }
+            code_out = value.clone()
+        } else if key == "state" {
+            state_seen += 1u64
+            if state_seen > 1u64 || !token_hex_ok(value.clone()) { return Option.None }
+            state_out = value.clone()
+        }
+    }
+    if code_seen != 1u64 || state_seen != 1u64 { return Option.None }
+    Option.Some { value: CallbackQuery { code: code_out, state: state_out } }
+}
+
+priv fn push_form_field(mut out: str, key: str, value: str) {
+    if out.len() > 0u64 { out.push("&") }
+    out.push(key)
+    out.push("=")
+    std.url.encode_form(mut out, value)
+}
+
+/// Form body for GitHub's OAuth access-token exchange. Callers must zeroize the returned string
+/// after sending; it contains the client secret and authorization code.
+pub fn token_request_body(client_id: str, client_secret: str, code: str, redirect_uri: str) -> str {
+    let out: str = ""
+    push_form_field(mut out, "client_id", client_id)
+    push_form_field(mut out, "client_secret", client_secret)
+    push_form_field(mut out, "code", code)
+    push_form_field(mut out, "redirect_uri", redirect_uri)
+    out
+}
+
+priv fn access_token_ok(value: str) -> bool {
+    if value.len() == 0u64 || value.len() > 2048u64 { return false }
+    for i: u64 in 0u64..value.len() {
+        let b: u8 = value.byte(i)
+        if b <= 0x20u8 || b >= 0x7fu8 { return false }
+    }
+    true
+}
+
+/// Parses GitHub's access-token response. Any `error` field, non-object JSON, missing/empty token
+/// or malformed value fails closed. The returned token is for transient `/user` use only and is
+/// never stored or logged.
+pub fn parse_token_response(body: [u8]) -> Option<str> {
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => return Option.None,
+    }
+    let root = doc.root()
+    if !root.is_object() { return Option.None }
+    if root.get("error") is Option.Some { value: _ } { return Option.None }
+    let .Some { value: token_node } = root.get("access_token") else { return Option.None }
+    let .Some { value: token } = token_node.as_str() else { return Option.None }
+    if !access_token_ok(token.clone()) { return Option.None }
+    Option.Some { value: token }
+}
+
+/// Parses `/user` metadata: numeric positive GitHub user id and validated login only. Email,
+/// avatar, name and every other field are discarded and never represented.
+pub fn parse_user_response(body: [u8]) -> Option<GitHubUser> {
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => return Option.None,
+    }
+    let root = doc.root()
+    if !root.is_object() { return Option.None }
+    let .Some { value: id_node } = root.get("id") else { return Option.None }
+    let .Some { value: id } = id_node.as_u64() else { return Option.None }
+    if id == 0u64 || id > MAX_USER_ID { return Option.None }
+    let .Some { value: login_node } = root.get("login") else { return Option.None }
+    let .Some { value: login } = login_node.as_str() else { return Option.None }
+    if !login_ok(login.clone()) { return Option.None }
+    Option.Some { value: GitHubUser { id: id, login: login } }
+}
+
+/// Parses the POST /api/workspaces JSON body: only the validated `name` string is accepted and
+/// returned; extra fields are ignored (in particular a caller cannot choose `plan`, `role` or
+/// any other workspace metadata).
+pub fn parse_workspace_create(body: [u8]) -> Option<str> {
+    if body.len() == 0u64 || body.len() > MAX_WORKSPACE_BODY { return Option.None }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => return Option.None,
+    }
+    let root = doc.root()
+    if !root.is_object() { return Option.None }
+    let .Some { value: name_node } = root.get("name") else { return Option.None }
+    let .Some { value: name } = name_node.as_str() else { return Option.None }
+    if !workspace_name_ok(name.clone()) { return Option.None }
+    Option.Some { value: name }
+}

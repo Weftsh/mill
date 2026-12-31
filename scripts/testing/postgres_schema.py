@@ -54,6 +54,10 @@ REQUIRED_TABLES = {
     "setup_run_meta",
     "workspace_billing",
     "stripe_webhook_event",
+    "console_user",
+    "console_login_nonce",
+    "console_login_session",
+    "workspace_member",
 }
 
 REQUIRED_COLUMNS = {
@@ -162,6 +166,19 @@ REQUIRED_COLUMNS = {
     "stripe_webhook_event": {
         "event_id", "type", "workspace_id", "stripe_customer_id", "stripe_subscription_id",
         "object_id", "status", "event_created", "processed_at",
+    },
+    "console_user": {
+        "github_user_id", "login", "created_at", "updated_at",
+    },
+    "console_login_nonce": {
+        "nonce_digest", "created_at", "expires_at", "consumed_at",
+    },
+    "console_login_session": {
+        "session_digest", "github_user_id", "created_at", "expires_at", "revoked_at",
+        "last_seen_at",
+    },
+    "workspace_member": {
+        "workspace_id", "github_user_id", "role", "created_at",
     },
 }
 
@@ -1048,9 +1065,120 @@ INSERT INTO stripe_webhook_event (
         )
         if summary != "1:1":
             raise CheckFailure(f"billing metadata rows not stored idempotently: {summary}")
-        return "24-table metadata schema; hosted billing columns enforced with no card/PII/raw-payload fields"
+        return "28-table metadata schema; hosted billing columns enforced with no card/PII/raw-payload fields"
 
     checks.record("billing metadata and webhook idempotency constraints", billing_metadata_constraints)
+
+    def console_auth_constraints() -> str:
+        expected = {
+            "console_user": "created_at,github_user_id,login,updated_at",
+            "console_login_nonce": "consumed_at,created_at,expires_at,nonce_digest",
+            "console_login_session": (
+                "created_at,expires_at,github_user_id,last_seen_at,revoked_at,session_digest"
+            ),
+            "workspace_member": "created_at,github_user_id,role,workspace_id",
+        }
+        for table, columns in sorted(expected.items()):
+            actual = psql.scalar(
+                "SELECT string_agg(column_name, ',' ORDER BY column_name) "
+                "FROM information_schema.columns "
+                f"WHERE table_schema = current_schema() AND table_name = '{table}';"
+            )
+            if actual != columns:
+                raise CheckFailure(f"{table} columns are not metadata-only: {actual}")
+        psql.run(
+            """
+INSERT INTO workspace (id, name, plan) VALUES ('ws_console', 'Console Workspace', 'hosted');
+INSERT INTO console_user (github_user_id, login) VALUES (4242, 'octocat');
+INSERT INTO console_login_session (session_digest, github_user_id, expires_at)
+VALUES (repeat('a', 64), 4242, now() + interval '1 hour');
+INSERT INTO console_login_nonce (nonce_digest, expires_at)
+VALUES (repeat('b', 64), now() + interval '10 minutes');
+INSERT INTO workspace_member (workspace_id, github_user_id, role)
+VALUES ('ws_console', 4242, 'owner');
+"""
+        )
+        psql.run(expect_failure_block(
+            "INSERT INTO console_user (github_user_id, login) VALUES (0, 'octocat')",
+            "check_violation",
+            "zero github_user_id accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO console_user (github_user_id, login) VALUES (4243, '-bad')",
+            "check_violation",
+            "invalid GitHub login accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO console_user (github_user_id, login) VALUES (4242, 'octocat')",
+            "unique_violation",
+            "duplicate console_user PK accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO console_login_session (session_digest, github_user_id, expires_at) "
+            "VALUES (repeat('c', 63), 4242, now() + interval '1 hour')",
+            "check_violation",
+            "short session digest accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO console_login_session (session_digest, github_user_id, expires_at) "
+            "VALUES (upper(repeat('c', 64)), 4242, now() + interval '1 hour')",
+            "check_violation",
+            "non-lowercase session digest accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO console_login_session (session_digest, github_user_id, expires_at) "
+            "VALUES (repeat('d', 64), 9999, now() + interval '1 hour')",
+            "foreign_key_violation",
+            "session for missing console_user accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO console_login_session (session_digest, github_user_id, created_at, expires_at) "
+            "VALUES (repeat('e', 64), 4242, now(), now())",
+            "check_violation",
+            "session with non-positive expiry accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO console_login_nonce (nonce_digest, expires_at) "
+            "VALUES (repeat('f', 63), now() + interval '10 minutes')",
+            "check_violation",
+            "short nonce digest accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO workspace_member (workspace_id, github_user_id, role) "
+            "VALUES ('ws_console', 4242, 'member')",
+            "unique_violation",
+            "duplicate workspace_member accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO workspace_member (workspace_id, github_user_id, role) "
+            "VALUES ('ws_console', 4242, 'bogus')",
+            "check_violation",
+            "invalid workspace_member role accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO workspace_member (workspace_id, github_user_id, role) "
+            "VALUES ('ws_missing', 4242, 'member')",
+            "foreign_key_violation",
+            "workspace_member for missing workspace accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO workspace_member (workspace_id, github_user_id, role) "
+            "VALUES ('ws_console', 9999, 'member')",
+            "foreign_key_violation",
+            "workspace_member for missing console_user accepted",
+        ))
+        summary = psql.scalar(
+            "SELECT "
+            "(SELECT count(*) FROM console_user WHERE github_user_id = 4242 AND login = 'octocat') || ':' || "
+            "(SELECT count(*) FROM console_login_session WHERE session_digest = repeat('a', 64) AND github_user_id = 4242) || ':' || "
+            "(SELECT count(*) FROM console_login_nonce WHERE nonce_digest = repeat('b', 64)) || ':' || "
+            "(SELECT count(*) FROM workspace_member WHERE workspace_id = 'ws_console' AND github_user_id = 4242 AND role = 'owner');"
+        )
+        if summary != "1:1:1:1":
+            raise CheckFailure(f"console auth metadata rows not stored as expected: {summary}")
+        return "28-table metadata schema; console auth digest/session/membership constraints enforced with no email/avatar/OAuth-token/cookie columns"
+
+    checks.record("console auth metadata and membership constraints", console_auth_constraints)
 
     def lease_constraints() -> str:
         psql.run(

@@ -351,8 +351,9 @@ pub fn complete_request_ok(req: CompleteRequest) -> bool {
 }
 
 /// Connects using the pg package. Callers provide crypto/TLS services; production must use
-/// audited crypto/TLS layers (local integration driver may use test-only plaintext
-/// `tls.Disabled` for a loopback Postgres connection).
+/// audited crypto/TLS layers (the `src/store_it.blood`/`src/ledger_store_it.blood` integration
+/// drivers may use test-only plaintext `tls.Disabled` for a loopback Postgres connection; the
+/// HTTP service entrypoint wires audited `tls.awslc` instead).
 pub fn connect(url: str) -> pg.Conn needs {
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
     std.sys.TlsRoots, crypto.Crypto, tls.Tls,

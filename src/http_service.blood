@@ -3,13 +3,20 @@ namespace mill.http_service
 
 // Minimal control-plane HTTP service slice (docs/trd/03-control-plane.md, INV-JOB-4).
 //
-// Local/dev entrypoint: binds 127.0.0.1 only (`http.listen`) and serves HTTP over plaintext
-// loopback. Stripe webhook HMAC verification uses the audited AWS-LC backend through
-// `provide { crypto.awslc.Sys, crypto.awslc.Live }`. Test-only `tls.Disabled` remains only for
-// the plaintext loopback Postgres connection (config and handlers reject non-loopback database
-// hosts before connecting). Production must terminate HTTPS at Caddy/nginx/Cloudflare (R-13)
-// and connect to Postgres through audited TLS layers or a TLS proxy; no hand-written crypto/TLS
-// lives here.
+// Local/dev entrypoint: binds 127.0.0.1 only (`http.listen`) and serves plaintext HTTP on
+// loopback (production HTTPS terminates at Caddy/nginx/Cloudflare per R-13). The root wires
+// audited `crypto.awslc.Sys`/`crypto.awslc.Live` for HMAC-SHA256 (Stripe webhook and auth
+// digests) and `tls.awslc.Sys`/`tls.awslc.Live` for TLS 1.3 (outbound GitHub OAuth HTTPS and
+// Postgres TLS when negotiated); there is no `tls.Disabled` layer in this entrypoint. Local
+// loopback Postgres tests run against a server with SSL off so no TLS handshake is attempted,
+// while a server negotiating TLS uses the wired audited `tls.awslc` layer. Explicit
+// `WEFT_DEV_LOCAL=1` only permits loopback HTTP OAuth mock endpoints and non-Secure loopback dev
+// cookies; production uses HTTPS GitHub endpoints and `__Host-` cookies and terminates console
+// HTTPS at Caddy/nginx/Cloudflare. This local/dev service still rejects non-loopback database
+// hosts, so production non-loopback Postgres wiring remains pending and must require TLS
+// explicitly (`sslmode=require` or `verify-full`) or use a TLS proxy because pinned `pg`
+// defaults to `sslmode=prefer`, which can fall back to plaintext if the server declines TLS.
+// No hand-written crypto/TLS lives here.
 //
 // The service is bound to exactly one configured (workspace, project, repo) context from env,
 // authenticated with one bearer secret (`FACTORY_HOOK_TOKEN`). It never guesses a context from
@@ -20,6 +27,13 @@ pub const ROUTE_HEALTH: u32 = 0u32
 pub const ROUTE_JOB_HOOK: u32 = 1u32
 pub const ROUTE_JOBS: u32 = 2u32
 pub const ROUTE_STRIPE_WEBHOOK: u32 = 3u32
+pub const ROUTE_AUTH_LOGIN: u32 = 4u32
+pub const ROUTE_AUTH_CALLBACK: u32 = 5u32
+pub const ROUTE_AUTH_LOGOUT: u32 = 6u32
+pub const ROUTE_API_ME: u32 = 7u32
+pub const ROUTE_API_WORKSPACES: u32 = 8u32
+pub const ROUTE_API_WORKSPACES_CREATE: u32 = 9u32
+pub const ROUTE_API_WORKSPACE: u32 = 10u32
 
 /// Single metadata-only log line shape: no token, URL, headers, body or payload fields.
 pub fn log_line(route: u32, status: u16) -> str {
@@ -51,6 +65,15 @@ pub fn build_routes(mut b: http.RouterBuilder, hook_path: str) fails { http.Rout
     })?
     b.add(http.Method.Get, "/api/jobs", ROUTE_JOBS)?
     b.add(http.Method.Post, mill.http_api.STRIPE_WEBHOOK_PATH, ROUTE_STRIPE_WEBHOOK)?
+    b.add(http.Method.Get, mill.http_api.AUTH_LOGIN_PATH, ROUTE_AUTH_LOGIN)?
+    b.add(http.Method.Get, mill.http_api.AUTH_CALLBACK_PATH, ROUTE_AUTH_CALLBACK)?
+    b.add(http.Method.Post, mill.http_api.AUTH_LOGOUT_PATH, ROUTE_AUTH_LOGOUT)?
+    b.add(http.Method.Get, mill.http_api.API_ME_PATH, ROUTE_API_ME)?
+    b.add(http.Method.Get, mill.http_api.API_WORKSPACES_PATH, ROUTE_API_WORKSPACES)?
+    b.add(http.Method.Post, mill.http_api.API_WORKSPACES_PATH, ROUTE_API_WORKSPACES_CREATE, http.RoutePolicy {
+        max_body: Option.Some { value: mill.auth.MAX_WORKSPACE_BODY },
+    })?
+    b.add(http.Method.Get, mill.http_api.API_WORKSPACE_PATTERN, ROUTE_API_WORKSPACE)?
 }
 
 priv fn execute_trigger(cfg: mill.http_api.ServiceConfig, trigger: mill.store.TriggerRequest) -> http.Response needs {
@@ -203,9 +226,514 @@ priv fn handle_stripe_webhook(
     }
 }
 
+priv fn store_insert_nonce(cfg: mill.http_api.ServiceConfig, digest: str) -> Option<bool> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<bool> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let ok: bool = mill.auth_store.insert_nonce(mut conn, digest.clone(), mill.auth.NONCE_TTL_SECS)?
+        Option.Some { value: ok }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
+priv fn store_consume_nonce(cfg: mill.http_api.ServiceConfig, digest: str) -> Option<bool> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<bool> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let ok: bool = mill.auth_store.consume_nonce(mut conn, digest.clone())?
+        Option.Some { value: ok }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
+priv fn store_complete_login(
+    cfg: mill.http_api.ServiceConfig,
+    req: mill.auth_store.LoginRequest,
+) -> Option<mill.auth_store.LoginOutcome> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<mill.auth_store.LoginOutcome> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let result: mill.auth_store.LoginOutcome = mill.auth_store.complete_login(mut conn, req.clone())?
+        Option.Some { value: result }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
+priv fn store_session_user(
+    cfg: mill.http_api.ServiceConfig,
+    digest: str,
+) -> Option<Option<mill.auth_store.SessionUser>> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<Option<mill.auth_store.SessionUser>> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let user: Option<mill.auth_store.SessionUser> = mill.auth_store.session_user(mut conn, digest.clone())?
+        Option.Some { value: user }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
+priv fn store_revoke_session(cfg: mill.http_api.ServiceConfig, digest: str) -> Option<bool> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<bool> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let ok: bool = mill.auth_store.revoke_session(mut conn, digest.clone())?
+        Option.Some { value: ok }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
+priv fn store_list_workspaces(
+    cfg: mill.http_api.ServiceConfig,
+    github_user_id: u64,
+) -> Option<Vec<mill.auth_store.WorkspaceRow>> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<Vec<mill.auth_store.WorkspaceRow>> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let rows: Vec<mill.auth_store.WorkspaceRow> = mill.auth_store.list_workspaces(mut conn, github_user_id)?
+        Option.Some { value: rows }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
+priv fn store_create_workspace(
+    cfg: mill.http_api.ServiceConfig,
+    github_user_id: u64,
+    workspace_id: str,
+    name: str,
+) -> Option<Option<mill.auth_store.WorkspaceRow>> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<Option<mill.auth_store.WorkspaceRow>> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let row: Option<mill.auth_store.WorkspaceRow> =
+            mill.auth_store.create_workspace(mut conn, github_user_id, workspace_id.clone(), name.clone())?
+        Option.Some { value: row }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
+priv fn store_get_workspace(
+    cfg: mill.http_api.ServiceConfig,
+    github_user_id: u64,
+    workspace_id: str,
+) -> Option<Option<mill.auth_store.WorkspaceRow>> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<Option<mill.auth_store.WorkspaceRow>> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let row: Option<mill.auth_store.WorkspaceRow> =
+            mill.auth_store.authorize_workspace_role(mut conn, github_user_id, workspace_id.clone(), "member")?
+        Option.Some { value: row }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
+priv fn github_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 5000u64,
+        headers_ms: 10000u64,
+        total_ms: 15000u64,
+        idle_ms: 5000u64,
+    }
+}
+
+priv fn github_exchange_code(auth: mill.auth.AuthConfig, code: str) -> Option<str> needs { http.Client } {
+    let form: str = mill.auth.token_request_body(
+        auth.client_id.clone(),
+        auth.client_secret.clone(),
+        code.clone(),
+        auth.redirect_uri.clone(),
+    )
+    defer std.text.zeroize(mut form)
+    let built: Option<http.ClientRequest> = try {
+        let request = http.ClientRequest.post(auth.token_url.clone())
+            .with_header("Accept", "application/json")?
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+            .with_header("User-Agent", "weft-factory")?
+            .with_timeout(github_timeout())
+            .with_max_response_bytes(mill.auth.MAX_OAUTH_BODY)
+            .with_text_body(form.clone())
+        Option.Some { value: request }
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => Option.None,
+    }
+    let .Some { value: request } = built else { return Option.None }
+    let response_opt: Option<http.ClientResponse> = try {
+        Option.Some { value: http.Client.execute(request)? }
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => Option.None,
+    }
+    let .Some { value: response } = response_opt else { return Option.None }
+    if response.status != 200u16 { return Option.None }
+    mill.auth.parse_token_response(response.bytes())
+}
+
+priv fn github_fetch_user(auth: mill.auth.AuthConfig, access_token: str) -> Option<mill.auth.GitHubUser> needs { http.Client } {
+    let built: Option<http.ClientRequest> = try {
+        let request = http.ClientRequest.get(auth.user_url.clone())
+            .with_header("Accept", "application/vnd.github+json")?
+            .with_header("User-Agent", "weft-factory")?
+            .with_timeout(github_timeout())
+            .with_max_response_bytes(mill.auth.MAX_OAUTH_BODY)
+            .with_bearer(access_token)?
+        Option.Some { value: request }
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => Option.None,
+    }
+    let .Some { value: request } = built else { return Option.None }
+    let response_opt: Option<http.ClientResponse> = try {
+        Option.Some { value: http.Client.execute(request)? }
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => Option.None,
+    }
+    let .Some { value: response } = response_opt else { return Option.None }
+    if response.status != 200u16 { return Option.None }
+    mill.auth.parse_user_response(response.bytes())
+}
+
+priv fn random_token_hex(n: u64) -> Option<str> needs { std.sys.Random } {
+    let bytes: Option<Vec<u8>> = try {
+        Option.Some { value: std.sys.Random.bytes(n)? }
+    } catch {
+        std.os.Errno { .. } => Option.None,
+    }
+    match bytes {
+        Option.Some { value: raw } => Option.Some { value: mill.auth.hex_token(raw.view_of()) },
+        Option.None => Option.None,
+    }
+}
+
+priv fn authenticate_session(
+    cfg: mill.http_api.ServiceConfig,
+    req: http.Request,
+) -> Result<mill.auth_store.SessionUser, u16> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let .Some { value: auth } = cfg.auth_config.clone() else {
+        return Result.Err { error: 503u16 }
+    }
+    let cookie_header: Option<str> = req.header("Cookie")
+    let cookie_name: str = mill.auth.session_cookie_name(auth.clone())
+    let .Some { value: token } = mill.auth.cookie_token(cookie_header, cookie_name) else {
+        return Result.Err { error: 401u16 }
+    }
+    let .Some { value: digest } = mill.auth.session_digest(auth.session_secret, token) else {
+        return Result.Err { error: 503u16 }
+    }
+    let resolved: Option<Option<mill.auth_store.SessionUser>> = store_session_user(cfg, digest)
+    match resolved {
+        Option.None => Result.Err { error: 503u16 },
+        Option.Some { value: Option.None } => Result.Err { error: 401u16 },
+        Option.Some { value: Option.Some { value: user } } => Result.Ok { value: user },
+    }
+}
+
+priv fn handle_auth_login(cfg: mill.http_api.ServiceConfig, _req: http.Request) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let .Some { value: auth } = cfg.auth_config.clone() else { return error_response(503u16) }
+    let nonce: str = match random_token_hex(32u64) {
+        Option.Some { value } => value,
+        Option.None => return error_response(503u16),
+    }
+    let .Some { value: digest } = mill.auth.nonce_digest(auth.session_secret.clone(), nonce.clone()) else {
+        return error_response(503u16)
+    }
+    match store_insert_nonce(cfg, digest) {
+        Option.None => return error_response(503u16),
+        Option.Some { value: stored } => if !stored { return error_response(503u16) },
+    }
+    let .Some { value: cookie } = mill.auth.state_cookie(auth.clone(), nonce.clone()) else {
+        return error_response(503u16)
+    }
+    let location: str = mill.auth.authorize_redirect(auth, nonce)
+    let response = http.Response.empty(302u16)
+        .with_header("Location", location)
+        .with_added_header("Set-Cookie", cookie)
+    metadata_response(response)
+}
+
+priv fn handle_auth_callback(cfg: mill.http_api.ServiceConfig, req: http.Request) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls, http.Client,
+} {
+    let .Some { value: auth } = cfg.auth_config.clone() else { return error_response(503u16) }
+    let query_bytes: [u8] = req.query()
+    let query_text: Option<str> = try {
+        Option.Some { value: std.bytes.to_str(query_bytes)? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    let .Some { value: query } = query_text else { return error_response(400u16) }
+    let .Some { value: callback } = mill.auth.parse_callback_query(query) else {
+        return error_response(400u16)
+    }
+    let cookie_header: Option<str> = req.header("Cookie")
+    let state_name: str = mill.auth.state_cookie_name(auth.clone())
+    let .Some { value: cookie_state } = mill.auth.cookie_token(cookie_header, state_name.clone()) else {
+        return error_response(400u16)
+    }
+    if !mill.auth.fixed_eq(callback.state.clone(), cookie_state) {
+        return error_response(400u16)
+    }
+    let .Some { value: nonce_digest } = mill.auth.nonce_digest(auth.session_secret.clone(), callback.state.clone()) else {
+        return error_response(503u16)
+    }
+    match store_consume_nonce(cfg.clone(), nonce_digest) {
+        Option.None => return error_response(503u16),
+        Option.Some { value: consumed } => if !consumed { return error_response(401u16) },
+    }
+    let token_opt: Option<str> = github_exchange_code(auth.clone(), callback.code.clone())
+    let .Some { value: raw_access_token } = token_opt else { return error_response(502u16) }
+    let access_token: str = raw_access_token
+    defer std.text.zeroize(mut access_token)
+    let user_opt: Option<mill.auth.GitHubUser> = github_fetch_user(auth.clone(), access_token)
+    let .Some { value: gh_user } = user_opt else { return error_response(502u16) }
+    let session_token: str = match random_token_hex(32u64) {
+        Option.Some { value } => value,
+        Option.None => return error_response(503u16),
+    }
+    let .Some { value: session_digest } = mill.auth.session_digest(auth.session_secret.clone(), session_token.clone()) else {
+        return error_response(503u16)
+    }
+    let workspace_random: str = match random_token_hex(16u64) {
+        Option.Some { value } => value,
+        Option.None => return error_response(503u16),
+    }
+    let new_workspace_id: str = "ws_${workspace_random}"
+    let login_req: mill.auth_store.LoginRequest = mill.auth_store.LoginRequest {
+        session_digest: session_digest,
+        github_user_id: gh_user.id,
+        login: gh_user.login.clone(),
+        session_ttl_secs: auth.session_ttl_secs,
+        new_workspace_id: new_workspace_id,
+    }
+    let outcome: Option<mill.auth_store.LoginOutcome> = store_complete_login(cfg, login_req)
+    match outcome {
+        Option.Some { value: mill.auth_store.LoginOutcome.Completed } => (),
+        Option.Some { value: mill.auth_store.LoginOutcome.Invalid } => return error_response(503u16),
+        Option.None => return error_response(503u16),
+    }
+    let .Some { value: session_cookie } = mill.auth.session_cookie(auth.clone(), session_token) else {
+        return error_response(503u16)
+    }
+    let .Some { value: clear_state } = mill.auth.clear_cookie(auth.clone(), state_name) else {
+        return error_response(503u16)
+    }
+    let response = http.Response.empty(303u16)
+        .with_header("Location", auth.console_url.clone())
+        .with_added_header("Set-Cookie", clear_state)
+        .with_added_header("Set-Cookie", session_cookie)
+    metadata_response(response)
+}
+
+priv fn handle_auth_logout(cfg: mill.http_api.ServiceConfig, req: http.Request) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let .Some { value: auth } = cfg.auth_config.clone() else { return error_response(503u16) }
+    if !mill.auth.origin_matches(auth.expected_origin.clone(), req.header("Origin")) {
+        return error_response(403u16)
+    }
+    let cookie_header: Option<str> = req.header("Cookie")
+    let session_name: str = mill.auth.session_cookie_name(auth.clone())
+    match mill.auth.cookie_token(cookie_header, session_name.clone()) {
+        Option.Some { value: token } => {
+            let .Some { value: digest } = mill.auth.session_digest(auth.session_secret.clone(), token) else {
+                return error_response(503u16)
+            }
+            match store_revoke_session(cfg, digest) {
+                Option.None => return error_response(503u16),
+                Option.Some { value: _ } => (),
+            }
+        }
+        Option.None => (),
+    }
+    let .Some { value: clear_session } = mill.auth.clear_cookie(auth, session_name) else {
+        return error_response(503u16)
+    }
+    let response = metadata_response(http.Response.no_content())
+        .with_added_header("Set-Cookie", clear_session)
+    response
+}
+
+priv fn handle_api_me(cfg: mill.http_api.ServiceConfig, req: http.Request) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    match authenticate_session(cfg, req) {
+        Result.Ok { value: user } => json_response(200u16, mill.http_api.me_body(user)),
+        Result.Err { error: status } => error_response(status),
+    }
+}
+
+priv fn handle_api_workspaces_list(cfg: mill.http_api.ServiceConfig, req: http.Request) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let user: mill.auth_store.SessionUser = match authenticate_session(cfg.clone(), req) {
+        Result.Ok { value } => value,
+        Result.Err { error: status } => return error_response(status),
+    }
+    match store_list_workspaces(cfg, user.github_user_id) {
+        Option.Some { value: rows } => json_response(200u16, mill.http_api.workspaces_body(rows)),
+        Option.None => error_response(503u16),
+    }
+}
+
+priv fn handle_api_workspaces_create(cfg: mill.http_api.ServiceConfig, req: http.Request) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let user: mill.auth_store.SessionUser = match authenticate_session(cfg.clone(), req) {
+        Result.Ok { value } => value,
+        Result.Err { error: status } => return error_response(status),
+    }
+    let .Some { value: auth } = cfg.auth_config.clone() else { return error_response(503u16) }
+    if !mill.auth.origin_matches(auth.expected_origin, req.header("Origin")) {
+        return error_response(403u16)
+    }
+    if !mill.auth.content_type_is_json(req.header("Content-Type")) {
+        return error_response(415u16)
+    }
+    let body: [u8] = req.body_bytes()
+    if body.len() > mill.auth.MAX_WORKSPACE_BODY { return error_response(413u16) }
+    let .Some { value: name } = mill.auth.parse_workspace_create(body) else {
+        return error_response(400u16)
+    }
+    let workspace_random: str = match random_token_hex(16u64) {
+        Option.Some { value } => value,
+        Option.None => return error_response(503u16),
+    }
+    let workspace_id: str = "ws_${workspace_random}"
+    match store_create_workspace(cfg, user.github_user_id, workspace_id, name) {
+        Option.None => error_response(503u16),
+        Option.Some { value: Option.None } => error_response(503u16),
+        Option.Some { value: Option.Some { value: row } } =>
+            json_response(201u16, mill.http_api.workspace_view(row)),
+    }
+}
+
+priv fn handle_api_workspace_get(cfg: mill.http_api.ServiceConfig, req: http.Request) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let user: mill.auth_store.SessionUser = match authenticate_session(cfg.clone(), req) {
+        Result.Ok { value } => value,
+        Result.Err { error: status } => return error_response(status),
+    }
+    let workspace_id: Option<str> = req.param(0u64)
+    let .Some { value: id } = workspace_id else { return error_response(404u16) }
+    if !mill.auth.workspace_id_ok(id.clone()) { return error_response(404u16) }
+    match store_get_workspace(cfg, user.github_user_id, id) {
+        Option.None => error_response(503u16),
+        Option.Some { value: Option.None } => error_response(404u16),
+        Option.Some { value: Option.Some { value: row } } =>
+            json_response(200u16, mill.http_api.workspace_view(row)),
+    }
+}
+
 layer ControlPlaneApp(move cfg: mill.http_api.ServiceConfig): http.App needs {
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
-    std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls,
+    std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls, http.Client,
 } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         build_routes(mut b, cfg.hook_path)?
@@ -221,6 +749,13 @@ layer ControlPlaneApp(move cfg: mill.http_api.ServiceConfig): http.App needs {
             ROUTE_JOB_HOOK => handle_hook(cfg, req),
             ROUTE_JOBS => handle_jobs(cfg, req),
             ROUTE_STRIPE_WEBHOOK => handle_stripe_webhook(cfg, req),
+            ROUTE_AUTH_LOGIN => handle_auth_login(cfg, req),
+            ROUTE_AUTH_CALLBACK => handle_auth_callback(cfg, req),
+            ROUTE_AUTH_LOGOUT => handle_auth_logout(cfg, req),
+            ROUTE_API_ME => handle_api_me(cfg, req),
+            ROUTE_API_WORKSPACES => handle_api_workspaces_list(cfg, req),
+            ROUTE_API_WORKSPACES_CREATE => handle_api_workspaces_create(cfg, req),
+            ROUTE_API_WORKSPACE => handle_api_workspace_get(cfg, req),
             _ => error_response(404u16),
         }
         std.sys.Stdio.eprintln(log_line(route, response.status))
@@ -257,6 +792,11 @@ pub fn main() -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll,
     std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals,
 } {
+    let dev_local_raw: Option<str> = std.sys.Env.var("WEFT_DEV_LOCAL")
+    let dev_local: bool = match dev_local_raw.clone() {
+        Option.Some { value } => value == "1",
+        Option.None => false,
+    }
     let raw = mill.http_api.RawEnv {
         hook_token: std.sys.Env.var("FACTORY_HOOK_TOKEN"),
         workspace_id: std.sys.Env.var("WEFT_HOOK_WORKSPACE_ID"),
@@ -268,6 +808,17 @@ pub fn main() -> u8 needs {
         http_port: std.sys.Env.var("WEFT_HTTP_PORT"),
         hook_path: std.sys.Env.var("WEFT_HOOK_PATH"),
         stripe_webhook_secret: std.sys.Env.var("STRIPE_WEBHOOK_SECRET"),
+        github_oauth_client_id: std.sys.Env.var("GITHUB_OAUTH_CLIENT_ID"),
+        github_oauth_client_secret: std.sys.Env.var("GITHUB_OAUTH_CLIENT_SECRET"),
+        weft_oauth_redirect_uri: std.sys.Env.var("WEFT_OAUTH_REDIRECT_URI"),
+        weft_public_url: std.sys.Env.var("WEFT_PUBLIC_URL"),
+        weft_session_secret: std.sys.Env.var("WEFT_SESSION_SECRET"),
+        weft_session_ttl_secs: std.sys.Env.var("WEFT_SESSION_TTL_SECS"),
+        weft_console_url: std.sys.Env.var("WEFT_CONSOLE_URL"),
+        weft_dev_local: dev_local_raw,
+        github_oauth_authorize_url: std.sys.Env.var("GITHUB_OAUTH_AUTHORIZE_URL"),
+        github_oauth_token_url: std.sys.Env.var("GITHUB_OAUTH_TOKEN_URL"),
+        github_oauth_user_url: std.sys.Env.var("GITHUB_OAUTH_USER_URL"),
     }
     let cfg: mill.http_api.ServiceConfig = match mill.http_api.parse_config(raw) {
         Result.Ok { value } => value,
@@ -278,7 +829,16 @@ pub fn main() -> u8 needs {
     }
     std.sys.Stdio.eprintln("weft-http listening on http://127.0.0.1:${cfg.http_port} hook=${cfg.hook_path}")
     let server_cfg: mill.http_api.ServiceConfig = cfg.clone()
-    provide { crypto.awslc.Sys, crypto.awslc.Live, tls.Disabled, ControlPlaneApp(cfg) } {
+    let fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {
+        allow_http: dev_local,
+        allow_private_ips: dev_local,
+    }
+    provide {
+        crypto.awslc.Sys, crypto.awslc.Live,
+        tls.awslc.Sys, tls.awslc.Live,
+        http.DnsLookup, http.ClientFetch(fetch_cfg),
+        ControlPlaneApp(cfg),
+    } {
         run_server(server_cfg)
     }
 }

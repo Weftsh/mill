@@ -480,3 +480,42 @@ test "reply mapping and metadata-only response bodies" {
     assert !jobs_json.contains("transcript") && !jobs_json.contains("diff")
     assert !jobs_json.contains("secret") && !jobs_json.contains("prompt")
 }
+
+test "parse_config embeds auth config without breaking core config and reserves auth paths" {
+    let with_auth = RawEnv {
+        github_oauth_client_id: Option.Some { value: "local-oauth-client-id" },
+        github_oauth_client_secret: Option.Some { value: "local-oauth-client-placeholder" },
+        weft_oauth_redirect_uri: Option.Some { value: "https://console.example/auth/github/callback" },
+        weft_session_secret: Option.Some { value: "unit-test-session-secret-placeholder-0123456789" },
+        ..valid_env()
+    }
+    let cfg: ServiceConfig = expect_config(parse_config(with_auth))
+    assert cfg.workspace_id == "ws_a"
+    match cfg.auth_config {
+        Option.Some { value: auth } => {
+            assert auth.client_id == "local-oauth-client-id"
+            assert auth.expected_origin == "https://console.example"
+            assert auth.cookie_secure
+        }
+        Option.None => assert false,
+    }
+    let missing_auth_secret = RawEnv {
+        github_oauth_client_id: Option.Some { value: "local-oauth-client-id" },
+        weft_oauth_redirect_uri: Option.Some { value: "https://console.example/auth/github/callback" },
+        weft_session_secret: Option.Some { value: "unit-test-session-secret-placeholder-0123456789" },
+        ..valid_env()
+    }
+    let cfg_no_auth: ServiceConfig = expect_config(parse_config(missing_auth_secret))
+    assert cfg_no_auth.auth_config.is_none()
+    assert cfg_no_auth.workspace_id == "ws_a"
+    for reserved in [
+        "/auth/github/login",
+        "/auth/github/callback",
+        "/auth/logout",
+        "/api/me",
+        "/api/workspaces",
+        "/api/workspaces/ws_a",
+    ] {
+        assert !hook_path_ok(reserved)
+    }
+}
