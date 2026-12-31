@@ -329,7 +329,7 @@ test "overview page shows counts, slots, job states and estimated usage" {
     assert page.contains("<td>queued</td><td>1</td>")
     assert page.contains("<td>failed</td><td>1</td>")
     assert page.contains("All-time usage") && page.contains("Last 24 hours usage")
-    assert page.contains("$0.010000") && page.contains("(est)")
+    assert page.contains("<span class=\"money\">$0.010000</span>") && page.contains("<span class=\"est\">(est)</span>")
     assert page.contains("data-micro-usd=\"10000\"")
     assert page.contains("data-tokens=\"1000\"")
     assert page.contains("href=\"/w/ws_a/jobs\"")
@@ -448,13 +448,14 @@ test "usage page renders exact decimals, estimates, breakdown and filters" {
     assert page.contains("<h1 class=\"page-heading\">Usage</h1>")
     assert page.contains("data-filter-form")
     assert page.contains("name=\"from\"") && page.contains("name=\"to\"")
-    assert page.contains("$0.010000") && page.contains("(est)")
+    assert page.contains("<span class=\"money\">$0.010000</span>") && page.contains("<span class=\"est\">(est)</span>")
     assert page.contains("data-micro-usd=\"10000\"")
     assert page.contains("data-tokens=\"1000\"")
     assert page.contains("<td><code>proj_a</code></td>")
     assert page.contains("<td>builder</td>") && page.contains("<td>glm-5</td>")
     assert page.contains("$0.005000")
     assert page.contains("Up to 200 rows.")
+    assert page.contains("<section class=\"panel usage-totals\">")
     assert !page.contains("Showing the first 200 breakdown rows")
 }
 
@@ -475,6 +476,25 @@ test "usage page shows truncation notice and empty breakdown state" {
     }
     let page3: str = usage_page(sample_workspace(), query, sample_usage()).as_str().to_owned()
     assert page3.contains("action=\"/w/ws_a/usage?project_id=proj_a&amp;from=2026-12-01&amp;to=2026-12-02\"")
+}
+
+test "adaptive numeric classes keep long money and token values unbroken" {
+    assert value_size_class(9u64) == "num-md"
+    assert value_size_class(17u64) == "num-md"
+    assert value_size_class(21u64) == "num-lg"
+    assert value_size_class(25u64) == "num-xl"
+    assert value_size_class(31u64) == "num-xxl"
+    let totals: mill.console_read.UsageTotals = sample_totals()
+    totals.input_tokens = "1000000000000000"
+    totals.cost_micro_usd = "1234567890000"
+    let card: str = usage_totals_card("Long values", totals).as_str().to_owned()
+    assert card.contains("<dd class=\"num-lg\" data-tokens=\"1000000000000000\"><span class=\"money\">1,000,000,000,000,000</span></dd>")
+    assert card.contains("<dd class=\"num-md\" data-micro-usd=\"1234567890000\"><span class=\"money\">$1,234,567.890000</span> <span class=\"est\">(est)</span></dd>")
+    let usage: mill.console_read.UsageResponse = sample_usage()
+    usage.totals = totals
+    let page: str = usage_page(sample_workspace(), sample_usage_query(), usage).as_str().to_owned()
+    assert page.contains("<dd class=\"num-lg\" data-tokens=\"1000000000000000\"><span class=\"money\">1,000,000,000,000,000</span></dd>")
+    assert page.contains("<dd class=\"num-md\" data-micro-usd=\"1234567890000\"><span class=\"money\">$1,234,567.890000</span> <span class=\"est\">(est)</span></dd>")
 }
 
 test "budgets page renders caps, exact micro-USD values, estimates, labels and filters" {
@@ -963,6 +983,14 @@ test "console JS asset contains required fetch, redirect, error and logout glue 
     assert js.contains("data-create-workspace")
     assert js.contains("data-filter-form")
     assert js.contains("textContent")
+    assert js.contains("function revealActiveNav()")
+    assert js.contains("querySelector('.workspace-nav')")
+    assert js.contains("querySelector('.nav-link.active')")
+    assert js.contains("nav.scrollLeft = Math.max(0, Math.min(max, target));")
+    assert js.contains("window.addEventListener('resize', revealActiveNav);")
+    assert js.contains("window.addEventListener('load', revealActiveNav);")
+    assert js.contains("nav.addEventListener('focusin', function (event) {")
+    assert js.contains("target.scrollIntoView({ block: 'nearest', inline: 'nearest' });")
     for forbidden in [
         "innerHTML", "outerHTML", "document.write", "eval(", "document.cookie",
         "localStorage", "console.log", "session_id", "Origin", "Cookie", "Set-Cookie",
@@ -977,8 +1005,119 @@ test "console CSS asset is a trusted static stylesheet with no external fetches"
     assert console_css_asset() == css
     assert css.contains(".workspace-card") && css.contains(".data-table")
     assert css.contains("@media (prefers-color-scheme: dark)")
+    assert css.contains(":root") && css.contains("--line:") && css.contains("--blue:")
+    assert css.contains("--font: 'Geist'") && css.contains("--font-ui: 'Inter'")
+    assert css.contains(":focus-visible")
+    assert css.contains(".nav-link:focus-visible { outline-offset: -2px; }")
+    assert css.contains("content: 'W' / ''")
+    assert css.contains("--blue-hi: #4a66df")
+    assert css.contains("tabular-nums")
+    assert css.contains(".stats .money") && css.contains("white-space: nowrap")
+    assert css.contains(".stats .est") && css.contains("overflow-wrap: break-word")
+    assert css.contains(".panel > * + *, .main > * + *, .page > * + * { margin-top: var(--s4); }")
+    assert css.contains(".project-card h2, .server-card h2, .project-card p, .server-card p, .project-card li { overflow-wrap: anywhere; }")
+    assert css.contains("minmax(310px, 1fr)")
+    assert css.contains(".totals-card .stats, .usage-totals .stats { grid-template-columns: 1fr; }")
+    assert css.contains(".stats dd.num-lg") && css.contains(".stats dd.num-xl") && css.contains(".stats dd.num-xxl")
+    assert css.contains("scroll-padding-inline: var(--s1)")
+    assert css.contains("minmax(200px, 1fr)")
+    assert !css.contains(".stats dd { margin: 0; color: var(--ink); font-size: clamp(24px, 2.6vw, 34px); line-height: 1.1; font-weight: 600; letter-spacing: -.7px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }")
+    assert css.contains(".badge, .state")
+    assert css.contains(".tone-ok .badge, .tone-ok .state")
+    assert css.contains(".tone-wait .badge, .tone-wait .state")
+    assert css.contains(".tone-bad .badge, .tone-bad .state")
+    assert css.contains(".tone-track .badge, .tone-track .state")
+    assert css.contains(".table-wrap")
+    assert css.contains("@media (max-width: 900px)")
+    assert css.contains("@media (max-width: 560px)")
+    assert css.contains("@media (prefers-reduced-motion: no-preference)")
     assert !css.contains("url(") && !css.contains("@import") && !css.contains("<")
     assert !css.contains("http://") && !css.contains("https://")
+}
+
+test "status pills pair written labels with soft semantic tone classes" {
+    let overview: str = overview_page(sample_workspace(), sample_overview()).as_str().to_owned()
+    assert overview.contains("<tr class=\"tone-wait\"><td>queued</td><td>1</td></tr>")
+    assert overview.contains("<tr class=\"tone-bad\"><td>failed</td><td>1</td></tr>")
+
+    let jobs: str = jobs_page(sample_workspace(), sample_jobs_query(), sample_jobs()).as_str().to_owned()
+    assert jobs.contains("<td class=\"tone-wait\"><span class=\"state\">queued</span></td>")
+    for (state, tone) in [
+        ("succeeded", "tone-ok"),
+        ("running", "tone-track"),
+        ("failed", "tone-bad"),
+        ("timed_out", "tone-bad"),
+        ("cancelled", "tone-neutral"),
+    ] {
+        let view = sample_jobs()
+        view.jobs[0u64].state = state.clone()
+        let page: str = jobs_page(sample_workspace(), sample_jobs_query(), view).as_str().to_owned()
+        assert page.contains("<td class=\"${tone}\"><span class=\"state\">${state}</span></td>")
+    }
+
+    let servers: str = servers_page(sample_workspace(), sample_servers()).as_str().to_owned()
+    assert servers.contains("<h2 class=\"tone-ok\">worker-a <span class=\"badge\">ready</span></h2>")
+    let offline = sample_servers()
+    offline.servers[0u64].status = "offline"
+    let offline_page: str = servers_page(sample_workspace(), offline).as_str().to_owned()
+    assert offline_page.contains("<h2 class=\"tone-neutral\">worker-a <span class=\"badge\">offline</span></h2>")
+
+    let budgets: str = budgets_page(sample_workspace(), sample_budgets_query(), sample_budgets()).as_str().to_owned()
+    assert budgets.contains("<td class=\"tone-ok\"><span class=\"badge\">clear</span></td>")
+    for (gate, tone) in [("paused", "tone-wait"), ("acked", "tone-track")] {
+        let view = sample_budgets()
+        view.budgets[0u64].gate = gate.clone()
+        let page: str = budgets_page(sample_workspace(), sample_budgets_query(), view).as_str().to_owned()
+        assert page.contains("<td class=\"${tone}\"><span class=\"badge\">${gate}</span></td>")
+    }
+
+    let releases: str = releases_page(sample_workspace(), sample_releases_query(), sample_releases()).as_str().to_owned()
+    assert releases.contains("<td class=\"tone-ok\"><span class=\"state\">active</span></td>")
+    for (status, tone) in [
+        ("pending", "tone-wait"),
+        ("failed", "tone-bad"),
+        ("previous", "tone-neutral"),
+    ] {
+        let view = sample_releases()
+        view.server_releases[0u64].status = status.clone()
+        let page: str = releases_page(sample_workspace(), sample_releases_query(), view).as_str().to_owned()
+        assert page.contains("<td class=\"${tone}\"><span class=\"state\">${status}</span></td>")
+    }
+}
+
+test "pages share the responsive shell, table wrappers and action hierarchy" {
+    let overview: str = overview_page(sample_workspace(), sample_overview()).as_str().to_owned()
+    assert overview.contains("<div class=\"app\">")
+    assert overview.contains("<aside class=\"side\">")
+    assert overview.contains("<nav class=\"workspace-nav\" aria-label=\"Workspace\">")
+    assert overview.contains("<main class=\"main\">")
+    assert overview.contains("<div class=\"table-wrap\">")
+    assert overview.contains("<table class=\"data-table states-table\">")
+    let jobs: str = jobs_page(sample_workspace(), sample_jobs_query(), sample_jobs()).as_str().to_owned()
+    assert jobs.contains("<div class=\"table-wrap\">")
+    assert jobs.contains("<table class=\"data-table jobs-table\">")
+    let usage: str = usage_page(sample_workspace(), sample_usage_query(), sample_usage()).as_str().to_owned()
+    assert usage.contains("<table class=\"data-table usage-table\">")
+    let budgets: str = budgets_page(sample_workspace(), sample_budgets_query(), sample_budgets()).as_str().to_owned()
+    assert budgets.contains("<table class=\"data-table budgets-table\">")
+    let releases: str = releases_page(sample_workspace(), sample_releases_query(), sample_releases()).as_str().to_owned()
+    assert releases.contains("<table class=\"data-table releases-table\">")
+    assert releases.contains("<table class=\"data-table rollouts-table\">")
+
+    let home: str = home_page().as_str().to_owned()
+    assert home.contains("<main class=\"page auth-page\">")
+    let workspaces: str = workspaces_page([sample_workspace()].to_vec()).as_str().to_owned()
+    assert workspaces.contains("<main class=\"page\">")
+    assert workspaces.contains("class=\"button ghost\"") && workspaces.contains(">Overview</a>")
+    assert workspaces.contains("class=\"button\"") == true
+    assert workspaces.contains("<button type=\"submit\" class=\"button\">Create workspace</button>")
+    let error: str = error_page(404u16).as_str().to_owned()
+    assert error.contains("<main class=\"page\">")
+    assert error.contains("<section class=\"error-panel\">")
+    let billing: str = render_billing("owner")
+    assert billing.contains("data-billing-action=\"checkout\"") && billing.contains("data-billing-action=\"portal\"")
+    assert billing.contains("class=\"button\"") && billing.contains("class=\"button ghost\"")
+    assert billing.contains("<main class=\"main\">")
 }
 
 test "security header and content-type constants match the hosted console policy" {
