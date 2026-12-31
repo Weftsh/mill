@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.worker_it
+
+// Offline test keeps R-08 for the local integration driver; live sweep behavior is exercised
+// by scripts/testing/postgres_worker.py against a disposable schema.
+
+test "worker integration driver relies on validated schema and pure session helpers" {
+    assert mill.store.schema_ident_ok("weft_test_1")
+    assert !mill.store.schema_ident_ok("bad schema")
+    assert mill.worker.outcome_ok("timed_out")
+    assert !mill.worker.outcome_ok("queued")
+}

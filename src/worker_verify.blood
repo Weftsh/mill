@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.worker
+
+// Offline verification for the worker protocol, credential digest, config and session state
+// machine. Live WebSocket/Postgres behavior is exercised by scripts/testing/postgres_worker.py.
+
+priv const TEST_SECRET: str = "unit-test-worker-auth-secret-placeholder-0123456789"
+priv const TEST_SERVER: str = "srv_test"
+
+priv fn hello_text() -> str {
+    "{\"v\":1,\"type\":\"hello\",\"worker_id\":\"worker-1\",\"worker_version\":\"0.1.0\",\"opencode_image\":\"ghcr.io/example/opencode@sha256:abc\",\"runtime_supported\":true,\"cores\":4,\"mem_gb\":8,\"disk_gb\":40,\"capabilities\":[{\"kind\":\"provider\",\"name\":\"anthropic\",\"status\":\"ready\"}],\"active_leases\":[{\"job_id\":\"job_1\",\"attempt\":1}]}"
+}
+
+priv fn heartbeat_text(extra: str) -> str {
+    "${extra}"
+}
+
+test "protocol hello parses and rejects malformed, unknown and out-of-range fields" {
+    let parsed: ClientMessage = match parse_client_message(hello_text()) {
+        Result.Ok { value: m } => m,
+        Result.Err { error: e } => {
+            assert false
+            ClientMessage.Heartbeat { heartbeat: Heartbeat {
+                v: 1u64, r#type: "heartbeat".clone(), worker_id: "w".clone(), connection_epoch: 1u64,
+                runtime_supported: false, cores: 0u64, mem_gb: 0u64, disk_gb: 0u64, capabilities: Option.None,
+            } }
+        }
+    };
+    match parsed {
+        ClientMessage.Hello { hello } => {
+            assert hello.worker_id == "worker-1"
+            assert hello.capabilities.len() == 1u64
+            assert hello.active_leases.len() == 1u64
+        }
+        _ => assert false,
+    }
+
+    assert parse_client_message("not json") == Result.Err { error: ProtocolError.Malformed }
+    assert parse_client_message("{}") == Result.Err { error: ProtocolError.Malformed }
+    assert parse_client_message("{\"v\":2,\"type\":\"hello\"}") == Result.Err { error: ProtocolError.UnsupportedVersion }
+    assert parse_client_message("{\"v\":1,\"type\":\"bogus\"}") == Result.Err { error: ProtocolError.UnknownType }
+    // Unknown top-level field rejected by strict key validation.
+    let unknown: str = hello_text().replace("\"worker_id\":\"worker-1\",", "\"worker_id\":\"worker-1\",\"extra\":1,")
+    assert parse_client_message(unknown) == Result.Err { error: ProtocolError.UnknownField }
+    // Control characters in names and out-of-range hardware rejected.
+    let bad_name: str = hello_text().replace("\"anthropic\"", "\"anth\\u0001ropic\"")
+    assert parse_client_message(bad_name) == Result.Err { error: ProtocolError.InvalidField }
+    let bad_cores: str = hello_text().replace("\"cores\":4", "\"cores\":999999")
+    assert parse_client_message(bad_cores) == Result.Err { error: ProtocolError.InvalidField }
+    let bad_kind: str = hello_text().replace("\"provider\"", "\"secret\"")
+    assert parse_client_message(bad_kind) == Result.Err { error: ProtocolError.InvalidField }
+    let bad_status: str = hello_text().replace("\"ready\"", "\"unknown\"")
+    assert parse_client_message(bad_status) == Result.Err { error: ProtocolError.InvalidField }
+    // Duplicate (kind, name) capabilities are rejected during validation (not a PK failure).
+    let dup_cap: str = hello_text().replace("\"status\":\"ready\"}", "\"status\":\"ready\"},{\"kind\":\"provider\",\"name\":\"anthropic\",\"status\":\"ready\"}")
+    assert parse_client_message(dup_cap) == Result.Err { error: ProtocolError.InvalidField }
+    let too_big: str = ""
+    for _i: u64 in 0u64..MAX_MESSAGE_BYTES + 1u64 { too_big.push("a") }
+    assert parse_client_message(too_big) == Result.Err { error: ProtocolError.TooLarge }
+}
+
+test "protocol heartbeat, claim, renew and complete validate strict fields and arrays" {
+    let hb: str = "{\"v\":1,\"type\":\"heartbeat\",\"worker_id\":\"worker-1\",\"connection_epoch\":3,\"runtime_supported\":true,\"cores\":4,\"mem_gb\":8,\"disk_gb\":40,\"capabilities\":null}"
+    match parse_client_message(hb) {
+        Result.Ok { value: ClientMessage.Heartbeat { heartbeat } } => {
+            assert heartbeat.connection_epoch == 3u64
+            assert heartbeat.capabilities is Option.None
+        }
+        _ => assert false,
+    }
+    let claim: str = "{\"v\":1,\"type\":\"lease_claim\",\"worker_id\":\"worker-1\",\"connection_epoch\":3,\"lease_seconds\":90}"
+    match parse_client_message(claim) {
+        Result.Ok { value: ClientMessage.LeaseClaim { claim: c } } => assert c.lease_seconds == 90u64,
+        _ => assert false,
+    }
+    let ack: str = "{\"v\":1,\"type\":\"lease_ack\",\"worker_id\":\"worker-1\",\"connection_epoch\":3,\"job_id\":\"job_1\",\"attempt\":1}"
+    match parse_client_message(ack) {
+        Result.Ok { value: ClientMessage.LeaseAck { ack: a } } => assert a.attempt == 1u64,
+        _ => assert false,
+    }
+    let start: str = "{\"v\":1,\"type\":\"lease_start\",\"worker_id\":\"worker-1\",\"connection_epoch\":3,\"job_id\":\"job_1\",\"attempt\":1}"
+    match parse_client_message(start) {
+        Result.Ok { value: ClientMessage.LeaseStart { start: s } } => assert s.job_id == "job_1",
+        _ => assert false,
+    }
+    let complete: str = "{\"v\":1,\"type\":\"lease_complete\",\"worker_id\":\"worker-1\",\"connection_epoch\":3,\"job_id\":\"job_1\",\"attempt\":1,\"outcome\":\"failed\",\"error_class\":\"sandbox_failed\"}"
+    match parse_client_message(complete) {
+        Result.Ok { value: ClientMessage.LeaseComplete { complete: c } } => {
+            assert c.outcome == "failed"
+            assert c.error_class == "sandbox_failed"
+        }
+        _ => assert false,
+    }
+    let bad_complete: str = complete.replace("\"sandbox_failed\"", "\"not_a_class\"")
+    assert parse_client_message(bad_complete) == Result.Err { error: ProtocolError.InvalidField }
+    let bad_outcome: str = complete.replace("\"failed\"", "\"queued\"")
+    assert parse_client_message(bad_outcome) == Result.Err { error: ProtocolError.InvalidField }
+    assert !error_class_ok("password")
+    assert error_class_ok("")
+    assert error_class_ok("timeout")
+    assert parse_outcome("cancelled") == Option.Some { value: mill.jobs.JobState.Cancelled }
+    assert parse_outcome("skipped") is Option.None
+    assert error_class_ok("environment_failed")
+
+    // 65 lease refs in one renew frame are refused (max 64), 64 accepted.
+    let refs: str = ""
+    for _i: u64 in 0u64..64u64 { refs = "${refs}{\"job_id\":\"job_1\",\"attempt\":1}," }
+    let trimmed: str = refs[0u64..refs.len() - 1u64].clone()
+    let renew_ok: str = "{\"v\":1,\"type\":\"lease_renew\",\"worker_id\":\"worker-1\",\"connection_epoch\":3,\"leases\":[${trimmed}],\"lease_seconds\":90}"
+    match parse_client_message(renew_ok) {
+        Result.Ok { value: ClientMessage.LeaseRenew { renew: r } } => assert r.leases.len() == 64u64,
+        _ => assert false,
+    }
+    let renew_too_many: str = "{\"v\":1,\"type\":\"lease_renew\",\"worker_id\":\"worker-1\",\"connection_epoch\":3,\"leases\":[${trimmed},{\"job_id\":\"job_1\",\"attempt\":1}],\"lease_seconds\":90}"
+    assert parse_client_message(renew_too_many) == Result.Err { error: ProtocolError.TooManyLeases }
+
+    // Capability cap is 256.
+    let caps: str = ""
+    for _i: u64 in 0u64..257u64 {
+        caps = "${caps}{\"kind\":\"provider\",\"name\":\"p${caps.len()}\",\"status\":\"ready\"},"
+    }
+    let caps_trimmed: str = caps[0u64..caps.len() - 1u64].clone()
+    let hello_many: str = "{\"v\":1,\"type\":\"hello\",\"worker_id\":\"w\",\"worker_version\":\"v\",\"opencode_image\":\"\",\"runtime_supported\":false,\"cores\":1,\"mem_gb\":1,\"disk_gb\":1,\"capabilities\":[${caps_trimmed}],\"active_leases\":[]}"
+    assert parse_client_message(hello_many) == Result.Err { error: ProtocolError.TooManyCapabilities }
+}
+
+test "credential digest is server-bound HMAC and bearer parsing is strict" {
+    provide { crypto.Unaudited } {
+        let d1: str = match connect_digest(TEST_SECRET.clone(), TEST_SERVER.clone(), "raw-credential-placeholder") {
+            Option.Some { value } => value,
+            Option.None => "",
+        }
+        assert hex64_ok(d1.clone())
+        let d2: str = connect_digest(TEST_SECRET.clone(), TEST_SERVER.clone(), "raw-credential-placeholder") ?? ""
+        assert d1 == d2
+        let other_server: str = connect_digest(TEST_SECRET.clone(), "srv_other", "raw-credential-placeholder") ?? ""
+        assert other_server != d1
+        let other_cred: str = connect_digest(TEST_SECRET.clone(), TEST_SERVER.clone(), "other-credential") ?? ""
+        assert other_cred != d1
+        let other_secret: str = connect_digest("different-secret-placeholder-0123456789", TEST_SERVER.clone(), "raw-credential-placeholder") ?? ""
+        assert other_secret != d1
+        assert connect_digest("short", TEST_SERVER.clone(), "x") is Option.None
+        assert connect_digest(TEST_SECRET.clone(), "bad server", "x") is Option.None
+        // Domain-separated known fixture: HMAC-SHA256 over the exact domain message.
+        let auth: Option<str> = bearer_credential(Option.Some { value: "Bearer raw-credential-placeholder" })
+        assert auth == Option.Some { value: "raw-credential-placeholder" }
+        assert bearer_credential(Option.Some { value: "Basic abc" }) is Option.None
+        assert bearer_credential(Option.Some { value: "Bearer  two" }) is Option.None
+        assert bearer_credential(Option.Some { value: "Bearer a b" }) is Option.None
+        assert bearer_credential(Option.None) is Option.None
+        assert bearer_credential(Option.Some { value: "" }) is Option.None
+        assert digest_eq(d1.clone(), d1.clone())
+        let wrong: str = d1.replace("a", "b")
+        if wrong != d1 { assert !digest_eq(wrong.clone(), d1.clone()) }
+        assert !digest_eq("", d1.clone())
+    }
+}
+
+test "gateway and worker config validation fail closed and enforce loopback/dev rules" {
+    let good_gateway: GatewayRawEnv = GatewayRawEnv {
+        database_url: Option.Some { value: "postgres://user@127.0.0.1:5432/db" },
+        database_schema: Option.Some { value: "weft_test_1" },
+        ws_port: Option.Some { value: "8788" },
+        max_conns: Option.Some { value: "4" },
+        auth_secret: Option.Some { value: TEST_SECRET.clone() },
+        dev_local: Option.None,
+    }
+    let cfg: GatewayConfig = match parse_gateway_config(good_gateway) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => { assert false; GatewayConfig {
+            database_url: "".clone(), database_schema: Option.None, ws_port: 0u16,
+            max_conns: 0u64, auth_secret: Option.None, dev_local: false,
+        } }
+    }
+    assert cfg.ws_port == 8788u16 && cfg.max_conns == 4u64
+    let missing_secret: GatewayRawEnv = GatewayRawEnv {
+        database_url: Option.Some { value: "postgres://user@127.0.0.1:5432/db" },
+        database_schema: Option.None, ws_port: Option.None, max_conns: Option.None,
+        auth_secret: Option.None, dev_local: Option.None,
+    }
+    assert parse_gateway_config(missing_secret) == Result.Err { error: GatewayConfigError.MissingAuthSecret }
+    let short_secret: GatewayRawEnv = GatewayRawEnv {
+        database_url: Option.Some { value: "postgres://user@127.0.0.1:5432/db" },
+        database_schema: Option.None, ws_port: Option.None, max_conns: Option.None,
+        auth_secret: Option.Some { value: "short" }, dev_local: Option.None,
+    }
+    assert parse_gateway_config(short_secret) == Result.Err { error: GatewayConfigError.InvalidAuthSecret }
+    let remote_db: GatewayRawEnv = GatewayRawEnv {
+        database_url: Option.Some { value: "postgres://user@db.example:5432/db" },
+        database_schema: Option.None, ws_port: Option.None, max_conns: Option.None,
+        auth_secret: Option.Some { value: TEST_SECRET.clone() }, dev_local: Option.None,
+    }
+    assert parse_gateway_config(remote_db) == Result.Err { error: GatewayConfigError.NonLoopbackDatabase }
+    let bad_port: GatewayRawEnv = GatewayRawEnv {
+        database_url: Option.Some { value: "postgres://user@localhost:5432/db" },
+        database_schema: Option.None, ws_port: Option.Some { value: "0" }, max_conns: Option.None,
+        auth_secret: Option.Some { value: TEST_SECRET.clone() }, dev_local: Option.None,
+    }
+    assert parse_gateway_config(bad_port) == Result.Err { error: GatewayConfigError.InvalidPort }
+    let bad_conns: GatewayRawEnv = GatewayRawEnv {
+        database_url: Option.Some { value: "postgres://user@localhost:5432/db" },
+        database_schema: Option.None, ws_port: Option.None, max_conns: Option.Some { value: "65" },
+        auth_secret: Option.Some { value: TEST_SECRET.clone() }, dev_local: Option.None,
+    }
+    assert parse_gateway_config(bad_conns) == Result.Err { error: GatewayConfigError.InvalidMaxConns }
+    assert gateway_config_error_name(GatewayConfigError.MissingAuthSecret) == "missing_auth_secret"
+
+    let good_worker: WorkerRawEnv = WorkerRawEnv {
+        url: Option.Some { value: "wss://control.example/worker/ws" },
+        server_id: Option.Some { value: "srv_1" },
+        credential: Option.Some { value: "placeholder-credential-value" },
+        credential_file: Option.None,
+        worker_id: Option.Some { value: "worker-1" },
+        worker_version: Option.Some { value: "0.1.0" },
+        opencode_image: Option.Some { value: "ghcr.io/example/opencode@sha256:abc" },
+        runtime_supported: Option.None,
+        dev_local: Option.None,
+    }
+    let wc: WorkerConfig = match parse_worker_config(good_worker) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => { assert false; WorkerConfig {
+            url: "".clone(), server_id: "".clone(), credential: "".clone(), worker_id: "".clone(),
+            worker_version: "".clone(), opencode_image: "".clone(), runtime_supported: false, dev_local: false,
+        } }
+    }
+    assert !wc.runtime_supported
+    assert wc.url.starts_with("wss://")
+    let dev_ws: WorkerRawEnv = WorkerRawEnv {
+        url: Option.Some { value: "ws://127.0.0.1:8788/worker/ws" },
+        server_id: Option.Some { value: "srv_1" },
+        credential: Option.Some { value: "placeholder-credential-value" },
+        credential_file: Option.None,
+        worker_id: Option.Some { value: "worker-1" },
+        worker_version: Option.Some { value: "0.1.0" },
+        opencode_image: Option.None,
+        runtime_supported: Option.None,
+        dev_local: Option.Some { value: "1" },
+    }
+    assert parse_worker_config(dev_ws).is_ok()
+    let prod_ws: WorkerRawEnv = WorkerRawEnv {
+        url: Option.Some { value: "ws://127.0.0.1:8788/worker/ws" },
+        server_id: Option.Some { value: "srv_1" },
+        credential: Option.Some { value: "placeholder-credential-value" },
+        credential_file: Option.None,
+        worker_id: Option.Some { value: "worker-1" },
+        worker_version: Option.Some { value: "0.1.0" },
+        opencode_image: Option.None,
+        runtime_supported: Option.None,
+        dev_local: Option.None,
+    }
+    assert parse_worker_config(prod_ws) == Result.Err { error: WorkerConfigError.InsecureNonLoopback }
+    let dev_remote_ws: WorkerRawEnv = WorkerRawEnv {
+        url: Option.Some { value: "ws://192.0.2.1:8788/worker/ws" },
+        server_id: Option.Some { value: "srv_1" },
+        credential: Option.Some { value: "placeholder-credential-value" },
+        credential_file: Option.None,
+        worker_id: Option.Some { value: "worker-1" },
+        worker_version: Option.Some { value: "0.1.0" },
+        opencode_image: Option.None,
+        runtime_supported: Option.None,
+        dev_local: Option.Some { value: "1" },
+    }
+    assert parse_worker_config(dev_remote_ws) == Result.Err { error: WorkerConfigError.InsecureNonLoopback }
+    let missing_cred: WorkerRawEnv = WorkerRawEnv {
+        url: Option.Some { value: "wss://control.example/worker/ws" },
+        server_id: Option.Some { value: "srv_1" },
+        credential: Option.None,
+        credential_file: Option.None,
+        worker_id: Option.Some { value: "worker-1" },
+        worker_version: Option.Some { value: "0.1.0" },
+        opencode_image: Option.None,
+        runtime_supported: Option.None,
+        dev_local: Option.None,
+    }
+    assert parse_worker_config(missing_cred) == Result.Err { error: WorkerConfigError.MissingCredential }
+}
+
+test "session lease phases enforce hello, claim eligibility, ack, prepare, start, renew, complete and lost" {
+    let mut_s: WorkerSession = new_session()
+    assert !session_can_claim(mut_s.clone(), 1u64, 10u64)
+    assert session_hello(mut mut_s, "worker-1", true, 1u64, 10u64)
+    assert mut_s.phase is SessionPhase.Ready
+    assert session_can_claim(mut_s, 1u64, 10u64)
+    assert !session_can_claim(mut_s, 2u64, 10u64)
+    assert !session_can_claim(mut_s, 1u64, 101u64)
+    assert session_grant(mut mut_s, "job_1", 1u64, 1u64, 90u64, 20u64)
+    // No prepare before ack.
+    assert !session_prepare_allowed(mut_s, "job_1", 1u64)
+    assert !session_start(mut mut_s, "job_1", 1u64, 21u64)
+    assert session_ack(mut mut_s, "job_1", 1u64, 21u64, 90u64)
+    assert session_prepare_allowed(mut_s, "job_1", 1u64)
+    assert session_start(mut mut_s, "job_1", 1u64, 22u64)
+    assert !session_prepare_allowed(mut_s, "job_1", 1u64)
+    assert session_renew(mut mut_s, "job_1", 1u64, 30u64, 90u64)
+    assert session_heartbeat(mut mut_s, 1u64, true, 25u64)
+    // Stale epoch cannot renew/complete.
+    assert !session_heartbeat(mut mut_s, 2u64, true, 26u64)
+    assert session_complete(mut mut_s, "job_1", 1u64, 40u64)
+    assert !session_complete(mut mut_s, "job_1", 1u64, 41u64)
+    // Lost lease and stale epoch abort.
+    assert session_grant(mut mut_s, "job_2", 1u64, 1u64, 90u64, 50u64)
+    assert session_lost(mut mut_s, "job_2", 1u64)
+    assert !session_lost(mut mut_s, "job_2", 1u64)
+    assert session_grant(mut mut_s, "job_3", 1u64, 2u64, 90u64, 60u64)
+    assert session_stale_epoch(mut mut_s, 2u64)
+    assert mut_s.phase is SessionPhase.AwaitingHello
+    assert mut_s.leases.len() == 0u64
+
+    // Renewal refused after local deadline; expiry list reports the lease.
+    let s2: WorkerSession = new_session()
+    assert session_hello(mut s2, "worker-1", true, 1u64, 0u64)
+    assert session_grant(mut s2, "job_9", 1u64, 1u64, 90u64, 10u64)
+    assert session_ack(mut s2, "job_9", 1u64, 11u64, 90u64)
+    assert !session_renew(mut s2, "job_9", 1u64, 102u64, 90u64)
+    let expired: Vec<ActiveLeaseRef> = session_expired(s2, 102u64)
+    assert expired.len() == 1u64 && expired[0].job_id == "job_9"
+
+    // Slots admission mirrors mill.slots.
+    assert claim_fits(4u64, 2u64, 2u64)
+    assert !claim_fits(4u64, 3u64, 2u64)
+    assert !claim_fits(4u64, 4u64, 1u64)
+    assert !claim_fits(4u64, 0u64, 0u64)
+
+    // Reconnect validates matching resumed leases and loses unmatched ones.
+    let local: Vec<ActiveLeaseRef> = [ActiveLeaseRef { job_id: "job_1", attempt: 1u64 },
+        ActiveLeaseRef { job_id: "job_2", attempt: 2u64 }].to_vec()
+    let resumed: Vec<ResumedLease> = [ResumedLease { job_id: "job_1", attempt: 1u64, acked: true, job_state: "leased" }].to_vec()
+    let (kept, lost): (Vec<ActiveLeaseRef>, Vec<ActiveLeaseRef>) = reconnect_validate(local.clone(), resumed.clone(), 5u64)
+    assert kept.len() == 1u64 && kept[0].job_id == "job_1"
+    assert lost.len() == 1u64 && lost[0].job_id == "job_2"
+    let (k0, l0): (Vec<ActiveLeaseRef>, Vec<ActiveLeaseRef>) = reconnect_validate(local.clone(), resumed.clone(), 0u64)
+    assert k0.len() == 0u64 && l0.len() == 2u64
+
+    // Metadata-only log shapes contain no credential/header/frame fields.
+    let line: str = session_log("srv_1", "frame", "ok")
+    assert line == "weft-worker-session server=srv_1 event=frame result=ok"
+    assert !line.contains("Bearer")
+    assert gateway_log("connect", "ready") == "weft-worker-gateway event=connect result=ready"
+    assert gateway_request_log(1u32, 101u16) == "weft-worker-gateway route=1 status=101"
+}

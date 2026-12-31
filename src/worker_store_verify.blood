@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.worker_store
+
+// Offline verification for the worker store SQL contract: compile-time constant parameterized
+// statements, authenticated workspace/server scoping, lock order comments/plans, digest-only
+// auth metadata and no raw credential/header/frame/secret columns. Live Postgres behavior is
+// exercised by scripts/testing/postgres_worker.py.
+
+priv fn sql_constants() -> Vec<str> {
+    [
+        SQL_RESOLVE_SERVER,
+        SQL_SET_CONNECT_DIGEST,
+        SQL_REVOKE_CONNECTION,
+        SQL_LOCK_SERVER,
+        SQL_START_SESSION_UPDATE,
+        SQL_HEARTBEAT_UPDATE,
+        SQL_LOCK_HEARTBEAT_ONLY,
+        SQL_DELETE_CAPABILITIES,
+        SQL_INSERT_CAPABILITY,
+        SQL_RECALC_LEASED_SLOTS,
+        SQL_ACTIVE_LEASES_FOR_SERVER,
+        SQL_SELECT_CLAIM_JOB,
+        SQL_SET_LEASE_SLOT_WEIGHT,
+        SQL_ADD_LEASED_SLOTS,
+        SQL_SUB_LEASED_SLOTS,
+        SQL_INSERT_ATTEMPT,
+        SQL_UPDATE_ATTEMPT_STATE,
+        SQL_LOOKUP_LEASE_PROJECT,
+        SQL_LOCK_ACTIVE_LEASE_OWNER,
+        SQL_LOCK_LEASE_ANY_OWNER,
+        SQL_ACK_LEASE,
+        SQL_COMPLETE_JOB_ERROR,
+        SQL_JOB_TERMINAL_STATE,
+    ].to_vec()
+}
+
+test "worker store SQL constants are parameterized, metadata-only and scoped" {
+    for sql in sql_constants() {
+        assert sql.contains("$1")
+        assert !sql.contains("$${")
+        assert !sql.contains("ws_a") && !sql.contains("srv_a")
+        let lowered: str = sql.lower()
+        assert !lowered.contains("drop table")
+        for forbidden in [
+            "raw_credential", "authorization", "bearer", "password", "bearer_token",
+            "transcript", "diff", "prompt", "frame", "log_body", "payload",
+            "cookie", "api_key", "client_secret",
+        ] {
+            assert !lowered.contains(forbidden)
+        }
+        // No SQL statement carries a plaintext secret/credential value column.
+        assert !lowered.contains("credential text")
+        assert !lowered.contains("secret text")
+        assert !lowered.contains("token text")
+    }
+    // Only resolve/set/revoke touch the server digest metadata; the digest is HMAC hex.
+    assert SQL_RESOLVE_SERVER.contains("connect_digest")
+    assert SQL_SET_CONNECT_DIGEST.contains("connect_digest = $3")
+    assert SQL_SET_CONNECT_DIGEST.contains("workspace_id = $1 AND id = $2")
+    assert SQL_REVOKE_CONNECTION.contains("connect_revoked_at = now()")
+    assert SQL_REVOKE_CONNECTION.contains("workspace_id = $1 AND id = $2")
+}
+
+test "worker store lock order, fencing, claim eligibility and slot accounting are explicit" {
+    // server -> job -> lease lock order and epoch/revocation/heartbeat freshness.
+    assert SQL_LOCK_SERVER.contains("FOR UPDATE")
+    assert SQL_LOCK_SERVER.contains("workspace_id = $1 AND id = $2")
+    assert SQL_LOCK_SERVER.contains("connect_revoked_at IS NOT NULL")
+    assert SQL_LOCK_SERVER.contains("last_heartbeat_at >= now() - make_interval(secs => $3::int)")
+    assert SQL_START_SESSION_UPDATE.contains("connection_epoch = connection_epoch + 1")
+    assert SQL_START_SESSION_UPDATE.contains("connect_revoked_at IS NULL")
+    assert SQL_START_SESSION_UPDATE.contains("CASE WHEN status = 'offline' THEN 'ready' ELSE status END")
+    assert SQL_HEARTBEAT_UPDATE.contains("connection_epoch = $3::bigint")
+    // Heartbeat never writes leased_slots from worker input.
+    assert !SQL_HEARTBEAT_UPDATE.contains("leased_slots")
+    assert !SQL_LOCK_HEARTBEAT_ONLY.contains("leased_slots")
+
+    // Claim selects queued, non-held, fitting jobs by urgent/queued_at/id with SKIP LOCKED and
+    // ready provider/model capabilities when the job names them.
+    assert SQL_SELECT_CLAIM_JOB.contains("state = 'queued'")
+    assert SQL_SELECT_CLAIM_JOB.contains("hold = false")
+    assert SQL_SELECT_CLAIM_JOB.contains("slot_weight <= $3::int")
+    assert SQL_SELECT_CLAIM_JOB.contains("priority = 'urgent'")
+    assert SQL_SELECT_CLAIM_JOB.contains("queued_at ASC, j.id ASC")
+    assert SQL_SELECT_CLAIM_JOB.contains("FOR UPDATE OF j SKIP LOCKED")
+    assert SQL_SELECT_CLAIM_JOB.contains("kind = 'provider'")
+    assert SQL_SELECT_CLAIM_JOB.contains("kind = 'model'")
+    assert SQL_SELECT_CLAIM_JOB.contains("status = 'ready'")
+    assert SQL_SELECT_CLAIM_JOB.contains("c.workspace_id = $1 AND c.server_id = $2")
+
+    // Slot accounting updates use the lease weight and are exactly-once capable.
+    assert SQL_SET_LEASE_SLOT_WEIGHT.contains("slot_weight = $3::int")
+    assert SQL_ADD_LEASED_SLOTS.contains("leased_slots = leased_slots + $3::int")
+    assert SQL_ADD_LEASED_SLOTS.contains("leased_slots + $3::int <= total_slots")
+    assert SQL_SUB_LEASED_SLOTS.contains("GREATEST(leased_slots - $3::int, 0)")
+    assert SQL_RECALC_LEASED_SLOTS.contains("state = 'active'")
+
+    // Lease operations require authenticated server+worker ownership and unexpired active rows.
+    assert SQL_LOCK_ACTIVE_LEASE_OWNER.contains("server_id = $5")
+    assert SQL_LOCK_ACTIVE_LEASE_OWNER.contains("worker_id = $6")
+    assert SQL_LOCK_ACTIVE_LEASE_OWNER.contains("state = 'active'")
+    assert SQL_LOCK_ACTIVE_LEASE_OWNER.contains("FOR UPDATE")
+    assert SQL_LOCK_ACTIVE_LEASE_OWNER.contains("expires_at <= now()")
+    assert SQL_ACK_LEASE.contains("acked_at = COALESCE(acked_at, now())")
+    assert SQL_ACK_LEASE.contains("state = 'active'")
+    assert SQL_INSERT_ATTEMPT.contains("ON CONFLICT (job_id, attempt) DO NOTHING")
+    assert SQL_UPDATE_ATTEMPT_STATE.contains("worked") == false
+    assert SQL_UPDATE_ATTEMPT_STATE.contains("state = $5")
+    assert SQL_UPDATE_ATTEMPT_STATE.contains("error_class")
+}
