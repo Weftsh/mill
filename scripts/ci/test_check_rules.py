@@ -17,7 +17,7 @@ import check_rules  # noqa: E402
 
 SPDX = "// SPDX-License-Identifier: FSL-1.1-ALv2\n"
 CHECKOUT_SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1"
-INSTALLER_SHA = "29e42b571c5a519500dd65a94a285d20ade25f9a953f78c935f139309b526251"
+INSTALLER_SHA = "aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e"
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -127,7 +127,7 @@ MINIMAL_FILES = {
     "scripts/gates-rules.sh": repo_file("scripts/gates-rules.sh"),
     "scripts/agents/merge_pr.py": (
         "# SPDX-License-Identifier: FSL-1.1-ALv2\n"
-        'REQUIRED_CHECKS = ("blood", "rules")\n'
+        'REQUIRED_CHECKS = ("blood", "rules", "postgres")\n'
         'BLOCKING_LABELS = ("needs-fix",)\n'
         'RULES_IMPACT = "Rules impact:"\n'
         'ASSOCIATION = "authorAssociation"\n'
@@ -725,6 +725,17 @@ class CheckRulesTests(unittest.TestCase):
             'RULES_IMPACT = "Rules impact:"\n', ""
         )
         self.assertIn("R-10", rule_ids({"scripts/agents/merge_pr.py": guard2}))
+
+    def test_r10_required_postgres_ci_job_is_enforced(self) -> None:
+        bad = WORKFLOW.replace("    name: postgres\n", "")
+        self.assertIn("R-10", rule_ids({".github/workflows/ci.yml": bad}))
+
+    def test_r10_merge_guard_must_require_postgres_check(self) -> None:
+        guard = MINIMAL_FILES["scripts/agents/merge_pr.py"].replace(
+            'REQUIRED_CHECKS = ("blood", "rules", "postgres")\n',
+            'REQUIRED_CHECKS = ("blood", "rules")\n',
+        )
+        self.assertIn("R-10", rule_ids({"scripts/agents/merge_pr.py": guard}))
 
     def test_r10_merge_guard_needs_regression_tests(self) -> None:
         bad = MINIMAL_FILES["scripts/agents/test_merge_pr.py"].replace(
