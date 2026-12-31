@@ -1,16 +1,16 @@
 ---
 id: AGENT-WORKFLOW
 status: active
-summary: Author, Sonnet reviewer/QA and merger agent workflow, labels, verdict format and merge guard.
+summary: Author, Sonnet reviewer and merger, GLM-5.3 QA agent workflow, labels, verdict format and merge guard.
 requirements: [PRD-35]
 depends_on: [RULES, TRD-13]
 ---
 
 # Agent workflow
 
-Every change lands through a pull request. One author writes code and tests; a reviewer and a QA
-agent (both `console-anthropic/claude-sonnet-5-6`) check it independently; a separate merger agent
-lands it only after CI is green and the guard script allows it.
+Every change lands through a pull request. One author writes code and tests; a reviewer
+(`console-anthropic/claude-sonnet-5-6`) and a QA agent (`opencode-go/glm-5.3`) check it
+independently; a separate merger agent lands it only after CI is green and the guard script allows it.
 
 ## Roles
 
@@ -18,11 +18,12 @@ lands it only after CI is green and the guard script allows it.
 |---|---|---|---|---|
 | Author | primary session | — | branch files | commits pushed to the PR branch |
 | Reviewer | `console-anthropic/claude-sonnet-5-6` | `.opencode/agents/reviewer.md` | nothing | `VERDICT: PASS` or `VERDICT: BLOCK` comment + labels |
-| QA | `console-anthropic/claude-sonnet-5-6` | `.opencode/agents/qa.md` | `scripts/testing/*`, `src/*_verify.blood` | `TEST VERDICT: PASS` or `TEST VERDICT: FAIL` comment + labels + reusable scripts |
+| QA | `opencode-go/glm-5.3` | `.opencode/agents/qa.md` | `scripts/testing/*`, `src/*_verify.blood` | `TEST VERDICT: PASS` or `TEST VERDICT: FAIL` comment + labels + reusable scripts |
 | Merger | `console-anthropic/claude-sonnet-5-6` | `.opencode/agents/merger.md` | nothing | runs `merge_pr.py --merge`; merges or reports blockers |
 
 In a session where custom agent IDs are not selectable, launch `general` subagents with
-`model: console-anthropic/claude-sonnet-5-6` and the matching agent file as the prompt.
+`model: console-anthropic/claude-sonnet-5-6` for reviewer/merger and `model: opencode-go/glm-5.3`
+for QA, plus the matching agent file as the prompt.
 
 ## PR flow
 

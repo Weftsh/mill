@@ -77,7 +77,7 @@ QA = (
     "---\n"
     "description: Tests pull requests\n"
     "mode: subagent\n"
-    "model: console-anthropic/claude-sonnet-5-6\n"
+    "model: opencode-go/glm-5.3\n"
     "permissions:\n"
     "  - action: shell\n"
     '    resource: "*"\n'
@@ -712,10 +712,19 @@ class CheckRulesTests(unittest.TestCase):
         self.assertIn("R-09", rule_ids({"src/slots_verify.blood": text}))
 
     def test_r10_agent_model_is_pinned(self) -> None:
-        wrong = MINIMAL_FILES[".opencode/agents/reviewer.md"].replace(
-            "console-anthropic/claude-sonnet-5-6", "opencode/free"
-        )
-        self.assertIn("R-10", rule_ids({".opencode/agents/reviewer.md": wrong}))
+        for rel, expected in (
+            (".opencode/agents/reviewer.md", "console-anthropic/claude-sonnet-5-6"),
+            (".opencode/agents/qa.md", "opencode-go/glm-5.3"),
+            (".opencode/agents/merger.md", "console-anthropic/claude-sonnet-5-6"),
+        ):
+            with self.subTest(rel=rel):
+                wrong = MINIMAL_FILES[rel].replace(expected, "opencode/free")
+                self.assertIn("R-10", rule_ids({rel: wrong}))
+                if expected != "console-anthropic/claude-sonnet-5-6":
+                    old = MINIMAL_FILES[rel].replace(
+                        expected, "console-anthropic/claude-sonnet-5-6"
+                    )
+                    self.assertIn("R-10", rule_ids({rel: old}))
 
     def test_r10_agents_must_cap_rounds_at_three(self) -> None:
         for rel in (".opencode/agents/reviewer.md", ".opencode/agents/qa.md"):

@@ -1,7 +1,7 @@
 ---
 description: QAs a Weft Factory pull request on the real binary and tests, adds reusable testing scripts, and posts TEST VERDICT.
 mode: subagent
-model: console-anthropic/claude-sonnet-5-6
+model: opencode-go/glm-5.3
 permissions:
   - action: read
     resource: "*"
