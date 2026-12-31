@@ -34,6 +34,7 @@ pub const ROUTE_API_ME: u32 = 7u32
 pub const ROUTE_API_WORKSPACES: u32 = 8u32
 pub const ROUTE_API_WORKSPACES_CREATE: u32 = 9u32
 pub const ROUTE_API_WORKSPACE: u32 = 10u32
+pub const ROUTE_API_WORKSPACE_CHECKOUT: u32 = 11u32
 
 /// Single metadata-only log line shape: no token, URL, headers, body or payload fields.
 pub fn log_line(route: u32, status: u16) -> str {
@@ -58,6 +59,10 @@ pub fn error_response(status: u16) -> http.Response {
     json_response(status, mill.http_api.error_body(status))
 }
 
+pub fn error_response_code(status: u16, code: str) -> http.Response {
+    json_response(status, mill.http_api.error_body_code(code))
+}
+
 pub fn build_routes(mut b: http.RouterBuilder, hook_path: str) fails { http.RouteConflict } {
     b.add(http.Method.Get, "/healthz", ROUTE_HEALTH)?
     b.add(http.Method.Post, hook_path, ROUTE_JOB_HOOK, http.RoutePolicy {
@@ -74,6 +79,11 @@ pub fn build_routes(mut b: http.RouterBuilder, hook_path: str) fails { http.Rout
         max_body: Option.Some { value: mill.auth.MAX_WORKSPACE_BODY },
     })?
     b.add(http.Method.Get, mill.http_api.API_WORKSPACE_PATTERN, ROUTE_API_WORKSPACE)?
+    b.add(
+        http.Method.Post,
+        mill.http_api.API_WORKSPACE_CHECKOUT_PATTERN,
+        ROUTE_API_WORKSPACE_CHECKOUT,
+    )?
 }
 
 priv fn execute_trigger(cfg: mill.http_api.ServiceConfig, trigger: mill.store.TriggerRequest) -> http.Response needs {
@@ -422,6 +432,86 @@ priv fn store_get_workspace(
     outcome
 }
 
+priv fn store_checkout_context(
+    cfg: mill.http_api.ServiceConfig,
+    github_user_id: u64,
+    workspace_id: str,
+) -> Option<Option<mill.checkout_store.CheckoutContext>> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<Option<mill.checkout_store.CheckoutContext>> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let row: Option<mill.checkout_store.CheckoutContext> =
+            mill.checkout_store.load_checkout_context(mut conn, github_user_id, workspace_id.clone())?
+        Option.Some { value: row }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
+priv fn checkout_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 5000u64,
+        headers_ms: 10000u64,
+        total_ms: 15000u64,
+        idle_ms: 5000u64,
+    }
+}
+
+priv fn stripe_create_checkout_session(
+    cfg: mill.checkout.CheckoutConfig,
+    workspace_id: str,
+    customer_id: Option<str>,
+    checkout_req: mill.checkout.CheckoutRequest,
+    idempotency_key: str,
+) -> Option<mill.checkout.CheckoutSession> needs { http.Client } {
+    let .Some { value: form } = mill.checkout.checkout_form_body(
+        cfg.clone(),
+        workspace_id,
+        customer_id,
+        checkout_req,
+    ) else {
+        return Option.None
+    }
+    defer std.text.zeroize(mut form)
+    let endpoint: str = mill.checkout.checkout_request_url(cfg.clone())
+    let built: Option<http.ClientRequest> = try {
+        let request = http.ClientRequest.post(endpoint)
+            .with_header("Accept", "application/json")?
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+            .with_header("User-Agent", "weft-factory")?
+            .with_header("Stripe-Version", mill.checkout.STRIPE_API_VERSION)?
+            .with_header("Idempotency-Key", idempotency_key)?
+            .with_timeout(checkout_timeout())
+            .with_max_response_bytes(mill.checkout.MAX_STRIPE_RESPONSE)
+            .with_bearer(cfg.secret_key.clone())?
+            .with_text_body(form.clone())
+        Option.Some { value: request }
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => Option.None,
+    }
+    let .Some { value: request } = built else { return Option.None }
+    let response_opt: Option<http.ClientResponse> = try {
+        Option.Some { value: http.Client.execute(request)? }
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => Option.None,
+    }
+    let .Some { value: response } = response_opt else { return Option.None }
+    if response.status != 200u16 { return Option.None }
+    mill.checkout.parse_checkout_session_response(response.bytes(), cfg.dev_local)
+}
+
 priv fn github_timeout() -> http.ClientTimeout {
     http.ClientTimeout {
         connect_ms: 5000u64,
@@ -731,6 +821,82 @@ priv fn handle_api_workspace_get(cfg: mill.http_api.ServiceConfig, req: http.Req
     }
 }
 
+priv fn handle_api_workspace_checkout(
+    cfg: mill.http_api.ServiceConfig,
+    req: http.Request,
+) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls, http.Client,
+} {
+    let user: mill.auth_store.SessionUser = match authenticate_session(cfg.clone(), req) {
+        Result.Ok { value } => value,
+        Result.Err { error: status } => return error_response(status),
+    }
+    let .Some { value: auth } = cfg.auth_config.clone() else { return error_response(503u16) }
+    if !mill.auth.origin_matches(auth.expected_origin, req.header("Origin")) {
+        return error_response(403u16)
+    }
+    if !mill.auth.content_type_is_json(req.header("Content-Type")) {
+        return error_response(415u16)
+    }
+    let .Some { value: checkout_cfg } = cfg.checkout_config.clone() else {
+        return error_response_code(503u16, "billing_config")
+    }
+    let workspace_opt: Option<str> = req.param(0u64)
+    let .Some { value: workspace_id } = workspace_opt else { return error_response(404u16) }
+    if !mill.auth.workspace_id_ok(workspace_id.clone()) { return error_response(404u16) }
+    let body: [u8] = req.body_bytes()
+    if body.len() > mill.checkout.MAX_CHECKOUT_BODY { return error_response(413u16) }
+    let checkout_req: mill.checkout.CheckoutRequest = match mill.checkout.parse_checkout_request(body) {
+        Result.Ok { value } => value,
+        Result.Err { error } => match error {
+            mill.checkout.CheckoutBodyError.TooLarge => return error_response(413u16),
+            mill.checkout.CheckoutBodyError.Malformed => return error_response_code(400u16, "bad_request"),
+            mill.checkout.CheckoutBodyError.InvalidQuantity => return error_response_code(400u16, "invalid_quantity"),
+        },
+    }
+    let context_opt: Option<Option<mill.checkout_store.CheckoutContext>> =
+        store_checkout_context(cfg.clone(), user.github_user_id, workspace_id.clone())
+    let context: mill.checkout_store.CheckoutContext = match context_opt {
+        Option.None => return error_response(503u16),
+        Option.Some { value: Option.None } => return error_response(404u16),
+        Option.Some { value: Option.Some { value: row } } => row,
+    }
+    let gate: mill.checkout.CheckoutGate = mill.checkout.evaluate_checkout(
+        context.role.clone(),
+        context.plan.clone(),
+        context.billing_status.clone(),
+        context.stripe_subscription_id.clone(),
+        context.stripe_customer_id.clone(),
+        checkout_req.server_quantity,
+        checkout_cfg.clone(),
+    )
+    let customer_id: Option<str> = match gate {
+        mill.checkout.CheckoutGate.Proceed { customer_id } => customer_id,
+        mill.checkout.CheckoutGate.ForbiddenRole => return error_response(403u16),
+        mill.checkout.CheckoutGate.PlanNotHosted => return error_response_code(409u16, "plan_not_hosted"),
+        mill.checkout.CheckoutGate.AlreadySubscribed => return error_response_code(409u16, "already_subscribed"),
+        mill.checkout.CheckoutGate.ConfigMissingExtraPrice => return error_response_code(503u16, "billing_config"),
+        mill.checkout.CheckoutGate.InvalidQuantity => return error_response_code(400u16, "invalid_quantity"),
+    }
+    let random: str = match random_token_hex(16u64) {
+        Option.Some { value } => value,
+        Option.None => return error_response(503u16),
+    }
+    let idempotency_key: str = "weft-checkout-${random}"
+    let session_opt: Option<mill.checkout.CheckoutSession> = stripe_create_checkout_session(
+        checkout_cfg,
+        context.workspace_id.clone(),
+        customer_id,
+        checkout_req,
+        idempotency_key,
+    )
+    match session_opt {
+        Option.Some { value: session } => json_response(200u16, mill.http_api.checkout_session_body(session)),
+        Option.None => error_response_code(502u16, "checkout_failed"),
+    }
+}
+
 layer ControlPlaneApp(move cfg: mill.http_api.ServiceConfig): http.App needs {
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
     std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls, http.Client,
@@ -756,6 +922,7 @@ layer ControlPlaneApp(move cfg: mill.http_api.ServiceConfig): http.App needs {
             ROUTE_API_WORKSPACES => handle_api_workspaces_list(cfg, req),
             ROUTE_API_WORKSPACES_CREATE => handle_api_workspaces_create(cfg, req),
             ROUTE_API_WORKSPACE => handle_api_workspace_get(cfg, req),
+            ROUTE_API_WORKSPACE_CHECKOUT => handle_api_workspace_checkout(cfg, req),
             _ => error_response(404u16),
         }
         std.sys.Stdio.eprintln(log_line(route, response.status))
@@ -819,6 +986,10 @@ pub fn main() -> u8 needs {
         github_oauth_authorize_url: std.sys.Env.var("GITHUB_OAUTH_AUTHORIZE_URL"),
         github_oauth_token_url: std.sys.Env.var("GITHUB_OAUTH_TOKEN_URL"),
         github_oauth_user_url: std.sys.Env.var("GITHUB_OAUTH_USER_URL"),
+        stripe_secret_key: std.sys.Env.var("STRIPE_SECRET_KEY"),
+        stripe_price_hosted_base: std.sys.Env.var("STRIPE_PRICE_HOSTED_BASE"),
+        stripe_price_hosted_extra_server: std.sys.Env.var("STRIPE_PRICE_HOSTED_EXTRA_SERVER"),
+        stripe_api_base: std.sys.Env.var("STRIPE_API_BASE"),
     }
     let cfg: mill.http_api.ServiceConfig = match mill.http_api.parse_config(raw) {
         Result.Ok { value } => value,
