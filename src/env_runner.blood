@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 namespace mill.env_runner
 
-// Worker environment-profile runner slice (ADR-0025, TRD-05, INV-ENV-1..4).
+// Worker environment-profile runner slice (ADR-0026, TRD-05, INV-ENV-1..4).
 //
 // Pure plan validation/merge uses `mill.env` explicit layering and secret resolution. The
 // `Runtime` trait is the boundary to the per-job sandbox/workspace (only a test/local
@@ -370,38 +370,86 @@ pub trait Runtime {
     fn kill(mut r: Self, req: KillRequest) -> ();
 }
 
-pub fn scrub_log_lines(logs: Vec<str>, values: Vec<mill.env.SecretValue>) -> Vec<str> {
-    // Replace longest secret values first so a shorter prefix secret cannot mask only the
-    // prefix of a longer value and leave the remainder in the log.
-    let ordered: Vec<str> = Vec.new<str>()
+@derive(Copy, Eq, Show)
+priv struct SecretInterval {
+    pub start: u64,
+    pub end: u64,
+}
+
+priv fn bytes_match_at(haystack: str, start: u64, needle: str) -> bool {
+    if needle.len() == 0u64 || start + needle.len() > haystack.len() { return false }
+    for j: u64 in 0u64..needle.len() {
+        if haystack.byte(start + j) != needle.byte(j) { return false }
+    }
+    true
+}
+
+priv fn redact_overlaps(line: str, values: Vec<mill.env.SecretValue>) -> str {
+    // Collect every occurrence of every non-empty secret value as a byte interval, then merge
+    // overlapping or adjacent intervals. Replacing merged intervals with `***` removes every
+    // occurrence including arbitrary partial overlaps (e.g. `abc123XYZ789` / `XYZ789tail` in
+    // `abc123XYZ789tail`) without leaving a suffix from the second secret.
+    let intervals: Vec<SecretInterval> = Vec.new<SecretInterval>()
     for i: u64 in 0u64..values.len() {
-        if !values[i].value.is_empty() {
-            let candidate: str = values[i].value.clone()
-            let pos: u64 = ordered.len()
-            let insert_at: u64 = pos
-            for j: u64 in 0u64..ordered.len() {
-                if candidate.len() > ordered[j].len() {
-                    insert_at = j
-                    break
-                }
-            }
-            ordered.push(candidate.clone())
-            if insert_at < pos {
-                let k: u64 = pos
-                while k > insert_at {
-                    ordered[k] = ordered[k - 1u64].clone()
-                    k -= 1u64
-                }
-                ordered[insert_at] = candidate
+        let needle: str = values[i].value.clone()
+        let n: u64 = needle.len()
+        if n == 0u64 || n > line.len() { continue }
+        for start: u64 in 0u64..(line.len() - n + 1u64) {
+            if bytes_match_at(line, start, needle) {
+                intervals.push(SecretInterval { start: start, end: start + n })
             }
         }
     }
+    if intervals.len() == 0u64 { return line.clone() }
+    // Sort by start (then end) with a simple selection sort over bounded interval count.
+    let n_iv: u64 = intervals.len()
+    for i: u64 in 0u64..n_iv {
+        let pick: u64 = i
+        for j: u64 in (i + 1u64)..n_iv {
+            if intervals[j].start < intervals[pick].start
+                || (intervals[j].start == intervals[pick].start && intervals[j].end < intervals[pick].end) {
+                pick = j
+            }
+        }
+        if pick != i {
+            let tmp: SecretInterval = intervals[i]
+            intervals[i] = intervals[pick]
+            intervals[pick] = tmp
+        }
+    }
+    let merged: Vec<SecretInterval> = Vec.new<SecretInterval>()
+    for i: u64 in 0u64..n_iv {
+        let iv: SecretInterval = intervals[i]
+        if merged.len() == 0u64 {
+            merged.push(iv)
+        } else {
+            let last_idx: u64 = merged.len() - 1u64
+            let last: SecretInterval = merged[last_idx]
+            if iv.start <= last.end {
+                if iv.end > last.end {
+                    merged[last_idx] = SecretInterval { start: last.start, end: iv.end }
+                }
+            } else {
+                merged.push(iv)
+            }
+        }
+    }
+    let out: str = ""
+    let pos: u64 = 0u64
+    for i: u64 in 0u64..merged.len() {
+        let iv: SecretInterval = merged[i]
+        if iv.start > pos { out.push(line[pos..iv.start].clone()) }
+        out.push("***")
+        if iv.end > pos { pos = iv.end }
+    }
+    if pos < line.len() { out.push(line[pos..line.len()].clone()) }
+    out
+}
+
+pub fn scrub_log_lines(logs: Vec<str>, values: Vec<mill.env.SecretValue>) -> Vec<str> {
     let out: Vec<str> = Vec.new<str>()
     for line in logs {
-        let cleaned: str = line.clone()
-        for i: u64 in 0u64..ordered.len() {
-            cleaned = cleaned.replace(ordered[i].clone(), "***")
-        }
+        let cleaned: str = redact_overlaps(line, values)
         let bounded: str = if cleaned.len() > MAX_LOG_BYTES {
             cleaned[0u64..MAX_LOG_BYTES].clone()
         } else {
@@ -411,7 +459,6 @@ pub fn scrub_log_lines(logs: Vec<str>, values: Vec<mill.env.SecretValue>) -> Vec
     }
     out
 }
-
 priv fn append_logs(acc: Vec<str>, more: Vec<str>) -> Vec<str> {
     let out: Vec<str> = Vec.new<str>()
     for line in acc {

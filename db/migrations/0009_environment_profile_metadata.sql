@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: FSL-1.1-ALv2
--- Environment profile metadata and ordered secret-reference names (ADR-0025, TRD-05).
+-- Environment profile metadata and ordered secret-reference names (ADR-0026, TRD-05).
 --
 -- Metadata only by schema contract: no profile script content, setup/start logs, transcript,
 -- diff, prompt or secret-value columns. `ref_name` stores worker secret-reference names only

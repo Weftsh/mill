@@ -356,7 +356,9 @@ test "work item env plan validates metadata and drives env runner ordering with 
             assert plan.trusted
             assert plan.profile_source == "default_branch"
             assert plan.cache_key is Option.Some { .. }
-            assert plan.injection_plan == [ "worker:workspace/internal/vercel-ai-gateway" ].to_vec()
+            // Model/token refs are validated on the grant but excluded from the profile's
+            // injection plan (only explicit environment profile refs may be injected).
+            assert plan.injection_plan.len() == 0u64
             assert plan.masked_env.len() == 0u64
         }
         Result.Err { error: _ } => assert false,
@@ -420,6 +422,23 @@ test "work item env plan validates metadata and drives env runner ordering with 
     }
     assert fail_rt.env_cleanup_count == 1u64
     assert fail_rt.env_kill_count == 0u64
+    // Fail-on-call injection lets a second prepare (reconnect rebuild) fail while the first
+    // prepare succeeds; cover that path with the same env runner helper.
+    let rebuild_rt: SpyRuntime = spy_runtime_new(true)
+    rebuild_rt.env_fail_at = "prepare"
+    rebuild_rt.env_fail_call = 2u64
+    match prepare_item_environment(mut rebuild_rt, item.clone()) {
+        EnvPrepareOutcome.Ready { .. } => (),
+        EnvPrepareOutcome.Failed { .. } => assert false,
+    }
+    assert rebuild_rt.env_prepare_calls == 1u64 && rebuild_rt.env_cleanup_count == 0u64
+    match prepare_item_environment(mut rebuild_rt, item.clone()) {
+        EnvPrepareOutcome.Failed { completion: done } => {
+            assert done.outcome == "environment_failed" && done.error_class == "environment_failed"
+        }
+        EnvPrepareOutcome.Ready { .. } => assert false,
+    }
+    assert rebuild_rt.env_prepare_calls == 2u64 && rebuild_rt.env_cleanup_count == 1u64
     let saw_env_start: bool = false
     for ev in fail_rt.events.clone() {
         if ev == "env_start" || ev == "env_healthcheck" { saw_env_start = true }
@@ -494,12 +513,14 @@ test "secret ref union accepts 256-byte names and 64+64 lists and rejects overfl
     assert long_ref.len() == 256u64
     assert mill.worker_job.secret_ref_ok(long_ref.clone())
     let long_item: WorkItem = item.clone()
-    long_item.secret_refs = [ long_ref.clone() ].to_vec()
-    long_item.environment_secret_refs = [ "kms://weft/env" ].to_vec()
+    long_item.secret_refs = [ "worker:workspace/internal/vercel-ai-gateway" ].to_vec()
+    long_item.environment_secret_refs = [ long_ref.clone() ].to_vec()
     match work_item_env_plan(long_item) {
         Result.Ok { value: plan } => {
-            assert plan.injection_plan.len() == 2u64
-            assert plan.injection_plan[1u64] == long_ref
+            assert plan.injection_plan.len() == 1u64
+            assert plan.injection_plan[0u64] == long_ref
+            // Model/token refs never enter the profile injection plan.
+            assert plan.injection_plan[0u64] != "worker:workspace/internal/vercel-ai-gateway"
         }
         Result.Err { error: _ } => assert false,
     }
@@ -523,7 +544,13 @@ test "secret ref union accepts 256-byte names and 64+64 lists and rejects overfl
     both_item.secret_refs = left.clone()
     both_item.environment_secret_refs = right.clone()
     match work_item_env_plan(both_item) {
-        Result.Ok { value: plan } => assert plan.injection_plan.len() == 128u64,
+        Result.Ok { value: plan } => {
+            assert plan.injection_plan.len() == 64u64
+            for r in plan.injection_plan.clone() {
+                assert r.starts_with("kms://weft/ref-right-")
+                assert !r.starts_with("worker:ref-left-")
+            }
+        }
         Result.Err { error: _ } => assert false,
     }
     let one_more: Vec<str> = Vec.new<str>()

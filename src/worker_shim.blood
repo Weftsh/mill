@@ -2,7 +2,7 @@
 namespace mill.worker_shim
 
 // Minimal outbound worker client shim (`mill.worker_shim.main`) for the worker runtime
-// protocol (ADR-0018, ADR-0024, ADR-0025, TRD-04/05). Connects with `http.WsConn.connect`/`connect_with_roots`, sends
+// protocol (ADR-0018, ADR-0024, ADR-0026, TRD-04/05). Connects with `http.WsConn.connect`/`connect_with_roots`, sends
 // hello/heartbeat/claim/ack/start/renew/complete and drives a `WorkerRuntime` trait stub.
 //
 // First slice only: the spy/stub runtime records prepare/start/cancel events and never runs a
@@ -84,6 +84,8 @@ pub struct SpyRuntime {
     pub env_cleanup_count: u64,
     pub env_kill_count: u64,
     pub env_exec_count: u64,
+    pub env_prepare_calls: u64,
+    pub env_fail_call: u64,
 }
 
 pub fn spy_runtime_new(supported: bool) -> SpyRuntime {
@@ -102,6 +104,8 @@ pub fn spy_runtime_new(supported: bool) -> SpyRuntime {
         env_cleanup_count: 0u64,
         env_kill_count: 0u64,
         env_exec_count: 0u64,
+        env_prepare_calls: 0u64,
+        env_fail_call: 0u64,
     }
 }
 
@@ -183,6 +187,15 @@ impl mill.env_runner.Runtime for SpyRuntime {
 
     fn run_prepare(mut r: Self, req: mill.env_runner.StepRequest) -> mill.env_runner.StepResult {
         r.events.push("env_prepare")
+        r.env_prepare_calls += 1u64
+        if r.env_fail_call > 0u64 {
+            if r.env_prepare_calls == r.env_fail_call {
+                return mill.env_runner.StepResult { outcome: mill.env_runner.StepOutcome.Failed,
+                    failing_step_class: "prepare", logs: Vec.new<str>() }
+            }
+            return mill.env_runner.StepResult { outcome: mill.env_runner.StepOutcome.Ok,
+                failing_step_class: "", logs: Vec.new<str>() }
+        }
         spy_env_result(r.clone(), "prepare", Vec.new<str>())
     }
 
@@ -229,20 +242,23 @@ pub fn work_item_env_plan(item: WorkItem) -> Result<mill.env_runner.EnvPlan, mil
         || item.environment_secret_refs.len() > mill.worker_job.MAX_SECRET_REFS {
         return Result.Err { error: mill.env_runner.PlanError.InvalidSecretName }
     }
-    let combined: Vec<str> = Vec.new<str>()
+    // Validate both wire lists (project model refs and environment profile refs) even though
+    // only explicit environment profile refs enter the profile's injection plan. Model/
+    // review/QA token refs stay broker-side and must not be referenceable by a profile before
+    // the real credential broker/sandbox wiring lands (ADR-0002).
     for r in item.secret_refs.clone() {
         if !mill.worker_job.secret_ref_ok(r.clone()) {
             return Result.Err { error: mill.env_runner.PlanError.InvalidSecretName }
         }
-        combined.push(r.clone())
     }
+    let profile_refs: Vec<str> = Vec.new<str>()
     for r in item.environment_secret_refs.clone() {
         if !mill.worker_job.secret_ref_ok(r.clone()) {
             return Result.Err { error: mill.env_runner.PlanError.InvalidSecretName }
         }
-        combined.push(r.clone())
+        profile_refs.push(r.clone())
     }
-    let norm: Vec<str> = match mill.env_runner.normalize_names(combined) {
+    let norm: Vec<str> = match mill.env_runner.normalize_names(profile_refs) {
         Option.Some { value: v } => v,
         Option.None => return Result.Err { error: mill.env_runner.PlanError.InvalidSecretName },
     }
@@ -926,6 +942,7 @@ pub fn main() -> u8 needs {
         Option.Some { value: v } => mut_runtime.env_fail_at = v,
         Option.None => (),
     }
+    mut_runtime.env_fail_call = env_u64("WEFT_WORKER_STUB_ENV_FAIL_PREPARE_CALL", 0u64)
     match std.sys.Env.var("WEFT_WORKER_STUB_ENV_TIMEOUT") {
         Option.Some { value: v } => mut_runtime.env_timeout_at = v,
         Option.None => (),
@@ -1170,34 +1187,85 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                                               }
                                               Option.None => {
                                             if resumed_running {
-                                                // Resumed already-running server job: skip re-prepare
-                                                // and restart runtime locally without lease_start.
-                                                if client_on_prepared(mut mut_state, item.job_id.clone(), item.attempt) {
-                                                    match client_on_started(mut mut_state, item.job_id.clone(), item.attempt, now) {
-                                                        Option.Some { value: started_item } => {
-                                                            let started_ok: bool = runtime.start(started_item.clone())
+                                                // Resumed already-running server job: disconnect cleaned
+                                                // the previous ready environment, so rebuild the
+                                                // workspace + env prepare/services/healthcheck before
+                                                // locally re-starting runtime; never resend lease_start
+                                                // for an already-running server job.
+                                                let prepared: bool = runtime.prepare(item.clone())
+                                                std.sys.Stdio.eprintln(shim_runtime_log(
+                                                    "runtime_prepare", item.job_id.clone(),
+                                                    if prepared { "ok" } else { "failed" }))
+                                                if !prepared {
+                                                    let done: Completion = Completion {
+                                                        outcome: "failed", error_class: "sandbox_failed" }
+                                                    if client_on_completing(
+                                                        mut mut_state, item.job_id.clone(), item.attempt, done.clone()) {
+                                                        let frame: mill.worker.LeaseComplete = mill.worker.LeaseComplete {
+                                                            v: mill.worker.PROTOCOL_VERSION, r#type: "lease_complete",
+                                                            worker_id: cfg.worker_id.clone(), connection_epoch: mut_state.connection_epoch,
+                                                            job_id: item.job_id.clone(), attempt: item.attempt,
+                                                            outcome: done.outcome.clone(), error_class: done.error_class.clone(),
+                                                        }
+                                                        if !send_json(mut conn, frame) { connected = false }
+                                                    }
+                                                } else {
+                                                    match prepare_item_environment(mut runtime, item.clone()) {
+                                                        EnvPrepareOutcome.Failed { completion: env_done } => {
                                                             std.sys.Stdio.eprintln(shim_runtime_log(
-                                                                "runtime_start", started_item.job_id.clone(),
-                                                                if started_ok { "ok" } else { "failed" }))
-                                                            if !started_ok {
-                                                                let done: Completion = Completion {
-                                                                    outcome: "failed", error_class: "runtime_error" }
-                                                                if client_on_completing(
-                                                                    mut mut_state, started_item.job_id.clone(),
-                                                                    started_item.attempt, done.clone()) {
-                                                                    cleanup_env_for_lease(mut runtime, mut mut_state,
-                                                                        started_item.job_id.clone(), started_item.attempt)
-                                                                    let frame: mill.worker.LeaseComplete = mill.worker.LeaseComplete {
-                                                                        v: mill.worker.PROTOCOL_VERSION, r#type: "lease_complete",
-                                                                        worker_id: cfg.worker_id.clone(), connection_epoch: mut_state.connection_epoch,
-                                                                        job_id: started_item.job_id.clone(), attempt: started_item.attempt,
-                                                                        outcome: done.outcome.clone(), error_class: done.error_class.clone(),
-                                                                    }
-                                                                    if !send_json(mut conn, frame) { connected = false }
+                                                                "env_prepare", item.job_id.clone(),
+                                                                if env_done.error_class == "environment_failed" { "failed" } else { "cancelled" }))
+                                                            if client_on_completing(
+                                                                mut mut_state, item.job_id.clone(), item.attempt, env_done.clone()) {
+                                                                let frame: mill.worker.LeaseComplete = mill.worker.LeaseComplete {
+                                                                    v: mill.worker.PROTOCOL_VERSION, r#type: "lease_complete",
+                                                                    worker_id: cfg.worker_id.clone(), connection_epoch: mut_state.connection_epoch,
+                                                                    job_id: item.job_id.clone(), attempt: item.attempt,
+                                                                    outcome: env_done.outcome.clone(), error_class: env_done.error_class.clone(),
                                                                 }
+                                                                if !send_json(mut conn, frame) { connected = false }
                                                             }
                                                         }
-                                                        Option.None => (),
+                                                        EnvPrepareOutcome.Ready { lifecycle } => {
+                                                            std.sys.Stdio.eprintln(shim_runtime_log(
+                                                                "env_prepare", item.job_id.clone(), "ok"))
+                                                            if client_on_prepared(mut mut_state, item.job_id.clone(), item.attempt) {
+                                                                let _ = client_set_env_lifecycle(mut mut_state,
+                                                                    item.job_id.clone(), item.attempt, lifecycle)
+                                                                match client_on_started(mut mut_state, item.job_id.clone(), item.attempt, now) {
+                                                                    Option.Some { value: started_item } => {
+                                                                        let started_ok: bool = runtime.start(started_item.clone())
+                                                                        std.sys.Stdio.eprintln(shim_runtime_log(
+                                                                            "runtime_start", started_item.job_id.clone(),
+                                                                            if started_ok { "ok" } else { "failed" }))
+                                                                        if !started_ok {
+                                                                            let done: Completion = Completion {
+                                                                                outcome: "failed", error_class: "runtime_error" }
+                                                                            if client_on_completing(
+                                                                                mut mut_state, started_item.job_id.clone(),
+                                                                                started_item.attempt, done.clone()) {
+                                                                                cleanup_env_for_lease(mut runtime, mut mut_state,
+                                                                                    started_item.job_id.clone(), started_item.attempt)
+                                                                                let frame: mill.worker.LeaseComplete = mill.worker.LeaseComplete {
+                                                                                    v: mill.worker.PROTOCOL_VERSION, r#type: "lease_complete",
+                                                                                    worker_id: cfg.worker_id.clone(), connection_epoch: mut_state.connection_epoch,
+                                                                                    job_id: started_item.job_id.clone(), attempt: started_item.attempt,
+                                                                                    outcome: done.outcome.clone(), error_class: done.error_class.clone(),
+                                                                                }
+                                                                                if !send_json(mut conn, frame) { connected = false }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    Option.None => {
+                                                                        cleanup_env_for_lease(mut runtime, mut mut_state,
+                                                                            item.job_id.clone(), item.attempt)
+                                                                    }
+                                                                }
+                                                            } else {
+                                                                let _ = mill.env_runner.cleanup_after_ready(mut runtime,
+                                                                    item.job_id.clone(), item.attempt, lifecycle)
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             } else {

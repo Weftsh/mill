@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 namespace mill.env_runner
 
-// Offline verification for the environment-profile runner slice (ADR-0025, TRD-05,
+// Offline verification for the environment-profile runner slice (ADR-0026, TRD-05,
 // INV-ENV-1..4). Uses the pure `mill.env` layering/resolution core and the test-only
 // `FakeRuntime`. Live worker/gateway behavior is exercised by scripts/testing/postgres_worker.py.
 
@@ -605,7 +605,7 @@ test "cache key is computed only for trusted profiles and isolates every cache d
     }
 }
 
-test "log scrubber replaces longest secrets first so prefix overlaps leave no remainder" {
+test "log scrubber redacts arbitrary overlapping and partial-overlap secrets without suffixes" {
     let short: mill.env.SecretValue = mill.env.SecretValue {
         name: "secret-ref://workspace/short",
         value: "runner-prefix-secret",
@@ -625,6 +625,35 @@ test "log scrubber replaces longest secrets first so prefix overlaps leave no re
         assert !line.contains("runner-prefix-secret")
         assert !line.contains("with-long-suffix")
         assert line.contains("***")
+    }
+    // Partially overlapping secrets (neither is a prefix of the other): merging their
+    // occurrence intervals must redact the whole union, leaving no suffix.
+    let left: mill.env.SecretValue = mill.env.SecretValue {
+        name: "secret-ref://workspace/left",
+        value: "abc123XYZ789",
+    }
+    let right: mill.env.SecretValue = mill.env.SecretValue {
+        name: "secret-ref://workspace/right",
+        value: "XYZ789tail",
+    }
+    let overlap_logs: Vec<str> = [
+        "s=abc123XYZ789tail",
+        "prefix abc123XYZ789tail suffix",
+        "repeat abc123XYZ789tail and abc123XYZ789tail",
+        "left-only abc123XYZ789",
+        "right-only XYZ789tail",
+    ].to_vec()
+    let overlap_out: Vec<str> = scrub_log_lines(overlap_logs, [left, right].to_vec())
+    assert overlap_out.len() == 5u64
+    assert overlap_out[0u64] == "s=***"
+    assert overlap_out[1u64] == "prefix *** suffix"
+    assert overlap_out[2u64] == "repeat *** and ***"
+    assert overlap_out[3u64] == "left-only ***"
+    assert overlap_out[4u64] == "right-only ***"
+    for line in overlap_out.clone() {
+        assert !line.contains("tail")
+        assert !line.contains("abc123")
+        assert !line.contains("XYZ789")
     }
 }
 

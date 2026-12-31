@@ -151,7 +151,7 @@ worker_job 5, worker_store 2, worker_gateway 3, worker_shim 10, worker_it 1), ch
 self-tests, merge guard 116 tests; no new `.Proved` claim. Live Postgres:
 `scripts/testing/postgres_schema.py` 26 checks (33 tables, 382 required columns,
 worker job payload chain/job/lease constraints, indices and column-name guard);
-`scripts/testing/postgres_worker.py` 154 checks (the original 100 updated for v2 metadata
+`scripts/testing/postgres_worker.py` 157 checks (the original 100 updated for v2 metadata
 fixtures plus 33 new checks covering exact lease_granted payload/keys/bounds including a
 `kms://` ref, PR head_sha schema requirement, v1 rejection close 1002, lease_none reasons,
 script empty chain vs model empty/duplicate/unknown-capability/secret-shaped chain

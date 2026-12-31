@@ -1898,11 +1898,25 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 )
                 prep_count = resume_log.count("event=runtime_prepare job=job_shim_resume result=ok")
                 start_count = resume_log.count("event=runtime_start job=job_shim_resume result=ok")
+                env_prep_count = resume_log.count("event=env_prepare job=job_shim_resume result=ok")
+                env_cleanup_count = resume_log.count("event=env_cleanup job=job_shim_resume result=ok")
+                idx_drop = resume_log.find("event=disconnect")
+                idx_prep2 = resume_log.find("event=runtime_prepare job=job_shim_resume result=ok", idx_drop + 1)
+                idx_env2 = resume_log.find("event=env_prepare job=job_shim_resume result=ok", idx_prep2 + 1)
+                idx_start2 = resume_log.find("event=runtime_start job=job_shim_resume result=ok", idx_env2 + 1)
+                idx_cleanup_first = resume_log.find("event=env_cleanup job=job_shim_resume result=ok")
                 record(
-                    prep_count == 1 and start_count == 2
+                    prep_count == 2 and start_count == 2 and env_prep_count == 2
+                    and env_cleanup_count == 2
                     and "event=disconnect" in resume_log and "event=connect result=ok" in resume_log,
-                    "shim resumed running lease skips re-prepare and restarts runtime locally once",
-                    f"prepare={prep_count} start={start_count}",
+                    "shim resumed running lease rebuilds workspace/env and restarts runtime once",
+                    f"prepare={prep_count} env={env_prep_count} start={start_count} cleanup={env_cleanup_count}",
+                )
+                record(
+                    idx_drop > 0 and idx_cleanup_first >= 0 and idx_cleanup_first < idx_drop
+                    and idx_prep2 > idx_drop and idx_env2 > idx_prep2 and idx_start2 > idx_env2,
+                    "reconnect order is disconnect cleanup -> workspace prepare -> env prepare/healthcheck -> runtime start",
+                    f"drop={idx_drop} prep2={idx_prep2} env2={idx_env2} start2={idx_start2}",
                 )
             except Exception as exc:  # noqa: BLE001
                 record(False, "shim live reconnect resumes running lease after TCP drop", str(exc))
@@ -1916,19 +1930,124 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                         pass
                 resume_proxy.close()
 
+            # Failure on reconnect rebuild: initial env prepare succeeds and server starts the
+            # job, TCP drop cleans up and reconnects, second prepare fails -> environment_failed
+            # completion with no runtime_start after reconnect and slot/reservation cleanup.
+            rebuild_proxy = TcpDropProxy(port)
+            rebuild_proc: subprocess.Popen[str] | None = None
+            try:
+                proxy_port = rebuild_proxy.start()
+                seed_job("job_shim_envrebuild", queued_offset=15, provider="stub-provider", model="stub-model",
+                         budget_reserve_micro_usd=175)
+                rebuild_env = os.environ.copy()
+                for key in list(rebuild_env):
+                    if key.startswith("WEFT_"):
+                        rebuild_env.pop(key, None)
+                rebuild_env.update({
+                    "WEFT_WORKER_URL": f"ws://{HOST}:{proxy_port}/worker/ws",
+                    "WEFT_WORKER_SERVER_ID": "srv_resume",
+                    "WEFT_WORKER_CREDENTIAL": CRED_RESUME,
+                    "WEFT_WORKER_ID": "worker-env-rebuild",
+                    "WEFT_WORKER_VERSION": "0.1.0",
+                    "WEFT_WORKER_OPENCODE_IMAGE": "ghcr.io/example/opencode@sha256:abc",
+                    "WEFT_WORKER_RUNTIME_SUPPORTED": "1",
+                    "WEFT_DEV_LOCAL": "1",
+                    "WEFT_WORKER_HEARTBEAT_SECS": "1",
+                    "WEFT_WORKER_RENEW_SECS": "1",
+                    "WEFT_WORKER_STUB_COMPLETE_AFTER_SECS": "6",
+                    "WEFT_WORKER_STUB_ENV_FAIL": "prepare",
+                    "WEFT_WORKER_STUB_ENV_FAIL_PREPARE_CALL": "2",
+                })
+                rebuild_proc = subprocess.Popen([str(shim_bin)], cwd=str(ROOT), env=rebuild_env, text=True,
+                                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                rebuild_running = False
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    if (scalar("SELECT state FROM job WHERE id = 'job_shim_envrebuild';") == "running"
+                            and scalar("SELECT count(*) FROM lease WHERE job_id = 'job_shim_envrebuild' AND state = 'active';") == "1"
+                            and scalar("SELECT leased_slots FROM server WHERE id = 'srv_resume';") == "1"):
+                        rebuild_running = True
+                        break
+                    if rebuild_proc.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                if rebuild_running:
+                    rebuild_proxy.drop_all()
+                failed_seen = False
+                deadline = time.monotonic() + 12.0
+                while time.monotonic() < deadline:
+                    if scalar("SELECT state FROM job WHERE id = 'job_shim_envrebuild';") == "environment_failed":
+                        failed_seen = True
+                        break
+                    if rebuild_proc.poll() is not None:
+                        break
+                    time.sleep(0.1)
+                time.sleep(0.2)
+                if rebuild_proc.poll() is None:
+                    rebuild_proc.kill()
+                rebuild_out, rebuild_err = rebuild_proc.communicate(timeout=5)
+                rebuild_log = (rebuild_out or "") + (rebuild_err or "")
+                child_logs.append("[shim-env-rebuild]\n" + rebuild_log)
+                rebuild_proc = None
+                rb_state = scalar(
+                    "SELECT state || ':' || coalesce(error_class, '') FROM job WHERE id = 'job_shim_envrebuild';"
+                )
+                rb_attempt = scalar(
+                    "SELECT state || ':' || coalesce(error_class, '') FROM job_attempt "
+                    "WHERE job_id = 'job_shim_envrebuild' AND attempt = 1;"
+                )
+                rb_res = scalar(
+                    "SELECT state || ':' || remaining_micro_usd FROM budget_reservation "
+                    "WHERE workspace_id = 'ws_a' AND job_id = 'job_shim_envrebuild' ORDER BY id DESC LIMIT 1;"
+                )
+                record(
+                    rebuild_running and failed_seen
+                    and rb_state == "environment_failed:environment_failed"
+                    and rb_attempt == "environment_failed:environment_failed"
+                    and scalar("SELECT state FROM lease WHERE job_id = 'job_shim_envrebuild' AND attempt = 1;") == "released"
+                    and scalar("SELECT leased_slots FROM server WHERE id = 'srv_resume';") == "0"
+                    and rb_res == "closed:0",
+                    "environment failure on reconnect rebuild completes environment_failed and cleans slot/reservation",
+                    f"running={rebuild_running} failed={failed_seen} state={rb_state} attempt={rb_attempt} res={rb_res}",
+                )
+                rb_drop = rebuild_log.find("event=disconnect")
+                rb_prep2 = rebuild_log.find("event=runtime_prepare job=job_shim_envrebuild result=ok", rb_drop + 1)
+                rb_env_fail = rebuild_log.find("event=env_prepare job=job_shim_envrebuild result=failed", rb_prep2 + 1)
+                rb_start1 = rebuild_log.find("event=runtime_start job=job_shim_envrebuild result=ok")
+                rb_start2 = rebuild_log.find("event=runtime_start job=job_shim_envrebuild result=ok", rb_start1 + 1)
+                record(
+                    rb_drop > 0 and rb_start1 >= 0 and rb_start1 < rb_drop
+                    and rb_prep2 > rb_drop and rb_env_fail > rb_prep2
+                    and rb_start2 < 0
+                    and rebuild_log.count("event=runtime_start job=job_shim_envrebuild result=ok") == 1
+                    and rebuild_log.count("event=env_prepare job=job_shim_envrebuild result=failed") == 1,
+                    "failed rebuild prepares workspace then fails env before runtime start after disconnect",
+                    f"drop={rb_drop} prep2={rb_prep2} env_fail={rb_env_fail} start1={rb_start1} start2={rb_start2}",
+                )
+            except Exception as exc:  # noqa: BLE001
+                record(False, "environment failure on reconnect rebuild completes environment_failed", str(exc))
+            finally:
+                if rebuild_proc is not None and rebuild_proc.poll() is None:
+                    rebuild_proc.kill()
+                    try:
+                        rebuild_proc.communicate(timeout=3)
+                    except Exception:  # noqa: BLE001
+                        pass
+                rebuild_proxy.close()
+
             # Window A: server applied lease_start (job running) but lease_started reply is
             # swallowed and the link drops; resume must locally start without resending start.
             run_shim_drop_case(
                 "drop_lost_lease_started", shim_bin, port,
                 "job_shim_drop_started", "job_shim_drop_started_next", "worker-resume-a",
-                '"lease_started"', "before", 1, 1,
+                '"lease_started"', "before", 2, 1,
             )
             # Window B: first drop while running, then swallow the resume lease_acked reply and
             # drop again; resume must still complete with one prepare/start per connection segment.
             run_shim_drop_case(
                 "second_drop_before_lease_acked", shim_bin, port,
                 "job_shim_drop_acked", "job_shim_drop_acked_next", "worker-resume-b",
-                '"lease_acked"', "after_running", 1, 2,
+                '"lease_acked"', "after_running", 2, 2,
             )
 
             # --- Injected store_unavailable (one failed DB transaction) ---
@@ -1964,7 +2083,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 "renew", "lease",
                 "NEW.job_id = 'job_shim_fault_renew' AND NEW.attempt = 1 "
                 "AND NEW.expires_at IS DISTINCT FROM OLD.expires_at",
-                1, 2, complete_after_secs=3,
+                2, 2, complete_after_secs=3,
             )
 
             # --- Expiry vs lease_complete concurrency (server->job->lease; no deadlock) ---
@@ -2758,7 +2877,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             )
             ws_cr.close()
 
-            # --- Environment profile metadata v3 + worker env runner (ADR-0025) ---
+            # --- Environment profile metadata v3 + worker env runner (ADR-0026) ---
             # Metadata-only claim fields: trusted default-branch profile, ordered/sorted secret
             # names, PR-head approval binding/fallback, untrusted/absent/incoherent fail-closed,
             # invalid profile hash/ref fail-closed, environment_failed completion from an acked

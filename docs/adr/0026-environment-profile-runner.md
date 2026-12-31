@@ -77,10 +77,16 @@ boundaries until the real rootless sandbox/OpenCode adapter and credential broke
   step/value/key bounds, secret-shaped literal rejection, trust/source coherence, untrusted
   profile secrets rejected, explicit last-wins env layering through `mill.env.resolve_env`,
   injection-plan/available-name validation and fail-closed `mill.env.resolve_for_job`
-  resolution (validated reference names up to 256 bytes and a combined injection-plan union
-  of up to 128 names from the two 64-name lists); it exposes masked rendering
-  (`render_masked`) and computes `cache_key` only for trusted profiles. Log scrubbing replaces
-  longest secret values first so overlapping prefixes cannot leave part of a longer value. A `Runtime` trait (`create_workspace`, `run_prepare`, `run_start`,
+  resolution (validated reference names up to 256 bytes and env-runner support for a
+  combined injection-plan union up to 128 names from the two 64-name lists); it exposes
+  masked rendering (`render_masked`) and computes `cache_key` only for trusted profiles. Log
+  scrubbing collects all occurrences of every secret as byte intervals, merges overlapping/
+  adjacent intervals and redacts each merged span with `***`, so arbitrary partial overlaps
+  (for example `abc123XYZ789` and `XYZ789tail`) leave no suffix. The shim's
+  `work_item_env_plan` validates both wire lists but puts only explicit
+  `environment_secret_refs` in the profile injection plan; model/review/QA token
+  `secret_refs` stay excluded from profile injection until the real credential broker/sandbox
+  wiring lands (ADR-0002). A `Runtime` trait (`create_workspace`, `run_prepare`, `run_start`,
   `check_health`, `cleanup`, `exec`, `kill`) is implemented by test-only `FakeRuntime`
   (ordered events, failure/timeout/cancel injection, cleanup/kill/exec counters). The
   orchestrator drives `mill.env.Lifecycle`/`advance` through workspace → prepare →
@@ -105,9 +111,12 @@ boundaries until the real rootless sandbox/OpenCode adapter and credential broke
   `cleanup_after_ready`/runtime cleanup exactly once on successful completion, stage start
   failure, lease loss (renew lost/lease_lost/invalid_state), local deadline timeout and
   disconnect (never before healthcheck/start) and logs `env_cleanup` metadata only; a resumed
-  already-running lease skips re-prepare and restarts locally without `lease_start`, while a
-  resumed acked/leased lease prepares and runs the environment before start; pending
-  completion retry/resume semantics are preserved and logs contain no secret refs/values. The shim profile is explicit and empty because profile
+  already-running lease re-runs workspace/sandbox prepare and the full env runner
+  (prepare/services/start/healthcheck) before local `runtime.start` without resending
+  `lease_start`; rebuild failure/timeout/cancel completes `environment_failed`/`cancelled`
+  with cleanup and no runtime start, while a resumed acked/leased lease prepares and runs the
+  environment before start; pending completion retry/resume semantics are preserved and logs
+  contain no secret refs/values. The shim profile is explicit and empty because profile
   script content is not stored in this slice; real worker checkout/default-branch fetch and
   secret value resolution remain pending.
 - **Tests/evidence:** offline Blood 407 tests (new `env_runner_verify` 18 tests,
@@ -115,7 +124,7 @@ boundaries until the real rootless sandbox/OpenCode adapter and credential broke
   updated), `postgres_schema.py` 26 checks (33 tables, 382 required columns, 401 scanned
   columns; legacy 0008->0009 upgrade/backfill normalization, environment metadata
   coherence/trust/approval/`pr_from_fork`, secret-ref grammar, composite FK/cascade), and
-  `postgres_worker.py` 154 checks (154 v2-era updated to v3 + 21 new: default-branch
+  `postgres_worker.py` 157 checks (133 v2-era updated to v3 + 24 new: default-branch
   source/trust/approval/ordered sorted env refs including a 256-byte ref, approved PR-head
   empty env secrets, same-repo PR profile refs, fork PR and unknown-fork PR empty profile
   refs, fork PR-head fallback empty profile, untrusted/mismatched approval/untrusted
@@ -123,8 +132,10 @@ boundaries until the real rootless sandbox/OpenCode adapter and credential broke
   invalid stored ref `lease_none empty` with zero mutation/no wire leak,
   `environment_failed` completion from acked-not-started with
   slot/reservation/no-start/no-model/idempotency, live shim ordering + env prepare/timeout/
-  cancel failure cleanup and success cleanup once, legacy 0008->0009 upgrade, metadata-only
-  schema contract).
+  cancel failure cleanup and success cleanup once, live TCP-drop resume rebuild ordering
+  (disconnect cleanup -> workspace prepare -> env prepare/healthcheck -> runtime start, no
+  lease_start) plus failure-on-rebuild environment_failed cleanup, partial-overlap scrub
+  regression, legacy 0008->0009 upgrade, metadata-only schema contract).
 
 ## Consequence / limitations
 
