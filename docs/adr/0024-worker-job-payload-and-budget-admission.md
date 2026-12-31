@@ -139,7 +139,7 @@ harnesses apply all available migrations in sorted order, preserving GitHub App 
 
 ## Verification
 
-`./scripts/gates.sh`: Blood `check`, `lint`, `test --frozen` 370 tests (worker 5,
+`./scripts/gates.sh`: Blood `check`, `lint`, `test --frozen` 377 tests (worker 5,
 worker_job 4, worker_store 2, worker_gateway 3, worker_shim 6, worker_it 1), checker 85
 self-tests, merge guard 116 tests; no new `.Proved` claim. Live Postgres:
 `scripts/testing/postgres_schema.py` 25 checks (32 tables, 370 required columns,

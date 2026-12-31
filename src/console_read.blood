@@ -16,6 +16,7 @@ pub const SERVERS_PATTERN: str = "/api/workspaces/{id}/servers"
 pub const USAGE_PATTERN: str = "/api/workspaces/{id}/usage"
 pub const OVERVIEW_PATTERN: str = "/api/workspaces/{id}/overview"
 pub const BUDGETS_PATTERN: str = "/api/workspaces/{id}/budgets"
+pub const RELEASES_PATTERN: str = "/api/workspaces/{id}/releases"
 
 pub const MAX_ID_LEN: u64 = 128u64
 pub const MAX_QUERY_BYTES: u64 = 2048u64
@@ -23,6 +24,10 @@ pub const DEFAULT_JOBS_LIMIT: u64 = 50u64
 pub const MIN_JOBS_LIMIT: u64 = 1u64
 pub const MAX_JOBS_LIMIT: u64 = 200u64
 pub const MAX_USAGE_BREAKDOWN: u64 = 200u64
+pub const DEFAULT_RELEASES_LIMIT: u64 = 50u64
+pub const MIN_RELEASES_LIMIT: u64 = 1u64
+pub const MAX_RELEASES_LIMIT: u64 = 200u64
+pub const MAX_SERVER_RELEASES: u64 = 200u64
 pub const MAX_DECIMAL_DIGITS: u64 = 38u64
 pub const MAX_FREE_TEXT_CHARS: u64 = 4096u64
 pub const MAX_FREE_TEXT_BYTES: u64 = MAX_FREE_TEXT_CHARS * 4u64
@@ -39,6 +44,7 @@ pub enum QueryReject {
     InvalidLimit,
     InvalidDate,
     InvalidDateRange,
+    InvalidChannel,
 }
 
 @derive(Eq, Show)
@@ -58,6 +64,12 @@ pub struct UsageQuery {
 @derive(Eq, Show)
 pub struct BudgetsQuery {
     pub project_id: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct ReleasesQuery {
+    pub channel: Option<str>,
+    pub limit: u64,
 }
 
 @derive(Eq, Show, std.Json)
@@ -196,6 +208,50 @@ pub struct BudgetsResponse {
     pub workspace_id: str,
     pub project_id: Option<str>,
     pub budgets: Vec<BudgetView>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReleaseView {
+    pub id: str,
+    pub version: str,
+    pub channel: str,
+    pub manifest_sha256: str,
+    pub opencode_image: str,
+    pub worker_version: str,
+    pub min_compatible_version: Option<str>,
+    pub published_at: Option<str>,
+    pub created_at: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ServerReleaseView {
+    pub server_id: str,
+    pub server_name: str,
+    pub release_id: str,
+    pub release_version: str,
+    pub channel: str,
+    pub delivery_mode: str,
+    pub status: str,
+    pub current_version: Option<str>,
+    pub previous_version: Option<str>,
+    pub offered_at: Option<str>,
+    pub staged_at: Option<str>,
+    pub activated_at: Option<str>,
+    pub failed_at: Option<str>,
+    pub error_class: Option<str>,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReleasesResponse {
+    pub workspace_id: str,
+    pub channel: Option<str>,
+    pub limit: u64,
+    pub releases: Vec<ReleaseView>,
+    pub server_releases: Vec<ServerReleaseView>,
+    pub server_releases_limit: u64,
+    pub server_releases_truncated: bool,
 }
 
 @derive(Eq, Show, std.Json)
@@ -353,6 +409,21 @@ pub fn delivery_mode_ok(value: str) -> bool {
     value == "automatic" || value == "approve"
 }
 
+pub fn release_status_ok(value: str) -> bool {
+    value == "pending" || value == "offered" || value == "staged" || value == "active"
+        || value == "previous" || value == "failed" || value == "rolled_back"
+}
+
+pub fn sha256_hex_ok(value: str) -> bool {
+    if value.len() != 64u64 { return false }
+    for i: u64 in 0u64..64u64 {
+        let b: u8 = value.byte(i)
+        let digit: bool = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !digit { return false }
+    }
+    true
+}
+
 priv fn unicode_space(cp: u32) -> bool {
     cp == 0xa0u32 || cp == 0x1680u32 || (cp >= 0x2000u32 && cp <= 0x200au32)
         || cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x202fu32 || cp == 0x205fu32
@@ -434,6 +505,19 @@ pub fn parse_jobs_limit(value: str) -> Option<u64> {
     match parse_u64_digits(value) {
         Option.Some { value: parsed } => {
             if parsed >= MIN_JOBS_LIMIT && parsed <= MAX_JOBS_LIMIT {
+                Option.Some { value: parsed }
+            } else {
+                Option.None
+            }
+        }
+        Option.None => Option.None,
+    }
+}
+
+pub fn parse_releases_limit(value: str) -> Option<u64> {
+    match parse_u64_digits(value) {
+        Option.Some { value: parsed } => {
+            if parsed >= MIN_RELEASES_LIMIT && parsed <= MAX_RELEASES_LIMIT {
                 Option.Some { value: parsed }
             } else {
                 Option.None
@@ -625,6 +709,44 @@ pub fn parse_budgets_query(raw: str) -> Result<BudgetsQuery, QueryReject> {
 /// keys (including empty duplicates) and other empty keys still fail with 400.
 pub fn parse_budgets_page_query(raw: str) -> Result<BudgetsQuery, QueryReject> {
     parse_budgets_query_with(raw, true)
+}
+
+fn parse_releases_query_with(raw: str, allow_empty: bool) -> Result<ReleasesQuery, QueryReject> {
+    let pairs: Vec<(str, str)> = parse_pairs(raw, allow_empty)?
+    let channel: Option<str> = Option.None
+    let limit: u64 = DEFAULT_RELEASES_LIMIT
+    let seen_channel: bool = false
+    let seen_limit: bool = false
+    for (key, value) in pairs {
+        if key == "channel" {
+            if seen_channel { return Result.Err { error: QueryReject.DuplicateParam } }
+            seen_channel = true
+            if allow_empty && value.len() == 0u64 { continue }
+            if !channel_ok(value.clone()) { return Result.Err { error: QueryReject.InvalidChannel } }
+            channel = Option.Some { value: value.clone() }
+        } else if key == "limit" {
+            if seen_limit { return Result.Err { error: QueryReject.DuplicateParam } }
+            seen_limit = true
+            if allow_empty && value.len() == 0u64 { continue }
+            match parse_releases_limit(value.clone()) {
+                Option.Some { value: parsed } => limit = parsed,
+                Option.None => return Result.Err { error: QueryReject.InvalidLimit },
+            }
+        } else {
+            return Result.Err { error: QueryReject.UnknownParam }
+        }
+    }
+    Result.Ok { value: ReleasesQuery { channel: channel, limit: limit } }
+}
+
+pub fn parse_releases_query(raw: str) -> Result<ReleasesQuery, QueryReject> {
+    parse_releases_query_with(raw, false)
+}
+
+/// HTML releases page parser: strict like the API except empty values for the page's filter keys
+/// (`channel`, `limit`) are treated as absent so no-JS submissions render defaults/all results.
+pub fn parse_releases_page_query(raw: str) -> Result<ReleasesQuery, QueryReject> {
+    parse_releases_query_with(raw, true)
 }
 
 pub fn repo_view_ok(value: RepoView) -> bool {
@@ -866,4 +988,99 @@ pub fn overview_response_ok(value: OverviewResponse) -> bool {
         total += row.count
     }
     total == value.jobs_total
+}
+
+pub fn release_view_ok(value: ReleaseView) -> bool {
+    id_ok(value.id) && text_ok(value.version, 128u64) && channel_ok(value.channel)
+        && sha256_hex_ok(value.manifest_sha256)
+        && text_ok(value.opencode_image, MAX_FREE_TEXT_CHARS)
+        && text_ok(value.worker_version, MAX_FREE_TEXT_CHARS)
+        && optional_text_ok(value.min_compatible_version, 128u64)
+        && optional_timestamp_ok(value.published_at)
+        && timestamp_ok(value.created_at)
+}
+
+pub fn server_release_view_ok(value: ServerReleaseView) -> bool {
+    id_ok(value.server_id) && text_ok(value.server_name, 200u64)
+        && id_ok(value.release_id) && text_ok(value.release_version, 128u64)
+        && channel_ok(value.channel) && delivery_mode_ok(value.delivery_mode)
+        && release_status_ok(value.status)
+        && optional_text_ok(value.current_version, MAX_FREE_TEXT_CHARS)
+        && optional_text_ok(value.previous_version, MAX_FREE_TEXT_CHARS)
+        && optional_timestamp_ok(value.offered_at)
+        && optional_timestamp_ok(value.staged_at)
+        && optional_timestamp_ok(value.activated_at)
+        && optional_timestamp_ok(value.failed_at)
+        && optional_text_ok(value.error_class, MAX_FREE_TEXT_CHARS)
+        && timestamp_ok(value.created_at) && timestamp_ok(value.updated_at)
+}
+
+priv fn release_order_ok(row: ReleaseView, prev_published: Option<str>, prev_created: str, prev_id: str) -> bool {
+    let created_ok: bool = row.created_at < prev_created
+        || (row.created_at == prev_created && row.id > prev_id)
+    match (prev_published, row.published_at.clone()) {
+        (Option.Some { value: prev }, Option.Some { value: current }) => {
+            if current < prev { true }
+            else if current == prev { created_ok }
+            else { false }
+        }
+        (Option.Some { value: _ }, Option.None) => true,
+        (Option.None, Option.None) => created_ok,
+        (Option.None, Option.Some { value: _ }) => false,
+    }
+}
+
+pub fn releases_response_ok(value: ReleasesResponse) -> bool {
+    if !id_ok(value.workspace_id) { return false }
+    match value.channel {
+        Option.Some { value: channel } => if !channel_ok(channel) { return false },
+        Option.None => (),
+    }
+    if value.limit < MIN_RELEASES_LIMIT || value.limit > MAX_RELEASES_LIMIT { return false }
+    if value.releases.len() > value.limit { return false }
+    let prev_published: Option<str> = Option.None
+    let prev_created: str = ""
+    let prev_id: str = ""
+    for i: u64 in 0u64..value.releases.len() {
+        let row = value.releases[i]
+        if !release_view_ok(row) { return false }
+        match value.channel {
+            Option.Some { value: channel } => if row.channel != channel { return false },
+            Option.None => (),
+        }
+        if i > 0u64 {
+            if !release_order_ok(row, prev_published.clone(), prev_created.clone(), prev_id.clone()) {
+                return false
+            }
+        }
+        prev_published = row.published_at.clone()
+        prev_created = row.created_at.clone()
+        prev_id = row.id.clone()
+    }
+    if value.server_releases_limit != MAX_SERVER_RELEASES { return false }
+    if value.server_releases.len() > MAX_SERVER_RELEASES { return false }
+    if value.server_releases_truncated && value.server_releases.len() != MAX_SERVER_RELEASES {
+        return false
+    }
+    let prev_server: str = ""
+    let prev_release_created: str = ""
+    let prev_release_id: str = ""
+    for i: u64 in 0u64..value.server_releases.len() {
+        let row = value.server_releases[i]
+        if !server_release_view_ok(row) { return false }
+        match value.channel {
+            Option.Some { value: channel } => if row.channel != channel { return false },
+            Option.None => (),
+        }
+        if i > 0u64 {
+            let ordered: bool = row.server_id > prev_server
+                || (row.server_id == prev_server && (row.created_at < prev_release_created
+                    || (row.created_at == prev_release_created && row.release_id >= prev_release_id)))
+            if !ordered { return false }
+        }
+        prev_server = row.server_id.clone()
+        prev_release_created = row.created_at.clone()
+        prev_release_id = row.release_id.clone()
+    }
+    true
 }
