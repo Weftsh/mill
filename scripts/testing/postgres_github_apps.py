@@ -736,6 +736,7 @@ def main() -> int:
                 "name": f"weft-factory-{role}",
                 "url": service_origin,
                 "redirect_url": f"{service_origin}/github/apps/callback",
+                "setup_url": f"{service_origin}/api/github/apps/install/callback",
                 "public": False,
                 "default_permissions": expected_manifest_permissions[role],
             }
@@ -775,6 +776,26 @@ def main() -> int:
         record(secret_rejected and role_row_count("ws_self", "review") == 0, "register rejects secret-bearing/unknown/PEM fields before DB write")
         status, _, _, raw = put_json(owner, "ws_self", "review", {"app_id": 0, "app_slug": "bad slug", "signing_key_ref": SENTINEL_PEM})
         record(status == 400 and json_obj(raw) == {"error": "bad_request"}, "register rejects invalid app id/slug/PEM ref with 400")
+        secret_ref_shapes = [
+            "secret-ref://ghp_placeholder",
+            "kms://eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig",
+            "kms://-----BEGINPRIVATEKEY-----",
+            "kms://arn:aws:kms:us-east-1:123456789012:key/abc",
+            "kms://weft/../build",
+            SENTINEL_PEM,
+        ]
+        secret_ref_rejected = True
+        for bad_ref in secret_ref_shapes:
+            for field in ("signing_key_ref", "webhook_secret_ref"):
+                payload = {
+                    "app_id": 299,
+                    "app_slug": "self-host-review",
+                    "signing_key_ref": "kms://self/review",
+                }
+                payload[field] = bad_ref
+                status, _, _, raw = put_json(owner, "ws_self", "review", payload)
+                secret_ref_rejected = secret_ref_rejected and status == 400 and json_obj(raw) == {"error": "bad_request"}
+        record(secret_ref_rejected and role_row_count("ws_self", "review") == 0, "register rejects secret-shaped/PEM/JWT/GitHub-token/traversal refs before DB write")
         status, _, _, raw = put_json(owner, "ws_self", "bogus", valid_build)
         record(status == 400 and json_obj(raw) == {"error": "bad_request"}, "register rejects invalid role path with 400")
 
@@ -905,7 +926,8 @@ def main() -> int:
         role_text = psql.scalar(
             "SELECT source || ':' || app_id || ':' || app_slug || ':' || COALESCE(installation_id::text, '') || ':' || "
             "installation_status || ':' || COALESCE(signing_key_ref, '') || ':' || COALESCE(webhook_secret_ref, '') || ':' || "
-            "(installed_at IS NOT NULL) FROM github_role_app WHERE workspace_id = 'ws_hosted' AND role = 'build';"
+            "COALESCE(pending_installation_id::text, '') || ':' || (installed_at IS NOT NULL) "
+            "FROM github_role_app WHERE workspace_id = 'ws_hosted' AND role = 'build';"
         )
         consumed = psql.scalar(
             f"SELECT consumed_at IS NOT NULL FROM github_app_install_state WHERE state_digest = {sql_literal(state_digest(hosted_state))};"
@@ -914,9 +936,9 @@ def main() -> int:
             status == 303 and headers.get("location") == console_url
             and headers.get("cache-control") == "no-store"
             and clear_cookie is not None and clear_cookie[0] == "" and "Max-Age=0" in clear_cookie[1]
-            and role_text == "hosted:101:weft-factory-build:5001:installed:kms://weft/build:secret-ref://weft/webhook:true"
+            and role_text == "hosted:101:weft-factory-build::pending_verification:kms://weft/build:secret-ref://weft/webhook:5001:false"
             and consumed == "t",
-            "callback consumes state once, upserts hosted role app installation and clears cookie with 303",
+            "callback consumes state once, records unverified pending hosted claim and clears cookie with 303",
         )
         status, _, _, raw = callback(owner, f"installation_id=5001&setup_action=install&state={hosted_state}", extra_cookies={STATE_COOKIE: hosted_state})
         record(status == 401 and json_obj(raw) == {"error": "unauthorized"}, "callback replay of consumed state returns 401")
@@ -926,12 +948,83 @@ def main() -> int:
         app_build = next((a for a in body.get("apps", []) if a.get("role") == "build"), {})
         record(
             status == 200 and app_build.get("configured") is True and app_build.get("source") == "hosted"
-            and app_build.get("app_id") == 101 and app_build.get("installation_id") == 5001
-            and app_build.get("installation_status") == "installed"
+            and app_build.get("app_id") == 101 and app_build.get("installation_id") is None
+            and app_build.get("installation_status") == "pending_verification"
             and app_build.get("signing_key_configured") is True
             and app_build.get("webhook_secret_configured") is True
             and "kms://" not in text and "secret-ref://" not in text,
-            "list reflects installed hosted metadata as booleans without refs",
+            "list reflects pending hosted metadata as booleans without refs or active installation id",
+        )
+
+        # ------------------------------------------------------------- pending claims do not lock out other workspaces
+        other_reg = {"app_id": 301, "app_slug": "other-build", "signing_key_ref": "kms://other/build"}
+        status, _, _, raw = put_json(owner2, "ws_other", "build", other_reg)
+        status_start, _, set_cookies, raw_start = start_install(owner2, "ws_other", "build")
+        body = json_obj(raw_start)
+        m = re.search(r"[?&]state=([0-9a-f]{64})$", str(body.get("install_url", "")))
+        other_pending_state = m.group(1) if m else ""
+        if other_pending_state:
+            raw_states.append(other_pending_state)
+        status_cb, _, _, raw_cb = owner2.raw(
+            "GET",
+            f"/api/github/apps/install/callback?installation_id=424242&setup_action=install&state={other_pending_state}",
+            extra_cookies={STATE_COOKIE: other_pending_state},
+        )
+        other_row = psql.scalar(
+            "SELECT COALESCE(installation_id::text, '') || ':' || installation_status || ':' || COALESCE(pending_installation_id::text, '') "
+            "FROM github_role_app WHERE workspace_id='ws_other' AND role='build';"
+        )
+        record(
+            status == 200 and status_start == 200 and status_cb == 303
+            and other_row == ":pending_verification:424242",
+            "cross-workspace unverified callback records pending claim without active installation id",
+        )
+        # Hosted workspace can record the same pending installation_id without being locked out.
+        status_start, _, set_cookies, raw_start = start_install(owner, "ws_hosted", "qa")
+        body = json_obj(raw_start)
+        m = re.search(r"[?&]state=([0-9a-f]{64})$", str(body.get("install_url", "")))
+        hosted_qa_state = m.group(1) if m else ""
+        if hosted_qa_state:
+            raw_states.append(hosted_qa_state)
+        status_cb, _, _, raw_cb = owner.raw(
+            "GET",
+            f"/api/github/apps/install/callback?installation_id=424242&setup_action=install&state={hosted_qa_state}",
+            extra_cookies={STATE_COOKIE: hosted_qa_state},
+        )
+        qa_row = psql.scalar(
+            "SELECT COALESCE(installation_id::text, '') || ':' || installation_status || ':' || COALESCE(pending_installation_id::text, '') "
+            "FROM github_role_app WHERE workspace_id='ws_hosted' AND role='qa';"
+        )
+        record(
+            status_start == 200 and status_cb == 303 and qa_row == ":pending_verification:424242",
+            "pending installation_id does not hold global unique claim or lock out another workspace",
+        )
+        # Simulate future verified activation for ws_hosted build, then verify active conflict/no overwrite.
+        psql.run(
+            "UPDATE github_role_app SET installation_id = 5001, pending_installation_id = NULL, pending_claimed_at = NULL, "
+            "installation_status = 'installed', installed_at = now(), updated_at = now() "
+            "WHERE workspace_id = 'ws_hosted' AND role = 'build';"
+        )
+        status_start, _, set_cookies, raw_start = start_install(owner, "ws_hosted", "build")
+        body = json_obj(raw_start)
+        m = re.search(r"[?&]state=([0-9a-f]{64})$", str(body.get("install_url", "")))
+        appinstalled_state = m.group(1) if m else ""
+        if appinstalled_state:
+            raw_states.append(appinstalled_state)
+        status_cb, _, _, raw_cb = owner.raw(
+            "GET",
+            f"/api/github/apps/install/callback?installation_id=9999&setup_action=install&state={appinstalled_state}",
+            extra_cookies={STATE_COOKIE: appinstalled_state},
+        )
+        active_row = psql.scalar(
+            "SELECT COALESCE(installation_id::text, '') || ':' || installation_status "
+            "FROM github_role_app WHERE workspace_id='ws_hosted' AND role='build';"
+        )
+        unconsumed = psql.scalar(f"SELECT consumed_at IS NULL FROM github_app_install_state WHERE state_digest = {sql_literal(state_digest(appinstalled_state))};")
+        record(
+            status_cb == 409 and json_obj(raw_cb) == {"error": "app_installed"}
+            and active_row == "5001:installed" and unconsumed == "t",
+            "callback never overwrites an active installed binding in same workspace (409 app_installed)",
         )
 
         # ------------------------------------------------------------- callback failures
@@ -998,6 +1091,30 @@ def main() -> int:
         status, _, _, _ = missing_browser.raw("GET", "/api/workspaces/ws_self/github/apps")
         status_manifest, _, _, raw_manifest = missing_browser.raw("POST", "/api/workspaces/ws_self/github/apps/manifest", body=b'{"role":"build"}', headers={"Origin": f"http://{HOST}:{missing_port}", "Content-Type": "application/json"})
         record(status == 200 and status_manifest == 200, "missing hosted config leaves list and self-host manifest routes working")
+        # ------------------------------------------------------------- concurrent register conflict
+        results: list[tuple[str, int, dict[str, Any]]] = []
+        barrier = threading.Barrier(2)
+
+        def concurrent_register(browser: Browser, role: str, origin: str) -> None:
+            barrier.wait()
+            status_r, _, _, raw_r = put_json(
+                browser, "ws_self", role,
+                {"app_id": 401, "app_slug": f"race-{role}", "signing_key_ref": "kms://race/app"},
+                origin=origin,
+            )
+            results.append((role, status_r, json_obj(raw_r)))
+
+        t1 = threading.Thread(target=concurrent_register, args=(owner, "review", service_origin))
+        t2 = threading.Thread(target=concurrent_register, args=(missing_browser, "merge", f"http://{HOST}:{missing_port}"))
+        t1.start(); t2.start(); t1.join(timeout=20); t2.join(timeout=20)
+        statuses = sorted(r[1] for r in results)
+        race_rows = psql.scalar("SELECT count(*) FROM github_role_app WHERE workspace_id='ws_self' AND app_id=401;")
+        record(
+            len(results) == 2 and statuses == [200, 409]
+            and any(r[1] == 409 and r[2] == {"error": "app_not_distinct"} for r in results)
+            and race_rows == "1",
+            "concurrent role registrations serialize and map duplicate app_id to 409 app_not_distinct",
+        )
         status, _, _, raw = missing_browser.raw("GET", f"/api/github/apps/install/callback?installation_id=5002&setup_action=install&state={live_state_token}", extra_cookies={STATE_COOKIE: live_state_token})
         unconsumed = psql.scalar(f"SELECT consumed_at IS NULL FROM github_app_install_state WHERE state_digest = {sql_literal(state_digest(live_state_token))};")
         record(status == 503 and json_obj(raw) == {"error": "github_apps_config"} and unconsumed == "t", "hosted callback with missing config fails closed 503 without consuming state")
@@ -1047,22 +1164,22 @@ def main() -> int:
         )
 
         # ------------------------------------------------------------- installation conflict no partial write
-        other_reg = {"app_id": 301, "app_slug": "other-build", "signing_key_ref": "kms://other/build"}
-        status, _, _, _ = put_json(owner2, "ws_other", "build", other_reg)
+        status, _, _, _ = put_json(owner2, "ws_other", "qa", {"app_id": 302, "app_slug": "other-qa", "signing_key_ref": "kms://other/qa"})
         record(status == 200, "owner of separate self-host workspace registers own role app")
-        status, headers, set_cookies, raw = start_install(owner2, "ws_other", "build")
+        status, headers, set_cookies, raw = start_install(owner2, "ws_other", "qa")
         body = json_obj(raw)
         other_state_match = re.search(r"[?&]state=([0-9a-f]{64})$", str(body.get("install_url", "")))
         other_state = other_state_match.group(1) if other_state_match else ""
         if other_state:
             raw_states.append(other_state)
         status, _, _, raw = owner2.raw("GET", f"/api/github/apps/install/callback?installation_id=5001&setup_action=install&state={other_state}", extra_cookies={STATE_COOKIE: other_state})
-        row = psql.scalar("SELECT COALESCE(installation_id::text, '') || ':' || installation_status FROM github_role_app WHERE workspace_id='ws_other' AND role='build';")
+        row = psql.scalar("SELECT COALESCE(installation_id::text, '') || ':' || installation_status || ':' || COALESCE(pending_installation_id::text, '') FROM github_role_app WHERE workspace_id='ws_other' AND role='qa';")
+        active_owner_row = psql.scalar("SELECT COALESCE(installation_id::text, '') || ':' || installation_status FROM github_role_app WHERE workspace_id='ws_hosted' AND role='build';")
         unconsumed = psql.scalar(f"SELECT consumed_at IS NULL FROM github_app_install_state WHERE state_digest = {sql_literal(state_digest(other_state))};")
         record(
             status == 409 and json_obj(raw) == {"error": "installation_in_use"}
-            and row == ":not_installed" and unconsumed == "t",
-            "same installation_id claimed by second workspace returns 409 installation_in_use with no partial write",
+            and row == ":not_installed:" and active_owner_row == "5001:installed" and unconsumed == "t",
+            "active installation_id conflict in second workspace returns 409 installation_in_use with no overwrite/partial write",
         )
 
         # ------------------------------------------------------------- self-host callback success update
@@ -1074,27 +1191,39 @@ def main() -> int:
         cb_full = cb_parsed.path + ("?" + cb_parsed.query if cb_parsed.query else "")
         status, headers, set_cookies, raw = owner.raw("GET", cb_full)
         row = psql.scalar(
-            "SELECT source || ':' || app_id || ':' || COALESCE(installation_id::text, '') || ':' || installation_status "
+            "SELECT source || ':' || app_id || ':' || COALESCE(installation_id::text, '') || ':' || installation_status || ':' || COALESCE(pending_installation_id::text, '') "
             "FROM github_role_app WHERE workspace_id='ws_self' AND role='build';"
         )
         record(
             status == 303 and headers.get("location") == console_url
-            and row == "self_host:201:5002:installed",
-            "self-host callback with setup_action update binds existing registration and returns 303",
+            and row == "self_host:201::pending_verification:5002",
+            "self-host callback with setup_action update records pending claim and returns 303",
         )
-        status, _, _, raw = put_json(owner, "ws_self", "build", {
-            "app_id": 202, "app_slug": "self-host-build-v2",
-            "signing_key_ref": "kms://self/build",
-            "webhook_secret_ref": "secret-ref://self/webhook",
-        })
-        record(status == 409 and json_obj(raw) == {"error": "app_installed"}, "changing app_id while installed returns 409 app_installed")
         status, _, _, raw = put_json(owner, "ws_self", "build", {
             "app_id": 201, "app_slug": "self-host-build-v3",
             "signing_key_ref": "kms://self/build",
             "webhook_secret_ref": "secret-ref://self/webhook",
         })
+        row = psql.scalar("SELECT app_slug || ':' || COALESCE(installation_id::text, '') || ':' || installation_status || ':' || COALESCE(pending_installation_id::text, '') FROM github_role_app WHERE workspace_id='ws_self' AND role='build';")
+        record(status == 200 and row == "self-host-build-v3::pending_verification:5002", "idempotent metadata update with same app_id preserves pending claim")
+        psql.run(
+            "UPDATE github_role_app SET installation_id = 5002, pending_installation_id = NULL, pending_claimed_at = NULL, "
+            "installation_status = 'installed', installed_at = now(), updated_at = now() "
+            "WHERE workspace_id = 'ws_self' AND role = 'build';"
+        )
+        status, _, _, raw = put_json(owner, "ws_self", "build", {
+            "app_id": 202, "app_slug": "self-host-build-v3",
+            "signing_key_ref": "kms://self/build",
+            "webhook_secret_ref": "secret-ref://self/webhook",
+        })
+        record(status == 409 and json_obj(raw) == {"error": "app_installed"}, "changing app_id while installed returns 409 app_installed")
+        status, _, _, raw = put_json(owner, "ws_self", "build", {
+            "app_id": 201, "app_slug": "self-host-build-v4",
+            "signing_key_ref": "kms://self/build",
+            "webhook_secret_ref": "secret-ref://self/webhook",
+        })
         row = psql.scalar("SELECT app_slug || ':' || COALESCE(installation_id::text, '') || ':' || installation_status FROM github_role_app WHERE workspace_id='ws_self' AND role='build';")
-        record(status == 200 and row == "self-host-build-v3:5002:installed", "idempotent metadata update with same app_id preserves installation")
+        record(status == 200 and row == "self-host-build-v4:5002:installed", "idempotent metadata update with same app_id preserves active installation")
 
         # ------------------------------------------------------------- self-host missing registration callback
         missing_reg_state = secrets.token_hex(32)

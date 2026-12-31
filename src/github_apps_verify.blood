@@ -46,7 +46,7 @@ test "hosted config validates five distinct role apps, slugs, refs and URL polic
     assert roles() == ["build", "qa", "review", "merge", "ops"].to_vec()
     assert role_ok("ops") && !role_ok("admin")
     assert source_ok("hosted") && source_ok("self_host") && !source_ok("other")
-    assert status_ok("not_installed") && status_ok("installed") && status_ok("suspended") && status_ok("removed")
+    assert status_ok("not_installed") && status_ok("pending_verification") && status_ok("installed") && status_ok("suspended") && status_ok("removed")
     assert setup_action_ok("install") && setup_action_ok("update") && !setup_action_ok("delete")
 
     assert parse_hosted_config(GithubAppsRawEnv { build_id: Option.None, ..valid_raw() }) == Result.Err { error: ConfigError.MissingHostedValue }
@@ -60,7 +60,28 @@ test "hosted config validates five distinct role apps, slugs, refs and URL polic
     assert parse_hosted_config(GithubAppsRawEnv { build_webhook_secret_ref: Option.Some { value: "secret" }, ..valid_raw() }) == Result.Err { error: ConfigError.InvalidWebhookRef }
 
     assert ref_ok("kms://weft/build") && ref_ok("secret-ref://workspace/review")
-    assert !ref_ok("kms://") && !ref_ok("https://example.test/key") && !ref_ok("secret-ref://a b")
+    assert ref_ok("kms://v1.2/key-name_1") && ref_ok("secret-ref://a")
+    for bad_ref in [
+        "kms://",
+        "https://example.test/key",
+        "secret-ref://a b",
+        "kms://weft/build\n",
+        "kms://weft/../build",
+        "kms://weft//build",
+        "kms://weft/build/",
+        "kms://weft/build.",
+        "kms:///weft",
+        "kms://-----BEGIN",
+        "kms://eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig",
+        "secret-ref://eyJhbGciOiJIUzI1NiJ9",
+        "kms://ghp_placeholder",
+        "secret-ref://github_pat_placeholder",
+        "kms://sk_live_placeholder",
+        "kms://arn:aws:kms:us-east-1:123456789012:key/abc",
+    ] {
+        assert !ref_ok(bad_ref)
+    }
+    assert !ref_ok("kms://${fake_pem()}")
     assert slug_ok("weft-factory-build") && slug_ok("a") && !slug_ok("-bad") && !slug_ok("Bad")
     assert app_id_distinct([("build", 1u64), ("qa", 2u64)].to_vec(), "review", 3u64)
     assert app_id_distinct([("build", 1u64), ("qa", 2u64)].to_vec(), "qa", 2u64)
@@ -128,6 +149,7 @@ test "install state digest, cookie, URL and callback query parsing fail closed" 
     assert install_url("https://github.com", "Bad", hex64()).is_none()
     assert install_url("https://github.com", "weft-factory-build", "bad").is_none()
     assert install_url("github.com", "weft-factory-build", hex64()).is_none()
+    assert install_url("https://github.com/bad path", "weft-factory-build", hex64()).is_none()
 
     let query: str = "state=${hex64()}&installation_id=12345&setup_action=install"
     match parse_install_callback_query(query) {
@@ -192,6 +214,7 @@ test "self-host manifests are deterministic per role and contain no secret field
         assert first.contains("\"name\":\"weft-factory-${role}\"")
         assert first.contains("\"url\":\"https://console.example\"")
         assert first.contains("\"redirect_url\":\"${redirect}\"")
+        assert first.contains("\"setup_url\":\"https://console.example/api/github/apps/install/callback\"")
         assert first.contains("\"public\":false")
         assert first.contains("\"default_permissions\":{")
         let lowered: str = first.lower()
@@ -246,6 +269,9 @@ test "registration body allowlist rejects secret-bearing keys and metadata views
         "{\"app_id\":12345,\"app_slug\":\"weft-factory-build\",\"signing_key_ref\":\"kms://weft/build\",\"webhook_secret\":\"x\"}",
         "{\"app_id\":12345,\"app_slug\":\"weft-factory-build\",\"signing_key_ref\":\"kms://weft/build\",\"token\":\"x\"}",
         "{\"app_id\":12345,\"app_slug\":\"weft-factory-build\",\"signing_key_ref\":\"kms://weft/build key\"}",
+        "{\"app_id\":12345,\"app_slug\":\"weft-factory-build\",\"signing_key_ref\":\"kms://eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig\"}",
+        "{\"app_id\":12345,\"app_slug\":\"weft-factory-build\",\"signing_key_ref\":\"secret-ref://ghp_placeholder\"}",
+        "{\"app_id\":12345,\"app_slug\":\"weft-factory-build\",\"signing_key_ref\":\"kms://arn:aws:kms:us-east-1:123456789012:key/abc\"}",
         "{\"app_id\":0,\"app_slug\":\"weft-factory-build\",\"signing_key_ref\":\"kms://weft/build\"}",
         "{\"app_id\":\"12345\",\"app_slug\":\"weft-factory-build\",\"signing_key_ref\":\"kms://weft/build\"}",
         "{\"app_id\":12345,\"app_slug\":\"Bad Slug\",\"signing_key_ref\":\"kms://weft/build\"}",

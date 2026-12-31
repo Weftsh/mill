@@ -47,22 +47,25 @@ handling, a migration or a second crypto implementation.
   `now + ttl_secs`, and full binding requires `ttl_secs <= lease_remaining` and
   `expires_at <= lease.expires_at`. `derive_grant` derives a grant from stored role-app metadata
   only when `installation_status == "installed"`, an `installation_id` and a valid
-  `signing_key_ref` are present, and caps the requested TTL at lease remaining.
+  `signing_key_ref` are present, and caps the requested TTL at lease remaining;
+  unverified `pending_verification` claims are rejected as `NotInstalled`.
 - **Binding and replay validation.** `validate_grant_binding` requires an active unrevoked lease
   and exact job/lease/workspace/role/repo/app/installation matches; mismatches return the fixed
   `GrantError` variant (`JobMismatch`, `LeaseMismatch`, `WorkspaceMismatch`, `RoleMismatch`,
   `RepoMismatch`, `AppMismatch`, `InstallationMismatch`, `LeaseRevoked`, `LeaseExpired`,
   `TtlExceedsLease`, etc.). `record_replay` is a pure bounded ledger (1024 entries) keyed by a
-  deterministic metadata-only `replay_key` (workspace/job/lease/role/repo/expires_at) rejecting
-  duplicates (`ReplayDetected`) and overflow (`ReplayCapacity`).
+  deterministic metadata-only `replay_key` (workspace/job/lease/role/repo/app/installation;
+  excludes `expires_at` so re-deriving the same lease later still replays) rejecting duplicates
+  (`ReplayDetected`) and overflow (`ReplayCapacity`).
 - **Signer capability contract.** `AppSigner` is the trait a future audited KMS/HSM adapter
   implements; `SignerKind` distinguishes `KmsHsm` from `FakeTestOnly`. No hand-written crypto
   and no new dependency: `UnavailableKmsSigner` is a fail-closed production placeholder that
   reports `KmsHsm` and returns no JWT until the real adapter lands, and
   `production_signer_allowed`/`sign_app_jwt_production` reject `FakeTestOnly` before any call.
   `FakeAppSigner`/`FakeTokenMinter` are test-only deterministic sentinel fakes with
-  file-private constructors; tests verify determinism, binding validation and that the fake
-  cannot be selected by the production path.
+  field-private sentinel fields and constructors; tests verify determinism, binding validation
+  and that the fake cannot be selected by the production path (Blood 0.0.28 package-readability
+  caveat remains until the process-boundary split).
 - **Metadata-only projections.** `GithubAppGrantMetadata` (DTO) drops the reference name, exposes
   only `signing_key_configured: bool` and has no token/JWT/sentinel field; `grant_log_line` is a
   fixed role/source/app/installation/ttl/expiry line; `error_label` returns fixed labels with no
@@ -83,7 +86,7 @@ metadata-only DTO/log, ref grammar accept/reject (PEM/JWT/GitHub tokens/live-key
 whitespace/control/unicode/oversize/traversal), repo grammar bounds and hostile shapes, grant
 shape/TTL/expiry boundaries, installation TTL cap and lease cap, app JWT `iat`/`exp` caps,
 lease active and job/lease/workspace/role/repo/app/installation mismatches, expiry/TTL vs lease
-remaining, stored-metadata derivation requirements and TTL capping, replay key/duplicate/capacity,
+remaining, stored-metadata derivation requirements and TTL capping, replay key/duplicate/capacity/expiry-change replay,
 fake signer determinism + production rejection, fake minter binding + sentinel, sentinel
 non-exposure in DTO/errors/logs, and a hostile-input sweep. No `.Proved` model is claimed; this
 is contract/unit evidence for `INV-SEC-3`/`INV-META-1`. No migration, no new dependency and no

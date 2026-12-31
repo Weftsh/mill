@@ -29,6 +29,7 @@ pub const SOURCE_HOSTED: str = "hosted"
 pub const SOURCE_SELF_HOST: str = "self_host"
 
 pub const STATUS_NOT_INSTALLED: str = "not_installed"
+pub const STATUS_PENDING_VERIFICATION: str = "pending_verification"
 pub const STATUS_INSTALLED: str = "installed"
 pub const STATUS_SUSPENDED: str = "suspended"
 pub const STATUS_REMOVED: str = "removed"
@@ -162,8 +163,8 @@ pub fn source_ok(value: str) -> bool {
 }
 
 pub fn status_ok(value: str) -> bool {
-    value == STATUS_NOT_INSTALLED || value == STATUS_INSTALLED
-        || value == STATUS_SUSPENDED || value == STATUS_REMOVED
+    value == STATUS_NOT_INSTALLED || value == STATUS_PENDING_VERIFICATION
+        || value == STATUS_INSTALLED || value == STATUS_SUSPENDED || value == STATUS_REMOVED
 }
 
 pub fn setup_action_ok(value: str) -> bool {
@@ -185,18 +186,11 @@ pub fn slug_ok(value: str) -> bool {
     true
 }
 
-/// Secret-store/KMS reference names only (`kms://...` or `secret-ref://...`), never values.
+/// Canonical secret-store/KMS reference grammar shared with `mill.github_app_credentials`
+/// (names only: `kms://...` or `secret-ref://...`, strict body, rejecting PEM/JWT/GitHub-token/
+/// live-key shapes, whitespace, control bytes and traversal), never values.
 pub fn ref_ok(value: str) -> bool {
-    let n: u64 = value.len()
-    if n == 0u64 || n > MAX_REF_LEN { return false }
-    if !(value.starts_with("kms://") || value.starts_with("secret-ref://")) { return false }
-    let prefix: u64 = if value.starts_with("kms://") { 6u64 } else { 13u64 }
-    if n <= prefix { return false }
-    for i: u64 in 0u64..n {
-        let b: u8 = value.byte(i)
-        if b <= 0x20u8 || b >= 0x7fu8 { return false }
-    }
-    true
+    mill.github_app_credentials.secret_ref_ok(value)
 }
 
 priv fn optional_nonempty(value: Option<str>) -> Option<str> {
@@ -504,16 +498,12 @@ pub fn clear_state_cookie(cookie_secure: bool) -> Option<str> {
 
 pub fn install_url(web_base: str, app_slug: str, state_hex: str) -> Option<str> {
     if !slug_ok(app_slug.clone()) || !mill.auth.token_hex_ok(state_hex.clone()) { return Option.None }
-    if !url_bytes_ok(web_base.clone(), false) || web_base.starts_with("http://") || web_base.starts_with("https://") {
-        if !(web_base.starts_with("http://") || web_base.starts_with("https://")) { return Option.None }
-    } else {
-        return Option.None
-    }
+    if !url_bytes_ok(web_base.clone(), false) { return Option.None }
+    if !(web_base.starts_with("http://") || web_base.starts_with("https://")) { return Option.None }
     let trimmed: str = trim_trailing_slashes(web_base)
     if trimmed.is_empty() { return Option.None }
     Option.Some { value: "${trimmed}/apps/${app_slug}/installations/new?state=${state_hex}" }
 }
-
 /// Strict callback query parser: exactly one `state` (64-hex), one positive decimal
 /// `installation_id` and one `setup_action` (`install`/`update`); unknown/duplicate/malformed
 /// parameters are rejected.
@@ -763,7 +753,8 @@ pub fn manifest_json(role: str, redirect_url: str, dev_local: bool) -> Option<st
     let origin: str = mill.auth.origin_from_url(redirect_url.clone())?
     if !url_bytes_ok(origin.clone(), false) { return Option.None }
     let perms: str = permissions_json(role)?
-    Option.Some { value: "{\"name\":\"weft-factory-${role}\",\"url\":\"${origin}\",\"redirect_url\":\"${redirect_url}\",\"public\":false,\"default_permissions\":${perms}}" }
+    let setup_url: str = "${origin}/api/github/apps/install/callback"
+    Option.Some { value: "{\"name\":\"weft-factory-${role}\",\"url\":\"${origin}\",\"redirect_url\":\"${redirect_url}\",\"setup_url\":\"${setup_url}\",\"public\":false,\"default_permissions\":${perms}}" }
 }
 
 pub fn unconfigured_view(role: str) -> RoleAppView {

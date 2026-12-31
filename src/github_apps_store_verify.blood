@@ -24,8 +24,8 @@ priv fn all_sql() -> Vec<str> {
         SQL_LOCK_MEMBERSHIP,
         SQL_ADVISORY_INSTALLATION_LOCK,
         SQL_FIND_INSTALLATION_OWNER,
-        SQL_UPDATE_SELF_HOST_INSTALL,
-        SQL_UPSERT_HOSTED_INSTALL,
+        SQL_UPDATE_SELF_HOST_PENDING,
+        SQL_UPSERT_HOSTED_PENDING,
     ].to_vec()
 }
 
@@ -49,6 +49,7 @@ test "github apps store SQL is parameterized, workspace-scoped and metadata-only
     assert SQL_LIST_ROLE_APPS.contains("ORDER BY CASE role")
     assert SQL_LIST_ROLE_APPS.contains("(signing_key_ref IS NOT NULL)")
     assert SQL_LIST_ROLE_APPS.contains("(webhook_secret_ref IS NOT NULL)")
+    assert SQL_LIST_ROLE_APPS.contains("pending_installation_id")
     assert !SQL_LIST_ROLE_APPS.contains("signing_key_ref,")
     assert SQL_GET_ROLE_APP.contains("workspace_id = $1") && SQL_GET_ROLE_APP.contains("role = $2")
     assert SQL_LOCK_ROLE_APP.contains("FOR UPDATE") && SQL_LOCK_ROLE_APP.contains("workspace_id = $1")
@@ -60,12 +61,15 @@ test "github apps store SQL is parameterized, workspace-scoped and metadata-only
 test "github apps store SQL enforces atomic state consume, distinct apps and install conflicts" {
     assert SQL_UPSERT_SELF_HOST_APP.contains("'self_host'")
     assert SQL_UPSERT_SELF_HOST_APP.contains("ON CONFLICT (workspace_id, role) DO UPDATE")
-    assert !SQL_UPSERT_SELF_HOST_APP.contains("installation_id =")
+    assert SQL_UPSERT_SELF_HOST_APP.contains("pending_installation_id = CASE")
+    assert SQL_UPSERT_SELF_HOST_APP.contains("installation_status = CASE")
     assert SQL_LIST_WORKSPACE_APP_IDS.contains("workspace_id = $1")
     assert SQL_CHECK_APP_ID_CONFLICT.contains("workspace_id = $1")
     assert SQL_CHECK_APP_ID_CONFLICT.contains("app_id = $2::bigint")
     assert SQL_CHECK_APP_ID_CONFLICT.contains("role <> $3")
     assert SQL_ADVISORY_ROLE_LOCK.contains("pg_advisory_xact_lock")
+    assert SQL_ADVISORY_ROLE_LOCK.contains("github-workspace-apps")
+    assert SQL_ADVISORY_ROLE_LOCK.contains("$1") && !SQL_ADVISORY_ROLE_LOCK.contains("$2")
 
     assert SQL_INSERT_INSTALL_STATE.contains("state_digest")
     assert SQL_INSERT_INSTALL_STATE.contains("make_interval")
@@ -88,11 +92,16 @@ test "github apps store SQL enforces atomic state consume, distinct apps and ins
     assert SQL_ADVISORY_INSTALLATION_LOCK.contains("pg_advisory_xact_lock")
     assert SQL_FIND_INSTALLATION_OWNER.contains("installation_id = $1::bigint")
     assert SQL_FIND_INSTALLATION_OWNER.contains("workspace_id = $2 AND role = $3")
-    assert SQL_UPDATE_SELF_HOST_INSTALL.contains("source = 'self_host'")
-    assert SQL_UPDATE_SELF_HOST_INSTALL.contains("installation_status = 'installed'")
-    assert SQL_UPSERT_HOSTED_INSTALL.contains("'hosted'")
-    assert SQL_UPSERT_HOSTED_INSTALL.contains("ON CONFLICT (workspace_id, role) DO UPDATE")
-    assert SQL_UPSERT_HOSTED_INSTALL.contains("installation_status = 'installed'")
+    assert !SQL_FIND_INSTALLATION_OWNER.contains("pending_installation_id")
+    assert SQL_UPDATE_SELF_HOST_PENDING.contains("source = 'self_host'")
+    assert SQL_UPDATE_SELF_HOST_PENDING.contains("installation_status = 'pending_verification'")
+    assert SQL_UPDATE_SELF_HOST_PENDING.contains("installation_id = NULL")
+    assert SQL_UPDATE_SELF_HOST_PENDING.contains("pending_installation_id = $3::bigint")
+    assert SQL_UPSERT_HOSTED_PENDING.contains("'hosted'")
+    assert SQL_UPSERT_HOSTED_PENDING.contains("ON CONFLICT (workspace_id, role) DO UPDATE")
+    assert SQL_UPSERT_HOSTED_PENDING.contains("installation_status = 'pending_verification'")
+    assert SQL_UPSERT_HOSTED_PENDING.contains("installation_id = NULL")
+    assert SQL_UPSERT_HOSTED_PENDING.contains("pending_installation_id")
 
     // Role row decoding accepts metadata and rejects malformed/secret-shaped data.
     let valid_row: Vec<Option<Vec<u8>>> = [
@@ -104,6 +113,7 @@ test "github apps store SQL enforces atomic state consume, distinct apps and ins
         Option.Some { value: b"installed".to_vec() },
         Option.Some { value: b"t".to_vec() },
         Option.Some { value: b"f".to_vec() },
+        Option.Some { value: Vec.new<u8>() },
     ].to_vec()
     match decode_role_row(valid_row) {
         Option.Some { value: row } => {
@@ -111,6 +121,7 @@ test "github apps store SQL enforces atomic state consume, distinct apps and ins
             assert row.app_slug == "weft-factory-build"
             assert row.installation_id == Option.Some { value: 555u64 }
             assert row.installation_status == "installed"
+            assert row.pending_installation_id.is_none()
             assert row.signing_key_configured && !row.webhook_secret_configured
         }
         Option.None => assert false,
@@ -124,6 +135,7 @@ test "github apps store SQL enforces atomic state consume, distinct apps and ins
         Option.Some { value: b"not_installed".to_vec() },
         Option.Some { value: b"f".to_vec() },
         Option.Some { value: b"f".to_vec() },
+        Option.Some { value: Vec.new<u8>() },
     ].to_vec()
     assert decode_role_row(bad_role).is_none()
     let no_rows: pg.QueryResult = pg.QueryResult {
@@ -134,6 +146,7 @@ test "github apps store SQL enforces atomic state consume, distinct apps and ins
     }
     assert decode_role_app_row(no_rows).is_none()
     assert RegisterOutcome.AppNotDistinct == RegisterOutcome.AppNotDistinct
-    assert BindOutcome.Installed == BindOutcome.Installed
+    assert BindOutcome.PendingVerification == BindOutcome.PendingVerification
+    assert BindOutcome.AppInstalled != BindOutcome.InstallationInUse
     assert BindOutcome.InstallationInUse != BindOutcome.AppNotRegistered
 }

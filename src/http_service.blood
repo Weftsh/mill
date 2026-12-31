@@ -2177,7 +2177,7 @@ priv fn handle_github_app_install_callback(
         Option.Some { value: outcome } => outcome,
     }
     match outcome {
-        mill.github_apps_store.BindOutcome.Installed => {
+        mill.github_apps_store.BindOutcome.PendingVerification => {
             let .Some { value: clear_cookie } = mill.github_apps.clear_state_cookie(auth.cookie_secure) else {
                 return error_response(503u16)
             }
@@ -2186,6 +2186,7 @@ priv fn handle_github_app_install_callback(
                 .with_added_header("Set-Cookie", clear_cookie)
             metadata_response(response)
         }
+        mill.github_apps_store.BindOutcome.AppInstalled => error_response_code(409u16, "app_installed"),
         mill.github_apps_store.BindOutcome.InvalidState => error_response(401u16),
         mill.github_apps_store.BindOutcome.Forbidden => error_response(403u16),
         mill.github_apps_store.BindOutcome.ConfigMissing => error_response_code(503u16, "github_apps_config"),

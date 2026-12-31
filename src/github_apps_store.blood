@@ -12,13 +12,13 @@ namespace mill.github_apps_store
 
 pub const SQL_WORKSPACE_CONTEXT: str = "SELECT w.id, w.plan, wm.role FROM workspace w JOIN workspace_member wm ON wm.workspace_id = w.id AND wm.github_user_id = $2::bigint WHERE w.id = $1"
 pub const SQL_WORKSPACE_PLAN: str = "SELECT plan FROM workspace WHERE id = $1"
-pub const SQL_LIST_ROLE_APPS: str = "SELECT role, source, app_id::text, app_slug, COALESCE(installation_id::text, ''), installation_status, (signing_key_ref IS NOT NULL), (webhook_secret_ref IS NOT NULL) FROM github_role_app WHERE workspace_id = $1 ORDER BY CASE role WHEN 'build' THEN 1 WHEN 'qa' THEN 2 WHEN 'review' THEN 3 WHEN 'merge' THEN 4 WHEN 'ops' THEN 5 ELSE 6 END ASC, role COLLATE \"C\" ASC"
-pub const SQL_GET_ROLE_APP: str = "SELECT role, source, app_id::text, app_slug, COALESCE(installation_id::text, ''), installation_status, (signing_key_ref IS NOT NULL), (webhook_secret_ref IS NOT NULL) FROM github_role_app WHERE workspace_id = $1 AND role = $2"
-pub const SQL_LOCK_ROLE_APP: str = "SELECT role, source, app_id::text, app_slug, COALESCE(installation_id::text, ''), installation_status, (signing_key_ref IS NOT NULL), (webhook_secret_ref IS NOT NULL) FROM github_role_app WHERE workspace_id = $1 AND role = $2 FOR UPDATE"
+pub const SQL_LIST_ROLE_APPS: str = "SELECT role, source, app_id::text, app_slug, COALESCE(installation_id::text, ''), installation_status, (signing_key_ref IS NOT NULL), (webhook_secret_ref IS NOT NULL), COALESCE(pending_installation_id::text, '') FROM github_role_app WHERE workspace_id = $1 ORDER BY CASE role WHEN 'build' THEN 1 WHEN 'qa' THEN 2 WHEN 'review' THEN 3 WHEN 'merge' THEN 4 WHEN 'ops' THEN 5 ELSE 6 END ASC, role COLLATE \"C\" ASC"
+pub const SQL_GET_ROLE_APP: str = "SELECT role, source, app_id::text, app_slug, COALESCE(installation_id::text, ''), installation_status, (signing_key_ref IS NOT NULL), (webhook_secret_ref IS NOT NULL), COALESCE(pending_installation_id::text, '') FROM github_role_app WHERE workspace_id = $1 AND role = $2"
+pub const SQL_LOCK_ROLE_APP: str = "SELECT role, source, app_id::text, app_slug, COALESCE(installation_id::text, ''), installation_status, (signing_key_ref IS NOT NULL), (webhook_secret_ref IS NOT NULL), COALESCE(pending_installation_id::text, '') FROM github_role_app WHERE workspace_id = $1 AND role = $2 FOR UPDATE"
 pub const SQL_CHECK_APP_ID_CONFLICT: str = "SELECT role FROM github_role_app WHERE workspace_id = $1 AND app_id = $2::bigint AND role <> $3 LIMIT 1"
 pub const SQL_LIST_WORKSPACE_APP_IDS: str = "SELECT role, app_id::text FROM github_role_app WHERE workspace_id = $1"
-pub const SQL_ADVISORY_ROLE_LOCK: str = "SELECT pg_advisory_xact_lock(hashtextextended(('github-role:' || $1 || ':' || $2), 0))"
-pub const SQL_UPSERT_SELF_HOST_APP: str = "INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, signing_key_ref, webhook_secret_ref, configured_at) VALUES ($1, $2, 'self_host', $3::bigint, $4, $5, $6, now()) ON CONFLICT (workspace_id, role) DO UPDATE SET app_id = EXCLUDED.app_id, app_slug = EXCLUDED.app_slug, signing_key_ref = EXCLUDED.signing_key_ref, webhook_secret_ref = EXCLUDED.webhook_secret_ref, configured_at = now(), updated_at = now() RETURNING role, source, app_id::text, app_slug, COALESCE(installation_id::text, ''), installation_status, (signing_key_ref IS NOT NULL), (webhook_secret_ref IS NOT NULL)"
+pub const SQL_ADVISORY_ROLE_LOCK: str = "SELECT pg_advisory_xact_lock(hashtextextended(('github-workspace-apps:' || $1), 0))"
+pub const SQL_UPSERT_SELF_HOST_APP: str = "INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, signing_key_ref, webhook_secret_ref, configured_at) VALUES ($1, $2, 'self_host', $3::bigint, $4, $5, $6, now()) ON CONFLICT (workspace_id, role) DO UPDATE SET app_id = EXCLUDED.app_id, app_slug = EXCLUDED.app_slug, signing_key_ref = EXCLUDED.signing_key_ref, webhook_secret_ref = EXCLUDED.webhook_secret_ref, installation_status = CASE WHEN github_role_app.app_id = EXCLUDED.app_id THEN github_role_app.installation_status ELSE 'not_installed' END, installation_id = CASE WHEN github_role_app.app_id = EXCLUDED.app_id THEN github_role_app.installation_id ELSE NULL END, pending_installation_id = CASE WHEN github_role_app.app_id = EXCLUDED.app_id THEN github_role_app.pending_installation_id ELSE NULL END, pending_claimed_at = CASE WHEN github_role_app.app_id = EXCLUDED.app_id THEN github_role_app.pending_claimed_at ELSE NULL END, installed_at = CASE WHEN github_role_app.app_id = EXCLUDED.app_id THEN github_role_app.installed_at ELSE NULL END, configured_at = now(), updated_at = now() RETURNING role, source, app_id::text, app_slug, COALESCE(installation_id::text, ''), installation_status, (signing_key_ref IS NOT NULL), (webhook_secret_ref IS NOT NULL), COALESCE(pending_installation_id::text, '')"
 pub const SQL_INSERT_INSTALL_STATE: str = "INSERT INTO github_app_install_state (state_digest, workspace_id, github_user_id, role, source, expires_at) VALUES ($1, $2, $3::bigint, $4, $5, now() + make_interval(secs => $6::int)) RETURNING extract(epoch from expires_at)::bigint::text"
 pub const SQL_LOAD_LIVE_INSTALL_STATE: str = "SELECT workspace_id, github_user_id::text, role, source FROM github_app_install_state WHERE state_digest = $1 AND consumed_at IS NULL AND expires_at > now()"
 pub const SQL_LOCK_INSTALL_STATE: str = "SELECT workspace_id, github_user_id::text, role, source, (consumed_at IS NOT NULL), (expires_at <= now()) FROM github_app_install_state WHERE state_digest = $1 FOR UPDATE"
@@ -26,9 +26,8 @@ pub const SQL_CONSUME_INSTALL_STATE: str = "UPDATE github_app_install_state SET 
 pub const SQL_LOCK_MEMBERSHIP: str = "SELECT role FROM workspace_member WHERE workspace_id = $1 AND github_user_id = $2::bigint FOR UPDATE"
 pub const SQL_ADVISORY_INSTALLATION_LOCK: str = "SELECT pg_advisory_xact_lock($1::bigint)"
 pub const SQL_FIND_INSTALLATION_OWNER: str = "SELECT workspace_id, role FROM github_role_app WHERE installation_id = $1::bigint AND NOT (workspace_id = $2 AND role = $3) LIMIT 1"
-pub const SQL_UPDATE_SELF_HOST_INSTALL: str = "UPDATE github_role_app SET installation_id = $3::bigint, installation_status = 'installed', installed_at = now(), updated_at = now() WHERE workspace_id = $1 AND role = $2 AND source = 'self_host' RETURNING role"
-pub const SQL_UPSERT_HOSTED_INSTALL: str = "INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, signing_key_ref, webhook_secret_ref, installation_id, installation_status, configured_at, installed_at, updated_at) VALUES ($1, $2, 'hosted', $3::bigint, $4, $5, $6, $7::bigint, 'installed', now(), now(), now()) ON CONFLICT (workspace_id, role) DO UPDATE SET source = 'hosted', app_id = EXCLUDED.app_id, app_slug = EXCLUDED.app_slug, signing_key_ref = EXCLUDED.signing_key_ref, webhook_secret_ref = EXCLUDED.webhook_secret_ref, installation_id = EXCLUDED.installation_id, installation_status = 'installed', configured_at = now(), installed_at = now(), updated_at = now() RETURNING role"
-
+pub const SQL_UPDATE_SELF_HOST_PENDING: str = "UPDATE github_role_app SET installation_id = NULL, pending_installation_id = $3::bigint, installation_status = 'pending_verification', pending_claimed_at = now(), installed_at = NULL, updated_at = now() WHERE workspace_id = $1 AND role = $2 AND source = 'self_host' RETURNING role"
+pub const SQL_UPSERT_HOSTED_PENDING: str = "INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, signing_key_ref, webhook_secret_ref, installation_id, pending_installation_id, installation_status, pending_claimed_at, configured_at, installed_at, updated_at) VALUES ($1, $2, 'hosted', $3::bigint, $4, $5, $6, NULL, $7::bigint, 'pending_verification', now(), now(), NULL, now()) ON CONFLICT (workspace_id, role) DO UPDATE SET source = 'hosted', app_id = EXCLUDED.app_id, app_slug = EXCLUDED.app_slug, signing_key_ref = EXCLUDED.signing_key_ref, webhook_secret_ref = EXCLUDED.webhook_secret_ref, installation_id = NULL, pending_installation_id = EXCLUDED.pending_installation_id, installation_status = 'pending_verification', pending_claimed_at = now(), configured_at = now(), installed_at = NULL, updated_at = now() RETURNING role"
 @derive(Eq, Show)
 pub struct WorkspaceContext {
     pub workspace_id: str,
@@ -43,6 +42,7 @@ pub struct RoleAppRow {
     pub app_id: u64,
     pub app_slug: str,
     pub installation_id: Option<u64>,
+    pub pending_installation_id: Option<u64>,
     pub installation_status: str,
     pub signing_key_configured: bool,
     pub webhook_secret_configured: bool,
@@ -85,7 +85,8 @@ pub struct BindRequest {
 
 @derive(Copy, Eq, Show)
 pub enum BindOutcome {
-    Installed,
+    PendingVerification,
+    AppInstalled,
     InvalidState,
     Forbidden,
     ConfigMissing,
@@ -163,6 +164,7 @@ priv fn decode_role_row(row: Vec<Option<Vec<u8>>>) -> Option<RoleAppRow> {
     let installation_status: str = text_or_empty(row[5u64].clone())
     let signing: bool = bool_cell(row[6u64].clone())
     let webhook: bool = bool_cell(row[7u64].clone())
+    let pending_text: str = text_or_empty(row[8u64].clone())
     if !mill.github_apps.role_ok(role.clone())
         || !mill.github_apps.source_ok(source.clone())
         || !mill.github_apps.slug_ok(app_slug.clone())
@@ -181,12 +183,21 @@ priv fn decode_role_row(row: Vec<Option<Vec<u8>>>) -> Option<RoleAppRow> {
             Option.None => return Option.None,
         }
     }
+    let pending_installation_id: Option<u64> = if pending_text.is_empty() {
+        Option.None
+    } else {
+        match parse_u64_text(pending_text) {
+            Option.Some { value: id } => if id_ok(id) { Option.Some { value: id } } else { return Option.None },
+            Option.None => return Option.None,
+        }
+    }
     Option.Some { value: RoleAppRow {
         role: role,
         source: source,
         app_id: app_id,
         app_slug: app_slug,
         installation_id: installation_id,
+        pending_installation_id: pending_installation_id,
         installation_status: installation_status,
         signing_key_configured: signing,
         webhook_secret_configured: webhook,
@@ -286,7 +297,6 @@ pub fn register_self_host_app(
         if plan == "hosted" { return RegisterOutcome.HostedWorkspace }
         let _lock_role: pg.QueryResult = c.query(SQL_ADVISORY_ROLE_LOCK, [
             pg.Param.text(req.workspace_id.clone()),
-            pg.Param.text(req.role.clone()),
         ], 0u64, pg.PrepareMode.None)?
         let existing: Option<RoleAppRow> = decode_role_app_row(c.query(SQL_LOCK_ROLE_APP, [
             pg.Param.text(req.workspace_id.clone()),
@@ -425,10 +435,13 @@ priv fn hosted_app_valid(app: mill.github_apps.HostedApp) -> bool {
     true
 }
 
-/// Atomically consumes an unexpired unused install state and binds the installation to the
-/// workspace/role after verifying state owner == session user, workspace owner membership,
-/// source/role/app match, global installation-id uniqueness and self-host registration. Any
-/// failure or conflict leaves no partial write.
+/// Atomically consumes an unexpired unused install state and records an unverified pending
+/// installation claim bound to the initiating workspace/role after verifying state owner ==
+/// session user, workspace owner membership, source/role/app match, no active verified binding
+/// conflict and self-host registration. Pending claims never set the verified `installation_id`,
+/// never become `installed`/grant-eligible, and never hold the global unique claim; active
+/// verified bindings owned by another workspace return InstallationInUse and are never
+/// overwritten. Any failure or conflict leaves no partial write.
 pub fn bind_installation(
     mut conn: pg.Conn,
     req: BindRequest,
@@ -492,6 +505,9 @@ pub fn bind_installation(
             match existing.clone() {
                 Option.Some { value: row } => {
                     if row.source != "hosted" { return BindOutcome.AppNotRegistered }
+                    if row.installation_status == mill.github_apps.STATUS_INSTALLED || row.installation_id.is_some() {
+                        return BindOutcome.AppInstalled
+                    }
                 }
                 Option.None => (),
             }
@@ -499,6 +515,9 @@ pub fn bind_installation(
             match existing.clone() {
                 Option.Some { value: row } => {
                     if row.source != "self_host" { return BindOutcome.AppNotRegistered }
+                    if row.installation_status == mill.github_apps.STATUS_INSTALLED || row.installation_id.is_some() {
+                        return BindOutcome.AppInstalled
+                    }
                 }
                 Option.None => return BindOutcome.AppNotRegistered,
             }
@@ -524,7 +543,7 @@ pub fn bind_installation(
                 Option.Some { value: value } => value,
                 Option.None => return BindOutcome.ConfigMissing,
             }
-            let written: pg.QueryResult = c.query(SQL_UPSERT_HOSTED_INSTALL, [
+            let written: pg.QueryResult = c.query(SQL_UPSERT_HOSTED_PENDING, [
                 pg.Param.text(workspace_id.clone()),
                 pg.Param.text(role.clone()),
                 pg.Param.text("${app.app_id}"),
@@ -534,18 +553,18 @@ pub fn bind_installation(
                 pg.Param.text("${req.installation_id}"),
             ], 0u64, pg.PrepareMode.None)?
             if !has_row(written) {
-                fail pg.Error.Protocol("hosted github_role_app upsert affected no row")
+                fail pg.Error.Protocol("hosted github_role_app pending upsert affected no row")
             }
         } else {
-            let written: pg.QueryResult = c.query(SQL_UPDATE_SELF_HOST_INSTALL, [
+            let written: pg.QueryResult = c.query(SQL_UPDATE_SELF_HOST_PENDING, [
                 pg.Param.text(workspace_id.clone()),
                 pg.Param.text(role.clone()),
                 pg.Param.text("${req.installation_id}"),
             ], 0u64, pg.PrepareMode.None)?
             if !has_row(written) {
-                fail pg.Error.Protocol("self-host github_role_app install affected no row")
+                fail pg.Error.Protocol("self-host github_role_app pending update affected no row")
             }
         }
-        BindOutcome.Installed
+        BindOutcome.PendingVerification
     })?
 }

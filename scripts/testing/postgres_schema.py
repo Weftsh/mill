@@ -191,8 +191,9 @@ REQUIRED_COLUMNS = {
     },
     "github_role_app": {
         "workspace_id", "role", "source", "app_id", "app_slug", "installation_id",
-        "installation_status", "signing_key_ref", "webhook_secret_ref", "configured_at",
-        "installed_at", "updated_at",
+        "pending_installation_id", "installation_status", "signing_key_ref",
+        "webhook_secret_ref", "pending_claimed_at", "configured_at", "installed_at",
+        "updated_at",
     },
     "github_app_install_state": {
         "state_digest", "workspace_id", "github_user_id", "role", "source", "created_at",
@@ -1207,7 +1208,8 @@ VALUES ('ws_console', 4242, 'owner');
         expected = {
             "github_role_app": (
                 "app_id,app_slug,configured_at,installation_id,installation_status,installed_at,"
-                "role,signing_key_ref,source,updated_at,webhook_secret_ref,workspace_id"
+                "pending_claimed_at,pending_installation_id,role,signing_key_ref,source,updated_at,"
+                "webhook_secret_ref,workspace_id"
             ),
             "github_app_install_state": (
                 "consumed_at,created_at,expires_at,github_user_id,role,source,state_digest,workspace_id"
@@ -1221,6 +1223,12 @@ VALUES ('ws_console', 4242, 'owner');
             )
             if actual != columns:
                 raise CheckFailure(f"{table} columns are not metadata-only: {actual}")
+        app_idx = psql.scalar(
+            "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() "
+            "AND indexname = 'github_role_app_workspace_app_unique_idx';"
+        )
+        if "CREATE UNIQUE INDEX" not in app_idx.upper() or "workspace_id, app_id" not in app_idx.lower():
+            raise CheckFailure(f"github_role_app workspace/app unique index is missing or not unique: {app_idx}")
         psql.run(
             """
 INSERT INTO github_role_app (
@@ -1298,8 +1306,45 @@ INSERT INTO github_role_app (
             "invalid installation_status accepted",
         ))
         psql.run(expect_failure_block(
-            "INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, installation_id, signing_key_ref) "
-            "VALUES ('ws_console', 'review', 'self_host', 103, 'weft-factory-review', 777, 'kms://weft/review')",
+            "INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, signing_key_ref) "
+            "VALUES ('ws_console', 'review', 'self_host', 101, 'weft-factory-review', 'kms://weft/review')",
+            "unique_violation",
+            "duplicate (workspace_id, app_id) accepted across roles",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, installation_status, signing_key_ref) "
+            "VALUES ('ws_console', 'review', 'self_host', 103, 'weft-factory-review', 'pending_verification', 'kms://weft/review')",
+            "check_violation",
+            "pending_verification without pending_installation_id accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, installation_id, pending_installation_id, installation_status, signing_key_ref) "
+            "VALUES ('ws_console', 'review', 'self_host', 103, 'weft-factory-review', 777, 778, 'pending_verification', 'kms://weft/review')",
+            "check_violation",
+            "pending_verification with active installation_id accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, installation_status, signing_key_ref) "
+            "VALUES ('ws_console', 'review', 'self_host', 103, 'weft-factory-review', 'installed', 'kms://weft/review')",
+            "check_violation",
+            "installed status without installation_id accepted",
+        ))
+        for bad_ref in (
+            "secret-ref://ghp_placeholder",
+            "kms://eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig",
+            "kms://-----BEGINPRIVATEKEY-----",
+            "kms://arn:aws:kms:us-east-1:123456789012:key/abc",
+            "kms://weft/../build",
+        ):
+            psql.run(expect_failure_block(
+                "INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, signing_key_ref) "
+                f"VALUES ('ws_console', 'review', 'self_host', 103, 'weft-factory-review', '{bad_ref}')",
+                "check_violation",
+                f"secret-shaped signing_key_ref accepted: {bad_ref}",
+            ))
+        psql.run(expect_failure_block(
+            "INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, installation_id, installation_status, signing_key_ref) "
+            "VALUES ('ws_console', 'review', 'self_host', 103, 'weft-factory-review', 777, 'installed', 'kms://weft/review')",
             "unique_violation",
             "duplicate installation_id accepted across roles/workspaces",
         ))
@@ -1377,6 +1422,8 @@ INSERT INTO github_app_install_state (
 INSERT INTO workspace (id, name, plan) VALUES ('ws_github_cascade', 'Cascade Workspace', 'self_host');
 INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, signing_key_ref)
 VALUES ('ws_github_cascade', 'ops', 'self_host', 201, 'weft-factory-ops', 'kms://weft/ops');
+INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, pending_installation_id, installation_status, signing_key_ref, pending_claimed_at)
+VALUES ('ws_github_cascade', 'build', 'self_host', 101, 'weft-factory-build', 888, 'pending_verification', 'kms://weft/build', now());
 INSERT INTO github_app_install_state (state_digest, workspace_id, github_user_id, role, source, expires_at)
 VALUES (repeat('e', 64), 'ws_github_cascade', 4242, 'ops', 'self_host', now() + interval '10 minutes');
 DELETE FROM workspace WHERE id = 'ws_github_cascade';
@@ -1402,7 +1449,7 @@ DELETE FROM console_user WHERE github_user_id = 4999;
         )
         if summary != "1:1:1:0:0":
             raise CheckFailure(f"GitHub app registry/install state rows wrong: {summary}")
-        return "31-table metadata schema; GitHub app registry/install state refs, unique installation id and cascades enforced"
+        return "31-table metadata schema; GitHub app registry/install state pending-vs-active semantics, strict refs, unique app ids/installation id and cascades enforced"
 
 
     checks.record("GitHub app registry and install state metadata constraints", github_apps_constraints)
