@@ -668,10 +668,18 @@ def check_agent_flow(root: Path) -> list[Violation]:
             "Rules impact:",
             "MALFORMED",
             "PROTECTED_PATH_PATTERNS",
+            "scripts/testing/**",
             "Owner approval for the protected gate-file change on",
+            "OWNER_APPROVAL_LINE",
             "previous_filename",
             "changedFiles",
             "weftybot",
+            "createdAt",
+            "updatedAt",
+            "includesCreatedEdit",
+            "collaborators",
+            "cannot self-approve",
+            "stale/conflicting owner-approval",
         ):
             if marker not in guard:
                 out.append(Violation("R-10", guard_rel, 1, f"must enforce `{marker}`"))
@@ -699,6 +707,15 @@ def check_agent_flow(root: Path) -> list[Violation]:
             "test_truncated_file_list_fails_closed",
             "test_multiple_protected_files_and_rename_delete",
             "test_merge_guard_itself_is_protected",
+            "test_owner_approval_refusal_suffixes_block",
+            "test_owner_approval_indented_or_quoted_blocks",
+            "test_edited_owner_approval_comment_blocks",
+            "test_owner_approval_requires_write_permission",
+            "test_pr_author_non_owner_self_approval_blocks",
+            "test_stale_approval_with_current_review_blocks",
+            "test_missing_changed_files_count_fails_closed",
+            "test_testing_scripts_are_protected",
+            "test_fetch_state_permission_failure_fails_closed",
         ):
             if required_test not in guard_tests:
                 out.append(

@@ -137,6 +137,14 @@ MINIMAL_FILES = {
         'NON_HUMAN_LOGINS = frozenset({"weftybot"})\n'
         'PREVIOUS = "previous_filename"\n'
         'CHANGED = "changedFiles"\n'
+        'TESTING = "scripts/testing/**"\n'
+        'OWNER_APPROVAL_LINE = "strict"\n'
+        'CREATED = "createdAt"\n'
+        'UPDATED = "updatedAt"\n'
+        'EDITED = "includesCreatedEdit"\n'
+        'PERM = "collaborators"\n'
+        'SELF = "cannot self-approve"\n'
+        'STALE = "stale/conflicting owner-approval"\n'
     ),
     "scripts/agents/test_merge_pr.py": (
         "# SPDX-License-Identifier: FSL-1.1-ALv2\n"
@@ -158,6 +166,15 @@ MINIMAL_FILES = {
         "def test_truncated_file_list_fails_closed(): pass\n"
         "def test_multiple_protected_files_and_rename_delete(): pass\n"
         "def test_merge_guard_itself_is_protected(): pass\n"
+        "def test_owner_approval_refusal_suffixes_block(): pass\n"
+        "def test_owner_approval_indented_or_quoted_blocks(): pass\n"
+        "def test_edited_owner_approval_comment_blocks(): pass\n"
+        "def test_owner_approval_requires_write_permission(): pass\n"
+        "def test_pr_author_non_owner_self_approval_blocks(): pass\n"
+        "def test_stale_approval_with_current_review_blocks(): pass\n"
+        "def test_missing_changed_files_count_fails_closed(): pass\n"
+        "def test_testing_scripts_are_protected(): pass\n"
+        "def test_fetch_state_permission_failure_fails_closed(): pass\n"
     ),
     ".opencode/agents/reviewer.md": REVIEWER,
     ".opencode/agents/qa.md": QA,
@@ -773,10 +790,18 @@ class CheckRulesTests(unittest.TestCase):
     def test_r10_merge_guard_must_enforce_gate_file_owner_approval(self) -> None:
         removed_markers = (
             "PROTECTED_PATH_PATTERNS",
+            "scripts/testing/**",
             "Owner approval for the protected gate-file change on",
+            "OWNER_APPROVAL_LINE",
             "previous_filename",
             "changedFiles",
             "weftybot",
+            "createdAt",
+            "updatedAt",
+            "includesCreatedEdit",
+            "collaborators",
+            "cannot self-approve",
+            "stale/conflicting owner-approval",
         )
         for marker in removed_markers:
             with self.subTest(marker=marker):
@@ -793,6 +818,15 @@ class CheckRulesTests(unittest.TestCase):
             "test_truncated_file_list_fails_closed",
             "test_multiple_protected_files_and_rename_delete",
             "test_merge_guard_itself_is_protected",
+            "test_owner_approval_refusal_suffixes_block",
+            "test_owner_approval_indented_or_quoted_blocks",
+            "test_edited_owner_approval_comment_blocks",
+            "test_owner_approval_requires_write_permission",
+            "test_pr_author_non_owner_self_approval_blocks",
+            "test_stale_approval_with_current_review_blocks",
+            "test_missing_changed_files_count_fails_closed",
+            "test_testing_scripts_are_protected",
+            "test_fetch_state_permission_failure_fails_closed",
         ):
             with self.subTest(test_name=test_name):
                 bad = MINIMAL_FILES["scripts/agents/test_merge_pr.py"].replace(

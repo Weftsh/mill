@@ -12,15 +12,20 @@ A pull request may merge only when:
   PASS verdict and whose `Commit \\`<sha>\\`` line matches the current head commit;
 - the newest reviewer verdict includes a non-empty `Rules impact:` line;
 - when any protected gate file changed, the current head has a valid human owner
-  approval: either a real GitHub APPROVED review on the current head or a comment
-  whose first non-empty line starts with
+  approval: either a real GitHub APPROVED review on the current head or an unedited
+  comment whose first non-empty line (at column 0) is exactly
   `Owner approval for the protected gate-file change on \\`<full 40-hex head SHA>\\``
-  from a trusted `OWNER`/`MEMBER`/`COLLABORATOR` human (never a bot or `weftybot`).
+  with only an optional single trailing period, from a trusted `OWNER`/`MEMBER`/
+  `COLLABORATOR` human (never a bot or `weftybot`) with collaborator write access
+  (admin/write/maintain). A PR author may self-approve only with the repo `OWNER`
+  association.
 
 A signed comment whose first non-empty line is not a valid verdict is malformed and
 blocks the merge. Untrusted authors cannot approve a pull request. Protected-path
-detection reads every page of the PR file list, treats renames by their previous path,
-and fails closed when the list is unavailable, malformed or truncated.
+detection requires the `changedFiles` count, reads every page of the PR file list,
+treats renames by their previous path, rejects edited/stale/conflicting approval
+comments, and fails closed when the list or collaborator permission is unavailable,
+malformed or truncated.
 
 Usage:
   python3 scripts/agents/merge_pr.py <number>          # dry run
@@ -35,7 +40,9 @@ import json
 import re
 import subprocess
 import sys
+from datetime import datetime
 from typing import Any
+from urllib.parse import quote
 
 REQUIRED_CHECKS = ("blood", "rules", "postgres")
 REQUIRED_LABELS = ("review-pass", "qa-pass")
@@ -64,6 +71,7 @@ PROTECTED_PATH_PATTERNS = (
     ".opencode/agents/**",
     "scripts/ci/**",
     "scripts/agents/**",
+    "scripts/testing/**",
     "scripts/gates*.sh",
     "src/gate.blood",
     "src/gate_verify.blood",
@@ -81,9 +89,9 @@ OWNER_APPROVAL_SHAPE = re.compile(
     r"(?i)Owner\s+approval\s+for\s+the\s+protected\s+gate-file\s+change\s+on"
 )
 OWNER_APPROVAL_LINE = re.compile(
-    r"^Owner approval for the protected gate-file change on `([0-9a-f]{40})`"
-    r"(?:\.(?:[ \t]+[^\r\n]*)?|[ \t]+[^\r\n]*)?[ \t]*$"
+    r"^Owner approval for the protected gate-file change on `([0-9a-f]{40})`\.?$"
 )
+WRITE_PERMISSIONS = frozenset({"admin", "write", "maintain"})
 NON_HUMAN_LOGINS = frozenset(
     {
         "weftybot",
@@ -192,14 +200,17 @@ def _changed_paths(
 ) -> tuple[list[tuple[str, str | None]], list[str]]:
     """Return normalized (filename, previous_filename) pairs and failure reasons."""
     reasons: list[str] = []
+    declared = pr.get("changedFiles")
+    if not isinstance(declared, int) or isinstance(declared, bool) or declared < 0:
+        return [], [
+            f"PR changedFiles count {declared!r} is missing or invalid; cannot verify "
+            "protected gate paths (failing closed)"
+        ]
     if files_complete is not True:
         return [], [
             "PR changed-file list is incomplete/truncated; cannot verify protected gate paths (failing closed)"
         ]
-    declared = pr.get("changedFiles")
     if files is None:
-        if declared == 0 and not isinstance(declared, bool):
-            return [], []
         return [], [
             "PR changed-file list is unavailable; cannot verify protected gate paths (failing closed)"
         ]
@@ -207,15 +218,13 @@ def _changed_paths(
         return [], [
             "PR changed-file list is malformed; cannot verify protected gate paths (failing closed)"
         ]
-    if declared is not None:
-        if not isinstance(declared, int) or isinstance(declared, bool) or declared < 0:
-            return [], [f"PR changedFiles {declared!r} is not a non-negative integer"]
-        if len(files) != declared:
-            return [], [
-                f"PR changed-file list has {len(files)} entries but changedFiles is {declared} "
-                "(truncated or inconsistent; failing closed)"
-            ]
+    if len(files) != declared:
+        return [], [
+            f"PR changed-file list has {len(files)} entries but changedFiles is {declared} "
+            "(truncated or inconsistent; failing closed)"
+        ]
     pairs: list[tuple[str, str | None]] = []
+    seen: set[str] = set()
     for index, entry in enumerate(files):
         if not isinstance(entry, dict):
             reasons.append(f"PR changed-file entry {index} is malformed")
@@ -231,6 +240,12 @@ def _changed_paths(
         if not isinstance(filename, str) or not _valid_repo_path(filename):
             reasons.append(f"PR changed-file entry {index} has an invalid filename")
             continue
+        if filename in seen:
+            reasons.append(
+                f"PR changed-file list has duplicate entry {filename!r}; failing closed"
+            )
+            continue
+        seen.add(filename)
         if previous is not None and (
             not isinstance(previous, str) or not _valid_repo_path(previous)
         ):
@@ -239,6 +254,11 @@ def _changed_paths(
         pairs.append((filename, previous))
     if reasons:
         return [], reasons
+    if len(pairs) < declared:
+        return [], [
+            f"PR changed-file list covers {len(pairs)} unique files but changedFiles is "
+            f"{declared} (truncated or inconsistent; failing closed)"
+        ]
     return pairs, []
 
 
@@ -277,6 +297,72 @@ def _is_non_human_author(comment: dict[str, Any]) -> bool:
     return _is_non_human_login(login)
 
 
+def _permission_entry(permissions: Any, login: str | None) -> Any:
+    if not isinstance(permissions, dict) or login is None:
+        return None
+    lowered = login.lower()
+    for key, value in permissions.items():
+        if isinstance(key, str) and key.lower() == lowered:
+            return value
+    return None
+
+
+def _permission_allows_write(entry: Any) -> bool:
+    if isinstance(entry, str):
+        return entry.strip().lower() in WRITE_PERMISSIONS
+    if isinstance(entry, dict):
+        for key in ("permission", "role_name", "role"):
+            value = entry.get(key)
+            if isinstance(value, str) and value.strip().lower() in WRITE_PERMISSIONS:
+                return True
+    return False
+
+
+def _parse_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed
+
+
+def _comment_edit_reason(comment: dict[str, Any]) -> str | None:
+    if (
+        comment.get("includesCreatedEdit") is True
+        or comment.get("includes_created_edit") is True
+    ):
+        return "edited owner-approval comment is not valid; failing closed"
+    created_raw = comment.get("created_at", comment.get("createdAt"))
+    updated_raw = comment.get("updated_at", comment.get("updatedAt"))
+    created = _parse_timestamp(created_raw)
+    updated = _parse_timestamp(updated_raw)
+    if created is None or updated is None:
+        return (
+            "owner-approval comment lacks valid created/updated timestamps; failing closed"
+        )
+    if updated != created:
+        return "edited owner-approval comment is not valid; failing closed"
+    return None
+
+
+def _pr_author_login(pr: dict[str, Any]) -> str | None:
+    author = pr.get("author")
+    if isinstance(author, dict) and isinstance(author.get("login"), str):
+        login = author["login"].strip()
+        if login:
+            return login
+    if isinstance(author, str) and author.strip():
+        return author.strip()
+    return None
+
+
 def _review_association(review: dict[str, Any]) -> Any:
     if "authorAssociation" in review:
         return review.get("authorAssociation")
@@ -292,7 +378,12 @@ def _review_commit(review: dict[str, Any]) -> str | None:
     return commit if isinstance(commit, str) else None
 
 
-def _latest_review_approval(reviews: Any, head: str) -> tuple[bool, list[str]]:
+def _latest_review_approval(
+    reviews: Any,
+    head: str,
+    permissions: Any,
+    pr_author: str | None,
+) -> tuple[bool, list[str]]:
     if not isinstance(reviews, list):
         return False, []
     latest: dict[str, dict[str, Any]] = {}
@@ -307,31 +398,58 @@ def _latest_review_approval(reviews: Any, head: str) -> tuple[bool, list[str]]:
             continue
         latest[login.lower()] = review
     approved = False
-    conflict = False
+    reasons: list[str] = []
     for review in latest.values():
         state = str(review.get("state", "")).upper()
+        if state not in {"APPROVED", "CHANGES_REQUESTED"}:
+            continue
         if _is_non_human_author(review):
             continue
-        if _review_association(review) not in TRUSTED_ASSOCIATIONS:
+        association = _review_association(review)
+        if association not in TRUSTED_ASSOCIATIONS:
             continue
-        if state == "CHANGES_REQUESTED" and _review_commit(review) == head:
-            conflict = True
+        login = _author_login(review)
+        assert login is not None
+        if _review_commit(review) != head:
             continue
-        if state == "APPROVED" and _review_commit(review) == head:
+        if (
+            pr_author is not None
+            and login.lower() == pr_author.lower()
+            and association != "OWNER"
+        ):
+            reasons.append(
+                f"PR author {login!r} cannot self-approve their own protected gate-file "
+                "change by review unless OWNER; failing closed"
+            )
+            continue
+        entry = _permission_entry(permissions, login)
+        if entry is None:
+            reasons.append(
+                f"cannot verify write permission for reviewer {login!r}; failing closed"
+            )
+            continue
+        if not _permission_allows_write(entry):
+            continue
+        if state == "APPROVED":
             approved = True
-    reasons: list[str] = []
-    if conflict:
-        reasons.append(
-            "protected gate-file change has conflicting current-head CHANGES_REQUESTED "
-            "review; failing closed"
-        )
+        elif state == "CHANGES_REQUESTED":
+            reasons.append(
+                "protected gate-file change has conflicting current-head CHANGES_REQUESTED "
+                "review; failing closed"
+            )
     return approved, reasons
+
+
+def _first_nonblank_line(body: str) -> str:
+    return next((line for line in body.splitlines() if line.strip()), "")
 
 
 def _owner_approval_reasons(
     comments: list[Any],
     reviews: Any,
     head: str,
+    permissions: Any,
+    pr_author: str | None,
 ) -> list[str]:
     reasons: list[str] = []
     approval_shas: list[str] = []
@@ -341,23 +459,8 @@ def _owner_approval_reasons(
         body = comment.get("body", "")
         if not isinstance(body, str):
             continue
-        first = next((line.strip() for line in body.splitlines() if line.strip()), "")
+        first = _first_nonblank_line(body)
         if OWNER_APPROVAL_SHAPE.search(first) is None:
-            continue
-        if not first.startswith(OWNER_APPROVAL_PREFIX) or OWNER_APPROVAL_LINE.match(first) is None:
-            if _is_non_human_author(comment) or (
-                comment.get("authorAssociation") not in TRUSTED_ASSOCIATIONS
-            ):
-                reasons.append(
-                    "protected gate-file change has an owner-approval comment from an "
-                    "untrusted or bot author; failing closed"
-                )
-            else:
-                reasons.append(
-                    "protected gate-file change has a malformed owner-approval comment "
-                    "(first line must be `Owner approval for the protected gate-file change on "
-                    "`<40-hex head SHA>``)"
-                )
             continue
         if _is_non_human_author(comment) or (
             comment.get("authorAssociation") not in TRUSTED_ASSOCIATIONS
@@ -367,11 +470,46 @@ def _owner_approval_reasons(
                 "untrusted or bot author; failing closed"
             )
             continue
+        edit_reason = _comment_edit_reason(comment)
+        if edit_reason is not None:
+            reasons.append(edit_reason)
+            continue
         match = OWNER_APPROVAL_LINE.match(first)
-        assert match is not None
+        if match is None:
+            reasons.append(
+                "protected gate-file change has a malformed owner-approval comment "
+                "(first line must be column-0 `Owner approval for the protected gate-file "
+                "change on `<40-hex head SHA>``` with at most one trailing period)"
+            )
+            continue
+        login = _author_login(comment)
+        assert login is not None
+        if (
+            pr_author is not None
+            and login.lower() == pr_author.lower()
+            and comment.get("authorAssociation") != "OWNER"
+        ):
+            reasons.append(
+                f"PR author {login!r} cannot self-approve their own protected gate-file "
+                "change by comment unless OWNER; failing closed"
+            )
+            continue
+        entry = _permission_entry(permissions, login)
+        if entry is None:
+            reasons.append(
+                f"cannot verify write permission for approver {login!r}; failing closed"
+            )
+            continue
+        if not _permission_allows_write(entry):
+            reasons.append(
+                f"approver {login!r} lacks collaborator write access; failing closed"
+            )
+            continue
         approval_shas.append(match.group(1))
 
-    review_approved, review_reasons = _latest_review_approval(reviews, head)
+    review_approved, review_reasons = _latest_review_approval(
+        reviews, head, permissions, pr_author
+    )
     reasons.extend(review_reasons)
     current_approvals = sum(1 for sha in approval_shas if sha == head)
     if current_approvals > 1:
@@ -379,20 +517,21 @@ def _owner_approval_reasons(
             "protected gate-file change has duplicate owner-approval comments on the "
             "current head; failing closed"
         )
+    stale_shas = sorted({sha for sha in approval_shas if sha != head})
+    if stale_shas:
+        reasons.append(
+            "protected gate-file change has stale/conflicting owner-approval comment(s) for "
+            + ", ".join(stale_shas)
+            + f", current head is {head}; failing closed"
+        )
     if reasons:
         return reasons
-    latest_trusted_sha = approval_shas[-1] if approval_shas else None
-    if latest_trusted_sha == head or review_approved:
+    if current_approvals == 1 or review_approved:
         return []
-    if latest_trusted_sha is not None:
-        return [
-            f"protected gate-file change needs human owner approval on current head {head}; "
-            f"newest owner approval is for stale head {latest_trusted_sha}"
-        ]
     return [
         f"protected gate-file change needs human owner approval on current head {head}; "
-        "missing owner-approval comment starting `Owner approval for the protected "
-        "gate-file change on `<full 40-hex head SHA>``"
+        "missing owner-approval comment whose first line is `Owner approval for the "
+        "protected gate-file change on `<full 40-hex head SHA>``"
     ]
 
 
@@ -404,6 +543,7 @@ def evaluate(
     reviews: Any = None,
     *,
     files_complete: bool = True,
+    permissions: Any = None,
 ) -> list[str]:
     reasons: list[str] = []
     if pr.get("state") != "OPEN":
@@ -511,7 +651,15 @@ def evaluate(
             if not isinstance(reviews, list) and reviews is not None:
                 reasons.append("PR reviews are malformed for owner-approval lookup (failing closed)")
             else:
-                reasons.extend(_owner_approval_reasons(comments_list, reviews, head))
+                reasons.extend(
+                    _owner_approval_reasons(
+                        comments_list,
+                        reviews,
+                        head,
+                        permissions,
+                        _pr_author_login(pr),
+                    )
+                )
 
     return reasons
 
@@ -556,9 +704,84 @@ def _fetch_paginated(repo: str, number: int, endpoint: str) -> list[dict[str, An
     return _flatten_pages(result.stdout, endpoint)
 
 
+def _fetch_collaborator_permission(repo: str, login: str) -> dict[str, str]:
+    result = _run(
+        [
+            "gh",
+            "api",
+            f"repos/{repo}/collaborators/{quote(login, safe='')}/permission",
+        ]
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip() or "unknown error"
+        raise RuntimeError(
+            f"gh api collaborator permission lookup for {login!r} failed: {detail}"
+        )
+    try:
+        data = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"gh api collaborator permission lookup for {login!r} returned malformed JSON: {exc}"
+        ) from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(
+            f"gh api collaborator permission lookup for {login!r} returned unexpected shape"
+        )
+    permission = data.get("permission")
+    role_name = data.get("role_name", data.get("role"))
+    if not isinstance(permission, str) and not isinstance(role_name, str):
+        raise RuntimeError(
+            f"gh api collaborator permission lookup for {login!r} returned malformed permissions"
+        )
+    return {
+        "permission": permission if isinstance(permission, str) else "",
+        "role_name": role_name if isinstance(role_name, str) else "",
+    }
+
+
+def _approval_candidate_logins(
+    comments: list[Any], reviews: list[dict[str, Any]]
+) -> list[str]:
+    candidates: set[str] = set()
+    for comment in comments:
+        if not isinstance(comment, dict):
+            continue
+        body = comment.get("body", "")
+        if not isinstance(body, str):
+            continue
+        if OWNER_APPROVAL_SHAPE.search(_first_nonblank_line(body)) is None:
+            continue
+        login = _author_login(comment)
+        if (
+            login is not None
+            and not _is_non_human_author(comment)
+            and comment.get("authorAssociation") in TRUSTED_ASSOCIATIONS
+        ):
+            candidates.add(login)
+    for review in reviews:
+        if not isinstance(review, dict):
+            continue
+        if str(review.get("state", "")).upper() not in {"APPROVED", "CHANGES_REQUESTED"}:
+            continue
+        login = _author_login(review)
+        if (
+            login is not None
+            and not _is_non_human_author(review)
+            and _review_association(review) in TRUSTED_ASSOCIATIONS
+        ):
+            candidates.add(login)
+    return sorted(candidates, key=str.lower)
+
+
 def fetch_state(
     number: int,
-) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[
+    dict[str, Any],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    dict[str, dict[str, str]],
+]:
     view = _run(
         [
             "gh",
@@ -566,7 +789,7 @@ def fetch_state(
             "view",
             str(number),
             "--json",
-            "number,state,isDraft,baseRefName,headRefOid,mergeable,labels,comments,changedFiles,url",
+            "number,state,isDraft,baseRefName,headRefOid,mergeable,labels,comments,changedFiles,url,author",
         ]
     )
     if view.returncode != 0:
@@ -589,7 +812,13 @@ def fetch_state(
             checks = []
     files = _fetch_paginated(repo, number, "files")
     reviews = _fetch_paginated(repo, number, "reviews")
-    return pr, checks, files, reviews
+    comments = pr.get("comments", [])
+    if not isinstance(comments, list):
+        raise RuntimeError("gh pr view returned malformed PR comments")
+    permissions: dict[str, dict[str, str]] = {}
+    for login in _approval_candidate_logins(comments, reviews):
+        permissions[login.lower()] = _fetch_collaborator_permission(repo, login)
+    return pr, checks, files, reviews, permissions
 
 
 def main(argv: list[str]) -> int:
@@ -599,7 +828,7 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     try:
-        pr, checks, files, reviews = fetch_state(args.number)
+        pr, checks, files, reviews, permissions = fetch_state(args.number)
     except (RuntimeError, json.JSONDecodeError) as exc:
         print(f"blocked: cannot read PR #{args.number}: {exc}", file=sys.stderr)
         return 1
@@ -610,6 +839,7 @@ def main(argv: list[str]) -> int:
         pr.get("comments", []),
         files=files,
         reviews=reviews,
+        permissions=permissions,
     )
     if reasons:
         for reason in reasons:

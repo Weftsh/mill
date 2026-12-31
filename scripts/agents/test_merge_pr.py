@@ -15,6 +15,9 @@ import merge_pr  # noqa: E402
 
 HEAD = "a" * 40
 OLD = "b" * 40
+_OMIT = object()
+CREATED = "2026-12-31T10:00:00Z"
+UPDATED_LATER = "2026-12-31T10:05:00Z"
 
 
 def review(
@@ -23,14 +26,18 @@ def review(
     signed: bool = True,
     association: str = "MEMBER",
     rules_impact: bool = True,
-) -> dict[str, str]:
+) -> dict[str, object]:
     rules = "Rules impact: sound\n" if rules_impact else ""
     body = (
         f"VERDICT: {verdict}\nCommit `{sha}`\n\nReviewed.\n"
         + rules
         + ("— Reviewer" if signed else "")
     )
-    return {"body": body, "authorAssociation": association}
+    return {
+        "body": body,
+        "authorAssociation": association,
+        "author": {"login": "reviewer-1"},
+    }
 
 
 def qa(
@@ -38,9 +45,16 @@ def qa(
     sha: str = HEAD,
     signed: bool = True,
     association: str = "MEMBER",
-) -> dict[str, str]:
-    body = f"TEST VERDICT: {verdict}\nCommit `{sha}`\n\nTested.\n" + ("— QA" if signed else "")
-    return {"body": body, "authorAssociation": association}
+) -> dict[str, object]:
+    body = (
+        f"TEST VERDICT: {verdict}\nCommit `{sha}`\n\nTested.\n"
+        + ("— QA" if signed else "")
+    )
+    return {
+        "body": body,
+        "authorAssociation": association,
+        "author": {"login": "qa-1"},
+    }
 
 
 def good_pr(**overrides: object) -> dict[str, object]:
@@ -52,6 +66,7 @@ def good_pr(**overrides: object) -> dict[str, object]:
         "mergeable": "MERGEABLE",
         "labels": [{"name": "review-pass"}, {"name": "qa-pass"}],
         "changedFiles": 0,
+        "author": {"login": "pr-author"},
     }
     pr.update(overrides)
     return pr
@@ -65,7 +80,7 @@ def good_checks() -> list[dict[str, str]]:
     ]
 
 
-def good_comments() -> list[dict[str, str]]:
+def good_comments() -> list[dict[str, object]]:
     return [review("PASS"), qa("PASS")]
 
 
@@ -74,14 +89,34 @@ def owner_approval(
     association: str = "MEMBER",
     login: str = "hkd987",
     suffix: str = "",
+    created_at: str | None = CREATED,
+    updated_at: str | None = CREATED,
+    includes_created_edit: bool | None = None,
+    line_override: str | None = None,
 ) -> dict[str, object]:
-    return {
-        "body": (
-            f"Owner approval for the protected gate-file change on `{sha}`{suffix}\n\n"
-            "Approved for the current head.\n"
-        ),
+    line = (
+        line_override
+        if line_override is not None
+        else f"Owner approval for the protected gate-file change on `{sha}`{suffix}"
+    )
+    comment: dict[str, object] = {
+        "body": line + "\n\nApproved for the current head.\n",
         "authorAssociation": association,
         "author": {"login": login},
+    }
+    if created_at is not None:
+        comment["createdAt"] = created_at
+    if updated_at is not None:
+        comment["updatedAt"] = updated_at
+    if includes_created_edit is not None:
+        comment["includesCreatedEdit"] = includes_created_edit
+    return comment
+
+
+def permissions(*logins: str, permission: str = "write") -> dict[str, dict[str, str]]:
+    return {
+        login.lower(): {"permission": permission, "role_name": permission}
+        for login in logins
     }
 
 
@@ -89,21 +124,125 @@ def changed_pr(files: list[dict[str, object]], **overrides: object) -> dict[str,
     return good_pr(changedFiles=len(files), **overrides)
 
 
+def approved_review(
+    login: str = "hkd987",
+    state: str = "APPROVED",
+    sha: str = HEAD,
+    association: str = "OWNER",
+) -> dict[str, object]:
+    return {
+        "state": state,
+        "commit_id": sha,
+        "user": {"login": login},
+        "author_association": association,
+    }
+
+
 class MergeGuardTests(unittest.TestCase):
-    def assert_blocked(self, pr, checks, comments, *args, **kwargs) -> None:
-        self.assertNotEqual([], merge_pr.evaluate(pr, checks, comments, *args, **kwargs))
+    def evaluate(
+        self,
+        pr: dict[str, object],
+        checks: list[dict[str, object]],
+        comments: list[object],
+        files: object = _OMIT,
+        reviews: object = None,
+        *,
+        permissions_map: object = None,
+        **kwargs: object,
+    ) -> list[str]:
+        if files is _OMIT:
+            if pr.get("changedFiles") != 0:
+                raise AssertionError(
+                    "test fixture is vacuous: pass files matching changedFiles"
+                )
+            files = []
+        return merge_pr.evaluate(
+            pr,
+            checks,
+            comments,
+            files,
+            reviews,
+            permissions=permissions_map,
+            **kwargs,
+        )
+
+    def assert_blocked_for(
+        self,
+        needle: str,
+        pr: dict[str, object],
+        checks: list[dict[str, object]],
+        comments: list[object],
+        files: object = _OMIT,
+        reviews: object = None,
+        *,
+        permissions_map: object = None,
+        **kwargs: object,
+    ) -> list[str]:
+        reasons = self.evaluate(
+            pr,
+            checks,
+            comments,
+            files,
+            reviews,
+            permissions_map=permissions_map,
+            **kwargs,
+        )
+        self.assertTrue(reasons, f"expected blocked for {needle!r}")
+        self.assertTrue(
+            any(needle in reason for reason in reasons),
+            f"expected reason containing {needle!r}, got {reasons!r}",
+        )
+        return reasons
+
+    def assert_allowed(
+        self,
+        pr: dict[str, object],
+        checks: list[dict[str, object]],
+        comments: list[object],
+        files: object = _OMIT,
+        reviews: object = None,
+        *,
+        permissions_map: object = None,
+        **kwargs: object,
+    ) -> None:
+        self.assertEqual(
+            [],
+            self.evaluate(
+                pr,
+                checks,
+                comments,
+                files,
+                reviews,
+                permissions_map=permissions_map,
+                **kwargs,
+            ),
+        )
+
+    # --- core guard rules -------------------------------------------------
 
     def test_happy_path_allows_merge(self) -> None:
-        self.assertEqual([], merge_pr.evaluate(good_pr(), good_checks(), good_comments()))
+        self.assert_allowed(good_pr(), good_checks(), good_comments())
 
     def test_draft_is_blocked(self) -> None:
-        self.assert_blocked(good_pr(isDraft=True), good_checks(), good_comments())
+        self.assert_blocked_for(
+            "PR is a draft", good_pr(isDraft=True), good_checks(), good_comments()
+        )
 
     def test_non_main_base_is_blocked(self) -> None:
-        self.assert_blocked(good_pr(baseRefName="develop"), good_checks(), good_comments())
+        self.assert_blocked_for(
+            "base branch is 'develop'",
+            good_pr(baseRefName="develop"),
+            good_checks(),
+            good_comments(),
+        )
 
     def test_conflict_is_blocked(self) -> None:
-        self.assert_blocked(good_pr(mergeable="CONFLICTING"), good_checks(), good_comments())
+        self.assert_blocked_for(
+            "mergeable is 'CONFLICTING'",
+            good_pr(mergeable="CONFLICTING"),
+            good_checks(),
+            good_comments(),
+        )
 
     def test_pending_check_is_blocked(self) -> None:
         checks = [
@@ -111,7 +250,9 @@ class MergeGuardTests(unittest.TestCase):
             {"name": "rules", "state": "SUCCESS", "bucket": "pass"},
             {"name": "postgres", "state": "SUCCESS", "bucket": "pass"},
         ]
-        self.assert_blocked(good_pr(), checks, good_comments())
+        self.assert_blocked_for(
+            "check `blood` is pending", good_pr(), checks, good_comments()
+        )
 
     def test_failed_check_is_blocked(self) -> None:
         checks = [
@@ -119,15 +260,23 @@ class MergeGuardTests(unittest.TestCase):
             {"name": "rules", "state": "FAILURE", "bucket": "fail"},
             {"name": "postgres", "state": "SUCCESS", "bucket": "pass"},
         ]
-        self.assert_blocked(good_pr(), checks, good_comments())
+        self.assert_blocked_for(
+            "check `rules` is fail", good_pr(), checks, good_comments()
+        )
 
     def test_missing_required_check_is_blocked(self) -> None:
-        self.assert_blocked(good_pr(), [good_checks()[0]], good_comments())
+        self.assert_blocked_for(
+            "missing required check `postgres`",
+            good_pr(),
+            [good_checks()[0]],
+            good_comments(),
+        )
 
     def test_missing_postgres_check_is_blocked(self) -> None:
         checks = [c for c in good_checks() if c["name"] != "postgres"]
-        reasons = merge_pr.evaluate(good_pr(), checks, good_comments())
-        self.assertIn("missing required check `postgres`", reasons)
+        self.assert_blocked_for(
+            "missing required check `postgres`", good_pr(), checks, good_comments()
+        )
 
     def test_pending_postgres_check_is_blocked(self) -> None:
         checks = [
@@ -135,8 +284,9 @@ class MergeGuardTests(unittest.TestCase):
             {"name": "rules", "state": "SUCCESS", "bucket": "pass"},
             {"name": "postgres", "state": "PENDING", "bucket": "pending"},
         ]
-        reasons = merge_pr.evaluate(good_pr(), checks, good_comments())
-        self.assertIn("check `postgres` is pending, expected pass", reasons)
+        self.assert_blocked_for(
+            "check `postgres` is pending", good_pr(), checks, good_comments()
+        )
 
     def test_failed_postgres_check_is_blocked(self) -> None:
         checks = [
@@ -144,161 +294,316 @@ class MergeGuardTests(unittest.TestCase):
             {"name": "rules", "state": "SUCCESS", "bucket": "pass"},
             {"name": "postgres", "state": "FAILURE", "bucket": "fail"},
         ]
-        reasons = merge_pr.evaluate(good_pr(), checks, good_comments())
-        self.assertIn("check `postgres` is fail, expected pass", reasons)
-
-    def test_no_checks_is_blocked(self) -> None:
-        self.assert_blocked(good_pr(), [], good_comments())
-
-    def test_missing_label_is_blocked(self) -> None:
-        self.assert_blocked(
-            good_pr(labels=[{"name": "review-pass"}]), good_checks(), good_comments()
+        self.assert_blocked_for(
+            "check `postgres` is fail", good_pr(), checks, good_comments()
         )
 
+    def test_no_checks_is_blocked(self) -> None:
+        self.assert_blocked_for("no CI checks found", good_pr(), [], good_comments())
+
+    def test_missing_label_is_blocked(self) -> None:
+        self.assert_blocked_for(
+            "missing required label `qa-pass`",
+            good_pr(labels=[{"name": "review-pass"}]),
+            good_checks(),
+            good_comments(),
+        )
+
+    # --- verdict rules ----------------------------------------------------
+
     def test_stale_review_verdict_is_blocked(self) -> None:
-        self.assert_blocked(good_pr(), good_checks(), [review("PASS", OLD), qa("PASS")])
+        self.assert_blocked_for(
+            f"newest reviewer verdict is for {OLD}",
+            good_pr(),
+            good_checks(),
+            [review("PASS", OLD), qa("PASS")],
+        )
 
     def test_stale_qa_verdict_is_blocked(self) -> None:
-        self.assert_blocked(good_pr(), good_checks(), [review("PASS"), qa("PASS", OLD)])
+        self.assert_blocked_for(
+            f"newest QA verdict is for {OLD}",
+            good_pr(),
+            good_checks(),
+            [review("PASS"), qa("PASS", OLD)],
+        )
 
     def test_block_verdict_is_blocked(self) -> None:
-        self.assert_blocked(good_pr(), good_checks(), [review("BLOCK"), qa("PASS")])
+        self.assert_blocked_for(
+            "newest reviewer verdict is BLOCK",
+            good_pr(),
+            good_checks(),
+            [review("BLOCK"), qa("PASS")],
+        )
 
     def test_block_after_pass_is_blocked(self) -> None:
         comments = [review("PASS"), qa("PASS"), review("BLOCK")]
-        self.assert_blocked(good_pr(), good_checks(), comments)
+        self.assert_blocked_for(
+            "newest reviewer verdict is BLOCK", good_pr(), good_checks(), comments
+        )
 
     def test_signed_verdict_is_required(self) -> None:
-        self.assert_blocked(good_pr(), good_checks(), [review("PASS", signed=False), qa("PASS")])
+        self.assert_blocked_for(
+            "newest reviewer verdict is not signed",
+            good_pr(),
+            good_checks(),
+            [review("PASS", signed=False), qa("PASS")],
+        )
 
     def test_missing_commit_line_is_blocked(self) -> None:
         bad = {
             "body": "VERDICT: PASS\n\nRules impact: sound\nNo sha.\n— Reviewer",
             "authorAssociation": "MEMBER",
+            "author": {"login": "reviewer-2"},
         }
-        self.assert_blocked(good_pr(), good_checks(), [bad, qa("PASS")])
+        self.assert_blocked_for(
+            "newest reviewer verdict has no valid Commit line",
+            good_pr(),
+            good_checks(),
+            [bad, qa("PASS")],
+        )
 
     def test_untrusted_reviewer_verdict_is_ignored(self) -> None:
-        forged = review("PASS", association="NONE")
-        self.assert_blocked(good_pr(), good_checks(), [forged, qa("PASS")])
+        self.assert_blocked_for(
+            "newest reviewer verdict author is not OWNER/MEMBER/COLLABORATOR",
+            good_pr(),
+            good_checks(),
+            [review("PASS", association="NONE"), qa("PASS")],
+        )
 
     def test_contributor_reviewer_verdict_is_ignored(self) -> None:
-        forged = review("PASS", association="CONTRIBUTOR")
-        self.assert_blocked(good_pr(), good_checks(), [forged, qa("PASS")])
+        self.assert_blocked_for(
+            "newest reviewer verdict author is not OWNER/MEMBER/COLLABORATOR",
+            good_pr(),
+            good_checks(),
+            [review("PASS", association="CONTRIBUTOR"), qa("PASS")],
+        )
 
     def test_untrusted_qa_verdict_is_ignored(self) -> None:
-        forged = qa("PASS", association="NONE")
-        self.assert_blocked(good_pr(), good_checks(), [review("PASS"), forged])
+        self.assert_blocked_for(
+            "newest QA verdict author is not OWNER/MEMBER/COLLABORATOR",
+            good_pr(),
+            good_checks(),
+            [review("PASS"), qa("PASS", association="NONE")],
+        )
 
     def test_block_quoting_pass_line_is_blocked(self) -> None:
         body = (
             "VERDICT: BLOCK\nCommit `" + HEAD + "`\n\n"
             "A quoted line:\nVERDICT: PASS\nRules impact: sound\n— Reviewer"
         )
-        comment = {"body": body, "authorAssociation": "MEMBER"}
-        self.assert_blocked(good_pr(), good_checks(), [comment, qa("PASS")])
+        comment = {
+            "body": body,
+            "authorAssociation": "MEMBER",
+            "author": {"login": "reviewer-2"},
+        }
+        self.assert_blocked_for(
+            "newest reviewer verdict is BLOCK",
+            good_pr(),
+            good_checks(),
+            [comment, qa("PASS")],
+        )
 
     def test_qa_fail_quoting_pass_line_is_blocked(self) -> None:
         body = (
             "TEST VERDICT: FAIL\nCommit `" + HEAD + "`\n\n"
             "Quoted:\nTEST VERDICT: PASS\n— QA"
         )
-        comment = {"body": body, "authorAssociation": "MEMBER"}
-        self.assert_blocked(good_pr(), good_checks(), [review("PASS"), comment])
+        comment = {
+            "body": body,
+            "authorAssociation": "MEMBER",
+            "author": {"login": "qa-2"},
+        }
+        self.assert_blocked_for(
+            "newest QA verdict is FAIL",
+            good_pr(),
+            good_checks(),
+            [review("PASS"), comment],
+        )
 
     def test_malformed_newer_review_verdict_is_blocked(self) -> None:
         malformed = {
             "body": "VERDICT mostly PASS\nCommit `" + HEAD + "`\nRules impact: sound\n— Reviewer",
             "authorAssociation": "MEMBER",
+            "author": {"login": "reviewer-2"},
         }
-        self.assert_blocked(good_pr(), good_checks(), [review("PASS"), qa("PASS"), malformed])
+        self.assert_blocked_for(
+            "newest reviewer verdict is malformed",
+            good_pr(),
+            good_checks(),
+            [review("PASS"), qa("PASS"), malformed],
+        )
 
     def test_malformed_newer_qa_verdict_is_blocked(self) -> None:
         malformed = {
             "body": "TEST VERDICT PASS\nCommit `" + HEAD + "`\n— QA",
             "authorAssociation": "MEMBER",
+            "author": {"login": "qa-2"},
         }
-        self.assert_blocked(good_pr(), good_checks(), [review("PASS"), qa("PASS"), malformed])
+        self.assert_blocked_for(
+            "newest QA verdict is malformed",
+            good_pr(),
+            good_checks(),
+            [review("PASS"), qa("PASS"), malformed],
+        )
 
     def test_needs_fix_label_blocks_merge(self) -> None:
         pr = good_pr(
             labels=[{"name": "review-pass"}, {"name": "qa-pass"}, {"name": "needs-fix"}]
         )
-        self.assert_blocked(pr, good_checks(), good_comments())
+        self.assert_blocked_for(
+            "blocking label `needs-fix` is set", pr, good_checks(), good_comments()
+        )
 
     def test_missing_rules_impact_blocks_merge(self) -> None:
-        self.assert_blocked(
-            good_pr(), good_checks(), [review("PASS", rules_impact=False), qa("PASS")]
+        self.assert_blocked_for(
+            "no non-empty `Rules impact:` line",
+            good_pr(),
+            good_checks(),
+            [review("PASS", rules_impact=False), qa("PASS")],
         )
 
     def test_empty_rules_impact_line_blocks_merge(self) -> None:
-        body = (
-            "VERDICT: PASS\nCommit `" + HEAD + "`\n\nRules impact:\n\n— Reviewer"
+        body = "VERDICT: PASS\nCommit `" + HEAD + "`\n\nRules impact:\n\n— Reviewer"
+        comment = {
+            "body": body,
+            "authorAssociation": "MEMBER",
+            "author": {"login": "reviewer-2"},
+        }
+        self.assert_blocked_for(
+            "no non-empty `Rules impact:` line",
+            good_pr(),
+            good_checks(),
+            [comment, qa("PASS")],
         )
-        comment = {"body": body, "authorAssociation": "MEMBER"}
-        self.assert_blocked(good_pr(), good_checks(), [comment, qa("PASS")])
 
     def test_rules_impact_blank_line_then_text_blocks_merge(self) -> None:
         body = (
             "VERDICT: PASS\nCommit `" + HEAD + "`\n\nRules impact:\n\nSound.\n— Reviewer"
         )
-        comment = {"body": body, "authorAssociation": "MEMBER"}
-        self.assert_blocked(good_pr(), good_checks(), [comment, qa("PASS")])
+        comment = {
+            "body": body,
+            "authorAssociation": "MEMBER",
+            "author": {"login": "reviewer-2"},
+        }
+        self.assert_blocked_for(
+            "no non-empty `Rules impact:` line",
+            good_pr(),
+            good_checks(),
+            [comment, qa("PASS")],
+        )
 
     def test_unsigned_newer_block_blocks_merge(self) -> None:
         body = "VERDICT: BLOCK\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
-        comment = {"body": body, "authorAssociation": "MEMBER"}
-        self.assert_blocked(
-            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+        comment = {
+            "body": body,
+            "authorAssociation": "MEMBER",
+            "author": {"login": "reviewer-2"},
+        }
+        self.assert_blocked_for(
+            "newest reviewer verdict is not signed",
+            good_pr(),
+            good_checks(),
+            [review("PASS"), qa("PASS"), comment],
         )
 
     def test_unsigned_bolded_block_blocks_merge(self) -> None:
         body = "**VERDICT: BLOCK**\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
-        comment = {"body": body, "authorAssociation": "MEMBER"}
-        self.assert_blocked(
-            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+        comment = {
+            "body": body,
+            "authorAssociation": "MEMBER",
+            "author": {"login": "reviewer-2"},
+        }
+        self.assert_blocked_for(
+            "newest reviewer verdict",
+            good_pr(),
+            good_checks(),
+            [review("PASS"), qa("PASS"), comment],
         )
 
     def test_bolded_pass_verdict_is_malformed_and_blocks(self) -> None:
         body = (
             "**VERDICT: PASS**\nCommit `" + HEAD + "`\n\nRules impact: sound\n— Reviewer"
         )
-        comment = {"body": body, "authorAssociation": "MEMBER"}
-        self.assert_blocked(good_pr(), good_checks(), [comment, qa("PASS")])
+        comment = {
+            "body": body,
+            "authorAssociation": "MEMBER",
+            "author": {"login": "reviewer-2"},
+        }
+        self.assert_blocked_for(
+            "newest reviewer verdict is malformed",
+            good_pr(),
+            good_checks(),
+            [comment, qa("PASS")],
+        )
 
     def test_unsigned_dash_list_block_blocks_merge(self) -> None:
         body = "- VERDICT: BLOCK\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
-        comment = {"body": body, "authorAssociation": "MEMBER"}
-        self.assert_blocked(
-            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+        comment = {
+            "body": body,
+            "authorAssociation": "MEMBER",
+            "author": {"login": "reviewer-2"},
+        }
+        self.assert_blocked_for(
+            "newest reviewer verdict",
+            good_pr(),
+            good_checks(),
+            [review("PASS"), qa("PASS"), comment],
         )
 
     def test_unsigned_lowercase_block_blocks_merge(self) -> None:
         body = "verdict: block\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
-        comment = {"body": body, "authorAssociation": "MEMBER"}
-        self.assert_blocked(
-            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+        comment = {
+            "body": body,
+            "authorAssociation": "MEMBER",
+            "author": {"login": "reviewer-2"},
+        }
+        self.assert_blocked_for(
+            "newest reviewer verdict",
+            good_pr(),
+            good_checks(),
+            [review("PASS"), qa("PASS"), comment],
         )
 
     def test_unsigned_emoji_prefixed_block_blocks_merge(self) -> None:
         body = "🚫 VERDICT: BLOCK\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
-        comment = {"body": body, "authorAssociation": "MEMBER"}
-        self.assert_blocked(
-            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+        comment = {
+            "body": body,
+            "authorAssociation": "MEMBER",
+            "author": {"login": "reviewer-2"},
+        }
+        self.assert_blocked_for(
+            "newest reviewer verdict",
+            good_pr(),
+            good_checks(),
+            [review("PASS"), qa("PASS"), comment],
         )
 
     def test_unsigned_dash_list_qa_fail_blocks_merge(self) -> None:
         body = "- TEST VERDICT: FAIL\nCommit `" + HEAD + "`\n\nBroken.\n"
-        comment = {"body": body, "authorAssociation": "MEMBER"}
-        self.assert_blocked(
-            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+        comment = {
+            "body": body,
+            "authorAssociation": "MEMBER",
+            "author": {"login": "qa-2"},
+        }
+        self.assert_blocked_for(
+            "newest QA verdict",
+            good_pr(),
+            good_checks(),
+            [review("PASS"), qa("PASS"), comment],
         )
 
     def test_unsigned_numbered_block_blocks_merge(self) -> None:
         body = "1. VERDICT: BLOCK\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
-        comment = {"body": body, "authorAssociation": "MEMBER"}
-        self.assert_blocked(
-            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+        comment = {
+            "body": body,
+            "authorAssociation": "MEMBER",
+            "author": {"login": "reviewer-2"},
+        }
+        self.assert_blocked_for(
+            "newest reviewer verdict",
+            good_pr(),
+            good_checks(),
+            [review("PASS"), qa("PASS"), comment],
         )
 
     def test_unsigned_word_prefixed_block_blocks_merge(self) -> None:
@@ -310,84 +615,159 @@ class MergeGuardTests(unittest.TestCase):
                     + HEAD
                     + "`\n\nRules impact: issue\n"
                 )
-                comment = {"body": body, "authorAssociation": "MEMBER"}
-                self.assert_blocked(
-                    good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+                comment = {
+                    "body": body,
+                    "authorAssociation": "MEMBER",
+                    "author": {"login": "reviewer-2"},
+                }
+                self.assert_blocked_for(
+                    "newest reviewer verdict",
+                    good_pr(),
+                    good_checks(),
+                    [review("PASS"), qa("PASS"), comment],
                 )
 
     def test_unsigned_checkbox_block_blocks_merge(self) -> None:
         body = "- [x] VERDICT: BLOCK\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
-        comment = {"body": body, "authorAssociation": "MEMBER"}
-        self.assert_blocked(
-            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+        comment = {
+            "body": body,
+            "authorAssociation": "MEMBER",
+            "author": {"login": "reviewer-2"},
+        }
+        self.assert_blocked_for(
+            "newest reviewer verdict",
+            good_pr(),
+            good_checks(),
+            [review("PASS"), qa("PASS"), comment],
         )
 
     def test_unsigned_html_bold_block_blocks_merge(self) -> None:
         body = "<b>VERDICT: BLOCK</b>\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
-        comment = {"body": body, "authorAssociation": "MEMBER"}
-        self.assert_blocked(
-            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+        comment = {
+            "body": body,
+            "authorAssociation": "MEMBER",
+            "author": {"login": "reviewer-2"},
+        }
+        self.assert_blocked_for(
+            "newest reviewer verdict",
+            good_pr(),
+            good_checks(),
+            [review("PASS"), qa("PASS"), comment],
         )
 
     def test_unsigned_numbered_qa_fail_blocks_merge(self) -> None:
         body = "1. TEST VERDICT: FAIL\nCommit `" + HEAD + "`\n\nBroken.\n"
-        comment = {"body": body, "authorAssociation": "MEMBER"}
-        self.assert_blocked(
-            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+        comment = {
+            "body": body,
+            "authorAssociation": "MEMBER",
+            "author": {"login": "qa-2"},
+        }
+        self.assert_blocked_for(
+            "newest QA verdict",
+            good_pr(),
+            good_checks(),
+            [review("PASS"), qa("PASS"), comment],
         )
 
     def test_unsigned_underscore_wrapped_block_blocks_merge(self) -> None:
         for wrapped in ("__VERDICT: BLOCK__", "_VERDICT: BLOCK_"):
             with self.subTest(wrapped=wrapped):
                 body = wrapped + "\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
-                comment = {"body": body, "authorAssociation": "MEMBER"}
-                self.assert_blocked(
-                    good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+                comment = {
+                    "body": body,
+                    "authorAssociation": "MEMBER",
+                    "author": {"login": "reviewer-2"},
+                }
+                self.assert_blocked_for(
+                    "newest reviewer verdict",
+                    good_pr(),
+                    good_checks(),
+                    [review("PASS"), qa("PASS"), comment],
                 )
 
     def test_unsigned_underscore_wrapped_qa_fail_is_qa_verdict(self) -> None:
         for wrapped in ("__TEST VERDICT: FAIL__", "_TEST VERDICT: FAIL_"):
             with self.subTest(wrapped=wrapped):
                 body = wrapped + "\nCommit `" + HEAD + "`\n\nBroken.\n"
-                comment = {"body": body, "authorAssociation": "MEMBER"}
-                self.assert_blocked(
-                    good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+                comment = {
+                    "body": body,
+                    "authorAssociation": "MEMBER",
+                    "author": {"login": "qa-2"},
+                }
+                self.assert_blocked_for(
+                    "newest QA verdict",
+                    good_pr(),
+                    good_checks(),
+                    [review("PASS"), qa("PASS"), comment],
                 )
 
     def test_underscore_wrapped_qa_fail_not_cleared_by_later_review_pass(self) -> None:
         body = "__TEST VERDICT: FAIL__\nCommit `" + HEAD + "`\n\nBroken.\n"
-        fail = {"body": body, "authorAssociation": "MEMBER"}
-        self.assert_blocked(
-            good_pr(), good_checks(), [qa("PASS"), fail, review("PASS")]
+        fail = {
+            "body": body,
+            "authorAssociation": "MEMBER",
+            "author": {"login": "qa-2"},
+        }
+        self.assert_blocked_for(
+            "newest QA verdict",
+            good_pr(),
+            good_checks(),
+            [qa("PASS"), fail, review("PASS")],
         )
 
     def test_unsigned_test_underscore_verdict_is_qa_not_reviewer(self) -> None:
         body = "TEST_VERDICT: FAIL\nCommit `" + HEAD + "`\n\nBroken.\n"
-        comment = {"body": body, "authorAssociation": "MEMBER"}
-        self.assert_blocked(
-            good_pr(), good_checks(), [qa("PASS"), comment, review("PASS")]
+        comment = {
+            "body": body,
+            "authorAssociation": "MEMBER",
+            "author": {"login": "qa-2"},
+        }
+        self.assert_blocked_for(
+            "newest QA verdict",
+            good_pr(),
+            good_checks(),
+            [qa("PASS"), comment, review("PASS")],
         )
 
     def test_unsigned_markup_test_verdict_is_qa_not_reviewer(self) -> None:
         body = "**TEST** VERDICT: FAIL\nCommit `" + HEAD + "`\n\nBroken.\n"
-        comment = {"body": body, "authorAssociation": "MEMBER"}
-        self.assert_blocked(
-            good_pr(), good_checks(), [qa("PASS"), comment, review("PASS")]
+        comment = {
+            "body": body,
+            "authorAssociation": "MEMBER",
+            "author": {"login": "qa-2"},
+        }
+        self.assert_blocked_for(
+            "newest QA verdict",
+            good_pr(),
+            good_checks(),
+            [qa("PASS"), comment, review("PASS")],
         )
 
     def test_unsigned_verdict_after_html_comment_blocks_merge(self) -> None:
         body = "<!-- hidden -->\nVERDICT: BLOCK\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
-        comment = {"body": body, "authorAssociation": "MEMBER"}
-        self.assert_blocked(
-            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+        comment = {
+            "body": body,
+            "authorAssociation": "MEMBER",
+            "author": {"login": "reviewer-2"},
+        }
+        self.assert_blocked_for(
+            "newest reviewer verdict",
+            good_pr(),
+            good_checks(),
+            [review("PASS"), qa("PASS"), comment],
         )
 
     def test_unsigned_word_before_verdict_is_reviewer_not_qa(self) -> None:
         for body_start in ("Unit test - VERDICT: BLOCK", "After re-test, VERDICT: BLOCK"):
             with self.subTest(body_start=body_start):
                 body = body_start + "\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
-                comment = {"body": body, "authorAssociation": "MEMBER"}
-                self.assert_blocked(
+                comment = {
+                    "body": body,
+                    "authorAssociation": "MEMBER",
+                    "author": {"login": "reviewer-2"},
+                }
+                self.assert_blocked_for(
+                    "newest reviewer verdict",
                     good_pr(),
                     good_checks(),
                     [review("PASS"), qa("PASS"), comment, qa("PASS")],
@@ -403,8 +783,13 @@ class MergeGuardTests(unittest.TestCase):
         ):
             with self.subTest(first=first):
                 body = first + "\nCommit `" + HEAD + "`\n\nBroken.\n"
-                comment = {"body": body, "authorAssociation": "MEMBER"}
-                self.assert_blocked(
+                comment = {
+                    "body": body,
+                    "authorAssociation": "MEMBER",
+                    "author": {"login": "qa-2"},
+                }
+                self.assert_blocked_for(
+                    "newest QA verdict",
                     good_pr(),
                     good_checks(),
                     [qa("PASS"), comment, review("PASS")],
@@ -414,8 +799,13 @@ class MergeGuardTests(unittest.TestCase):
         for first in ("Test - VERDICT: BLOCK", "Test: VERDICT: BLOCK", "test_VERDICT: BLOCK"):
             with self.subTest(first=first):
                 body = first + "\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
-                comment = {"body": body, "authorAssociation": "MEMBER"}
-                self.assert_blocked(
+                comment = {
+                    "body": body,
+                    "authorAssociation": "MEMBER",
+                    "author": {"login": "reviewer-2"},
+                }
+                self.assert_blocked_for(
+                    "newest reviewer verdict",
                     good_pr(),
                     good_checks(),
                     [review("PASS"), qa("PASS"), comment, qa("PASS")],
@@ -426,9 +816,16 @@ class MergeGuardTests(unittest.TestCase):
             "VERDICT: BLOCK\nCommit `" + HEAD + "`\n\nRules impact: issue\n"
             "Quoted footer: `— QA`"
         )
-        comment = {"body": body, "authorAssociation": "MEMBER"}
-        self.assert_blocked(
-            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment, qa("PASS")]
+        comment = {
+            "body": body,
+            "authorAssociation": "MEMBER",
+            "author": {"login": "reviewer-2"},
+        }
+        self.assert_blocked_for(
+            "newest reviewer verdict is BLOCK",
+            good_pr(),
+            good_checks(),
+            [review("PASS"), qa("PASS"), comment, qa("PASS")],
         )
 
     def test_qa_fail_quoting_reviewer_signature_blocks(self) -> None:
@@ -436,42 +833,66 @@ class MergeGuardTests(unittest.TestCase):
             "TEST VERDICT: FAIL\nCommit `" + HEAD + "`\n\nBroken.\n"
             "Quoted footer: `— Reviewer`"
         )
-        comment = {"body": body, "authorAssociation": "MEMBER"}
-        self.assert_blocked(
-            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment, review("PASS")]
+        comment = {
+            "body": body,
+            "authorAssociation": "MEMBER",
+            "author": {"login": "qa-2"},
+        }
+        self.assert_blocked_for(
+            "newest QA verdict is FAIL",
+            good_pr(),
+            good_checks(),
+            [review("PASS"), qa("PASS"), comment, review("PASS")],
         )
 
     def test_changed_signature_newer_block_blocks_merge(self) -> None:
         body = (
             "VERDICT: BLOCK\nCommit `" + HEAD + "`\n\nRules impact: issue\n— Reviewer (rerun)"
         )
-        comment = {"body": body, "authorAssociation": "MEMBER"}
-        self.assert_blocked(
-            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+        comment = {
+            "body": body,
+            "authorAssociation": "MEMBER",
+            "author": {"login": "reviewer-2"},
+        }
+        self.assert_blocked_for(
+            "newest reviewer verdict",
+            good_pr(),
+            good_checks(),
+            [review("PASS"), qa("PASS"), comment],
         )
 
     def test_untrusted_newer_pass_blocks_merge(self) -> None:
-        forged = review("PASS", association="NONE")
-        self.assert_blocked(
-            good_pr(), good_checks(), [review("PASS"), qa("PASS"), forged]
+        self.assert_blocked_for(
+            "newest reviewer verdict author is not OWNER/MEMBER/COLLABORATOR",
+            good_pr(),
+            good_checks(),
+            [review("PASS"), qa("PASS"), review("PASS", association="NONE")],
         )
 
     def test_unsigned_newer_qa_fail_blocks_merge(self) -> None:
         body = "TEST VERDICT: FAIL\nCommit `" + HEAD + "`\n\nBroken.\n"
-        comment = {"body": body, "authorAssociation": "MEMBER"}
-        self.assert_blocked(
-            good_pr(), good_checks(), [review("PASS"), qa("PASS"), comment]
+        comment = {
+            "body": body,
+            "authorAssociation": "MEMBER",
+            "author": {"login": "qa-2"},
+        }
+        self.assert_blocked_for(
+            "newest QA verdict is not signed",
+            good_pr(),
+            good_checks(),
+            [review("PASS"), qa("PASS"), comment],
         )
 
     def test_new_pass_after_block_on_new_head_is_allowed(self) -> None:
         comments = [review("BLOCK", OLD), qa("FAIL", OLD), review("PASS"), qa("PASS")]
-        self.assertEqual([], merge_pr.evaluate(good_pr(), good_checks(), comments))
+        self.assert_allowed(good_pr(), good_checks(), comments)
+
+    # --- protected paths --------------------------------------------------
 
     def test_no_protected_files_allows_merge(self) -> None:
         files = [{"filename": "src/slots.blood"}, {"filename": "docs/STATUS.md"}]
-        self.assertEqual(
-            [],
-            merge_pr.evaluate(changed_pr(files), good_checks(), good_comments(), files),
+        self.assert_allowed(
+            changed_pr(files), good_checks(), good_comments(), files
         )
 
     def test_docs_status_is_not_protected(self) -> None:
@@ -495,6 +916,8 @@ class MergeGuardTests(unittest.TestCase):
             ".opencode/agents/merger.md",
             "scripts/ci/check_rules.py",
             "scripts/agents/merge_pr.py",
+            "scripts/testing/postgres_schema.py",
+            "scripts/testing/postgres_store.py",
             "scripts/gates.sh",
             "scripts/gates-blood.sh",
             "scripts/gates-rules.sh",
@@ -511,71 +934,223 @@ class MergeGuardTests(unittest.TestCase):
     def test_merge_guard_itself_is_protected(self) -> None:
         files = [{"filename": "scripts/agents/merge_pr.py"}]
         self.assertTrue(merge_pr.is_protected_path(files[0]["filename"]))
-        self.assert_blocked(changed_pr(files), good_checks(), good_comments())
-        self.assertEqual(
-            [],
-            merge_pr.evaluate(
-                changed_pr(files),
-                good_checks(),
-                good_comments() + [owner_approval()],
-                files,
-            ),
+        pr = changed_pr(files)
+        self.assert_blocked_for(
+            "missing owner-approval",
+            pr,
+            good_checks(),
+            good_comments(),
+            files,
+        )
+        self.assert_allowed(
+            pr,
+            good_checks(),
+            good_comments() + [owner_approval()],
+            files,
+            permissions_map=permissions("hkd987"),
+        )
+
+    def test_testing_scripts_are_protected(self) -> None:
+        files = [{"filename": "scripts/testing/postgres_schema.py"}]
+        pr = changed_pr(files)
+        self.assertTrue(merge_pr.is_protected_path(files[0]["filename"]))
+        self.assert_blocked_for(
+            "missing owner-approval",
+            pr,
+            good_checks(),
+            good_comments(),
+            files,
+        )
+        self.assert_allowed(
+            pr,
+            good_checks(),
+            good_comments() + [owner_approval()],
+            files,
+            permissions_map=permissions("hkd987"),
         )
 
     def test_protected_file_without_owner_approval_blocks(self) -> None:
         files = [{"filename": "RULES.md"}]
-        reasons = merge_pr.evaluate(changed_pr(files), good_checks(), good_comments(), files)
+        reasons = self.assert_blocked_for(
+            "missing owner-approval",
+            changed_pr(files),
+            good_checks(),
+            good_comments(),
+            files,
+        )
         self.assertTrue(any("owner approval" in reason for reason in reasons))
 
     def test_owner_approval_on_current_head_passes(self) -> None:
         files = [{"filename": "RULES.md"}]
         for association in ("OWNER", "MEMBER", "COLLABORATOR"):
             with self.subTest(association=association):
-                comments = good_comments() + [
-                    owner_approval(association=association, login="human-collab")
-                ]
-                self.assertEqual(
-                    [],
-                    merge_pr.evaluate(changed_pr(files), good_checks(), comments, files),
+                self.assert_allowed(
+                    changed_pr(files),
+                    good_checks(),
+                    good_comments()
+                    + [
+                        owner_approval(
+                            association=association, login="human-collab"
+                        )
+                    ],
+                    files,
+                    permissions_map=permissions("human-collab"),
                 )
 
     def test_pr_author_owner_comment_approval_passes(self) -> None:
         files = [{"filename": "scripts/agents/merge_pr.py"}]
-        comments = good_comments() + [
-            owner_approval(association="OWNER", login="hkd987")
-        ]
-        self.assertEqual(
-            [],
-            merge_pr.evaluate(changed_pr(files), good_checks(), comments, files),
+        pr = changed_pr(files, author={"login": "hkd987"})
+        self.assert_allowed(
+            pr,
+            good_checks(),
+            good_comments()
+            + [owner_approval(association="OWNER", login="hkd987")],
+            files,
+            permissions_map=permissions("hkd987", permission="admin"),
         )
 
-    def test_owner_approval_trailing_period_and_explanation_passes(self) -> None:
+    def test_pr_author_non_owner_self_approval_blocks(self) -> None:
         files = [{"filename": "RULES.md"}]
-        for suffix in (".", " - reviewed gate change", " explanation"):
+        pr = changed_pr(files, author={"login": "hkd987"})
+        self.assert_blocked_for(
+            "cannot self-approve",
+            pr,
+            good_checks(),
+            good_comments()
+            + [owner_approval(association="MEMBER", login="hkd987")],
+            files,
+            permissions_map=permissions("hkd987"),
+        )
+
+    def test_owner_approval_trailing_period_passes(self) -> None:
+        files = [{"filename": "RULES.md"}]
+        self.assert_allowed(
+            changed_pr(files),
+            good_checks(),
+            good_comments() + [owner_approval(suffix=".")],
+            files,
+            permissions_map=permissions("hkd987"),
+        )
+        self.assert_allowed(
+            changed_pr(files),
+            good_checks(),
+            good_comments()
+            + [owner_approval(suffix=".\n\nExplanation on a later line.")],
+            files,
+            permissions_map=permissions("hkd987"),
+        )
+
+    def test_owner_approval_refusal_suffixes_block(self) -> None:
+        files = [{"filename": "RULES.md"}]
+        suffixes = (
+            " is NOT granted",
+            " WITHHELD - do not merge",
+            ". Do not merge.",
+            " is still required before merge",
+            " has been revoked",
+            " - withheld pending changes",
+            " quoted below",
+            " explanation",
+            "!",
+            "x",
+            "; ok",
+            ".",
+            "..",
+        )
+        for suffix in suffixes:
             with self.subTest(suffix=suffix):
-                comments = good_comments() + [owner_approval(suffix=suffix)]
-                self.assertEqual(
-                    [],
-                    merge_pr.evaluate(changed_pr(files), good_checks(), comments, files),
+                if suffix == ".":
+                    self.assert_allowed(
+                        changed_pr(files),
+                        good_checks(),
+                        good_comments() + [owner_approval(suffix=suffix)],
+                        files,
+                        permissions_map=permissions("hkd987"),
+                    )
+                    continue
+                self.assert_blocked_for(
+                    "malformed owner-approval",
+                    changed_pr(files),
+                    good_checks(),
+                    good_comments() + [owner_approval(suffix=suffix)],
+                    files,
+                    permissions_map=permissions("hkd987"),
+                )
+
+    def test_owner_approval_indented_or_quoted_blocks(self) -> None:
+        files = [{"filename": "RULES.md"}]
+        bodies = (
+            f"    Owner approval for the protected gate-file change on `{HEAD}`",
+            f"\tOwner approval for the protected gate-file change on `{HEAD}`",
+            f"> Owner approval for the protected gate-file change on `{HEAD}`",
+            f"Note: Owner approval for the protected gate-file change on `{HEAD}`",
+            f"```\nOwner approval for the protected gate-file change on `{HEAD}`\n```",
+        )
+        for body in bodies:
+            with self.subTest(first=body.splitlines()[0]):
+                comment = owner_approval(line_override=body)
+                self.assert_blocked_for(
+                    "owner-approval",
+                    changed_pr(files),
+                    good_checks(),
+                    good_comments() + [comment],
+                    files,
+                    permissions_map=permissions("hkd987"),
                 )
 
     def test_stale_owner_approval_blocks(self) -> None:
         files = [{"filename": "RULES.md"}]
-        comments = good_comments() + [owner_approval(sha=OLD)]
-        reasons = merge_pr.evaluate(changed_pr(files), good_checks(), comments, files)
-        self.assertTrue(any("stale head" in reason for reason in reasons))
+        reasons = self.assert_blocked_for(
+            "stale/conflicting owner-approval",
+            changed_pr(files),
+            good_checks(),
+            good_comments() + [owner_approval(sha=OLD)],
+            files,
+            permissions_map=permissions("hkd987"),
+        )
+        self.assertTrue(any("stale head" in reason or OLD in reason for reason in reasons))
+
+    def test_stale_approval_with_current_review_blocks(self) -> None:
+        files = [{"filename": "RULES.md"}]
+        self.assert_blocked_for(
+            "stale/conflicting owner-approval",
+            changed_pr(files),
+            good_checks(),
+            good_comments() + [owner_approval(sha=OLD)],
+            files,
+            [approved_review()],
+            permissions_map=permissions("hkd987", permission="admin"),
+        )
 
     def test_short_sha_owner_approval_blocks(self) -> None:
         files = [{"filename": "RULES.md"}]
-        comments = good_comments() + [owner_approval(sha="a" * 12)]
-        self.assert_blocked(changed_pr(files), good_checks(), comments)
+        self.assert_blocked_for(
+            "malformed owner-approval",
+            changed_pr(files),
+            good_checks(),
+            good_comments() + [owner_approval(sha="a" * 12)],
+            files,
+            permissions_map=permissions("hkd987"),
+        )
 
-    def test_malformed_owner_approval_trailing_junk_blocks(self) -> None:
+    def test_malformed_owner_approval_missing_backtick_blocks(self) -> None:
         files = [{"filename": "RULES.md"}]
-        for suffix in ("!", "x", "; ok"):
-            with self.subTest(suffix=suffix):
-                comments = good_comments() + [owner_approval(suffix=suffix)]
-                self.assert_blocked(changed_pr(files), good_checks(), comments)
+        bodies = (
+            f"Owner approval for the protected gate-file change on {HEAD}",
+            f"Owner approval for the protected gate-file change on `{HEAD}`!",
+            f"Owner approval for the protected gate-file change on `{HEAD.upper()}`",
+        )
+        for body in bodies:
+            with self.subTest(body=body):
+                comment = owner_approval(line_override=body)
+                self.assert_blocked_for(
+                    "malformed owner-approval",
+                    changed_pr(files),
+                    good_checks(),
+                    good_comments() + [owner_approval(), comment],
+                    files,
+                    permissions_map=permissions("hkd987"),
+                )
 
     def test_owner_approval_quoted_or_mid_text_is_not_accepted(self) -> None:
         files = [{"filename": "RULES.md"}]
@@ -587,218 +1162,50 @@ class MergeGuardTests(unittest.TestCase):
             f"Owner approval for the protected gate-file change on `{HEAD}` quoted below",
         )
         for body in bodies:
-            with self.subTest(body=body.splitlines()[0]):
-                forged = {
-                    "body": body,
-                    "authorAssociation": "MEMBER",
-                    "author": {"login": "hkd987"},
-                }
-                comments = good_comments() + [forged]
-                self.assert_blocked(changed_pr(files), good_checks(), comments)
+            with self.subTest(first=body.splitlines()[0]):
+                forged = owner_approval(line_override=body)
+                self.assert_blocked_for(
+                    "owner-approval",
+                    changed_pr(files),
+                    good_checks(),
+                    good_comments() + [forged],
+                    files,
+                    permissions_map=permissions("hkd987"),
+                )
 
     def test_owner_approval_from_bot_login_blocks(self) -> None:
         files = [{"filename": "RULES.md"}]
         for login in ("weftybot[bot]", "dependabot[bot]", "github-actions[bot]"):
             with self.subTest(login=login):
-                comments = good_comments() + [
-                    owner_approval(association="MEMBER", login=login)
-                ]
-                self.assert_blocked(changed_pr(files), good_checks(), comments)
+                self.assert_blocked_for(
+                    "untrusted or bot author",
+                    changed_pr(files),
+                    good_checks(),
+                    good_comments()
+                    + [
+                        owner_approval(association="MEMBER", login=login),
+                        owner_approval(),
+                    ],
+                    files,
+                    permissions_map=permissions(login, "hkd987"),
+                )
 
     def test_owner_approval_from_weftybot_blocks(self) -> None:
         files = [{"filename": "RULES.md"}]
         for login in ("weftybot", "WeftyBot"):
             with self.subTest(login=login):
-                comments = good_comments() + [
-                    owner_approval(association="OWNER", login=login)
-                ]
-                self.assert_blocked(changed_pr(files), good_checks(), comments)
-
-    def test_owner_approval_from_untrusted_author_blocks(self) -> None:
-        files = [{"filename": "RULES.md"}]
-        for association in ("NONE", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR"):
-            with self.subTest(association=association):
-                comments = good_comments() + [
-                    owner_approval(association=association)
-                ]
-                self.assert_blocked(changed_pr(files), good_checks(), comments)
-
-    def test_owner_approval_missing_author_login_blocks(self) -> None:
-        files = [{"filename": "RULES.md"}]
-        comment = owner_approval()
-        comment.pop("author")
-        comments = good_comments() + [comment]
-        self.assert_blocked(changed_pr(files), good_checks(), comments)
-
-    def test_untrusted_owner_approval_blocks_even_with_valid_approval(self) -> None:
-        files = [{"filename": "RULES.md"}]
-        comments = good_comments() + [
-            owner_approval(),
-            owner_approval(association="NONE", login="outsider"),
-        ]
-        self.assert_blocked(changed_pr(files), good_checks(), comments)
-
-    def test_conflicting_later_stale_owner_approval_blocks(self) -> None:
-        files = [{"filename": "RULES.md"}]
-        comments = good_comments() + [owner_approval(), owner_approval(sha=OLD)]
-        self.assert_blocked(changed_pr(files), good_checks(), comments)
-
-    def test_stale_approval_then_current_approval_passes(self) -> None:
-        files = [{"filename": "RULES.md"}]
-        comments = good_comments() + [
-            owner_approval(sha=OLD),
-            owner_approval(),
-        ]
-        self.assertEqual(
-            [],
-            merge_pr.evaluate(changed_pr(files), good_checks(), comments, files),
-        )
-
-    def test_multiple_protected_files_and_rename_delete(self) -> None:
-        multi = [
-            {"filename": "RULES.md"},
-            {"filename": "scripts/ci/check_rules.py"},
-        ]
-        self.assert_blocked(changed_pr(multi), good_checks(), good_comments())
-        renamed = [
-            {"filename": "docs/gate.md", "previous_filename": "RULES.md"}
-        ]
-        self.assert_blocked(changed_pr(renamed), good_checks(), good_comments())
-        renamed_to = [
-            {"filename": ".github/actions/check/action.yml", "previous_filename": "docs/action.md"}
-        ]
-        self.assert_blocked(changed_pr(renamed_to), good_checks(), good_comments())
-        deleted = [{"filename": "scripts/agents/merge_pr.py", "status": "removed"}]
-        self.assert_blocked(changed_pr(deleted), good_checks(), good_comments())
-
-    def test_truncated_file_list_fails_closed(self) -> None:
-        files = [{"filename": "src/slots.blood"}]
-        pr = good_pr(changedFiles=2)
-        reasons = merge_pr.evaluate(pr, good_checks(), good_comments(), files)
-        self.assertTrue(any("truncated or inconsistent" in reason for reason in reasons))
-
-    def test_unavailable_file_list_fails_closed(self) -> None:
-        reasons = merge_pr.evaluate(
-            good_pr(changedFiles=1), good_checks(), good_comments(), None
-        )
-        self.assertTrue(any("unavailable" in reason for reason in reasons))
-        reasons2 = merge_pr.evaluate(
-            good_pr(changedFiles=1), good_checks(), good_comments(), [{"filename": "src/x"}],
-            files_complete=False,
-        )
-        self.assertTrue(any("incomplete/truncated" in reason for reason in reasons2))
-
-    def test_missing_changed_files_count_fails_closed(self) -> None:
-        pr = good_pr()
-        pr.pop("changedFiles")
-        self.assert_blocked(pr, good_checks(), good_comments())
-
-    def test_malformed_file_entry_fails_closed(self) -> None:
-        cases = [
-            [{}],
-            [{"filename": "../RULES.md"}],
-            [{"filename": "/RULES.md"}],
-            [{"filename": "scripts\\agents\\merge_pr.py"}],
-            [{"filename": 7}],
-            [{"filename": "RULES.md", "previous_filename": "/x"}],
-            "RULES.md",
-        ]
-        for files in cases:
-            with self.subTest(files=files):
-                pr = good_pr(changedFiles=len(files) if isinstance(files, list) else 1)
-                self.assert_blocked(pr, good_checks(), good_comments(), files)
-
-    def test_review_approval_on_current_head_passes(self) -> None:
-        files = [{"filename": "RULES.md"}]
-        reviews = [
-            {
-                "state": "APPROVED",
-                "commit_id": HEAD,
-                "user": {"login": "hkd987"},
-                "author_association": "OWNER",
-            }
-        ]
-        self.assertEqual(
-            [],
-            merge_pr.evaluate(changed_pr(files), good_checks(), good_comments(), files, reviews),
-        )
-
-    def test_review_approval_stale_or_superseded_blocks(self) -> None:
-        files = [{"filename": "RULES.md"}]
-        stale = [
-            {
-                "state": "APPROVED",
-                "commit_id": OLD,
-                "user": {"login": "hkd987"},
-                "author_association": "OWNER",
-            }
-        ]
-        self.assert_blocked(changed_pr(files), good_checks(), good_comments(), files, stale)
-        superseded = [
-            {
-                "state": "APPROVED",
-                "commit_id": HEAD,
-                "user": {"login": "hkd987"},
-                "author_association": "OWNER",
-            },
-            {
-                "state": "CHANGES_REQUESTED",
-                "commit_id": HEAD,
-                "user": {"login": "hkd987"},
-                "author_association": "OWNER",
-            },
-        ]
-        self.assert_blocked(changed_pr(files), good_checks(), good_comments(), files, superseded)
-
-    def test_review_approval_from_bot_or_untrusted_blocks(self) -> None:
-        files = [{"filename": "RULES.md"}]
-        bot = [
-            {
-                "state": "APPROVED",
-                "commit_id": HEAD,
-                "user": {"login": "weftybot[bot]"},
-                "author_association": "MEMBER",
-            }
-        ]
-        untrusted = [
-            {
-                "state": "APPROVED",
-                "commit_id": HEAD,
-                "user": {"login": "outsider"},
-                "author_association": "NONE",
-            }
-        ]
-        self.assert_blocked(changed_pr(files), good_checks(), good_comments(), files, bot)
-        self.assert_blocked(changed_pr(files), good_checks(), good_comments(), files, untrusted)
-
-    def test_owner_approval_does_not_bypass_other_guard_rules(self) -> None:
-        files = [{"filename": "RULES.md"}]
-        pr = changed_pr(files, labels=[{"name": "review-pass"}])
-        comments = good_comments() + [owner_approval()]
-        self.assert_blocked(pr, good_checks(), comments, files)
-
-    def test_malformed_owner_approval_missing_backtick_blocks(self) -> None:
-        files = [{"filename": "RULES.md"}]
-        bodies = (
-            f"Owner approval for the protected gate-file change on {HEAD}",
-            f"Owner approval for the protected gate-file change on `{HEAD}`!",
-            f"Owner approval for the protected gate-file change on `{HEAD.upper()}`",
-        )
-        for body in bodies:
-            with self.subTest(body=body):
-                comment = {
-                    "body": body + "\n",
-                    "authorAssociation": "OWNER",
-                    "author": {"login": "hkd987"},
-                }
-                comments = good_comments() + [owner_approval(), comment]
-                self.assert_blocked(changed_pr(files), good_checks(), comments, files)
-
-    def test_duplicate_current_head_owner_approval_blocks(self) -> None:
-        files = [{"filename": "RULES.md"}]
-        comments = good_comments() + [owner_approval(), owner_approval()]
-        reasons = merge_pr.evaluate(changed_pr(files), good_checks(), comments, files)
-        self.assertTrue(any("duplicate owner-approval" in reason for reason in reasons))
+                self.assert_blocked_for(
+                    "untrusted or bot author",
+                    changed_pr(files),
+                    good_checks(),
+                    good_comments()
+                    + [
+                        owner_approval(association="OWNER", login=login),
+                        owner_approval(),
+                    ],
+                    files,
+                    permissions_map=permissions(login, "hkd987"),
+                )
 
     def test_owner_approval_from_bot_metadata_blocks(self) -> None:
         files = [{"filename": "RULES.md"}]
@@ -808,52 +1215,503 @@ class MergeGuardTests(unittest.TestCase):
             {"type": "Bot"},
         ):
             with self.subTest(metadata=metadata):
-                comment = owner_approval(association="OWNER", login="human-owner")
+                comment = owner_approval(
+                    association="OWNER", login="human-owner"
+                )
                 comment["author"] = {"login": "human-owner", **metadata}
-                comments = good_comments() + [comment]
-                self.assert_blocked(changed_pr(files), good_checks(), comments, files)
+                self.assert_blocked_for(
+                    "untrusted or bot author",
+                    changed_pr(files),
+                    good_checks(),
+                    good_comments() + [owner_approval(), comment],
+                    files,
+                    permissions_map=permissions("human-owner", "hkd987"),
+                )
+
+    def test_owner_approval_from_untrusted_author_blocks(self) -> None:
+        files = [{"filename": "RULES.md"}]
+        for association in ("NONE", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR"):
+            with self.subTest(association=association):
+                self.assert_blocked_for(
+                    "untrusted or bot author",
+                    changed_pr(files),
+                    good_checks(),
+                    good_comments()
+                    + [
+                        owner_approval(association=association),
+                        owner_approval(association="MEMBER", login="human-collab"),
+                    ],
+                    files,
+                    permissions_map=permissions("hkd987", "human-collab"),
+                )
+
+    def test_owner_approval_missing_author_login_blocks(self) -> None:
+        files = [{"filename": "RULES.md"}]
+        comment = owner_approval()
+        comment.pop("author")
+        self.assert_blocked_for(
+            "untrusted or bot author",
+            changed_pr(files),
+            good_checks(),
+            good_comments() + [comment],
+            files,
+            permissions_map=permissions("hkd987"),
+        )
+
+    def test_untrusted_owner_approval_blocks_even_with_valid_approval(self) -> None:
+        files = [{"filename": "RULES.md"}]
+        self.assert_blocked_for(
+            "untrusted or bot author",
+            changed_pr(files),
+            good_checks(),
+            good_comments()
+            + [owner_approval(), owner_approval(association="NONE", login="outsider")],
+            files,
+            permissions_map=permissions("hkd987", "outsider"),
+        )
+
+    def test_edited_owner_approval_comment_blocks(self) -> None:
+        files = [{"filename": "RULES.md"}]
+        self.assert_blocked_for(
+            "edited owner-approval",
+            changed_pr(files),
+            good_checks(),
+            good_comments() + [owner_approval(updated_at=UPDATED_LATER)],
+            files,
+            permissions_map=permissions("hkd987"),
+        )
+        self.assert_blocked_for(
+            "edited owner-approval",
+            changed_pr(files),
+            good_checks(),
+            good_comments()
+            + [owner_approval() , owner_approval(includes_created_edit=True)],
+            files,
+            permissions_map=permissions("hkd987"),
+        )
+
+    def test_owner_approval_missing_timestamps_blocks(self) -> None:
+        files = [{"filename": "RULES.md"}]
+        for kwargs in (
+            {"created_at": None},
+            {"updated_at": None},
+            {"created_at": "not-a-date"},
+        ):
+            with self.subTest(kwargs=kwargs):
+                self.assert_blocked_for(
+                    "lacks valid created/updated timestamps",
+                    changed_pr(files),
+                    good_checks(),
+                    good_comments() + [owner_approval(**kwargs)],
+                    files,
+                    permissions_map=permissions("hkd987"),
+                )
+
+    def test_owner_approval_requires_write_permission(self) -> None:
+        files = [{"filename": "RULES.md"}]
+        self.assert_blocked_for(
+            "cannot verify write permission",
+            changed_pr(files),
+            good_checks(),
+            good_comments() + [owner_approval()],
+            files,
+            permissions_map={"other-user": {"permission": "admin"}},
+        )
+        for denied in ("read", "triage", "none"):
+            with self.subTest(permission=denied):
+                self.assert_blocked_for(
+                    "lacks collaborator write access",
+                    changed_pr(files),
+                    good_checks(),
+                    good_comments() + [owner_approval()],
+                    files,
+                    permissions_map=permissions("hkd987", permission=denied),
+                )
+        self.assert_allowed(
+            changed_pr(files),
+            good_checks(),
+            good_comments() + [owner_approval()],
+            files,
+            permissions_map={"hkd987": {"permission": "read", "role_name": "maintain"}},
+        )
+
+    def test_permission_mapping_string_and_role_forms(self) -> None:
+        files = [{"filename": "RULES.md"}]
+        for entry in ("write", "maintain", {"permission": "admin"}, {"role_name": "maintain"}):
+            with self.subTest(entry=entry):
+                self.assert_allowed(
+                    changed_pr(files),
+                    good_checks(),
+                    good_comments() + [owner_approval()],
+                    files,
+                    permissions_map={"hkd987": entry},
+                )
+
+    def test_conflicting_later_stale_owner_approval_blocks(self) -> None:
+        files = [{"filename": "RULES.md"}]
+        self.assert_blocked_for(
+            "stale/conflicting owner-approval",
+            changed_pr(files),
+            good_checks(),
+            good_comments() + [owner_approval(), owner_approval(sha=OLD)],
+            files,
+            permissions_map=permissions("hkd987"),
+        )
+
+    def test_stale_approval_then_current_approval_blocks(self) -> None:
+        files = [{"filename": "RULES.md"}]
+        self.assert_blocked_for(
+            "stale/conflicting owner-approval",
+            changed_pr(files),
+            good_checks(),
+            good_comments() + [owner_approval(sha=OLD), owner_approval()],
+            files,
+            permissions_map=permissions("hkd987"),
+        )
+
+    def test_duplicate_current_head_owner_approval_blocks(self) -> None:
+        files = [{"filename": "RULES.md"}]
+        self.assert_blocked_for(
+            "duplicate owner-approval",
+            changed_pr(files),
+            good_checks(),
+            good_comments() + [owner_approval(), owner_approval()],
+            files,
+            permissions_map=permissions("hkd987"),
+        )
+
+    def test_multiple_protected_files_and_rename_delete(self) -> None:
+        multi = [
+            {"filename": "RULES.md"},
+            {"filename": "scripts/ci/check_rules.py"},
+        ]
+        self.assert_blocked_for(
+            "missing owner-approval",
+            changed_pr(multi),
+            good_checks(),
+            good_comments(),
+            multi,
+        )
+        renamed_from = [{"filename": "docs/gate.md", "previous_filename": "RULES.md"}]
+        self.assert_blocked_for(
+            "missing owner-approval",
+            changed_pr(renamed_from),
+            good_checks(),
+            good_comments(),
+            renamed_from,
+        )
+        self.assert_allowed(
+            changed_pr(renamed_from),
+            good_checks(),
+            good_comments() + [owner_approval()],
+            renamed_from,
+            permissions_map=permissions("hkd987"),
+        )
+        renamed_to = [
+            {
+                "filename": ".github/actions/check/action.yml",
+                "previous_filename": "docs/action.md",
+            }
+        ]
+        self.assert_blocked_for(
+            "missing owner-approval",
+            changed_pr(renamed_to),
+            good_checks(),
+            good_comments(),
+            renamed_to,
+        )
+        deleted = [{"filename": "scripts/agents/merge_pr.py", "status": "removed"}]
+        self.assert_blocked_for(
+            "missing owner-approval",
+            changed_pr(deleted),
+            good_checks(),
+            good_comments(),
+            deleted,
+        )
+        deleted_testing = [
+            {"filename": "scripts/testing/postgres_schema.py", "status": "removed"}
+        ]
+        self.assert_blocked_for(
+            "missing owner-approval",
+            changed_pr(deleted_testing),
+            good_checks(),
+            good_comments(),
+            deleted_testing,
+        )
+
+    def test_truncated_file_list_fails_closed(self) -> None:
+        files = [{"filename": "src/slots.blood"}]
+        pr = good_pr(changedFiles=2)
+        self.assert_blocked_for(
+            "truncated or inconsistent", pr, good_checks(), good_comments(), files
+        )
+        too_many = [{"filename": "src/a"}, {"filename": "src/b"}]
+        self.assert_blocked_for(
+            "truncated or inconsistent",
+            good_pr(changedFiles=1),
+            good_checks(),
+            good_comments(),
+            too_many,
+        )
+        duplicate = [{"filename": "RULES.md"}, {"filename": "RULES.md"}]
+        self.assert_blocked_for(
+            "duplicate entry",
+            good_pr(changedFiles=2),
+            good_checks(),
+            good_comments(),
+            duplicate,
+        )
+
+    def test_unavailable_file_list_fails_closed(self) -> None:
+        self.assert_blocked_for(
+            "unavailable",
+            good_pr(changedFiles=1),
+            good_checks(),
+            good_comments(),
+            None,
+        )
+        self.assert_blocked_for(
+            "unavailable",
+            good_pr(changedFiles=0),
+            good_checks(),
+            good_comments(),
+            None,
+        )
+        self.assert_blocked_for(
+            "incomplete/truncated",
+            good_pr(changedFiles=1),
+            good_checks(),
+            good_comments(),
+            [{"filename": "src/x"}],
+            files_complete=False,
+        )
+
+    def test_missing_changed_files_count_fails_closed(self) -> None:
+        files = [{"filename": "RULES.md"}]
+        pr = good_pr()
+        pr.pop("changedFiles")
+        self.assert_blocked_for(
+            "changedFiles count", pr, good_checks(), good_comments(), files
+        )
+        for bad in (None, -1, "1", True, 1.0):
+            with self.subTest(changedFiles=bad):
+                self.assert_blocked_for(
+                    "changedFiles count",
+                    good_pr(changedFiles=bad),
+                    good_checks(),
+                    good_comments(),
+                    files,
+                )
+
+    def test_malformed_file_entry_fails_closed(self) -> None:
+        cases = [
+            ([{}], "invalid filename"),
+            ([{"filename": "../RULES.md"}], "invalid filename"),
+            ([{"filename": "/RULES.md"}], "invalid filename"),
+            ([{"filename": "scripts\\agents\\merge_pr.py"}], "invalid filename"),
+            ([{"filename": 7}], "invalid filename"),
+            ([{"filename": "RULES.md", "previous_filename": "/x"}], "invalid previous filename"),
+            ("RULES.md", "malformed"),
+        ]
+        for files, needle in cases:
+            with self.subTest(files=files):
+                pr = good_pr(
+                    changedFiles=len(files) if isinstance(files, list) else 1
+                )
+                self.assert_blocked_for(
+                    needle, pr, good_checks(), good_comments(), files
+                )
+
+    # --- APPROVED reviews -------------------------------------------------
+
+    def test_review_approval_on_current_head_passes(self) -> None:
+        files = [{"filename": "RULES.md"}]
+        self.assert_allowed(
+            changed_pr(files),
+            good_checks(),
+            good_comments(),
+            files,
+            [approved_review()],
+            permissions_map=permissions("hkd987", permission="admin"),
+        )
+
+    def test_review_approval_stale_or_superseded_blocks(self) -> None:
+        files = [{"filename": "RULES.md"}]
+        stale = [approved_review(sha=OLD)]
+        self.assert_blocked_for(
+            "missing owner-approval",
+            changed_pr(files),
+            good_checks(),
+            good_comments(),
+            files,
+            stale,
+            permissions_map=permissions("hkd987", permission="admin"),
+        )
+        superseded = [
+            approved_review(),
+            approved_review(state="CHANGES_REQUESTED"),
+        ]
+        self.assert_blocked_for(
+            "CHANGES_REQUESTED",
+            changed_pr(files),
+            good_checks(),
+            good_comments(),
+            files,
+            superseded,
+            permissions_map=permissions("hkd987", permission="admin"),
+        )
 
     def test_conflicting_changes_requested_review_blocks(self) -> None:
         files = [{"filename": "RULES.md"}]
         reviews = [
-            {
-                "state": "APPROVED",
-                "commit_id": HEAD,
-                "user": {"login": "hkd987"},
-                "author_association": "OWNER",
-            },
-            {
-                "state": "CHANGES_REQUESTED",
-                "commit_id": HEAD,
-                "user": {"login": "other-human"},
-                "author_association": "MEMBER",
-            },
-        ]
-        reasons = merge_pr.evaluate(changed_pr(files), good_checks(), good_comments(), files, reviews)
-        self.assertTrue(any("CHANGES_REQUESTED" in reason for reason in reasons))
-        stale_conflict = [reviews[0], {**reviews[1], "commit_id": OLD}]
-        self.assertEqual(
-            [],
-            merge_pr.evaluate(
-                changed_pr(files), good_checks(), good_comments(), files, stale_conflict
+            approved_review(),
+            approved_review(
+                login="other-human", state="CHANGES_REQUESTED", association="MEMBER"
             ),
+        ]
+        self.assert_blocked_for(
+            "CHANGES_REQUESTED",
+            changed_pr(files),
+            good_checks(),
+            good_comments(),
+            files,
+            reviews,
+            permissions_map=permissions("hkd987", "other-human", permission="admin"),
         )
+        stale_conflict = [
+            approved_review(),
+            approved_review(
+                login="other-human",
+                state="CHANGES_REQUESTED",
+                sha=OLD,
+                association="MEMBER",
+            ),
+        ]
+        self.assert_allowed(
+            changed_pr(files),
+            good_checks(),
+            good_comments(),
+            files,
+            stale_conflict,
+            permissions_map=permissions("hkd987", "other-human", permission="admin"),
+        )
+
+    def test_review_approval_from_bot_or_untrusted_blocks(self) -> None:
+        files = [{"filename": "RULES.md"}]
+        bot = [approved_review(login="weftybot[bot]", association="MEMBER")]
+        self.assert_blocked_for(
+            "missing owner-approval",
+            changed_pr(files),
+            good_checks(),
+            good_comments(),
+            files,
+            bot,
+            permissions_map={"weftybot[bot]": {"permission": "admin"}},
+        )
+        untrusted = [approved_review(login="outsider", association="NONE")]
+        self.assert_blocked_for(
+            "missing owner-approval",
+            changed_pr(files),
+            good_checks(),
+            good_comments(),
+            files,
+            untrusted,
+            permissions_map=permissions("outsider", permission="admin"),
+        )
+
+    def test_review_approval_requires_write_permission(self) -> None:
+        files = [{"filename": "RULES.md"}]
+        self.assert_blocked_for(
+            "cannot verify write permission",
+            changed_pr(files),
+            good_checks(),
+            good_comments(),
+            files,
+            [approved_review()],
+            permissions_map={"other": {"permission": "admin"}},
+        )
+        self.assert_blocked_for(
+            "missing owner-approval",
+            changed_pr(files),
+            good_checks(),
+            good_comments(),
+            files,
+            [approved_review()],
+            permissions_map=permissions("hkd987", permission="read"),
+        )
+
+    def test_dismissed_or_commented_review_does_not_approve(self) -> None:
+        files = [{"filename": "RULES.md"}]
+        for state in ("DISMISSED", "COMMENTED", "PENDING"):
+            with self.subTest(state=state):
+                self.assert_blocked_for(
+                    "missing owner-approval",
+                    changed_pr(files),
+                    good_checks(),
+                    good_comments(),
+                    files,
+                    [approved_review(state=state)],
+                    permissions_map=permissions("hkd987", permission="admin"),
+                )
+
+    def test_malformed_reviews_shape_blocks(self) -> None:
+        files = [{"filename": "RULES.md"}]
+        for bad_reviews in ("not-a-list", {"state": "APPROVED"}, 7):
+            with self.subTest(bad_reviews=bad_reviews):
+                self.assert_blocked_for(
+                    "reviews are malformed",
+                    changed_pr(files),
+                    good_checks(),
+                    good_comments() + [owner_approval()],
+                    files,
+                    bad_reviews,
+                    permissions_map=permissions("hkd987"),
+                )
+
+    def test_review_self_approval_non_owner_blocks(self) -> None:
+        files = [{"filename": "RULES.md"}]
+        pr = changed_pr(files, author={"login": "hkd987"})
+        self.assert_blocked_for(
+            "cannot self-approve",
+            pr,
+            good_checks(),
+            good_comments(),
+            files,
+            [approved_review(association="MEMBER")],
+            permissions_map=permissions("hkd987", permission="admin"),
+        )
+
+    def test_owner_approval_does_not_bypass_other_guard_rules(self) -> None:
+        files = [{"filename": "RULES.md"}]
+        pr = changed_pr(files, labels=[{"name": "review-pass"}])
+        self.assert_blocked_for(
+            "missing required label `qa-pass`",
+            pr,
+            good_checks(),
+            good_comments() + [owner_approval()],
+            files,
+            permissions_map=permissions("hkd987"),
+        )
+
+    # --- fetch_state / CLI ------------------------------------------------
 
     def test_fetch_state_reads_all_file_pages_and_reviews(self) -> None:
         view = {
             "url": "https://github.com/Weftsh/mill/pull/42",
             "changedFiles": 2,
+            "author": {"login": "pr-author"},
+            "comments": [owner_approval(association="OWNER")],
         }
-        files_page1 = [{"filename": "RULES.md", "previous_filename": "docs/RULES.md"}]
-        files_page2 = [{"filename": "src/slots.blood"}]
-        reviews_page = [
-            {
-                "state": "APPROVED",
-                "commit_id": HEAD,
-                "user": {"login": "hkd987"},
-                "author_association": "OWNER",
-            }
+        files_page1 = [
+            {"filename": "docs/RULES.md", "previous_filename": "RULES.md"}
         ]
+        files_page2 = [{"filename": "src/slots.blood"}]
+        reviews_page = [approved_review(association="OWNER")]
+        permission = {
+            "permission": "admin",
+            "role_name": "admin",
+            "user": {"login": "hkd987"},
+        }
         responses = [
             mock.Mock(returncode=0, stdout=json.dumps(view), stderr=""),
             mock.Mock(returncode=0, stdout="[]", stderr=""),
@@ -863,25 +1721,66 @@ class MergeGuardTests(unittest.TestCase):
                 stderr="",
             ),
             mock.Mock(returncode=0, stdout=json.dumps([reviews_page]), stderr=""),
+            mock.Mock(returncode=0, stdout=json.dumps(permission), stderr=""),
         ]
         with mock.patch.object(merge_pr, "_run", side_effect=responses) as run:
-            pr, checks, files, reviews = merge_pr.fetch_state(42)
+            pr, checks, files, reviews, permissions_map = merge_pr.fetch_state(42)
         self.assertEqual(2, len(files))
-        self.assertEqual("docs/RULES.md", files[0]["previous_filename"])
+        self.assertEqual("RULES.md", files[0]["previous_filename"])
         self.assertEqual(reviews_page, reviews)
-        self.assertEqual(4, run.call_count)
+        self.assertEqual(
+            {"hkd987": {"permission": "admin", "role_name": "admin"}},
+            permissions_map,
+        )
+        self.assertEqual(5, run.call_count)
         self.assertIn("--paginate", run.call_args_list[2].args[0])
         self.assertIn("--slurp", run.call_args_list[2].args[0])
+        self.assertIn("collaborators/hkd987/permission", run.call_args_list[4].args[0][2])
 
     def test_fetch_state_file_page_failure_fails_closed(self) -> None:
         view = {
             "url": "https://github.com/Weftsh/mill/pull/42",
             "changedFiles": 1,
+            "comments": [],
         }
         responses = [
             mock.Mock(returncode=0, stdout=json.dumps(view), stderr=""),
             mock.Mock(returncode=0, stdout="[]", stderr=""),
             mock.Mock(returncode=1, stdout="", stderr="HTTP 500"),
+        ]
+        with mock.patch.object(merge_pr, "_run", side_effect=responses):
+            with self.assertRaises(RuntimeError):
+                merge_pr.fetch_state(42)
+
+    def test_fetch_state_permission_failure_fails_closed(self) -> None:
+        view = {
+            "url": "https://github.com/Weftsh/mill/pull/42",
+            "changedFiles": 0,
+            "comments": [owner_approval()],
+        }
+        responses = [
+            mock.Mock(returncode=0, stdout=json.dumps(view), stderr=""),
+            mock.Mock(returncode=0, stdout="[]", stderr=""),
+            mock.Mock(returncode=0, stdout=json.dumps([[]]), stderr=""),
+            mock.Mock(returncode=0, stdout=json.dumps([[]]), stderr=""),
+            mock.Mock(returncode=1, stdout="", stderr="HTTP 500"),
+        ]
+        with mock.patch.object(merge_pr, "_run", side_effect=responses):
+            with self.assertRaises(RuntimeError):
+                merge_pr.fetch_state(42)
+
+    def test_fetch_state_malformed_review_permission_json_fails_closed(self) -> None:
+        view = {
+            "url": "https://github.com/Weftsh/mill/pull/42",
+            "changedFiles": 0,
+            "comments": [],
+        }
+        responses = [
+            mock.Mock(returncode=0, stdout=json.dumps(view), stderr=""),
+            mock.Mock(returncode=0, stdout="[]", stderr=""),
+            mock.Mock(returncode=0, stdout=json.dumps([[]]), stderr=""),
+            mock.Mock(returncode=0, stdout=json.dumps([[approved_review()]]), stderr=""),
+            mock.Mock(returncode=0, stdout="not-json", stderr=""),
         ]
         with mock.patch.object(merge_pr, "_run", side_effect=responses):
             with self.assertRaises(RuntimeError):
@@ -893,6 +1792,23 @@ class MergeGuardTests(unittest.TestCase):
         ):
             with mock.patch("sys.stderr"):
                 self.assertEqual(1, merge_pr.main(["42", "--merge"]))
+
+    def test_main_blocks_dry_run_and_merge_on_guard_reasons(self) -> None:
+        files = [{"filename": "RULES.md"}]
+        state = (
+            changed_pr(files),
+            good_checks(),
+            files,
+            [],
+            {},
+        )
+        for argv in (["42"], ["42", "--merge"]):
+            with self.subTest(argv=argv):
+                with mock.patch.object(merge_pr, "fetch_state", return_value=state):
+                    with mock.patch("sys.stderr"):
+                        with mock.patch.object(merge_pr, "_run") as run:
+                            self.assertEqual(1, merge_pr.main(argv))
+                            run.assert_not_called()
 
 
 if __name__ == "__main__":

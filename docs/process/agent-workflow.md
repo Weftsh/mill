@@ -93,25 +93,32 @@ In a session where custom agent IDs are not selectable, launch `general` subagen
    `PROTECTED_PATH_PATTERNS` in `scripts/agents/merge_pr.py`, matching `TRD-08`:
    `.github/workflows/**`, `.github/actions/**`, `.github/CODEOWNERS`, `tools/factory/**`,
    `factory.json`, `RULES.md`, `.opencode/agents/**`, `scripts/ci/**`, `scripts/agents/**`
-   (including the guard and its tests), `scripts/gates*.sh`, `src/gate.blood`,
-   `src/gate_verify.blood`, and owner-marked label/workflow/release manifest paths
-   (`labels.yml`/`.github/labels.yml`, `release/**`, `release-manifest.json`). The guard reads
-   every page of the PR file list, counts renames by their previous path, treats deletes as gate
-   changes, and fails closed if the file list is unavailable, malformed or truncated
-   (`changedFiles` mismatch). GitHub blocks PR-author self-approval, so the owner (`hkd987`)
-   approves by posting a comment whose first non-empty line is:
+   (including the guard and its tests), `scripts/testing/**` (required `postgres` suites),
+   `scripts/gates*.sh`, `src/gate.blood`, `src/gate_verify.blood`, and owner-marked
+   label/workflow/release manifest paths (`labels.yml`/`.github/labels.yml`, `release/**`,
+   `release-manifest.json`). The guard requires the `changedFiles` count, reads every page of
+   the PR file list, counts renames by their previous path, treats deletes as gate changes, and
+   fails closed if the file list or count is missing, malformed, duplicated, inconsistent or
+   truncated. GitHub blocks PR-author self-approval, so the owner (`hkd987`) approves by posting
+   an **unedited** comment whose first non-empty line starts at column 0 and is exactly:
 
    ```text
    Owner approval for the protected gate-file change on `<full 40-char head SHA>`
    ```
 
-   An optional trailing period or short explanation after the backtick is allowed. The author
-   must be an `OWNER`, `MEMBER` or `COLLABORATOR` human; logins ending in `[bot]`, `weftybot`,
-   configured automations and untrusted authors fail closed. Stale-head, malformed, quoted,
-   mid-text, conflicting or newer-stale approvals fail closed; approvals on an older head are
-   dismissed by a new head. A real GitHub `APPROVED` review on the exact current head from a
-   trusted non-bot human is also accepted. Missing or unverifiable approval blocks both dry-run
-   and `--merge` with an explicit `blocked:` reason.
+   Only a single optional trailing period `.` is allowed on that line; explanations go on later
+   lines. Indented/code-block or quoted lines, any refusal/negation/withheld/revoked/do-not-merge
+   suffix, and edited comments (`updatedAt`/`updated_at` differs from `createdAt`/`created_at` or
+   `includesCreatedEdit`) fail closed. The author must be an `OWNER`, `MEMBER` or `COLLABORATOR`
+   human with verified GitHub collaborator write/admin/maintain permission (lookup failures fail
+   closed); logins ending in `[bot]`, bot-marked authors, `weftybot`, configured automations and
+   untrusted authors fail closed. PR-author self-approval is allowed only with `OWNER`
+   association. Any stale approval comment (even alongside a current-head `APPROVED` review),
+   duplicates, malformed/mid-text approvals and conflicting current-head `CHANGES_REQUESTED`
+   reviews fail closed; approvals on an older head are dismissed by a new head. A real GitHub
+   `APPROVED` review on the exact current head from a trusted non-bot human with write access is
+   also accepted. Missing or unverifiable approval blocks both dry-run and `--merge` with an
+   explicit `blocked:` reason.
 
 ## Labels
 
