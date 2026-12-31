@@ -1,28 +1,28 @@
 ---
 id: AGENT-WORKFLOW
 status: active
-summary: Author, Kimi K3.1 Pro reviewer, GLM-5.3 QA and Sonnet merger agent workflow, labels, verdict format and merge guard.
+summary: Sonnet author, Opus reviewer and QA, and Sonnet merger agent workflow, labels, verdict format and merge guard.
 requirements: [PRD-35]
 depends_on: [RULES, TRD-13]
 ---
 
 # Agent workflow
 
-Every change lands through a pull request. One author writes code and tests; a reviewer
-(`opencode-go/kimi-k3.1-pro`) and a QA agent (`opencode-go/glm-5.3`) check it
+Every change lands through a pull request. One author (`console-anthropic/claude-sonnet-5-6`) writes code and tests; a reviewer
+and a QA agent (both `console-anthropic/claude-opus-5-6`, but separate agents) check it
 independently; a separate merger agent lands it only after CI is green and the guard script allows it.
 
 ## Roles
 
 | Agent | Model | File | May edit | Output |
 |---|---|---|---|---|
-| Author | primary session | — | branch files | commits pushed to the PR branch |
-| Reviewer | `opencode-go/kimi-k3.1-pro` | `.opencode/agents/reviewer.md` | nothing | `VERDICT: PASS` or `VERDICT: BLOCK` comment + labels |
-| QA | `opencode-go/glm-5.3` | `.opencode/agents/qa.md` | `scripts/testing/*`, `src/*_verify.blood` | `TEST VERDICT: PASS` or `TEST VERDICT: FAIL` comment + labels + reusable scripts |
+| Author | `console-anthropic/claude-sonnet-5-6` | — | branch files | commits pushed to the PR branch |
+| Reviewer | `console-anthropic/claude-opus-5-6` | `.opencode/agents/reviewer.md` | nothing | `VERDICT: PASS` or `VERDICT: BLOCK` comment + labels |
+| QA | `console-anthropic/claude-opus-5-6` | `.opencode/agents/qa.md` | `scripts/testing/*`, `src/*_verify.blood` | `TEST VERDICT: PASS` or `TEST VERDICT: FAIL` comment + labels + reusable scripts |
 | Merger | `console-anthropic/claude-sonnet-5-6` | `.opencode/agents/merger.md` | nothing | runs `merge_pr.py --merge`; merges or reports blockers |
 
 In a session where custom agent IDs are not selectable, launch `general` subagents with
-`model: opencode-go/kimi-k3.1-pro` for reviewer, `model: opencode-go/glm-5.3` for QA, and
+`model: console-anthropic/claude-opus-5-6` for reviewer and for QA (one subagent each), and
 `model: console-anthropic/claude-sonnet-5-6` for merger, plus the matching agent file as the prompt.
 
 ## PR flow
