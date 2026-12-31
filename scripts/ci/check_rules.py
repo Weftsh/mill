@@ -676,6 +676,10 @@ def check_agent_flow(root: Path) -> list[Violation]:
             "weftybot",
             "createdAt",
             "updatedAt",
+            "created_at",
+            "updated_at",
+            "issues/{number}/comments",
+            "author_association",
             "includesCreatedEdit",
             "collaborators",
             "cannot self-approve",
@@ -716,6 +720,10 @@ def check_agent_flow(root: Path) -> list[Violation]:
             "test_missing_changed_files_count_fails_closed",
             "test_testing_scripts_are_protected",
             "test_fetch_state_permission_failure_fails_closed",
+            "test_fetch_state_permission_403_fails_closed",
+            "test_real_github_rest_comment_shape_end_to_end_allows_owner_authored_pr",
+            "test_real_rest_comment_edit_updated_at_later_blocks_end_to_end",
+            "test_stale_approval_comment_blocks_later_head_until_deleted",
         ):
             if required_test not in guard_tests:
                 out.append(

@@ -25,7 +25,11 @@ blocks the merge. Untrusted authors cannot approve a pull request. Protected-pat
 detection requires the `changedFiles` count, reads every page of the PR file list,
 treats renames by their previous path, rejects edited/stale/conflicting approval
 comments, and fails closed when the list or collaborator permission is unavailable,
-malformed or truncated.
+malformed or truncated. PR comments are read from the paginated REST issue-comments
+endpoint (which carries `created_at`/`updated_at`, `user` and `author_association`);
+a stale approval comment blocks every later head until it is deleted. The guard
+token needs collaborator-permission read access (push/admin; a pull-only token gets
+403 and the guard fails closed).
 
 Usage:
   python3 scripts/agents/merge_pr.py <number>          # dry run
@@ -138,6 +142,12 @@ def _verdict_shaped(text: str) -> bool:
     return bool(VERDICT_SHAPE.search(text))
 
 
+def _comment_association(comment: dict[str, Any]) -> Any:
+    if "authorAssociation" in comment:
+        return comment.get("authorAssociation")
+    return comment.get("author_association")
+
+
 def _latest_verdict(
     comments: list[Any],
     *,
@@ -167,7 +177,7 @@ def _latest_verdict(
             continue
         if not signed and not _verdict_shaped(body):
             continue
-        association = comment.get("authorAssociation")
+        association = _comment_association(comment)
         trusted = association in TRUSTED_ASSOCIATIONS
         commit = COMMIT_LINE.search(body)
         sha = commit.group(1) if commit else None
@@ -462,8 +472,9 @@ def _owner_approval_reasons(
         first = _first_nonblank_line(body)
         if OWNER_APPROVAL_SHAPE.search(first) is None:
             continue
+        association = _comment_association(comment)
         if _is_non_human_author(comment) or (
-            comment.get("authorAssociation") not in TRUSTED_ASSOCIATIONS
+            association not in TRUSTED_ASSOCIATIONS
         ):
             reasons.append(
                 "protected gate-file change has an owner-approval comment from an "
@@ -487,7 +498,7 @@ def _owner_approval_reasons(
         if (
             pr_author is not None
             and login.lower() == pr_author.lower()
-            and comment.get("authorAssociation") != "OWNER"
+            and association != "OWNER"
         ):
             reasons.append(
                 f"PR author {login!r} cannot self-approve their own protected gate-file "
@@ -688,20 +699,32 @@ def _flatten_pages(stdout: str, label: str) -> list[dict[str, Any]]:
     return items
 
 
-def _fetch_paginated(repo: str, number: int, endpoint: str) -> list[dict[str, Any]]:
+def _fetch_paginated_path(path: str, label: str) -> list[dict[str, Any]]:
     result = _run(
         [
             "gh",
             "api",
             "--paginate",
             "--slurp",
-            f"repos/{repo}/pulls/{number}/{endpoint}?per_page=100",
+            path,
         ]
     )
     if result.returncode != 0:
         detail = result.stderr.strip() or result.stdout.strip() or "unknown error"
-        raise RuntimeError(f"gh api PR {endpoint} failed: {detail}")
-    return _flatten_pages(result.stdout, endpoint)
+        raise RuntimeError(f"gh api PR {label} failed: {detail}")
+    return _flatten_pages(result.stdout, label)
+
+
+def _fetch_paginated(repo: str, number: int, endpoint: str) -> list[dict[str, Any]]:
+    return _fetch_paginated_path(
+        f"repos/{repo}/pulls/{number}/{endpoint}?per_page=100", endpoint
+    )
+
+
+def _fetch_issue_comments(repo: str, number: int) -> list[dict[str, Any]]:
+    return _fetch_paginated_path(
+        f"repos/{repo}/issues/{number}/comments?per_page=100", "comments"
+    )
 
 
 def _fetch_collaborator_permission(repo: str, login: str) -> dict[str, str]:
@@ -755,7 +778,7 @@ def _approval_candidate_logins(
         if (
             login is not None
             and not _is_non_human_author(comment)
-            and comment.get("authorAssociation") in TRUSTED_ASSOCIATIONS
+            and _comment_association(comment) in TRUSTED_ASSOCIATIONS
         ):
             candidates.add(login)
     for review in reviews:
@@ -789,7 +812,7 @@ def fetch_state(
             "view",
             str(number),
             "--json",
-            "number,state,isDraft,baseRefName,headRefOid,mergeable,labels,comments,changedFiles,url,author",
+            "number,state,isDraft,baseRefName,headRefOid,mergeable,labels,changedFiles,url,author",
         ]
     )
     if view.returncode != 0:
@@ -812,9 +835,9 @@ def fetch_state(
             checks = []
     files = _fetch_paginated(repo, number, "files")
     reviews = _fetch_paginated(repo, number, "reviews")
-    comments = pr.get("comments", [])
-    if not isinstance(comments, list):
-        raise RuntimeError("gh pr view returned malformed PR comments")
+    comments = _fetch_issue_comments(repo, number)
+    pr = dict(pr)
+    pr["comments"] = comments
     permissions: dict[str, dict[str, str]] = {}
     for login in _approval_candidate_logins(comments, reviews):
         permissions[login.lower()] = _fetch_collaborator_permission(repo, login)

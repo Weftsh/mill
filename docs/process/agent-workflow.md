@@ -108,17 +108,22 @@ In a session where custom agent IDs are not selectable, launch `general` subagen
 
    Only a single optional trailing period `.` is allowed on that line; explanations go on later
    lines. Indented/code-block or quoted lines, any refusal/negation/withheld/revoked/do-not-merge
-   suffix, and edited comments (`updatedAt`/`updated_at` differs from `createdAt`/`created_at` or
-   `includesCreatedEdit`) fail closed. The author must be an `OWNER`, `MEMBER` or `COLLABORATOR`
-   human with verified GitHub collaborator write/admin/maintain permission (lookup failures fail
-   closed); logins ending in `[bot]`, bot-marked authors, `weftybot`, configured automations and
-   untrusted authors fail closed. PR-author self-approval is allowed only with `OWNER`
-   association. Any stale approval comment (even alongside a current-head `APPROVED` review),
-   duplicates, malformed/mid-text approvals and conflicting current-head `CHANGES_REQUESTED`
-   reviews fail closed; approvals on an older head are dismissed by a new head. A real GitHub
-   `APPROVED` review on the exact current head from a trusted non-bot human with write access is
-   also accepted. Missing or unverifiable approval blocks both dry-run and `--merge` with an
-   explicit `blocked:` reason.
+   suffix, and edited comments (`updated_at` differs from `created_at` or `includesCreatedEdit`)
+   fail closed. Comments are fetched from the paginated REST issue-comments endpoint
+   (`GET /repos/{owner}/{repo}/issues/{n}/comments?per_page=100`, which carries real
+   `created_at`/`updated_at`, `user` and `author_association`), not `gh pr view --json comments`
+   (which lacks `updated_at`). The author must be an `OWNER`, `MEMBER` or `COLLABORATOR` human
+   with verified GitHub collaborator write/admin/maintain permission; lookup errors and 403 fail
+   closed, so the merger/guard must run with a token allowed to read collaborator permissions
+   (push/admin, e.g. owner `hkd987`), never the pull-only `weftybot` token. Logins ending in
+   `[bot]`, bot-marked authors, `weftybot`, configured automations and untrusted authors fail
+   closed. PR-author self-approval is allowed only with `OWNER` association. Any stale approval
+   comment blocks every later head **until the owner deletes that stale comment** (even alongside
+   a current-head approval comment or `APPROVED` review); duplicates, malformed/mid-text approvals
+   and conflicting current-head `CHANGES_REQUESTED` reviews fail closed. A real GitHub `APPROVED`
+   review on the exact current head from a trusted non-bot human with write access is also
+   accepted. Missing or unverifiable approval blocks both dry-run and `--merge` with an explicit
+   `blocked:` reason.
 
 ## Labels
 

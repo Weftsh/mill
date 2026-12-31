@@ -113,6 +113,67 @@ def owner_approval(
     return comment
 
 
+def rest_comment(
+    body: str,
+    login: str = "hkd987",
+    association: str = "OWNER",
+    created_at: str = CREATED,
+    updated_at: str = CREATED,
+    user_type: str = "User",
+) -> dict[str, object]:
+    """Exact GitHub REST issue-comment shape (GET /issues/{n}/comments)."""
+    return {
+        "id": 123456789,
+        "node_id": "IC_kwDOExample",
+        "url": "https://api.github.com/repos/Weftsh/mill/issues/comments/123456789",
+        "html_url": "https://github.com/Weftsh/mill/pull/38#issuecomment-123456789",
+        "issue_url": "https://api.github.com/repos/Weftsh/mill/issues/38",
+        "author_association": association,
+        "body": body,
+        "created_at": created_at,
+        "updated_at": updated_at,
+        "user": {
+            "login": login,
+            "id": 12345,
+            "type": user_type,
+            "site_admin": False,
+            "html_url": f"https://github.com/{login}",
+        },
+        "reactions": {"total_count": 0, "url": "https://api.github.com/reactions"},
+        "performed_via_github_app": None,
+        "minimized": None,
+    }
+
+
+def real_gh_pr_view(
+    *,
+    author: str = "hkd987",
+    head: str = HEAD,
+    changed_files: int = 1,
+    labels: list[dict[str, str]] | None = None,
+) -> dict[str, object]:
+    """Exact `gh pr view --json ...` shape (no comments/updatedAt fields)."""
+    return {
+        "author": {
+            "id": "MDQ6VXNlcjYyNTQ5NDk=",
+            "is_bot": False,
+            "login": author,
+            "name": "Lundin Matthews",
+        },
+        "baseRefName": "main",
+        "changedFiles": changed_files,
+        "headRefOid": head,
+        "isDraft": False,
+        "labels": labels
+        if labels is not None
+        else [{"name": "review-pass"}, {"name": "qa-pass"}],
+        "mergeable": "MERGEABLE",
+        "number": 38,
+        "state": "OPEN",
+        "url": "https://github.com/Weftsh/mill/pull/38",
+    }
+
+
 def permissions(*logins: str, permission: str = "write") -> dict[str, dict[str, str]]:
     return {
         login.lower(): {"permission": permission, "role_name": permission}
@@ -1122,6 +1183,34 @@ class MergeGuardTests(unittest.TestCase):
             permissions_map=permissions("hkd987", permission="admin"),
         )
 
+    def test_stale_approval_comment_blocks_later_head_until_deleted(self) -> None:
+        files = [{"filename": "RULES.md"}]
+        stale = rest_comment(
+            f"Owner approval for the protected gate-file change on `{OLD}`\n"
+        )
+        current = rest_comment(
+            f"Owner approval for the protected gate-file change on `{HEAD}`\n"
+        )
+        # The stale comment blocks even with a current-head approval and review.
+        self.assert_blocked_for(
+            "stale/conflicting owner-approval",
+            changed_pr(files),
+            good_checks(),
+            good_comments() + [stale, current],
+            files,
+            [approved_review()],
+            permissions_map=permissions("hkd987", permission="admin"),
+        )
+        # Deleting the stale approval comment unblocks the same later head.
+        self.assert_allowed(
+            changed_pr(files),
+            good_checks(),
+            good_comments() + [current],
+            files,
+            [approved_review()],
+            permissions_map=permissions("hkd987", permission="admin"),
+        )
+
     def test_short_sha_owner_approval_blocks(self) -> None:
         files = [{"filename": "RULES.md"}]
         self.assert_blocked_for(
@@ -1306,6 +1395,36 @@ class MergeGuardTests(unittest.TestCase):
                     files,
                     permissions_map=permissions("hkd987"),
                 )
+        # Exact gh pr view --json comments shape has createdAt/includesCreatedEdit
+        # but no updatedAt; direct evaluation must fail closed rather than accept.
+        gh_view_comment = {
+            "author": {"login": "hkd987"},
+            "authorAssociation": "OWNER",
+            "body": f"Owner approval for the protected gate-file change on `{HEAD}`\n",
+            "createdAt": CREATED,
+            "includesCreatedEdit": False,
+        }
+        self.assert_blocked_for(
+            "lacks valid created/updated timestamps",
+            changed_pr(files),
+            good_checks(),
+            good_comments() + [gh_view_comment],
+            files,
+            permissions_map=permissions("hkd987"),
+        )
+        # REST shape with updated_at == created_at is accepted.
+        self.assert_allowed(
+            changed_pr(files),
+            good_checks(),
+            good_comments()
+            + [
+                rest_comment(
+                    f"Owner approval for the protected gate-file change on `{HEAD}`\n"
+                )
+            ],
+            files,
+            permissions_map=permissions("hkd987"),
+        )
 
     def test_owner_approval_requires_write_permission(self) -> None:
         files = [{"filename": "RULES.md"}]
@@ -1695,93 +1814,253 @@ class MergeGuardTests(unittest.TestCase):
 
     # --- fetch_state / CLI ------------------------------------------------
 
+    def _fetch_responses(
+        self,
+        *,
+        view: dict[str, object],
+        checks: object,
+        files_pages: object,
+        reviews_pages: object,
+        comments_pages: object,
+        permission: object,
+    ) -> list[mock.Mock]:
+        return [
+            mock.Mock(returncode=0, stdout=json.dumps(view), stderr=""),
+            mock.Mock(returncode=0, stdout=json.dumps(checks), stderr=""),
+            mock.Mock(returncode=0, stdout=json.dumps(files_pages), stderr=""),
+            mock.Mock(returncode=0, stdout=json.dumps(reviews_pages), stderr=""),
+            mock.Mock(returncode=0, stdout=json.dumps(comments_pages), stderr=""),
+            mock.Mock(returncode=0, stdout=json.dumps(permission), stderr=""),
+        ]
+
     def test_fetch_state_reads_all_file_pages_and_reviews(self) -> None:
-        view = {
-            "url": "https://github.com/Weftsh/mill/pull/42",
-            "changedFiles": 2,
-            "author": {"login": "pr-author"},
-            "comments": [owner_approval(association="OWNER")],
-        }
+        view = real_gh_pr_view(author="pr-author", changed_files=2)
         files_page1 = [
             {"filename": "docs/RULES.md", "previous_filename": "RULES.md"}
         ]
         files_page2 = [{"filename": "src/slots.blood"}]
         reviews_page = [approved_review(association="OWNER")]
+        comments_pages = [
+            [rest_comment(f"Owner approval for the protected gate-file change on `{HEAD}`\n")]
+        ]
         permission = {
             "permission": "admin",
             "role_name": "admin",
             "user": {"login": "hkd987"},
         }
-        responses = [
-            mock.Mock(returncode=0, stdout=json.dumps(view), stderr=""),
-            mock.Mock(returncode=0, stdout="[]", stderr=""),
-            mock.Mock(
-                returncode=0,
-                stdout=json.dumps([files_page1, files_page2]),
-                stderr="",
-            ),
-            mock.Mock(returncode=0, stdout=json.dumps([reviews_page]), stderr=""),
-            mock.Mock(returncode=0, stdout=json.dumps(permission), stderr=""),
-        ]
+        responses = self._fetch_responses(
+            view=view,
+            checks=[],
+            files_pages=[files_page1, files_page2],
+            reviews_pages=[reviews_page],
+            comments_pages=comments_pages,
+            permission=permission,
+        )
         with mock.patch.object(merge_pr, "_run", side_effect=responses) as run:
             pr, checks, files, reviews, permissions_map = merge_pr.fetch_state(42)
         self.assertEqual(2, len(files))
         self.assertEqual("RULES.md", files[0]["previous_filename"])
         self.assertEqual(reviews_page, reviews)
+        self.assertEqual(comments_pages[0], pr["comments"])
         self.assertEqual(
             {"hkd987": {"permission": "admin", "role_name": "admin"}},
             permissions_map,
         )
-        self.assertEqual(5, run.call_count)
+        self.assertEqual(6, run.call_count)
         self.assertIn("--paginate", run.call_args_list[2].args[0])
         self.assertIn("--slurp", run.call_args_list[2].args[0])
-        self.assertIn("collaborators/hkd987/permission", run.call_args_list[4].args[0][2])
+        self.assertIn("--paginate", run.call_args_list[4].args[0])
+        self.assertIn("--slurp", run.call_args_list[4].args[0])
+        self.assertIn(
+            "repos/Weftsh/mill/issues/42/comments?per_page=100",
+            run.call_args_list[4].args[0],
+        )
+        self.assertIn("collaborators/hkd987/permission", run.call_args_list[5].args[0][2])
+
+    def test_real_github_rest_comment_shape_end_to_end_allows_owner_authored_pr(
+        self,
+    ) -> None:
+        files = [{"filename": "RULES.md", "status": "modified"}]
+        view = real_gh_pr_view(author="hkd987", head=HEAD, changed_files=1)
+        review_comment = rest_comment(
+            f"VERDICT: PASS\nCommit `{HEAD}`\n\nReviewed.\nRules impact: sound\n"
+            "— Reviewer",
+            login="reviewer-1",
+            association="MEMBER",
+        )
+        qa_comment = rest_comment(
+            f"TEST VERDICT: PASS\nCommit `{HEAD}`\n\nTested.\n— QA",
+            login="qa-1",
+            association="MEMBER",
+        )
+        approval_comment = rest_comment(
+            f"Owner approval for the protected gate-file change on `{HEAD}`\n\n"
+            "Owner-authored PR exception.",
+            login="hkd987",
+            association="OWNER",
+            created_at=CREATED,
+            updated_at=CREATED,
+        )
+        self.assertNotIn("updatedAt", approval_comment)
+        self.assertNotIn("comments", view)
+        responses = self._fetch_responses(
+            view=view,
+            checks=good_checks(),
+            files_pages=[files],
+            reviews_pages=[[]],
+            comments_pages=[[review_comment, qa_comment, approval_comment]],
+            permission={"permission": "admin", "role_name": "admin"},
+        )
+        with mock.patch.object(merge_pr, "_run", side_effect=responses) as run:
+            pr, checks, fetched_files, reviews, permissions_map = merge_pr.fetch_state(
+                38
+            )
+            reasons = merge_pr.evaluate(
+                pr,
+                checks,
+                pr["comments"],
+                fetched_files,
+                reviews,
+                permissions=permissions_map,
+            )
+        self.assertEqual([], reasons)
+        self.assertIsNone(merge_pr._comment_edit_reason(approval_comment))
+        view_args = run.call_args_list[0].args[0]
+        self.assertNotIn("comments", view_args[view_args.index("--json") + 1].split(","))
+        self.assertEqual(
+            "repos/Weftsh/mill/issues/38/comments?per_page=100",
+            run.call_args_list[4].args[0][4],
+        )
+
+    def test_real_rest_comment_edit_updated_at_later_blocks_end_to_end(self) -> None:
+        files = [{"filename": "RULES.md", "status": "modified"}]
+        view = real_gh_pr_view(author="hkd987", head=HEAD, changed_files=1)
+        edited = rest_comment(
+            f"Owner approval for the protected gate-file change on `{HEAD}`\n",
+            login="hkd987",
+            association="OWNER",
+            created_at=CREATED,
+            updated_at=UPDATED_LATER,
+        )
+        responses = self._fetch_responses(
+            view=view,
+            checks=good_checks(),
+            files_pages=[files],
+            reviews_pages=[[]],
+            comments_pages=[
+                [
+                    rest_comment(
+                        f"VERDICT: PASS\nCommit `{HEAD}`\n\nRules impact: sound\n— Reviewer",
+                        login="reviewer-1",
+                        association="MEMBER",
+                    ),
+                    rest_comment(
+                        f"TEST VERDICT: PASS\nCommit `{HEAD}`\n— QA",
+                        login="qa-1",
+                        association="MEMBER",
+                    ),
+                    edited,
+                ]
+            ],
+            permission={"permission": "admin", "role_name": "admin"},
+        )
+        with mock.patch.object(merge_pr, "_run", side_effect=responses):
+            pr, checks, fetched_files, reviews, permissions_map = merge_pr.fetch_state(
+                38
+            )
+            reasons = merge_pr.evaluate(
+                pr,
+                checks,
+                pr["comments"],
+                fetched_files,
+                reviews,
+                permissions=permissions_map,
+            )
+        self.assertTrue(any("edited owner-approval" in reason for reason in reasons))
 
     def test_fetch_state_file_page_failure_fails_closed(self) -> None:
-        view = {
-            "url": "https://github.com/Weftsh/mill/pull/42",
-            "changedFiles": 1,
-            "comments": [],
-        }
+        view = real_gh_pr_view(changed_files=1)
         responses = [
             mock.Mock(returncode=0, stdout=json.dumps(view), stderr=""),
             mock.Mock(returncode=0, stdout="[]", stderr=""),
             mock.Mock(returncode=1, stdout="", stderr="HTTP 500"),
+        ]
+        with mock.patch.object(merge_pr, "_run", side_effect=responses):
+            with self.assertRaises(RuntimeError):
+                merge_pr.fetch_state(42)
+
+    def test_fetch_state_comment_page_failure_fails_closed(self) -> None:
+        view = real_gh_pr_view(changed_files=0)
+        responses = [
+            mock.Mock(returncode=0, stdout=json.dumps(view), stderr=""),
+            mock.Mock(returncode=0, stdout="[]", stderr=""),
+            mock.Mock(returncode=0, stdout=json.dumps([[]]), stderr=""),
+            mock.Mock(returncode=0, stdout=json.dumps([[]]), stderr=""),
+            mock.Mock(returncode=1, stdout="", stderr="HTTP 502"),
         ]
         with mock.patch.object(merge_pr, "_run", side_effect=responses):
             with self.assertRaises(RuntimeError):
                 merge_pr.fetch_state(42)
 
     def test_fetch_state_permission_failure_fails_closed(self) -> None:
-        view = {
-            "url": "https://github.com/Weftsh/mill/pull/42",
-            "changedFiles": 0,
-            "comments": [owner_approval()],
-        }
-        responses = [
-            mock.Mock(returncode=0, stdout=json.dumps(view), stderr=""),
-            mock.Mock(returncode=0, stdout="[]", stderr=""),
-            mock.Mock(returncode=0, stdout=json.dumps([[]]), stderr=""),
-            mock.Mock(returncode=0, stdout=json.dumps([[]]), stderr=""),
-            mock.Mock(returncode=1, stdout="", stderr="HTTP 500"),
-        ]
+        view = real_gh_pr_view(changed_files=0)
+        responses = self._fetch_responses(
+            view=view,
+            checks=[],
+            files_pages=[[]],
+            reviews_pages=[[]],
+            comments_pages=[
+                [
+                    rest_comment(
+                        f"Owner approval for the protected gate-file change on `{HEAD}`\n"
+                    )
+                ]
+            ],
+            permission={},
+        )
+        responses[5] = mock.Mock(returncode=1, stdout="", stderr="HTTP 500")
         with mock.patch.object(merge_pr, "_run", side_effect=responses):
             with self.assertRaises(RuntimeError):
                 merge_pr.fetch_state(42)
 
+    def test_fetch_state_permission_403_fails_closed(self) -> None:
+        view = real_gh_pr_view(changed_files=0)
+        responses = self._fetch_responses(
+            view=view,
+            checks=[],
+            files_pages=[[]],
+            reviews_pages=[[]],
+            comments_pages=[
+                [
+                    rest_comment(
+                        f"Owner approval for the protected gate-file change on `{HEAD}`\n"
+                    )
+                ]
+            ],
+            permission={},
+        )
+        responses[5] = mock.Mock(
+            returncode=1,
+            stdout="",
+            stderr="gh: Resource not accessible by integration (HTTP 403)",
+        )
+        with mock.patch.object(merge_pr, "_run", side_effect=responses):
+            with self.assertRaises(RuntimeError) as ctx:
+                merge_pr.fetch_state(42)
+        self.assertIn("collaborator permission", str(ctx.exception))
+        self.assertIn("403", str(ctx.exception))
+
     def test_fetch_state_malformed_review_permission_json_fails_closed(self) -> None:
-        view = {
-            "url": "https://github.com/Weftsh/mill/pull/42",
-            "changedFiles": 0,
-            "comments": [],
-        }
-        responses = [
-            mock.Mock(returncode=0, stdout=json.dumps(view), stderr=""),
-            mock.Mock(returncode=0, stdout="[]", stderr=""),
-            mock.Mock(returncode=0, stdout=json.dumps([[]]), stderr=""),
-            mock.Mock(returncode=0, stdout=json.dumps([[approved_review()]]), stderr=""),
-            mock.Mock(returncode=0, stdout="not-json", stderr=""),
-        ]
+        view = real_gh_pr_view(changed_files=0)
+        responses = self._fetch_responses(
+            view=view,
+            checks=[],
+            files_pages=[[]],
+            reviews_pages=[[approved_review()]],
+            comments_pages=[[]],
+            permission={},
+        )
+        responses[5] = mock.Mock(returncode=0, stdout="not-json", stderr="")
         with mock.patch.object(merge_pr, "_run", side_effect=responses):
             with self.assertRaises(RuntimeError):
                 merge_pr.fetch_state(42)

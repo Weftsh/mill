@@ -141,6 +141,10 @@ MINIMAL_FILES = {
         'OWNER_APPROVAL_LINE = "strict"\n'
         'CREATED = "createdAt"\n'
         'UPDATED = "updatedAt"\n'
+        'CREATED_SNAKE = "created_at"\n'
+        'UPDATED_SNAKE = "updated_at"\n'
+        'COMMENTS_API = "issues/{number}/comments"\n'
+        'ASSOC_SNAKE = "author_association"\n'
         'EDITED = "includesCreatedEdit"\n'
         'PERM = "collaborators"\n'
         'SELF = "cannot self-approve"\n'
@@ -175,6 +179,10 @@ MINIMAL_FILES = {
         "def test_missing_changed_files_count_fails_closed(): pass\n"
         "def test_testing_scripts_are_protected(): pass\n"
         "def test_fetch_state_permission_failure_fails_closed(): pass\n"
+        "def test_fetch_state_permission_403_fails_closed(): pass\n"
+        "def test_real_github_rest_comment_shape_end_to_end_allows_owner_authored_pr(): pass\n"
+        "def test_real_rest_comment_edit_updated_at_later_blocks_end_to_end(): pass\n"
+        "def test_stale_approval_comment_blocks_later_head_until_deleted(): pass\n"
     ),
     ".opencode/agents/reviewer.md": REVIEWER,
     ".opencode/agents/qa.md": QA,
@@ -798,6 +806,10 @@ class CheckRulesTests(unittest.TestCase):
             "weftybot",
             "createdAt",
             "updatedAt",
+            "created_at",
+            "updated_at",
+            "issues/{number}/comments",
+            "author_association",
             "includesCreatedEdit",
             "collaborators",
             "cannot self-approve",
@@ -827,6 +839,10 @@ class CheckRulesTests(unittest.TestCase):
             "test_missing_changed_files_count_fails_closed",
             "test_testing_scripts_are_protected",
             "test_fetch_state_permission_failure_fails_closed",
+            "test_fetch_state_permission_403_fails_closed",
+            "test_real_github_rest_comment_shape_end_to_end_allows_owner_authored_pr",
+            "test_real_rest_comment_edit_updated_at_later_blocks_end_to_end",
+            "test_stale_approval_comment_blocks_later_head_until_deleted",
         ):
             with self.subTest(test_name=test_name):
                 bad = MINIMAL_FILES["scripts/agents/test_merge_pr.py"].replace(
