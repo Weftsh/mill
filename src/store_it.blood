@@ -4,8 +4,8 @@ namespace mill.store_it
 // Local Postgres integration driver for the store slice. The Python wrapper
 // scripts/testing/postgres_store.py creates a disposable schema, applies the migration and base
 // fixtures, runs this binary, and cleans up. This binary is never started by `blood test` or the
-// normal server binary; it uses the test-only unaudited crypto/plaintext TLS layers for local
-// Postgres only.
+// normal server binary; it provides audited crypto.awslc with test-only tls.Disabled for
+// plaintext loopback Postgres only (local integration driver, never production).
 
 @derive(Eq, Show)
 struct Report {

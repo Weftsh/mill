@@ -4,9 +4,9 @@ namespace mill.ledger_store_it
 // Local Postgres integration driver for the budget/usage store slice. The Python wrapper
 // scripts/testing/postgres_budget_usage.py creates a disposable schema, applies migrations,
 // seeds fixtures, runs this binary and orchestrates separate-process concurrency scenarios. This
-// binary is never started by `blood test` or the normal server binary; it uses the test-only
-// unaudited crypto/plaintext TLS layers for local Postgres only, matching the existing store
-// integration driver.
+// binary is never started by `blood test` or the normal server binary; it provides audited
+// crypto.awslc with test-only tls.Disabled for plaintext loopback Postgres only (local
+// integration driver, never production), matching the existing store integration driver.
 
 @derive(Eq, Show)
 struct Report {
