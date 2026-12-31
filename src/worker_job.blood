@@ -280,6 +280,88 @@ pub fn head_sha_for_kind_ok(kind: str, head_sha: Option<str>) -> bool {
     }
 }
 
+
+/// Strict raw-JSON shape check for one `lease_granted` frame: top-level keys must be exactly
+/// the documented allowlist with no duplicates, and every `model_chain` entry must be an
+/// object with exactly string `provider` and `model` keys (no unknown/nested keys or bad
+/// shapes). Used by the shim's strict v2 server parser before typed decoding.
+pub fn lease_granted_json_strict(text: str) -> bool {
+    let bytes: [u8] = text
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(bytes)?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    let root = doc.root()
+    if !root.is_object() { return false }
+    let allowed: [str; 27] = [
+        "v", "type", "job_id", "attempt", "slot_weight", "lease_seconds", "stage",
+        "repo_id", "kind", "number", "model", "provider", "head_sha", "release_version",
+        "repo_full_name", "default_branch", "model_chain", "budget_reservation_id",
+        "budget_amount_micro_usd", "max_tokens", "max_time_seconds", "environment_name",
+        "environment_profile_version", "environment_profile_hash", "secret_refs",
+        "review_token_configured", "qa_token_configured",
+    ]
+    let seen: Vec<str> = Vec.new<str>()
+    let saw_chain: bool = false
+    let fields = root.fields()
+    loop {
+        match fields.next(root) {
+            Option.Some { value: f } => {
+                let key: str = f.key_str()
+                let known: bool = false
+                for candidate in allowed {
+                    if key == candidate { known = true }
+                }
+                if !known { return false }
+                for old in seen.clone() {
+                    if old == key { return false }
+                }
+                seen.push(key.clone())
+                if key == "model_chain" {
+                    saw_chain = true
+                    let chain_node = f.value
+                    if !chain_node.is_array() { return false }
+                    let elems = chain_node.elems()
+                    loop {
+                        match elems.next(chain_node) {
+                            Option.Some { value: entry } => {
+                                if !entry.is_object() { return false }
+                                let entry_fields = entry.fields()
+                                let saw_provider: bool = false
+                                let saw_model: bool = false
+                                loop {
+                                    match entry_fields.next(entry) {
+                                        Option.Some { value: ef } => {
+                                            let ek: str = ef.key_str()
+                                            if ek == "provider" {
+                                                if saw_provider { return false }
+                                                saw_provider = true
+                                                if ef.value.as_str() is Option.None { return false }
+                                            } else if ek == "model" {
+                                                if saw_model { return false }
+                                                saw_model = true
+                                                if ef.value.as_str() is Option.None { return false }
+                                            } else {
+                                                return false
+                                            }
+                                        }
+                                        Option.None => break,
+                                    }
+                                }
+                                if !saw_provider || !saw_model { return false }
+                            }
+                            Option.None => break,
+                        }
+                    }
+                }
+            }
+            Option.None => break,
+        }
+    }
+    saw_chain
+}
+
 pub fn lease_none_reason_ok(reason: str) -> bool {
     reason == "empty" || reason == "budget_blocked"
 }

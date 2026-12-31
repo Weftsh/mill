@@ -660,6 +660,56 @@ priv fn auth_smoke() -> bool {
         && cookie_ok
 }
 
+/// Checks the pure GitHub App credential-boundary contract, metadata-only projections and the
+/// fail-closed production signer gate without any real signing or token minting.
+priv fn github_app_credentials_smoke() -> bool {
+    let now: u64 = 1000u64
+    let lease = mill.github_app_credentials.LeaseBinding {
+        job_id: "job_1",
+        lease_id: "lease_1",
+        workspace_id: "ws_a",
+        role: "build",
+        repo: "weftsh/mill",
+        app_id: 101u64,
+        installation_id: 555u64,
+        expires_at: 5000u64,
+        revoked: false,
+    }
+    let grant = match mill.github_app_credentials.derive_grant(
+        "job_1", "lease_1", "ws_a", "weftsh/mill", "build", "hosted", 101u64,
+        Option.Some { value: 555u64 }, "installed", Option.Some { value: "kms://weft/build" },
+        600u64, now, 5000u64,
+    ) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => return false,
+    }
+    let bound = match mill.github_app_credentials.validate_grant_binding(grant, lease, now) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => return false,
+    }
+    let metadata = mill.github_app_credentials.grant_metadata(bound)
+    let log_line: str = mill.github_app_credentials.grant_log_line(bound)
+    let replay = match mill.github_app_credentials.record_replay(Vec.new(), bound, now) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => return false,
+    }
+    let claims = mill.github_app_credentials.AppJwtClaims { app_id: 101u64, iat: 1000u64, exp: 1600u64 }
+    let kms = mill.github_app_credentials.unavailable_kms_signer()
+    let production_closed: bool = mill.github_app_credentials.sign_app_jwt_production(mut kms, claims, now) is Option.None
+    bound.job_id == "job_1"
+        && bound.installation_id == 555u64
+        && bound.ttl_secs == 600u64
+        && metadata.signing_key_configured
+        && metadata.expires_at == 1600u64
+        && log_line == "weft-github-app grant role=build source=hosted app_id=101 installation_id=555 ttl_secs=600 expires_at=1600"
+        && !log_line.contains("kms://")
+        && replay.len() == 1u64
+        && mill.github_app_credentials.error_label(mill.github_app_credentials.GrantError.InvalidRole) == "invalid_role"
+        && mill.github_app_credentials.production_signer_allowed(mill.github_app_credentials.SignerKind.KmsHsm)
+        && !mill.github_app_credentials.production_signer_allowed(mill.github_app_credentials.SignerKind.FakeTestOnly)
+        && production_closed
+}
+
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     assert budget_self_check()
     if !sample_builder_starts() {
@@ -701,5 +751,6 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ledger: str = if ledger_store_smoke() { "" } else { " ledger=broken" }
     let auth: str = if auth_smoke() { "" } else { " auth=broken" }
     let manifest: str = if github_app_manifest_smoke() { "" } else { " manifest=broken" }
-    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${console_tui}${hook}${env}${broker}${usage}${posthog}${store}${http_service}${ledger}${auth}${manifest}\n")?
+    let github_app_credentials: str = if github_app_credentials_smoke() { "" } else { " github-app-credentials=broken" }
+    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${console_tui}${hook}${env}${broker}${usage}${posthog}${store}${http_service}${ledger}${auth}${manifest}${github_app_credentials}\n")?
 }

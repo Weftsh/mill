@@ -11,19 +11,16 @@ depends_on: [ADR-0001, ADR-0013, TRD-03, TRD-08]
 
 ## Context
 
-Open branches add a metadata-only `github_role_app` onboarding registry (onboarding branch,
-which reserves ADR-0019) and a pure credential boundary with KMS reference grammar (credential
-branch, which reserves ADR-0021). Neither is merged to `main` yet, and neither converts a
-generated GitHub App Manifest into a real self-host app or validates the non-human role bot
-identity and label trigger metadata used by label-driven stages. That conversion involves
-GitHub's manifest code exchange and private-key/webhook-secret handling, which must run outside
-the control plane (`ADR-0001`, `ADR-0002`). This slice adds the pure, independent helper contract
-so it can merge in parallel without a migration, control-plane HTTP route, network call or
-secret value. ADR-0022 is the first number not reserved by an open branch (0019 and 0021 are
-used by the unmerged onboarding/credential work); no file from those branches is copied here.
-The onboarding branch also has a separate `mill.github_apps.manifest_json` generator with a
-different shape (no hook, events or callbacks); whichever branch merges second must consolidate
-the two generators into one.
+The onboarding/credential work merged into this PR adds a metadata-only `github_role_app`
+onboarding registry (`ADR-0019`) and a pure credential boundary with KMS reference grammar
+(`ADR-0021`). Neither converts a generated GitHub App Manifest into a real self-host app or
+validates the non-human role bot identity and label trigger metadata used by label-driven
+stages. That conversion involves GitHub's manifest code exchange and private-key/webhook-secret
+handling, which must run outside the control plane (`ADR-0001`, `ADR-0002`). This slice adds the
+pure, independent helper contract without a migration, control-plane HTTP route, network call or
+secret value. The onboarding slice also has a separate `mill.github_apps.manifest_json`
+generator with a different shape (no hook, events or callbacks); both generators currently
+coexist on this branch and consolidation remains pending.
 
 ## Decision
 
@@ -49,7 +46,7 @@ the two generators into one.
   labels; loopback HTTP is allowed only for redirect/callback/setup/hook URLs under an explicit
   `dev_local` flag and never for the homepage. Queries, fragments, userinfo, backslashes,
   whitespace, controls, malformed hosts and non-ASCII bytes are rejected.
-  `default_permissions` follows the pending onboarding-registry least-privilege matrix exactly
+  `default_permissions` follows the onboarding-registry least-privilege matrix (`ADR-0019`) exactly
   (no admin, organization, secrets, actions or migration permissions). Manifest config accepts
   no secret-bearing field and rejects realistic secret shapes in any input, returning fixed
   error labels with no payload.
@@ -109,9 +106,9 @@ the two generators into one.
 
 ## Verification
 
-`BLOOD_NO_VERDICT_CACHE=1 ./scripts/gates.sh` passes with 350 Blood tests total (313
-main-module including 14 new `mill.github_app_manifest` tests and 4 `mill.worker_job` tests, 27 broker, 10 console), rule
-checker 85 self-tests and merge guard 116 tests. The 14 tests cover role permission/event matrices;
+`BLOOD_NO_VERDICT_CACHE=1 ./scripts/gates.sh` passes with 370 Blood tests total (333
+main-module including 14 `mill.github_app_manifest` tests, 20 onboarding registry/credential
+tests and 4 `mill.worker_job` tests, 27 broker, 10 console), rule checker 85 self-tests and merge guard 116 tests. The 14 tests cover role permission/event matrices;
 deterministic manifest JSON and no secret fields; no-hook vs with-hook GitHub schema shapes;
 JSON escaping/bounds/controls/unicode; HTTPS/loopback-dev URL policy, strict host labels and
 callback/setup/hook failures; secret-like input rejection and fixed error labels; innocent
@@ -121,8 +118,10 @@ name/URL false-positive acceptance (including `asia-pacific-*`, `asia_region_*`,
 grammar accept/reject including short `whsec_`/`sk-ant-` prefixes; metadata-only conversion
 column mapping/lineage and encoded DTO non-exposure; conversion field/secret rejection; distinct
 non-human role bot identities; canonical/trigger label set validation; issue/PR numbers and
-trigger role-label consistency; and a hostile-string sweep. Local Postgres suites on merged
-`origin/main` (`e00e98d`, including console budget-state API/page PR #40 and owner-approval
-merge guard PR #38, 34 routes preserved) pass:
-schema 24, store 46, http 34, console_read 127 and worker 133 (no migration added by this
-slice). No migration, dependency or protected gate/workflow/checker change is included.
+trigger role-label consistency; and a hostile-string sweep. Local Postgres suites on the merged
+branch (`origin/main` `b5780af`, including this helper, console budget-state API/page PR #40,
+owner-approval merge guard PR #38 and GitHub App onboarding PR #41) pass: schema 25, store 46, http 34, budget/usage 23, Stripe 34,
+auth 68, checkout 59, billing portal 63, console_read 127, worker 133 and github_apps 71;
+39 routes (34 main + 5 onboarding). This slice itself adds no migration, dependency or protected
+gate/workflow/checker change; the merged onboarding slice includes its own migration and gate
+updates.

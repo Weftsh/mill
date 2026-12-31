@@ -87,3 +87,4 @@ jobs:
           python3 scripts/testing/postgres_billing_portal.py
           python3 scripts/testing/postgres_console_read.py
           python3 scripts/testing/postgres_worker.py
+          python3 scripts/testing/postgres_github_apps.py

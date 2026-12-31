@@ -785,6 +785,7 @@ class CheckRulesTests(unittest.TestCase):
             "postgres_billing_portal.py",
             "postgres_console_read.py",
             "postgres_worker.py",
+            "postgres_github_apps.py",
         ):
             self.assertIn(f"python3 scripts/testing/{suite}", WORKFLOW)
 

@@ -79,10 +79,11 @@ CRED_OTHER = "local-worker-cred-other-placeholder"
 CRED_BGT1 = "local-worker-cred-bgt1-placeholder"
 CRED_BGT2 = "local-worker-cred-bgt2-placeholder"
 RAW_REF_SENTINEL = "worker:" + "ghp_" + "abcdefghijklmnopqrstuvwxyz0123456789"
+RAW_REF_SENTINEL_SECRETREF = "secret-ref://" + "ghp_" + "abcdefghijklmnopqrstuvwxyz0123456789"
 ALL_SECRETS = [
     AUTH_SECRET, CRED_A1, CRED_A2, CRED_A3, CRED_B, CRED_REV, CRED_EDGE,
     CRED_C1, CRED_C2, CRED_SHIM, CRED_RESUME, CRED_DL, CRED_MAL, CRED_OTHER,
-    CRED_BGT1, CRED_BGT2, RAW_REF_SENTINEL,
+    CRED_BGT1, CRED_BGT2, RAW_REF_SENTINEL, RAW_REF_SENTINEL_SECRETREF,
 ]
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -2286,7 +2287,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             # 7. Invalid project model credential ref fails closed and never reaches wire.
             w_refbad, proj_refbad, repo_refbad = create_fixture(
                 "refbad", daily_hard=100000, monthly_hard=1000000,
-                refs=("'{\"gateway\":\"" + RAW_REF_SENTINEL + "\"}'::jsonb"),
+                refs=("'{\"gateway\":\"" + RAW_REF_SENTINEL + "\",\"secondary\":\"" + RAW_REF_SENTINEL_SECRETREF + "\"}'::jsonb"),
             )
             seed_job("job_refbad", workspace=w_refbad, project=proj_refbad, repo=repo_refbad,
                      provider="stub-provider", model="stub-model")
@@ -2295,6 +2296,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 refbad_resp is not None and refbad_resp.get("type") == "lease_none"
                 and refbad_resp.get("reason") == "empty"
                 and RAW_REF_SENTINEL not in json.dumps(refbad_resp)
+                and RAW_REF_SENTINEL_SECRETREF not in json.dumps(refbad_resp)
                 and scalar("SELECT state FROM job WHERE id = 'job_refbad';") == "queued"
                 and scalar("SELECT count(*) FROM lease WHERE job_id = 'job_refbad';") == "0"
                 and scalar("SELECT count(*) FROM budget_reservation WHERE workspace_id = 'ws_b' "
@@ -2306,7 +2308,10 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                     f"UPDATE project SET model_credential_refs = '{{}}'::jsonb WHERE id = '{proj_refbad}';")
 
             # 8. Invalid workspace token ref sentinel fails closed; no boolean changes.
-            run_sql(f"UPDATE workspace SET review_token_ref = '{RAW_REF_SENTINEL}' WHERE id = 'ws_b';")
+            run_sql(
+                "UPDATE workspace SET review_token_ref = '" + RAW_REF_SENTINEL + "', "
+                "qa_token_ref = '" + RAW_REF_SENTINEL_SECRETREF + "' WHERE id = 'ws_b';"
+            )
             w_wref, proj_wref, repo_wref = create_fixture("wref", daily_hard=100000, monthly_hard=1000000)
             seed_job("job_wref", workspace=w_wref, project=proj_wref, repo=repo_wref,
                      provider="stub-provider", model="stub-model")
@@ -2315,13 +2320,17 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 wref_resp is not None and wref_resp.get("type") == "lease_none"
                 and wref_resp.get("reason") == "empty"
                 and RAW_REF_SENTINEL not in json.dumps(wref_resp)
+                and RAW_REF_SENTINEL_SECRETREF not in json.dumps(wref_resp)
                 and scalar("SELECT state FROM job WHERE id = 'job_wref';") == "queued"
                 and scalar("SELECT count(*) FROM lease WHERE job_id = 'job_wref';") == "0",
                 "raw workspace token reference sentinel fails closed and is not echoed",
                 f"resp={wref_resp}",
             )
-            run_sql("UPDATE workspace SET review_token_ref = 'secret-ref://workspace/review' WHERE id = 'ws_b'; "
-                    "UPDATE job SET hold = true WHERE id = 'job_wref';")
+            run_sql(
+                "UPDATE workspace SET review_token_ref = 'secret-ref://workspace/review', "
+                "qa_token_ref = 'secret-ref://workspace/qa' WHERE id = 'ws_b'; "
+                "UPDATE job SET hold = true WHERE id = 'job_wref';"
+            )
 
             # 9-14. Budget admission blocks: soft pause, hard stop, missing backstop,
             # missing token/time caps, missing estimate.
@@ -2783,10 +2792,11 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             )
             record(
                 RAW_REF_SENTINEL not in logs
+                and RAW_REF_SENTINEL_SECRETREF not in logs
                 and "secret-ref://" not in logs
                 and "worker:workspace/" not in logs,
                 "gateway/shim logs contain no secret reference names or raw sentinel value",
-                f"sentinel_in_logs={RAW_REF_SENTINEL in logs}",
+                f"sentinel_in_logs={RAW_REF_SENTINEL in logs or RAW_REF_SENTINEL_SECRETREF in logs}",
             )
             # Database scan for raw credential values / bearer header / frame body markers.
             db_dump_parts: list[str] = []

@@ -196,6 +196,29 @@ test "server messages parse strictly and metadata-only shim logs omit secrets" {
     assert parse_server_message(v1_grant) is Option.None
     let unknown_grant: str = grant_text.replace("\"job_id\":\"job_1\"", "\"job_id\":\"job_1\",\"transcript\":\"x\"")
     assert parse_server_message(unknown_grant) is Option.None
+    let dup_top: str = grant_text.replace("\"job_id\":\"job_1\"", "\"job_id\":\"job_1\",\"job_id\":\"job_1\"")
+    assert dup_top != grant_text
+    assert parse_server_message(dup_top) is Option.None
+    // Nested model_chain entries are strictly shape/keys checked in protocol v2.
+    let chain_entry: str = "{\"provider\":\"stub-provider\",\"model\":\"stub-model\"}"
+    let nested_unknown: str = grant_text.replace(chain_entry, "{\"provider\":\"stub-provider\",\"model\":\"stub-model\",\"api_key\":\"x\"}")
+    assert nested_unknown != grant_text
+    assert parse_server_message(nested_unknown) is Option.None
+    let nested_missing: str = grant_text.replace(chain_entry, "{\"model\":\"stub-model\"}")
+    assert nested_missing != grant_text
+    assert parse_server_message(nested_missing) is Option.None
+    let nested_dup: str = grant_text.replace(chain_entry, "{\"provider\":\"stub-provider\",\"provider\":\"stub-provider\",\"model\":\"stub-model\"}")
+    assert nested_dup != grant_text
+    assert parse_server_message(nested_dup) is Option.None
+    let nested_bad_type: str = grant_text.replace(chain_entry, "{\"provider\":1,\"model\":\"stub-model\"}")
+    assert nested_bad_type != grant_text
+    assert parse_server_message(nested_bad_type) is Option.None
+    let chain_not_array: str = grant_text.replace("[${chain_entry}]", "\"bad\"")
+    assert chain_not_array != grant_text
+    assert parse_server_message(chain_not_array) is Option.None
+    let chain_non_object: str = grant_text.replace("[${chain_entry}]", "[\"bad\"]")
+    assert chain_non_object != grant_text
+    assert parse_server_message(chain_non_object) is Option.None
     let bad_ref: str = grant_text.replace(
         "worker:workspace/internal/vercel-ai-gateway", "raw-token-value")
     assert parse_server_message(bad_ref) is Option.None

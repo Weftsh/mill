@@ -550,15 +550,7 @@ pub fn parse_server_message(text: str) -> Option<ServerMessage> {
         return Option.Some { value: ServerMessage.HeartbeatAck }
     }
     if env.r#type == "lease_granted" {
-        if !mill.worker.json_keys_only(text, [
-            "v", "type", "job_id", "attempt", "slot_weight", "lease_seconds", "stage",
-            "repo_id", "kind", "number", "model", "provider", "head_sha",
-            "release_version", "repo_full_name", "default_branch", "model_chain",
-            "budget_reservation_id", "budget_amount_micro_usd", "max_tokens",
-            "max_time_seconds", "environment_name", "environment_profile_version",
-            "environment_profile_hash", "secret_refs", "review_token_configured",
-            "qa_token_configured",
-        ]) { return Option.None }
+        if !mill.worker_job.lease_granted_json_strict(text.clone()) { return Option.None }
         let granted: mill.worker.LeaseGranted = decode_typed<mill.worker.LeaseGranted>(text)?
         if !mill.worker_job.lease_granted_ok(granted.clone()) { return Option.None }
         return Option.Some { value: ServerMessage.LeaseGranted { granted: granted } }

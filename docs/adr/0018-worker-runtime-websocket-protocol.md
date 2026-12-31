@@ -12,9 +12,9 @@ depends_on: [ADR-0001, ADR-0002, ADR-0009, ADR-0010, ADR-0024, TRD-03, TRD-04, T
 > Follow-up: `ADR-0024` bumps the wire protocol to **v2** (coordinated worker+gateway
 > rollout; v1 frames are rejected as `unsupported_version`) and adds the metadata-only
 > lease-bound job payload (head SHA, release/repo/environment, ordered model chain, budget
-> reservation, per-job caps, secret-reference names/booleans) plus atomic claim budget
-> admission and completion/expiry reservation close/settle. The v1 slice below remains the
-> transport/auth/lease-fencing foundation.
+> reservation, per-job caps, secret-reference names/booleans, shared strict secret-ref
+> validation) plus atomic claim budget admission and completion/expiry reservation
+> close/settle. The v1 slice below remains the transport/auth/lease-fencing foundation.
 
 ## Context
 
@@ -151,7 +151,7 @@ adapter, credential broker or environment profile runner.
 
 ## Verification
 
-Offline Blood tests (`./scripts/gates.sh`, 350 tests total including console/budget tests): `src/worker_verify.blood` 5,
+Offline Blood tests (`./scripts/gates.sh`, 370 tests total including console/budget, GitHub App manifest/onboarding/credential and worker job payload tests): `src/worker_verify.blood` 5,
 `src/worker_job_verify.blood` 4 (v2 payload/ref/chain/disposition in `ADR-0024`),
 `src/worker_store_verify.blood` 2, `src/worker_gateway_verify.blood` 3,
 `src/worker_shim_verify.blood` 6, `src/worker_it_verify.blood` 1 cover strict protocol parsing,
@@ -160,8 +160,7 @@ eligibility/deadline/reconnect, pending completion preservation and idempotent r
 `store_unavailable` reconnect, bounded WebSocket codec (masking, fragmentation, UTF-8,
 oversize/close codes), SpyRuntime prepare/start ordering and SQL scoping/locking. No new
 `.Proved` model is claimed (contract tests only). Live Postgres + WebSocket integration:
-`scripts/testing/postgres_worker.py` creates a temp schema applying all sorted migrations
-(`0001`-`0006` plus `0008` currently; `0007` is reserved by the GitHub App branch), builds and
+`scripts/testing/postgres_worker.py` creates a temp schema applying all sorted migrations (`0001`-`0008`, including `0007_github_apps.sql` and `0008_worker_job_payload.sql`), builds and
 runs the gateway/shim/sweep driver on loopback with placeholder test-only HMAC digests, and
 passes 133 checks (v1 100 plus the ADR-0024 v2 payload/budget checks) covering handshake/auth missing/malformed/wrong/revoked/unknown generic/no
 leak, 101 accept-key, hello epoch/capacity/status/capabilities replacement/unsupported
@@ -193,5 +192,5 @@ production non-loopback Postgres wiring and gateway TLS-termination deployment; 
 gateway expiry-sweep scheduling (manual/shared `worker_it` today); rate limiting and real worker
 heartbeat/scheduler service beyond the 90s freshness check. Protected gate
 changes (`.github/workflows/ci.yml`, `scripts/ci/check_rules.py`,
-`scripts/ci/test_check_rules.py`) require human owner approval on the current head
-(`ADR-0008`/`INV-GATE-1`/`R-14`); the merge guard does not enforce that approval.
+`scripts/ci/test_check_rules.py`) require human owner approval on the exact current head
+(`ADR-0008`/`INV-GATE-1`/`R-14`), enforced by `scripts/agents/merge_pr.py`.

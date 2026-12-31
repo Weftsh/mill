@@ -1,0 +1,570 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.github_apps_store
+
+// Transactional Postgres store for the metadata-only GitHub App onboarding registry and install
+// state (ADR-0019, TRD-03, TRD-08, migration 0007_github_apps.sql).
+//
+// Every SQL statement is a compile-time constant with positional parameters ($1...). Raw
+// install state, PEM/private keys, webhook secrets and tokens are never passed to SQL; only
+// keyed HMAC-SHA256 state digests and metadata/ref names are stored. Every tenant query filters
+// by workspace_id; membership and role app rows are locked in one transaction with the install
+// state consume so failures leave no partial write.
+
+pub const SQL_WORKSPACE_CONTEXT: str = "SELECT w.id, w.plan, wm.role FROM workspace w JOIN workspace_member wm ON wm.workspace_id = w.id AND wm.github_user_id = $2::bigint WHERE w.id = $1"
+pub const SQL_WORKSPACE_PLAN: str = "SELECT plan FROM workspace WHERE id = $1"
+pub const SQL_LIST_ROLE_APPS: str = "SELECT role, source, app_id::text, app_slug, COALESCE(installation_id::text, ''), installation_status, (signing_key_ref IS NOT NULL), (webhook_secret_ref IS NOT NULL), COALESCE(pending_installation_id::text, '') FROM github_role_app WHERE workspace_id = $1 ORDER BY CASE role WHEN 'build' THEN 1 WHEN 'qa' THEN 2 WHEN 'review' THEN 3 WHEN 'merge' THEN 4 WHEN 'ops' THEN 5 ELSE 6 END ASC, role COLLATE \"C\" ASC"
+pub const SQL_GET_ROLE_APP: str = "SELECT role, source, app_id::text, app_slug, COALESCE(installation_id::text, ''), installation_status, (signing_key_ref IS NOT NULL), (webhook_secret_ref IS NOT NULL), COALESCE(pending_installation_id::text, '') FROM github_role_app WHERE workspace_id = $1 AND role = $2"
+pub const SQL_LOCK_ROLE_APP: str = "SELECT role, source, app_id::text, app_slug, COALESCE(installation_id::text, ''), installation_status, (signing_key_ref IS NOT NULL), (webhook_secret_ref IS NOT NULL), COALESCE(pending_installation_id::text, '') FROM github_role_app WHERE workspace_id = $1 AND role = $2 FOR UPDATE"
+pub const SQL_CHECK_APP_ID_CONFLICT: str = "SELECT role FROM github_role_app WHERE workspace_id = $1 AND app_id = $2::bigint AND role <> $3 LIMIT 1"
+pub const SQL_LIST_WORKSPACE_APP_IDS: str = "SELECT role, app_id::text FROM github_role_app WHERE workspace_id = $1"
+pub const SQL_ADVISORY_ROLE_LOCK: str = "SELECT pg_advisory_xact_lock(hashtextextended(('github-workspace-apps:' || $1), 0))"
+pub const SQL_UPSERT_SELF_HOST_APP: str = "INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, signing_key_ref, webhook_secret_ref, configured_at) VALUES ($1, $2, 'self_host', $3::bigint, $4, $5, $6, now()) ON CONFLICT (workspace_id, role) DO UPDATE SET app_id = EXCLUDED.app_id, app_slug = EXCLUDED.app_slug, signing_key_ref = EXCLUDED.signing_key_ref, webhook_secret_ref = EXCLUDED.webhook_secret_ref, installation_status = CASE WHEN github_role_app.app_id = EXCLUDED.app_id THEN github_role_app.installation_status ELSE 'not_installed' END, installation_id = CASE WHEN github_role_app.app_id = EXCLUDED.app_id THEN github_role_app.installation_id ELSE NULL END, pending_installation_id = CASE WHEN github_role_app.app_id = EXCLUDED.app_id THEN github_role_app.pending_installation_id ELSE NULL END, pending_claimed_at = CASE WHEN github_role_app.app_id = EXCLUDED.app_id THEN github_role_app.pending_claimed_at ELSE NULL END, installed_at = CASE WHEN github_role_app.app_id = EXCLUDED.app_id THEN github_role_app.installed_at ELSE NULL END, configured_at = now(), updated_at = now() RETURNING role, source, app_id::text, app_slug, COALESCE(installation_id::text, ''), installation_status, (signing_key_ref IS NOT NULL), (webhook_secret_ref IS NOT NULL), COALESCE(pending_installation_id::text, '')"
+pub const SQL_INSERT_INSTALL_STATE: str = "INSERT INTO github_app_install_state (state_digest, workspace_id, github_user_id, role, source, expires_at) VALUES ($1, $2, $3::bigint, $4, $5, now() + make_interval(secs => $6::int)) RETURNING extract(epoch from expires_at)::bigint::text"
+pub const SQL_LOAD_LIVE_INSTALL_STATE: str = "SELECT workspace_id, github_user_id::text, role, source FROM github_app_install_state WHERE state_digest = $1 AND consumed_at IS NULL AND expires_at > now()"
+pub const SQL_LOCK_INSTALL_STATE: str = "SELECT workspace_id, github_user_id::text, role, source, (consumed_at IS NOT NULL), (expires_at <= now()) FROM github_app_install_state WHERE state_digest = $1 FOR UPDATE"
+pub const SQL_CONSUME_INSTALL_STATE: str = "UPDATE github_app_install_state SET consumed_at = now() WHERE state_digest = $1 AND consumed_at IS NULL AND expires_at > now() RETURNING state_digest"
+pub const SQL_LOCK_MEMBERSHIP: str = "SELECT role FROM workspace_member WHERE workspace_id = $1 AND github_user_id = $2::bigint FOR UPDATE"
+pub const SQL_ADVISORY_INSTALLATION_LOCK: str = "SELECT pg_advisory_xact_lock($1::bigint)"
+pub const SQL_FIND_INSTALLATION_OWNER: str = "SELECT workspace_id, role FROM github_role_app WHERE installation_id = $1::bigint AND NOT (workspace_id = $2 AND role = $3) LIMIT 1"
+pub const SQL_UPDATE_SELF_HOST_PENDING: str = "UPDATE github_role_app SET installation_id = NULL, pending_installation_id = $3::bigint, installation_status = 'pending_verification', pending_claimed_at = now(), installed_at = NULL, updated_at = now() WHERE workspace_id = $1 AND role = $2 AND source = 'self_host' RETURNING role"
+pub const SQL_UPSERT_HOSTED_PENDING: str = "INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, signing_key_ref, webhook_secret_ref, installation_id, pending_installation_id, installation_status, pending_claimed_at, configured_at, installed_at, updated_at) VALUES ($1, $2, 'hosted', $3::bigint, $4, $5, $6, NULL, $7::bigint, 'pending_verification', now(), now(), NULL, now()) ON CONFLICT (workspace_id, role) DO UPDATE SET source = 'hosted', app_id = EXCLUDED.app_id, app_slug = EXCLUDED.app_slug, signing_key_ref = EXCLUDED.signing_key_ref, webhook_secret_ref = EXCLUDED.webhook_secret_ref, installation_id = NULL, pending_installation_id = EXCLUDED.pending_installation_id, installation_status = 'pending_verification', pending_claimed_at = now(), configured_at = now(), installed_at = NULL, updated_at = now() RETURNING role"
+@derive(Eq, Show)
+pub struct WorkspaceContext {
+    pub workspace_id: str,
+    pub plan: str,
+    pub role: str,
+}
+
+@derive(Eq, Show)
+pub struct RoleAppRow {
+    pub role: str,
+    pub source: str,
+    pub app_id: u64,
+    pub app_slug: str,
+    pub installation_id: Option<u64>,
+    pub pending_installation_id: Option<u64>,
+    pub installation_status: str,
+    pub signing_key_configured: bool,
+    pub webhook_secret_configured: bool,
+}
+
+@derive(Eq, Show)
+pub struct InstallState {
+    pub workspace_id: str,
+    pub github_user_id: u64,
+    pub role: str,
+    pub source: str,
+}
+
+@derive(Eq, Show)
+pub struct RegisterRequest {
+    pub workspace_id: str,
+    pub role: str,
+    pub app_id: u64,
+    pub app_slug: str,
+    pub signing_key_ref: str,
+    pub webhook_secret_ref: Option<str>,
+}
+
+@derive(Eq, Show)
+pub enum RegisterOutcome {
+    Ok { app: RoleAppRow },
+    AppNotDistinct,
+    AppInstalled,
+    HostedWorkspace,
+    Invalid,
+}
+
+@derive(Eq, Show)
+pub struct BindRequest {
+    pub state_digest: str,
+    pub github_user_id: u64,
+    pub installation_id: u64,
+    pub hosted_app: Option<mill.github_apps.HostedApp>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum BindOutcome {
+    PendingVerification,
+    AppInstalled,
+    InvalidState,
+    Forbidden,
+    ConfigMissing,
+    AppNotRegistered,
+    InstallationInUse,
+}
+
+priv fn text_cell(cell: Option<Vec<u8>>) -> Option<str> {
+    match cell {
+        Option.Some { value } => {
+            let parsed: Option<str> = try {
+                Option.Some { value: std.bytes.to_str(value.view_of())? }
+            } catch {
+                std.Malformed { .. } => Option.None,
+            }
+            parsed
+        }
+        Option.None => Option.None,
+    }
+}
+
+priv fn text_or_empty(cell: Option<Vec<u8>>) -> str {
+    match text_cell(cell) {
+        Option.Some { value } => value,
+        Option.None => "",
+    }
+}
+
+priv fn parse_u64_text(text: str) -> Option<u64> {
+    if text.is_empty() { return Option.None }
+    let parsed: Option<u64> = try {
+        Option.Some { value: std.num.parse_u64(text)? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    parsed
+}
+
+priv fn bool_cell(cell: Option<Vec<u8>>) -> bool {
+    let text: str = text_or_empty(cell)
+    text == "t" || text == "true"
+}
+
+priv fn nullable_param(value: Option<str>) -> pg.Param {
+    match value {
+        Option.Some { value: text } => pg.Param.text(text),
+        Option.None => pg.Param.null(),
+    }
+}
+
+priv fn user_id_ok(value: u64) -> bool {
+    value > 0u64 && value <= mill.auth.MAX_USER_ID
+}
+
+priv fn id_ok(value: u64) -> bool {
+    value > 0u64 && value <= mill.github_apps.MAX_APP_ID
+}
+
+priv fn has_row(result: pg.QueryResult) -> bool {
+    result.rows.len() > 0u64
+}
+
+priv fn decode_role_app_row(result: pg.QueryResult) -> Option<RoleAppRow> {
+    if result.rows.len() == 0u64 { return Option.None }
+    decode_role_row(result.rows[0u64].clone())
+}
+
+priv fn decode_role_row(row: Vec<Option<Vec<u8>>>) -> Option<RoleAppRow> {
+    let role: str = text_or_empty(row[0u64].clone())
+    let source: str = text_or_empty(row[1u64].clone())
+    let app_id_text: str = text_or_empty(row[2u64].clone())
+    let app_slug: str = text_or_empty(row[3u64].clone())
+    let installation_text: str = text_or_empty(row[4u64].clone())
+    let installation_status: str = text_or_empty(row[5u64].clone())
+    let signing: bool = bool_cell(row[6u64].clone())
+    let webhook: bool = bool_cell(row[7u64].clone())
+    let pending_text: str = text_or_empty(row[8u64].clone())
+    if !mill.github_apps.role_ok(role.clone())
+        || !mill.github_apps.source_ok(source.clone())
+        || !mill.github_apps.slug_ok(app_slug.clone())
+        || !mill.github_apps.status_ok(installation_status.clone()) {
+        return Option.None
+    }
+    let app_id: u64 = match parse_u64_text(app_id_text) {
+        Option.Some { value: id } => if id_ok(id) { id } else { return Option.None },
+        Option.None => return Option.None,
+    }
+    let installation_id: Option<u64> = if installation_text.is_empty() {
+        Option.None
+    } else {
+        match parse_u64_text(installation_text) {
+            Option.Some { value: id } => if id_ok(id) { Option.Some { value: id } } else { return Option.None },
+            Option.None => return Option.None,
+        }
+    }
+    let pending_installation_id: Option<u64> = if pending_text.is_empty() {
+        Option.None
+    } else {
+        match parse_u64_text(pending_text) {
+            Option.Some { value: id } => if id_ok(id) { Option.Some { value: id } } else { return Option.None },
+            Option.None => return Option.None,
+        }
+    }
+    Option.Some { value: RoleAppRow {
+        role: role,
+        source: source,
+        app_id: app_id,
+        app_slug: app_slug,
+        installation_id: installation_id,
+        pending_installation_id: pending_installation_id,
+        installation_status: installation_status,
+        signing_key_configured: signing,
+        webhook_secret_configured: webhook,
+    } }
+}
+
+/// Loads the caller's workspace plan and role for tenant/role authorization. Missing workspace
+/// and non-membership both return None for a non-enumerating 404.
+pub fn load_workspace_context(
+    mut conn: pg.Conn,
+    github_user_id: u64,
+    workspace_id: str,
+) -> Option<WorkspaceContext> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !user_id_ok(github_user_id) || !mill.auth.workspace_id_ok(workspace_id.clone()) {
+        return Option.None
+    }
+    let result: pg.QueryResult = conn.query(SQL_WORKSPACE_CONTEXT, [
+        pg.Param.text(workspace_id.clone()),
+        pg.Param.text("${github_user_id}"),
+    ], 0u64, pg.PrepareMode.None)?
+    if result.rows.len() == 0u64 { return Option.None }
+    let row = result.rows[0u64]
+    let id: str = text_or_empty(row[0u64].clone())
+    let plan: str = text_or_empty(row[1u64].clone())
+    let role: str = text_or_empty(row[2u64].clone())
+    if !mill.auth.workspace_id_ok(id.clone())
+        || !mill.billing.plan_ok(plan.clone())
+        || !mill.auth.role_ok(role.clone()) {
+        fail pg.Error.Protocol("workspace github app context is invalid")
+    }
+    Option.Some { value: WorkspaceContext { workspace_id: id, plan: plan, role: role } }
+}
+
+/// Lists configured role app metadata for a workspace; refs are returned only as configured
+/// booleans, never as names or values.
+pub fn list_role_apps(
+    mut conn: pg.Conn,
+    workspace_id: str,
+) -> Vec<RoleAppRow> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !mill.auth.workspace_id_ok(workspace_id.clone()) { return Vec.new<RoleAppRow>() }
+    let result: pg.QueryResult = conn.query(SQL_LIST_ROLE_APPS, [
+        pg.Param.text(workspace_id),
+    ], 0u64, pg.PrepareMode.None)?
+    let out: Vec<RoleAppRow> = Vec.new<RoleAppRow>()
+    for i: u64 in 0u64..result.rows.len() {
+        match decode_role_row(result.rows[i].clone()) {
+            Option.Some { value: row } => out.push(row),
+            Option.None => fail pg.Error.Protocol("github_role_app row is invalid"),
+        }
+    }
+    out
+}
+
+/// Loads one role app metadata row for a workspace; refs are never returned.
+pub fn get_role_app(
+    mut conn: pg.Conn,
+    workspace_id: str,
+    role: str,
+) -> Option<RoleAppRow> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !mill.auth.workspace_id_ok(workspace_id.clone()) || !mill.github_apps.role_ok(role.clone()) {
+        return Option.None
+    }
+    let result: pg.QueryResult = conn.query(SQL_GET_ROLE_APP, [
+        pg.Param.text(workspace_id),
+        pg.Param.text(role),
+    ], 0u64, pg.PrepareMode.None)?
+    decode_role_app_row(result)
+}
+
+/// Registers or updates a self-host role app metadata row in one transaction. Duplicate app_id
+/// within the workspace returns AppNotDistinct; changing app_id while an installation is bound
+/// returns AppInstalled; hosted workspaces are rejected with HostedWorkspace.
+pub fn register_self_host_app(
+    mut conn: pg.Conn,
+    req: RegisterRequest,
+) -> RegisterOutcome needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !mill.auth.workspace_id_ok(req.workspace_id.clone())
+        || !mill.github_apps.role_ok(req.role.clone())
+        || !id_ok(req.app_id)
+        || !mill.github_apps.slug_ok(req.app_slug.clone())
+        || !mill.github_apps.ref_ok(req.signing_key_ref.clone()) {
+        return RegisterOutcome.Invalid
+    }
+    match req.webhook_secret_ref.clone() {
+        Option.Some { value: ref_name } => {
+            if !mill.github_apps.ref_ok(ref_name) { return RegisterOutcome.Invalid }
+        }
+        Option.None => (),
+    }
+    conn.tx<RegisterOutcome>(|mut c: pg.Conn| -> RegisterOutcome {
+        let plan_res: pg.QueryResult = c.query(SQL_WORKSPACE_PLAN, [
+            pg.Param.text(req.workspace_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if plan_res.rows.len() == 0u64 { return RegisterOutcome.Invalid }
+        let plan: str = text_or_empty(plan_res.rows[0u64][0u64].clone())
+        if !mill.billing.plan_ok(plan.clone()) { return RegisterOutcome.Invalid }
+        if plan == "hosted" { return RegisterOutcome.HostedWorkspace }
+        let _lock_role: pg.QueryResult = c.query(SQL_ADVISORY_ROLE_LOCK, [
+            pg.Param.text(req.workspace_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        let existing: Option<RoleAppRow> = decode_role_app_row(c.query(SQL_LOCK_ROLE_APP, [
+            pg.Param.text(req.workspace_id.clone()),
+            pg.Param.text(req.role.clone()),
+        ], 0u64, pg.PrepareMode.None)?)
+        match existing.clone() {
+            Option.Some { value: row } => {
+                if row.source != "self_host" { return RegisterOutcome.Invalid }
+                if row.app_id != req.app_id
+                    && (row.installation_status == "installed" || row.installation_id.is_some()) {
+                    return RegisterOutcome.AppInstalled
+                }
+            }
+            Option.None => (),
+        }
+        let app_ids_res: pg.QueryResult = c.query(SQL_LIST_WORKSPACE_APP_IDS, [
+            pg.Param.text(req.workspace_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        let existing_apps: Vec<(str, u64)> = Vec.new<(str, u64)>()
+        for i: u64 in 0u64..app_ids_res.rows.len() {
+            let role_text: str = text_or_empty(app_ids_res.rows[i][0u64].clone())
+            let app_text: str = text_or_empty(app_ids_res.rows[i][1u64].clone())
+            let app_id: u64 = match parse_u64_text(app_text) {
+                Option.Some { value: id } => id,
+                Option.None => fail pg.Error.Protocol("github_role_app app_id is invalid"),
+            }
+            existing_apps.push((role_text, app_id))
+        }
+        if !mill.github_apps.app_id_distinct(existing_apps, req.role.clone(), req.app_id) {
+            return RegisterOutcome.AppNotDistinct
+        }
+        let conflict: pg.QueryResult = c.query(SQL_CHECK_APP_ID_CONFLICT, [
+            pg.Param.text(req.workspace_id.clone()),
+            pg.Param.text("${req.app_id}"),
+            pg.Param.text(req.role.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if has_row(conflict) { return RegisterOutcome.AppNotDistinct }
+        let upserted: pg.QueryResult = c.query(SQL_UPSERT_SELF_HOST_APP, [
+            pg.Param.text(req.workspace_id.clone()),
+            pg.Param.text(req.role.clone()),
+            pg.Param.text("${req.app_id}"),
+            pg.Param.text(req.app_slug.clone()),
+            pg.Param.text(req.signing_key_ref.clone()),
+            nullable_param(req.webhook_secret_ref.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        match decode_role_app_row(upserted) {
+            Option.Some { value: row } => RegisterOutcome.Ok { app: row },
+            Option.None => fail pg.Error.Protocol("github_role_app upsert returned invalid row"),
+        }
+    })?
+}
+
+
+/// Stores only the keyed digest of a 256-bit install state with a bounded short expiry and
+/// returns the expiry epoch seconds.
+pub fn insert_install_state(
+    mut conn: pg.Conn,
+    state_digest: str,
+    workspace_id: str,
+    github_user_id: u64,
+    role: str,
+    source: str,
+    ttl_secs: u64,
+) -> Option<u64> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !mill.auth.token_hex_ok(state_digest.clone())
+        || !mill.auth.workspace_id_ok(workspace_id.clone())
+        || !user_id_ok(github_user_id)
+        || !mill.github_apps.role_ok(role.clone())
+        || !mill.github_apps.source_ok(source.clone())
+        || ttl_secs == 0u64
+        || ttl_secs > mill.github_apps.STATE_TTL_SECS {
+        return Option.None
+    }
+    let result: pg.QueryResult = conn.query(SQL_INSERT_INSTALL_STATE, [
+        pg.Param.text(state_digest),
+        pg.Param.text(workspace_id),
+        pg.Param.text("${github_user_id}"),
+        pg.Param.text(role),
+        pg.Param.text(source),
+        pg.Param.text("${ttl_secs}"),
+    ], 0u64, pg.PrepareMode.None)?
+    if result.rows.len() == 0u64 { return Option.None }
+    match parse_u64_text(text_or_empty(result.rows[0u64][0u64].clone())) {
+        Option.Some { value: expires } => Option.Some { value: expires },
+        Option.None => fail pg.Error.Protocol("install state expiry is invalid"),
+    }
+}
+
+/// Loads an unconsumed, unexpired install state by digest (read-only pre-check used to resolve
+/// config before the atomic bind transaction). Unknown/consumed/expired states return None.
+pub fn load_live_install_state(
+    mut conn: pg.Conn,
+    state_digest: str,
+) -> Option<InstallState> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !mill.auth.token_hex_ok(state_digest.clone()) { return Option.None }
+    let result: pg.QueryResult = conn.query(SQL_LOAD_LIVE_INSTALL_STATE, [
+        pg.Param.text(state_digest),
+    ], 0u64, pg.PrepareMode.None)?
+    if result.rows.len() == 0u64 { return Option.None }
+    let row = result.rows[0u64]
+    let workspace_id: str = text_or_empty(row[0u64].clone())
+    let user_text: str = text_or_empty(row[1u64].clone())
+    let role: str = text_or_empty(row[2u64].clone())
+    let source: str = text_or_empty(row[3u64].clone())
+    let github_user_id: u64 = match parse_u64_text(user_text) {
+        Option.Some { value: id } => if user_id_ok(id) { id } else { return Option.None },
+        Option.None => return Option.None,
+    }
+    if !mill.auth.workspace_id_ok(workspace_id.clone())
+        || !mill.github_apps.role_ok(role.clone())
+        || !mill.github_apps.source_ok(source.clone()) {
+        return Option.None
+    }
+    Option.Some { value: InstallState {
+        workspace_id: workspace_id,
+        github_user_id: github_user_id,
+        role: role,
+        source: source,
+    } }
+}
+
+priv fn hosted_app_valid(app: mill.github_apps.HostedApp) -> bool {
+    if !mill.github_apps.role_ok(app.role.clone())
+        || !id_ok(app.app_id)
+        || !mill.github_apps.slug_ok(app.app_slug.clone()) {
+        return false
+    }
+    match app.signing_key_ref.clone() {
+        Option.Some { value: ref_name } => if !mill.github_apps.ref_ok(ref_name) { return false },
+        Option.None => (),
+    }
+    match app.webhook_secret_ref.clone() {
+        Option.Some { value: ref_name } => if !mill.github_apps.ref_ok(ref_name) { return false },
+        Option.None => (),
+    }
+    true
+}
+
+/// Atomically consumes an unexpired unused install state and records an unverified pending
+/// installation claim bound to the initiating workspace/role after verifying state owner ==
+/// session user, workspace owner membership, source/role/app match, no active verified binding
+/// conflict and self-host registration. Pending claims never set the verified `installation_id`,
+/// never become `installed`/grant-eligible, and never hold the global unique claim; active
+/// verified bindings owned by another workspace return InstallationInUse and are never
+/// overwritten. Any failure or conflict leaves no partial write.
+pub fn bind_installation(
+    mut conn: pg.Conn,
+    req: BindRequest,
+) -> BindOutcome needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !mill.auth.token_hex_ok(req.state_digest.clone())
+        || !user_id_ok(req.github_user_id)
+        || !id_ok(req.installation_id) {
+        return BindOutcome.InvalidState
+    }
+    conn.tx<BindOutcome>(|mut c: pg.Conn| -> BindOutcome {
+        let state_res: pg.QueryResult = c.query(SQL_LOCK_INSTALL_STATE, [
+            pg.Param.text(req.state_digest.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if state_res.rows.len() == 0u64 { return BindOutcome.InvalidState }
+        let srow = state_res.rows[0u64]
+        let workspace_id: str = text_or_empty(srow[0u64].clone())
+        let user_text: str = text_or_empty(srow[1u64].clone())
+        let role: str = text_or_empty(srow[2u64].clone())
+        let source: str = text_or_empty(srow[3u64].clone())
+        let consumed: bool = bool_cell(srow[4u64].clone())
+        let expired: bool = bool_cell(srow[5u64].clone())
+        let state_user: u64 = match parse_u64_text(user_text) {
+            Option.Some { value: id } => id,
+            Option.None => return BindOutcome.InvalidState,
+        }
+        if !mill.auth.workspace_id_ok(workspace_id.clone())
+            || !user_id_ok(state_user)
+            || !mill.github_apps.role_ok(role.clone())
+            || !mill.github_apps.source_ok(source.clone()) {
+            fail pg.Error.Protocol("github_app_install_state row is invalid")
+        }
+        if consumed || expired { return BindOutcome.InvalidState }
+        if state_user != req.github_user_id { return BindOutcome.Forbidden }
+
+        let member_res: pg.QueryResult = c.query(SQL_LOCK_MEMBERSHIP, [
+            pg.Param.text(workspace_id.clone()),
+            pg.Param.text("${req.github_user_id}"),
+        ], 0u64, pg.PrepareMode.None)?
+        if member_res.rows.len() == 0u64 { return BindOutcome.Forbidden }
+        let member_role: str = text_or_empty(member_res.rows[0u64][0u64].clone())
+        if member_role != "owner" { return BindOutcome.Forbidden }
+
+        let existing: Option<RoleAppRow> = decode_role_app_row(c.query(SQL_LOCK_ROLE_APP, [
+            pg.Param.text(workspace_id.clone()),
+            pg.Param.text(role.clone()),
+        ], 0u64, pg.PrepareMode.None)?)
+        let hosted_opt: Option<mill.github_apps.HostedApp> = if source == "hosted" {
+            match req.hosted_app.clone() {
+                Option.Some { value: app } => {
+                    if app.role != role || !hosted_app_valid(app.clone()) {
+                        return BindOutcome.ConfigMissing
+                    }
+                    Option.Some { value: app }
+                }
+                Option.None => return BindOutcome.ConfigMissing,
+            }
+        } else {
+            Option.None
+        }
+        if source == "hosted" {
+            match existing.clone() {
+                Option.Some { value: row } => {
+                    if row.source != "hosted" { return BindOutcome.AppNotRegistered }
+                    if row.installation_status == mill.github_apps.STATUS_INSTALLED || row.installation_id.is_some() {
+                        return BindOutcome.AppInstalled
+                    }
+                }
+                Option.None => (),
+            }
+        } else {
+            match existing.clone() {
+                Option.Some { value: row } => {
+                    if row.source != "self_host" { return BindOutcome.AppNotRegistered }
+                    if row.installation_status == mill.github_apps.STATUS_INSTALLED || row.installation_id.is_some() {
+                        return BindOutcome.AppInstalled
+                    }
+                }
+                Option.None => return BindOutcome.AppNotRegistered,
+            }
+        }
+
+        let _inst_lock: pg.QueryResult = c.query(SQL_ADVISORY_INSTALLATION_LOCK, [
+            pg.Param.text("${req.installation_id}"),
+        ], 0u64, pg.PrepareMode.None)?
+        let owner_res: pg.QueryResult = c.query(SQL_FIND_INSTALLATION_OWNER, [
+            pg.Param.text("${req.installation_id}"),
+            pg.Param.text(workspace_id.clone()),
+            pg.Param.text(role.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if has_row(owner_res) { return BindOutcome.InstallationInUse }
+
+        let consumed_res: pg.QueryResult = c.query(SQL_CONSUME_INSTALL_STATE, [
+            pg.Param.text(req.state_digest.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if !has_row(consumed_res) { return BindOutcome.InvalidState }
+
+        if source == "hosted" {
+            let app: mill.github_apps.HostedApp = match hosted_opt {
+                Option.Some { value: value } => value,
+                Option.None => return BindOutcome.ConfigMissing,
+            }
+            let written: pg.QueryResult = c.query(SQL_UPSERT_HOSTED_PENDING, [
+                pg.Param.text(workspace_id.clone()),
+                pg.Param.text(role.clone()),
+                pg.Param.text("${app.app_id}"),
+                pg.Param.text(app.app_slug.clone()),
+                nullable_param(app.signing_key_ref.clone()),
+                nullable_param(app.webhook_secret_ref.clone()),
+                pg.Param.text("${req.installation_id}"),
+            ], 0u64, pg.PrepareMode.None)?
+            if !has_row(written) {
+                fail pg.Error.Protocol("hosted github_role_app pending upsert affected no row")
+            }
+        } else {
+            let written: pg.QueryResult = c.query(SQL_UPDATE_SELF_HOST_PENDING, [
+                pg.Param.text(workspace_id.clone()),
+                pg.Param.text(role.clone()),
+                pg.Param.text("${req.installation_id}"),
+            ], 0u64, pg.PrepareMode.None)?
+            if !has_row(written) {
+                fail pg.Error.Protocol("self-host github_role_app pending update affected no row")
+            }
+        }
+        BindOutcome.PendingVerification
+    })?
+}

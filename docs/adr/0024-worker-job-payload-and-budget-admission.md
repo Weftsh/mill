@@ -18,16 +18,17 @@ ordered model chain, budget reservation amount, per-job token/time caps and secr
 names/configured booleans), and claiming a job did not atomically reserve project budget.
 This slice adds the lease-bound payload and atomic budget admission as a follow-up to #34.
 
-Migration `0008_worker_job_payload.sql` is intentionally numbered `0008`, not `0007`:
-`0007` is reserved by the unmerged `feat/github-app-onboarding` branch and is not on main.
-The schema and integration harnesses apply all available migrations in sorted order, so
-`0008` applies cleanly today and `0007` can arrive with the GitHub App branch before/with its
-later merge; whichever branch merges second keeps its reserved filename.
+Migration `0008_worker_job_payload.sql` follows main's `0007_github_apps.sql` (merged in
+PR #41) so the migration sequence is contiguous `0001`-`0008`. The schema and integration
+harnesses apply all available migrations in sorted order, preserving GitHub App onboarding
+(`github_role_app`, `github_app_install_state`) alongside the worker payload tables.
 
 ## Decision
 
 - **Protocol v2 is a breaking version bump.** `PROTOCOL_VERSION` is `2`. Parsers are strict
-  (unknown top-level keys rejected, bounded fields), so additive fields to `lease_granted`
+  (unknown/duplicate top-level keys rejected, bounded fields, and raw-JSON shape validation
+  rejects unknown, duplicate, missing or non-string keys nested inside every `model_chain`
+  entry), so additive fields to `lease_granted`
   caused v1 frames to be rejected; v1 frames now fail as `unsupported_version` (gateway close
   1002). Gateway and shim must be rolled out together (coordinated worker+gateway deploy);
   there is no v1 compatibility shim. No secret values, prompts, transcripts, diffs or logs
@@ -66,7 +67,7 @@ later merge; whichever branch merges second keeps its reserved filename.
   partial unique index `budget_reservation (workspace_id, project_id, job_id) WHERE
   state = 'open' AND job_id IS NOT NULL` (at most one open reservation per job). No
   transcript/diff/log/prompt/secret-value columns exist; the schema column-name guard scans
-  all 367 columns (30 tables, 348 required columns, 24 schema checks).
+  all 389 scanned column names (32 tables, 370 required columns, 25 schema checks).
 - **Pure payload module:** `src/worker_job.blood` and `src/worker_job_verify.blood` (SPDX,
   4 tests) own reference grammar/sort/dedupe, stage/model-chain rules, `lease_granted` /
   `lease_none` validation and `ReservationDisposition` (`Release` on completion or unstarted
@@ -130,23 +131,26 @@ later merge; whichever branch merges second keeps its reserved filename.
 - **Gateway/shim/it wiring:** `worker_gateway` maps `ClaimedJob` to the extended
   `LeaseGranted` and `BudgetBlocked` to `lease_none` reason `budget_blocked`; shim
   `WorkItem`/`SpyRuntime.prepared_items` carry the expanded metadata to
-  `WorkerRuntime.prepare`, strict server-message parsing validates keys/bounds/refs and v2
-  (`lease_none` reason bounded), and no ref names/values are logged. `worker_shim_verify`
-  covers v1 rejection/unknown keys/invalid refs and SpyRuntime metadata retention.
+  `WorkerRuntime.prepare`, strict server-message parsing validates top-level and nested `model_chain` shape/keys,
+  bounds, refs and v2 (`lease_none` reason bounded), and no ref names/values are logged.
+  `worker_shim_verify` covers v1 rejection, duplicate/unknown top-level keys, nested
+  `model_chain` unknown/duplicate/missing/bad-type/non-object rejection, invalid refs and
+  SpyRuntime metadata retention.
 
 ## Verification
 
-`./scripts/gates.sh`: Blood `check`, `lint`, `test --frozen` 350 tests (worker 5,
+`./scripts/gates.sh`: Blood `check`, `lint`, `test --frozen` 370 tests (worker 5,
 worker_job 4, worker_store 2, worker_gateway 3, worker_shim 6, worker_it 1), checker 85
 self-tests, merge guard 116 tests; no new `.Proved` claim. Live Postgres:
-`scripts/testing/postgres_schema.py` 24 checks (30 tables, 348 required columns, 53 FKs,
+`scripts/testing/postgres_schema.py` 25 checks (32 tables, 370 required columns,
 worker job payload chain/job/lease constraints, indices and column-name guard);
 `scripts/testing/postgres_worker.py` 133 checks (the original 100 updated for v2 metadata
 fixtures plus 33 new checks covering exact lease_granted payload/keys/bounds including a
 `kms://` ref, PR head_sha schema requirement, v1 rejection close 1002, lease_none reasons,
 script empty chain vs model empty/duplicate/unknown-capability/secret-shaped chain
-fail-closed, prefixed secret-shaped project/workspace ref sentinel
-(`worker:ghp_...`) fail-closed without wire/log/DB leak, soft pause/hard stop/over-cap/
+fail-closed, prefixed token-shaped project/workspace ref sentinels
+(`worker:ghp_...` model ref and `secret-ref://ghp_...` review/QA token ref) fail-closed
+without wire/log/DB leak (including `lease_granted.secret_refs`), soft pause/hard stop/over-cap/
 missing backstop/missing token/time caps/missing estimate budget_blocked with zero
 job/lease/slot/period/reservation mutation, environment capability missing/rate_limited vs
 ready grant metadata, completion close/release once and idempotent replay, failed completion
@@ -170,5 +174,6 @@ durable local worker state/reconnect reconciliation across restart, worker usage
 and late-usage reconciliation, head-of-line scheduler starvation mitigation, the
 intake/scheduler producer for `budget_reserve_micro_usd`, caps, `job_model_chain` and
 `environment_name` (new jobs fail closed until populated), and production gateway TLS/rate
-limiting. `0007` from the GitHub App onboarding branch still needs to land before/with its
-merge; the harnesses apply sorted migrations dynamically.
+limiting. Migrations `0001`-`0008` are contiguous on merged main; the harnesses apply sorted
+migrations dynamically and preserve both the GitHub App onboarding (`0007`) and worker job
+payload (`0008`) schema slices.
