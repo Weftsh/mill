@@ -370,12 +370,6 @@ pub trait Runtime {
     fn kill(mut r: Self, req: KillRequest) -> ();
 }
 
-@derive(Copy, Eq, Show)
-priv struct SecretInterval {
-    pub start: u64,
-    pub end: u64,
-}
-
 priv fn bytes_match_at(haystack: str, start: u64, needle: str) -> bool {
     if needle.len() == 0u64 || start + needle.len() > haystack.len() { return false }
     for j: u64 in 0u64..needle.len() {
@@ -384,77 +378,80 @@ priv fn bytes_match_at(haystack: str, start: u64, needle: str) -> bool {
     true
 }
 
+/// Redacts every occurrence of every non-empty secret value in one line. A forward byte scan
+/// finds matching spans (longest end at each start) and merges overlapping or adjacent spans
+/// into one continuous redaction interval, so arbitrary partial overlaps (e.g.
+/// `abc123XYZ789` + `XYZ789tail` in `abc123XYZ789tail`) leave no suffix and the scan does not
+/// allocate a per-occurrence interval list.
 priv fn redact_overlaps(line: str, values: Vec<mill.env.SecretValue>) -> str {
-    // Collect every occurrence of every non-empty secret value as a byte interval, then merge
-    // overlapping or adjacent intervals. Replacing merged intervals with `***` removes every
-    // occurrence including arbitrary partial overlaps (e.g. `abc123XYZ789` / `XYZ789tail` in
-    // `abc123XYZ789tail`) without leaving a suffix from the second secret.
-    let intervals: Vec<SecretInterval> = Vec.new<SecretInterval>()
-    for i: u64 in 0u64..values.len() {
-        let needle: str = values[i].value.clone()
-        let n: u64 = needle.len()
-        if n == 0u64 || n > line.len() { continue }
-        for start: u64 in 0u64..(line.len() - n + 1u64) {
-            if bytes_match_at(line, start, needle) {
-                intervals.push(SecretInterval { start: start, end: start + n })
+    if line.len() == 0u64 || values.len() == 0u64 { return line.clone() }
+    let out: str = ""
+    let emitted_to: u64 = 0u64
+    let active: bool = false
+    let active_start: u64 = 0u64
+    let active_end: u64 = 0u64
+    let i: u64 = 0u64
+    while i < line.len() {
+        let matched: bool = false
+        let match_end: u64 = 0u64
+        for j: u64 in 0u64..values.len() {
+            if bytes_match_at(line, i, values[j].value) {
+                let end: u64 = i + values[j].value.len()
+                if !matched || end > match_end {
+                    match_end = end
+                    matched = true
+                }
             }
         }
-    }
-    if intervals.len() == 0u64 { return line.clone() }
-    // Sort by start (then end) with a simple selection sort over bounded interval count.
-    let n_iv: u64 = intervals.len()
-    for i: u64 in 0u64..n_iv {
-        let pick: u64 = i
-        for j: u64 in (i + 1u64)..n_iv {
-            if intervals[j].start < intervals[pick].start
-                || (intervals[j].start == intervals[pick].start && intervals[j].end < intervals[pick].end) {
-                pick = j
-            }
-        }
-        if pick != i {
-            let tmp: SecretInterval = intervals[i]
-            intervals[i] = intervals[pick]
-            intervals[pick] = tmp
-        }
-    }
-    let merged: Vec<SecretInterval> = Vec.new<SecretInterval>()
-    for i: u64 in 0u64..n_iv {
-        let iv: SecretInterval = intervals[i]
-        if merged.len() == 0u64 {
-            merged.push(iv)
-        } else {
-            let last_idx: u64 = merged.len() - 1u64
-            let last: SecretInterval = merged[last_idx]
-            if iv.start <= last.end {
-                if iv.end > last.end {
-                    merged[last_idx] = SecretInterval { start: last.start, end: iv.end }
+        if matched {
+            if active {
+                if i <= active_end {
+                    if match_end > active_end { active_end = match_end }
+                } else {
+                    if active_start > emitted_to { out.push(line[emitted_to..active_start].clone()) }
+                    out.push("***")
+                    emitted_to = active_end
+                    active_start = i
+                    active_end = match_end
                 }
             } else {
-                merged.push(iv)
+                active = true
+                active_start = i
+                active_end = match_end
             }
         }
+        i += 1u64
     }
-    let out: str = ""
-    let pos: u64 = 0u64
-    for i: u64 in 0u64..merged.len() {
-        let iv: SecretInterval = merged[i]
-        if iv.start > pos { out.push(line[pos..iv.start].clone()) }
+    if active {
+        if active_start > emitted_to { out.push(line[emitted_to..active_start].clone()) }
         out.push("***")
-        if iv.end > pos { pos = iv.end }
+        emitted_to = active_end
     }
-    if pos < line.len() { out.push(line[pos..line.len()].clone()) }
+    if emitted_to < line.len() { out.push(line[emitted_to..line.len()].clone()) }
     out
+}
+
+/// Truncates to at most `max_bytes` bytes without splitting a UTF-8 code point: walks back
+/// from the cut over continuation bytes (10xxxxxx) to the code point's leading byte and cuts
+/// before that code point. Never traps on valid UTF-8 input.
+pub fn truncate_utf8_bytes(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.clone() }
+    let cut: u64 = max_bytes
+    while cut > 0u64 {
+        let b: u8 = text.byte(cut)
+        if (b & 0xC0u8) != 0x80u8 { break }
+        cut -= 1u64
+    }
+    text[0u64..cut].clone()
 }
 
 pub fn scrub_log_lines(logs: Vec<str>, values: Vec<mill.env.SecretValue>) -> Vec<str> {
     let out: Vec<str> = Vec.new<str>()
     for line in logs {
         let cleaned: str = redact_overlaps(line, values)
-        let bounded: str = if cleaned.len() > MAX_LOG_BYTES {
-            cleaned[0u64..MAX_LOG_BYTES].clone()
-        } else {
-            cleaned
-        }
+        // Scrub the full line before truncating so a secret crossing the cut is replaced
+        // completely; truncate only afterwards at a UTF-8 character boundary.
+        let bounded: str = truncate_utf8_bytes(cleaned, MAX_LOG_BYTES)
         if out.len() < MAX_LOG_LINES { out.push(move bounded) }
     }
     out

@@ -154,7 +154,7 @@ decision uses the next free number, ADR-0020.
   `INV-SEC-4`, `INV-UPD-1`/`INV-UPD-2` read-view inputs only). No new migration/index and no gate
   scripts, workflow or checker files are changed; `scripts/testing/postgres_console_read.py` is a
   protected `scripts/testing/**` path and requires human owner approval on the exact current head
-  (`R-14`, `INV-GATE-1`). 407 Blood tests total (370 main-module including worker 6, worker_job 5,
+  (`R-14`, `INV-GATE-1`). 408 Blood tests total (371 main-module including worker 6, worker_job 5,
   worker_store 2, worker_gateway 3, worker_shim 10, worker_it 1, console_read 11,
   console_read_store 4 and console_web 32, plus `github_app_manifest` 14 and GitHub App
   onboarding/credential 20; plus 27 broker and 10 console); checker 85 self-tests and merge guard

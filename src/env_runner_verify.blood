@@ -691,3 +691,65 @@ test "plan names allow 256-byte refs and 128-name union but reject overflow and 
         more.clone(), more, true)
     assert build_plan(req_129) == Result.Err { error: PlanError.InvalidSecretName }
 }
+
+
+test "log scrubber truncates safely at UTF-8 character boundaries and never leaks cut secrets" {
+    let safe_secret: mill.env.SecretValue = mill.env.SecretValue {
+        name: "secret-ref://workspace/cut",
+        value: "cut-secret-value-0123456789",
+    }
+    // 2-byte character (é: c3 a9) straddling/adjacent to byte 512 across prefix lengths 510..514.
+    for prefix_len: u64 in 510u64..515u64 {
+        let line: str = ""
+        for _i: u64 in 0u64..prefix_len { line.push("x") }
+        line.push("é tail")
+        let out: Vec<str> = scrub_log_lines([line.clone()].to_vec(), [safe_secret.clone()].to_vec())
+        assert out.len() == 1u64
+        assert out[0u64].len() <= MAX_LOG_BYTES
+        assert !out[0u64].contains("tail")
+        // The truncated line is valid UTF-8 (round-trips through a copy) and cuts at a
+        // character boundary: expected byte length is prefix_len when the é straddles 512,
+        // or 512 when it fits before the cap.
+        let expected: u64 = if prefix_len == 510u64 {
+            512u64
+        } else if prefix_len == 511u64 {
+            511u64
+        } else {
+            512u64
+        }
+        assert out[0u64].len() == expected
+    }
+    // 4-byte character (emoji: f0 9f 98 80) at 509..514 prefix lengths also cuts cleanly.
+    for prefix_len: u64 in 509u64..515u64 {
+        let line: str = ""
+        for _i: u64 in 0u64..prefix_len { line.push("x") }
+        line.push("😀 tail")
+        let out: Vec<str> = scrub_log_lines([line].to_vec(), [safe_secret.clone()].to_vec())
+        assert out[0u64].len() <= MAX_LOG_BYTES
+        assert !out[0u64].contains("tail")
+        if prefix_len >= 509u64 && prefix_len <= 511u64 {
+            assert out[0u64].len() == prefix_len
+        } else {
+            assert out[0u64].len() == 512u64
+        }
+    }
+    // A secret crossing the truncation boundary is scrubbed before truncation; no prefix or
+    // suffix of the secret survives in the returned bounded line.
+    let near_cut: str = ""
+    for _i: u64 in 0u64..500u64 { near_cut.push("x") }
+    near_cut.push("cut-secret-value-0123456789 trailing text")
+    let out_near: Vec<str> = scrub_log_lines([near_cut].to_vec(), [safe_secret.clone()].to_vec())
+    assert out_near[0u64].len() <= MAX_LOG_BYTES
+    assert !out_near[0u64].contains("cut-secret")
+    assert !out_near[0u64].contains("0123456789")
+    assert out_near[0u64].ends_with("***") || out_near[0u64].contains("***")
+    // Exactly 512 ASCII bytes is unchanged; 513 bytes truncates by one whole byte.
+    let ascii512: str = ""
+    for _i: u64 in 0u64..512u64 { ascii512.push("x") }
+    let ascii513: str = ascii512.clone()
+    ascii513.push("y")
+    let out_ascii: Vec<str> = scrub_log_lines([ascii512.clone(), ascii513].to_vec(),
+        Vec.new<mill.env.SecretValue>())
+    assert out_ascii[0u64] == ascii512 && out_ascii[0u64].len() == 512u64
+    assert out_ascii[1u64] == ascii512 && out_ascii[1u64].len() == 512u64
+}

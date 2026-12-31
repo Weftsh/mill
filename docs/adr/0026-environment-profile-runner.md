@@ -110,7 +110,10 @@ boundaries until the real rootless sandbox/OpenCode adapter and credential broke
   state machine and cleans up; the shim tracks the ready lifecycle per lease and invokes
   `cleanup_after_ready`/runtime cleanup exactly once on successful completion, stage start
   failure, lease loss (renew lost/lease_lost/invalid_state), local deadline timeout and
-  disconnect (never before healthcheck/start) and logs `env_cleanup` metadata only; a resumed
+  disconnect (never before healthcheck/start) and logs `env_cleanup` metadata only (the
+  synchronous rebuild on reconnect blocks renewals/other frames until prepare/services/
+  healthcheck finish; acceptable for the fake/local adapter, real async bounded rebuild is a
+  follow-up); a resumed
   already-running lease re-runs workspace/sandbox prepare and the full env runner
   (prepare/services/start/healthcheck) before local `runtime.start` without resending
   `lease_start`; rebuild failure/timeout/cancel completes `environment_failed`/`cancelled`
@@ -119,7 +122,7 @@ boundaries until the real rootless sandbox/OpenCode adapter and credential broke
   contain no secret refs/values. The shim profile is explicit and empty because profile
   script content is not stored in this slice; real worker checkout/default-branch fetch and
   secret value resolution remain pending.
-- **Tests/evidence:** offline Blood 407 tests (new `env_runner_verify` 18 tests,
+- **Tests/evidence:** offline Blood 408 tests (new `env_runner_verify` 19 tests,
   `worker_shim_verify` 10 tests, `worker_job_verify` 5, `worker_verify` 6; existing counts
   updated), `postgres_schema.py` 26 checks (33 tables, 382 required columns, 401 scanned
   columns; legacy 0008->0009 upgrade/backfill normalization, environment metadata

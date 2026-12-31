@@ -256,7 +256,13 @@ pub fn work_item_env_plan(item: WorkItem) -> Result<mill.env_runner.EnvPlan, mil
         if !mill.worker_job.secret_ref_ok(r.clone()) {
             return Result.Err { error: mill.env_runner.PlanError.InvalidSecretName }
         }
-        profile_refs.push(r.clone())
+        // Fail closed: a profile may not reference any project model or workspace/review/QA
+        // token secret ref from the job's non-environment list; drop it from the profile plan.
+        let mut_found: bool = false
+        for i: u64 in 0u64..item.secret_refs.len() {
+            if item.secret_refs[i] == r { mut_found = true }
+        }
+        if !mut_found { profile_refs.push(r.clone()) }
     }
     let norm: Vec<str> = match mill.env_runner.normalize_names(profile_refs) {
         Option.Some { value: v } => v,

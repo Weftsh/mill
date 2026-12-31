@@ -374,6 +374,30 @@ test "work item env plan validates metadata and drives env runner ordering with 
         }
         Result.Err { error: _ } => assert false,
     }
+    // Model/review/QA token refs are filtered out of the profile injection plan even when
+    // listed in environment_secret_refs; explicit safe environment refs remain.
+    let filtered_item: WorkItem = item.clone()
+    filtered_item.secret_refs = [
+        "worker:workspace/internal/vercel-ai-gateway",
+        "secret-ref://workspace/review",
+        "secret-ref://workspace/qa",
+    ].to_vec()
+    filtered_item.environment_secret_refs = [
+        "worker:workspace/internal/vercel-ai-gateway",
+        "secret-ref://workspace/review",
+        "secret-ref://workspace/qa",
+        "secret-ref://repo/safe-env",
+        "kms://weft/safe-env",
+    ].to_vec()
+    match work_item_env_plan(filtered_item) {
+        Result.Ok { value: plan } => {
+            assert plan.injection_plan == [
+                "kms://weft/safe-env",
+                "secret-ref://repo/safe-env",
+            ].to_vec()
+        }
+        Result.Err { error: _ } => assert false,
+    }
     // Invalid/secret-shaped secret reference fails plan validation closed.
     let bad_item: WorkItem = item.clone()
     bad_item.secret_refs = [ "worker:ghp_placeholder-token-value" ].to_vec()
