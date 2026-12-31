@@ -5,16 +5,16 @@ namespace mill.http_service
 // metadata-only log line, response headers and JSON error/health bodies. The live socket +
 // Postgres integration is exercised by scripts/testing/postgres_http.py.
 
-test "http_service registers health, configurable hook path, jobs, Stripe webhook, auth, checkout and console read routes" {
+test "http_service registers health, configurable hook path, jobs, Stripe webhook, auth, billing, checkout and console read routes" {
     let b: http.RouterBuilder = http.RouterBuilder.new()
     build_routes(mut b, "/api/job-hook")?
     let router: http.Router = b.compile()?
-    assert http.Router.len(router) == 17u64
+    assert http.Router.len(router) == 19u64
 
     let custom: http.RouterBuilder = http.RouterBuilder.new()
     build_routes(mut custom, "/hooks/github")?
     let custom_router: http.Router = custom.compile()?
-    assert http.Router.len(custom_router) == 17u64
+    assert http.Router.len(custom_router) == 19u64
 }
 
 test "http_service responses and logs are metadata-only" {
@@ -49,10 +49,14 @@ test "http_service responses and logs are metadata-only" {
     assert ROUTE_API_ME == 7u32 && ROUTE_API_WORKSPACES == 8u32 && ROUTE_API_WORKSPACE == 10u32
     assert ROUTE_API_WORKSPACES_CREATE == 9u32
     assert ROUTE_API_WORKSPACE_CHECKOUT == 11u32
-    assert ROUTE_API_WORKSPACE_PROJECTS == 12u32 && ROUTE_API_WORKSPACE_JOBS == 13u32
-    assert ROUTE_API_WORKSPACE_SERVERS == 14u32 && ROUTE_API_WORKSPACE_USAGE == 15u32
-    assert ROUTE_API_WORKSPACE_OVERVIEW == 16u32
+    assert ROUTE_API_WORKSPACE_BILLING == 12u32
+    assert ROUTE_API_WORKSPACE_BILLING_PORTAL == 13u32
+    assert ROUTE_API_WORKSPACE_PROJECTS == 14u32 && ROUTE_API_WORKSPACE_JOBS == 15u32
+    assert ROUTE_API_WORKSPACE_SERVERS == 16u32 && ROUTE_API_WORKSPACE_USAGE == 17u32
+    assert ROUTE_API_WORKSPACE_OVERVIEW == 18u32
+    assert mill.http_api.API_WORKSPACE_BILLING_PATTERN == "/api/workspaces/{id}/billing"
     assert mill.http_api.API_WORKSPACE_CHECKOUT_PATTERN == "/api/workspaces/{id}/billing/checkout"
+    assert mill.http_api.API_WORKSPACE_BILLING_PORTAL_PATTERN == "/api/workspaces/{id}/billing/portal"
     let checkout_error: http.Response = error_response_code(503u16, "billing_config")
     assert checkout_error.status == 503u16
     match checkout_error.body {
@@ -60,6 +64,18 @@ test "http_service responses and logs are metadata-only" {
             assert text.contains("\"error\":\"billing_config\"")
             assert !text.contains("store_unavailable")
         }
+        _ => assert false,
+    }
+    let no_customer: http.Response = error_response_code(409u16, "no_customer")
+    assert no_customer.status == 409u16
+    match no_customer.body {
+        http.Body.Text(text) => assert text.contains("\"error\":\"no_customer\""),
+        _ => assert false,
+    }
+    let portal_failed: http.Response = error_response_code(502u16, "portal_failed")
+    assert portal_failed.status == 502u16
+    match portal_failed.body {
+        http.Body.Text(text) => assert text.contains("\"error\":\"portal_failed\""),
         _ => assert false,
     }
 }

@@ -107,7 +107,7 @@ HTTPS terminated at Caddy/nginx/Cloudflare (`R-13`).
   cannot choose plan/role); `GET /api/workspaces/{id}` returns metadata only for a member and
   returns non-enumerating `404` for missing or non-member workspaces. Reusable
   `authorize_workspace_role(conn, user_id, workspace_id, required_role)` enforces the
-  owner >= admin >= member hierarchy for future checkout/console APIs. Session auth is separate
+  owner >= admin >= member hierarchy used by checkout, billing portal and console APIs. Session auth is separate
   from the existing env-bound hook/jobs bearer auth; those routes are unchanged. All SQL is
   constant positional parameters and every membership query is scoped by `github_user_id`
   and/or `workspace_id`.
@@ -130,8 +130,8 @@ HTTPS terminated at Caddy/nginx/Cloudflare (`R-13`).
   invites/member management UI/API, additional roles/ownership transfer, multi-session/device
   management, session/account revocation and deletion/export flows, SSO/enterprise/GitHub
   org/team mapping, profile/login-change history, last-seen retention policy, audit-event
-  logging beyond route/status, same-origin/JSON enforcement on future session-mutating API
-  routes, production HTTPS termination/edge configuration, production non-loopback Postgres
+  logging beyond route/status, production HTTPS termination/edge configuration, production
+  non-loopback Postgres
   wiring with explicit `sslmode=require`/`verify-full` (or TLS proxy) enforcement (pinned `pg`
   defaults to `sslmode=prefer`, which can fall back to plaintext if the server declines TLS),
   and live TLS integration testing. Access tokens are transient and the first-party token string

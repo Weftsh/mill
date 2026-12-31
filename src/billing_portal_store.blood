@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.billing_portal_store
+
+// Read-only Postgres billing status query for GET /api/workspaces/{id}/billing
+// (ADR-0017, TRD-11, migration 0004_billing.sql over 0005_console_auth.sql). The SQL statement is
+// a compile-time constant with positional parameters ($1, $2) and is tenant-scoped by both
+// `workspace_id` and the authenticated `github_user_id`. No Stripe customer/subscription ids,
+// card/PII or raw payload columns are returned and no billing state is written. The portal
+// route reuses `mill.checkout_store.load_checkout_context` for its tenant-scoped customer read.
+
+pub const SQL_BILLING_STATUS: str = "SELECT w.id, w.plan, b.plan, b.status, b.server_quantity::text, COALESCE(extract(epoch from b.current_period_end)::bigint::text, ''), b.cancel_at_period_end, (b.stripe_subscription_id IS NOT NULL) FROM workspace w JOIN workspace_member wm ON wm.workspace_id = w.id AND wm.github_user_id = $2::bigint LEFT JOIN workspace_billing b ON b.workspace_id = w.id WHERE w.id = $1"
+
+@derive(Eq, Show)
+pub struct BillingStatus {
+    pub workspace_id: str,
+    pub plan: str,
+    pub billing_plan: str,
+    pub status: str,
+    pub server_quantity: Option<u64>,
+    pub current_period_end: Option<u64>,
+    pub cancel_at_period_end: bool,
+    pub has_subscription: bool,
+}
+
+priv fn text_cell(cell: Option<Vec<u8>>) -> Option<str> {
+    match cell {
+        Option.Some { value } => {
+            let parsed: Option<str> = try {
+                Option.Some { value: std.bytes.to_str(value.view_of())? }
+            } catch {
+                std.Malformed { .. } => Option.None,
+            }
+            parsed
+        }
+        Option.None => Option.None,
+    }
+}
+
+priv fn text_or_empty(cell: Option<Vec<u8>>) -> str {
+    match text_cell(cell) {
+        Option.Some { value } => value,
+        Option.None => "",
+    }
+}
+
+priv fn text_cell_nonempty(cell: Option<Vec<u8>>) -> Option<str> {
+    match text_cell(cell) {
+        Option.Some { value } => if value.is_empty() { Option.None } else { Option.Some { value: value } },
+        Option.None => Option.None,
+    }
+}
+
+priv fn parse_u64_text(text: str) -> Option<u64> {
+    if text.is_empty() { return Option.None }
+    let parsed: Option<u64> = try {
+        Option.Some { value: std.num.parse_u64(text)? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    parsed
+}
+
+priv fn bool_cell(cell: Option<Vec<u8>>) -> bool {
+    let text: str = text_or_empty(cell)
+    text == "t" || text == "true"
+}
+
+priv fn user_id_ok(value: u64) -> bool {
+    value > 0u64 && value <= mill.auth.MAX_USER_ID
+}
+
+/// Loads metadata-only billing status for one workspace where `github_user_id` is a member (any
+/// role). Missing workspace and non-membership both return None so HTTP fails closed with a
+/// non-enumerating 404. A missing `workspace_billing` row is reported as `billing_plan = "none"`,
+/// `status = "none"`, null quantity/period and `has_subscription = false`.
+pub fn load_billing_status(
+    mut conn: pg.Conn,
+    github_user_id: u64,
+    workspace_id: str,
+) -> Option<BillingStatus> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !user_id_ok(github_user_id) || !mill.auth.workspace_id_ok(workspace_id.clone()) {
+        return Option.None
+    }
+    let result: pg.QueryResult = conn.query(SQL_BILLING_STATUS, [
+        pg.Param.text(workspace_id.clone()),
+        pg.Param.text("${github_user_id}"),
+    ], 0u64, pg.PrepareMode.None)?
+    if result.rows.len() == 0u64 { return Option.None }
+    let row = result.rows[0u64]
+    let id: str = text_or_empty(row[0u64].clone())
+    let plan: str = text_or_empty(row[1u64].clone())
+    let billing_plan: Option<str> = text_cell(row[2u64].clone())
+    let billing_status: Option<str> = text_cell(row[3u64].clone())
+    let quantity_text: Option<str> = text_cell_nonempty(row[4u64].clone())
+    let period_text: Option<str> = text_cell_nonempty(row[5u64].clone())
+    let cancel_at_period_end: bool = bool_cell(row[6u64].clone())
+    let has_subscription: bool = bool_cell(row[7u64].clone())
+    if id != workspace_id || !mill.auth.workspace_id_ok(id.clone()) || !mill.billing.plan_ok(plan.clone()) {
+        fail pg.Error.Protocol("workspace billing status context is invalid")
+    }
+    match billing_plan {
+        Option.None => {
+            if billing_status.is_some() || quantity_text.is_some() || period_text.is_some()
+                || cancel_at_period_end || has_subscription {
+                fail pg.Error.Protocol("workspace_billing row is inconsistent")
+            }
+            Option.Some { value: BillingStatus {
+                workspace_id: id,
+                plan: plan,
+                billing_plan: "none",
+                status: "none",
+                server_quantity: Option.None,
+                current_period_end: Option.None,
+                cancel_at_period_end: false,
+                has_subscription: false,
+            } }
+        }
+        Option.Some { value: bplan } => {
+            if !mill.billing.plan_ok(bplan.clone()) {
+                fail pg.Error.Protocol("workspace_billing plan is invalid")
+            }
+            let status: str = match billing_status {
+                Option.Some { value: status } => {
+                    if !mill.billing.status_ok(status.clone()) {
+                        fail pg.Error.Protocol("workspace_billing status is invalid")
+                    }
+                    status
+                }
+                Option.None => fail pg.Error.Protocol("workspace_billing status is missing"),
+            }
+            let quantity: u64 = match quantity_text {
+                Option.Some { value: text } => match parse_u64_text(text) {
+                    Option.Some { value: q } => {
+                        if q < 1u64 || q > mill.billing.MAX_SERVER_QUANTITY {
+                            fail pg.Error.Protocol("workspace_billing server_quantity is invalid")
+                        }
+                        q
+                    }
+                    Option.None => fail pg.Error.Protocol("workspace_billing server_quantity is invalid"),
+                },
+                Option.None => fail pg.Error.Protocol("workspace_billing server_quantity is missing"),
+            }
+            let current_period_end: Option<u64> = match period_text {
+                Option.Some { value: text } => {
+                    if text.is_empty() {
+                        Option.None
+                    } else {
+                        match parse_u64_text(text) {
+                            Option.Some { value: period } => {
+                                if period == 0u64 || period > mill.billing.MAX_TIMESTAMP_SECS {
+                                    fail pg.Error.Protocol("workspace_billing current_period_end is invalid")
+                                }
+                                Option.Some { value: period }
+                            }
+                            Option.None => fail pg.Error.Protocol("workspace_billing current_period_end is invalid"),
+                        }
+                    }
+                }
+                Option.None => Option.None,
+            }
+            Option.Some { value: BillingStatus {
+                workspace_id: id,
+                plan: plan,
+                billing_plan: bplan,
+                status: status,
+                server_quantity: Option.Some { value: quantity },
+                current_period_end: current_period_end,
+                cancel_at_period_end: cancel_at_period_end,
+                has_subscription: has_subscription,
+            } }
+        }
+    }
+}

@@ -478,6 +478,54 @@ test "reply mapping and metadata-only response bodies" {
     }
     assert expect_config(parse_config(bad_checkout_env)).checkout_config.is_none()
 
+    assert API_WORKSPACE_BILLING_PATTERN == "/api/workspaces/{id}/billing"
+    assert API_WORKSPACE_BILLING_PORTAL_PATTERN == "/api/workspaces/{id}/billing/portal"
+    let status_body: BillingStatusBody = billing_status_body(mill.billing_portal_store.BillingStatus {
+        workspace_id: "ws_billing",
+        plan: "hosted",
+        billing_plan: "hosted",
+        status: "active",
+        server_quantity: Option.Some { value: 3u64 },
+        current_period_end: Option.Some { value: 1800000000u64 },
+        cancel_at_period_end: true,
+        has_subscription: true,
+    })
+    let status_json: str = std.json.encode(status_body)
+    assert status_json.contains("\"workspace_id\":\"ws_billing\"")
+    assert status_json.contains("\"plan\":\"hosted\"")
+    assert status_json.contains("\"billing_plan\":\"hosted\"")
+    assert status_json.contains("\"status\":\"active\"")
+    assert status_json.contains("\"server_quantity\":3")
+    assert status_json.contains("\"current_period_end\":1800000000")
+    assert status_json.contains("\"cancel_at_period_end\":true")
+    assert status_json.contains("\"has_subscription\":true")
+    assert !status_json.contains("cus_") && !status_json.contains("sub_")
+    assert !status_json.contains("secret") && !status_json.contains("stripe")
+    let empty_status: BillingStatusBody = billing_status_body(mill.billing_portal_store.BillingStatus {
+        workspace_id: "ws_billing",
+        plan: "self_host",
+        billing_plan: "none",
+        status: "none",
+        server_quantity: Option.None,
+        current_period_end: Option.None,
+        cancel_at_period_end: false,
+        has_subscription: false,
+    })
+    let empty_json: str = std.json.encode(empty_status)
+    assert empty_json.contains("\"billing_plan\":\"none\"")
+    assert empty_json.contains("\"status\":\"none\"")
+    assert empty_json.contains("\"server_quantity\":null")
+    assert empty_json.contains("\"current_period_end\":null")
+    assert empty_json.contains("\"has_subscription\":false")
+    let portal_body: BillingPortalBody = billing_portal_body(mill.billing_portal.PortalSession {
+        url: "https://billing.stripe.com/p/session/test_1",
+    })
+    let portal_json: str = std.json.encode(portal_body)
+    assert portal_json == "{\"url\":\"https://billing.stripe.com/p/session/test_1\"}"
+    assert !portal_json.contains("cus_") && !portal_json.contains("secret")
+    assert error_body_code("no_customer").error == "no_customer"
+    assert error_body_code("portal_failed").error == "portal_failed"
+
     let health_json: str = std.json.encode(health_body())
     assert health_json.contains("\"status\":\"ok\"")
     assert health_json.contains("\"metadata_only\":true")
