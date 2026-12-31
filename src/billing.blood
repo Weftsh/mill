@@ -259,6 +259,13 @@ pub fn transition_billing(existing: Option<BillingState>, update: BillingUpdate)
                             update.event_type == "checkout.session.completed"
                             || update.event_type == "customer.subscription.created"
                         if !replacement_allowed { return TransitionDecision.Ignore }
+                        // An incomplete second subscription must not displace an existing
+                        // active/past_due subscription; only a new active checkout/created
+                        // (or binding when non-terminal) may replace it.
+                        if update.status == "incomplete"
+                            && (state.status == "active" || state.status == "past_due") {
+                            return TransitionDecision.Ignore
+                        }
                         let customer: Option<str> = match update.stripe_customer_id.clone() {
                             Option.Some { value: c } => Option.Some { value: c },
                             Option.None => state.stripe_customer_id.clone(),
@@ -923,16 +930,9 @@ priv fn normalize_subscription(
 }
 
 priv fn invoice_period_end(obj: std.json.DocNode) -> Result<Option<u64>, PayloadError> {
-    match opt_period(obj, "current_period_end") {
-        Result.Ok { value: Option.Some { value: v } } => return Result.Ok { value: Option.Some { value: v } },
-        Result.Ok { value: Option.None } => (),
-        Result.Err { error: e } => return Result.Err { error: e },
-    }
-    match opt_period(obj, "period_end") {
-        Result.Ok { value: Option.Some { value: v } } => return Result.Ok { value: Option.Some { value: v } },
-        Result.Ok { value: Option.None } => (),
-        Result.Err { error: e } => return Result.Err { error: e },
-    }
+    // Stripe's top-level invoice `period_end` is the invoice-item attachment window, not the
+    // subscription service period; ignore it (and top-level `current_period_end`). Use the
+    // line item periods deterministically, preferring subscription lines when identifiable.
     let lines = match opt_obj(obj, "lines") {
         Result.Ok { value: Option.Some { value: v } } => v,
         Result.Ok { value: Option.None } => return Result.Ok { value: Option.None },
@@ -943,7 +943,8 @@ priv fn invoice_period_end(obj: std.json.DocNode) -> Result<Option<u64>, Payload
         Option.None => return Result.Ok { value: Option.None },
     };
     if !data.is_array() { return Result.Err { error: PayloadError.Malformed } }
-    let best: Option<u64> = Option.None
+    let best_subscription: Option<u64> = Option.None
+    let best_all: Option<u64> = Option.None
     let count: u64 = data.len()
     for i: u64 in 0u64..count {
         let .Some { value: line } = data.at(i) else { return Result.Err { error: PayloadError.Malformed } }
@@ -953,18 +954,39 @@ priv fn invoice_period_end(obj: std.json.DocNode) -> Result<Option<u64>, Payload
             Result.Ok { value: Option.None } => continue,
             Result.Err { error: e } => return Result.Err { error: e },
         };
-        match opt_period(period, "end") {
-            Result.Ok { value: Option.Some { value: v } } => {
-                match best {
-                    Option.None => best = Option.Some { value: v },
-                    Option.Some { value: existing } => if v > existing { best = Option.Some { value: v } },
-                }
-            }
-            Result.Ok { value: Option.None } => (),
+        let end: u64 = match opt_period(period, "end") {
+            Result.Ok { value: Option.Some { value: v } } => v,
+            Result.Ok { value: Option.None } => continue,
             Result.Err { error: e } => return Result.Err { error: e },
+        };
+        match best_all {
+            Option.None => best_all = Option.Some { value: end },
+            Option.Some { value: existing } => if end > existing { best_all = Option.Some { value: end } },
+        }
+        let has_sub: bool = match line.get("subscription") {
+            Option.Some { value: child } => !child.is_null(),
+            Option.None => false,
+        }
+        if !has_sub {
+            match opt_obj(line, "parent") {
+                Result.Ok { value: Option.Some { value: parent } } => {
+                    if parent.get("subscription_item_details").is_some() { has_sub = true }
+                }
+                Result.Ok { value: Option.None } => (),
+                Result.Err { error: e } => return Result.Err { error: e },
+            }
+        }
+        if has_sub {
+            match best_subscription {
+                Option.None => best_subscription = Option.Some { value: end },
+                Option.Some { value: existing } => if end > existing { best_subscription = Option.Some { value: end } },
+            }
         }
     }
-    Result.Ok { value: best }
+    match best_subscription {
+        Option.Some { value: v } => Result.Ok { value: Option.Some { value: v } },
+        Option.None => Result.Ok { value: best_all },
+    }
 }
 
 priv fn merge_subscription_id(

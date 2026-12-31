@@ -3,14 +3,14 @@
 """HTTP + Postgres integration test for Stripe hosted-checkout billing webhooks.
 
 Requires WEFT_TEST_DATABASE_URL to point at a disposable local Postgres. The script creates a
-unique temporary schema, applies db/migrations (including 0004_billing.sql), seeds three
+unique temporary schema, applies db/migrations (including 0004_billing.sql), seeds four
 workspaces, builds `mill.http_service.main`, starts it on a loopback port with a non-secret
 placeholder `STRIPE_WEBHOOK_SECRET` in the child env only, and drives signed Stripe webhook
 fixtures using Python stdlib hmac for test fixture signatures only. It verifies signature and
 timestamp rejection before mutation, valid checkout/subscription/invoice state changes,
 idempotent replay, stale out-of-order protection, subscription replacement/old-subscription
 ignore, canceled terminality, equal-second tie rules, nested API 2025-03-31.basil payload
-shapes, unknown-event ignore, cross-workspace metadata/binding rejection, missing-config
+shapes, incomplete-replacement protection, invoice line service-period precedence, unknown-event ignore, cross-workspace metadata/binding rejection, missing-config
 fail-closed 503, observed oversized 413 refusal, metadata-only storage/logs and
 temporary-schema cleanup. No real Stripe keys or live secrets are used.
 
@@ -55,7 +55,8 @@ SEED_SQL = """
 INSERT INTO workspace (id, name) VALUES
     ('ws_a', 'Workspace A'),
     ('ws_b', 'Workspace B'),
-    ('ws_c', 'Workspace C');
+    ('ws_c', 'Workspace C'),
+    ('ws_d', 'Workspace D');
 """
 RAW_PAYLOAD_MARKER = "RAW_PAYLOAD_SHOULD_NOT_STORE"
 FIXTURE_EMAIL = "fixture-person@example.invalid"
@@ -519,6 +520,8 @@ def main() -> int:
                     "id": "in_billing_1",
                     "customer": "cus_billing_a",
                     "subscription": "sub_billing_a",
+                    "period_end": 1700000000,
+                    "current_period_end": 1700000000,
                     "lines": {"data": [{"period": {"end": 1800000400}}]},
                     "customer_email": FIXTURE_EMAIL,
                     "metadata": {"workspace_id": "ws_a"},
@@ -530,7 +533,7 @@ def main() -> int:
                 and body.get("status") == "processed"
                 and billing_row(psql, "ws_a")
                 == "cus_billing_a|sub_billing_a|hosted|5|past_due|1800000400|true|1700000400",
-                "invoice.payment_failed sets billing status past_due",
+                "invoice.payment_failed sets past_due and stores line service period end",
             )
             invoice_paid = event_bytes(
                 "evt_invoice_paid_4",
@@ -540,6 +543,8 @@ def main() -> int:
                     "id": "in_billing_2",
                     "customer": "cus_billing_a",
                     "subscription": "sub_billing_a",
+                    "period_end": 1700000000,
+                    "current_period_end": 1700000000,
                     "parent": {"subscription_details": {
                         "metadata": {"workspace_id": "ws_a", "plan": "hosted"},
                     }},
@@ -552,7 +557,7 @@ def main() -> int:
                 and body.get("status") == "processed"
                 and billing_row(psql, "ws_a")
                 == "cus_billing_a|sub_billing_a|hosted|5|active|1800000500|true|1700000500",
-                "invoice.paid restores active status and updates period end",
+                "invoice.paid restores active status and stores line service period end",
             )
 
             # Subscription deleted -> canceled.
@@ -892,6 +897,90 @@ def main() -> int:
                 and billing_row(psql, "ws_c")
                 == "cus_c|sub_c_1|hosted|3|active|1800002200|false|1700002200",
                 "equal-second incomplete subscription.created cannot downgrade active state",
+            )
+
+            # Regression 4: an incomplete second subscription cannot displace an active one;
+            # its deletion/expiry also cannot overwrite, and the old subscription renewal still
+            # applies. Invoice service period comes from line periods, not top-level period_end.
+            ws_d_checkout = event_bytes(
+                "evt_ws_d_checkout_old",
+                "checkout.session.completed",
+                1700003000,
+                {
+                    "id": "cs_d_old",
+                    "customer": "cus_d",
+                    "subscription": "sub_d_old",
+                    "client_reference_id": "ws_d",
+                    "metadata": {"workspace_id": "ws_d", "plan": "hosted", "server_quantity": "1"},
+                },
+            )
+            status, body = post(ws_d_checkout)
+            incomplete_new = event_bytes(
+                "evt_ws_d_incomplete_created",
+                "customer.subscription.created",
+                1700003100,
+                {
+                    "id": "sub_d_new",
+                    "customer": "cus_d",
+                    "status": "incomplete",
+                    "items": {"data": [{"quantity": 2}]},
+                    "metadata": {"workspace_id": "ws_d", "plan": "hosted"},
+                },
+            )
+            status_inc, body_inc = post(incomplete_new)
+            record(
+                status == 200
+                and status_inc == 200
+                and body_inc.get("status") == "ignored"
+                and billing_row(psql, "ws_d")
+                == "cus_d|sub_d_old|hosted|1|active||false|1700003000"
+                and scalar(
+                    psql,
+                    "SELECT count(*) FROM stripe_webhook_event "
+                    "WHERE event_id = 'evt_ws_d_incomplete_created';",
+                ) == "1",
+                "incomplete second subscription is recorded but cannot replace active binding",
+            )
+            incomplete_deleted = event_bytes(
+                "evt_ws_d_incomplete_deleted",
+                "customer.subscription.deleted",
+                1700003200,
+                {
+                    "id": "sub_d_new",
+                    "customer": "cus_d",
+                    "status": "active",
+                    "metadata": {"workspace_id": "ws_d"},
+                },
+            )
+            status, body = post(incomplete_deleted)
+            record(
+                status == 200
+                and body.get("status") == "ignored"
+                and billing_row(psql, "ws_d")
+                == "cus_d|sub_d_old|hosted|1|active||false|1700003000",
+                "deletion of an ignored incomplete subscription cannot overwrite binding",
+            )
+            old_invoice_after_incomplete = event_bytes(
+                "evt_ws_d_old_invoice_line_period",
+                "invoice.paid",
+                1700003300,
+                {
+                    "id": "in_d_old",
+                    "customer": "cus_d",
+                    "subscription": "sub_d_old",
+                    "period_end": 1700000000,
+                    "current_period_end": 1700000000,
+                    "lines": {"data": [{"period": {"end": 1800003300}}]},
+                    "metadata": {"workspace_id": "ws_d"},
+                },
+            )
+            status, body = post(old_invoice_after_incomplete)
+            record(
+                status == 200
+                and body.get("status") == "processed"
+                and billing_row(psql, "ws_d")
+                == "cus_d|sub_d_old|hosted|1|active|1800003300|false|1700003300",
+                "old subscription invoice still applies and stores line service period end",
             )
 
             # Stop main service and verify metadata-only logs.

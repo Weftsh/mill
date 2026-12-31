@@ -57,12 +57,14 @@ raw payloads.
   `items.data[].current_period_end` (maximum; quantity from `items.data[0].quantity` with
   metadata fallback). Invoice subscription id is read from top-level `subscription`,
   `subscription_details.subscription` and `parent.subscription_details.subscription`
-  (conflicting ids fail `400`); invoice period end is read from top-level
-  `current_period_end`, `period_end`, then maximum `lines.data[].period.end`. Invoice events
-  must resolve a subscription id (one-off subscription-less invoices are rejected `400`
-  malformed rather than changing billing status). Checkout-session creation, when added, must
-  pin this API version and send workspace metadata. Nested subscription-details metadata
-  continues to supply workspace/plan/quantity hints.
+  (conflicting ids fail `400`). Invoice service period end is taken **only** from
+  `lines.data[].period.end` (deterministically the maximum; subscription lines are preferred
+  when identifiable) — never from top-level invoice `period_end` (Stripe documents that as the
+  invoice-item attachment window, not the service period) or top-level `current_period_end`.
+  Invoice events must resolve a subscription id (one-off subscription-less invoices are
+  rejected `400` malformed rather than changing billing status). Checkout-session creation,
+  when added, must pin this API version and send workspace metadata. Nested
+  subscription-details metadata continues to supply workspace/plan/quantity hints.
 - **Event mapping:** `checkout.session.completed` -> `active`; `customer.subscription.created`/
   `updated` -> mapped Stripe status (`active`/`trialing` -> `active`, `past_due`/`unpaid`/
   `paused` -> `past_due`, `canceled`/`incomplete_expired` -> `canceled`, `incomplete` ->
@@ -79,12 +81,20 @@ raw payloads.
   binding only for `checkout.session.completed` or `customer.subscription.created` (new
   purchase/resubscribe, resetting plan/quantity/period/cancel from the new event), while
   update/delete/invoice events for a superseded subscription are recorded for idempotency and
-  ignored without changing binding/status/plan/quantity/period; for the same subscription id
-  a stored `canceled` status is terminal (only a new subscription id via allowed replacement
-  can activate again), strictly older `event_created` is stale/ignored, and at equal
-  `event_created` an `incomplete` status never downgrades a non-incomplete status. Unknown or
-  unmatched-workspace events/binding conflicts are still dropped without a dedicated outcome
-  log line (pending observability).
+  ignored without changing binding/status/plan/quantity/period. An `incomplete` second
+  subscription must not displace an existing `active` or `past_due` subscription (ignored and
+  recorded); it may bind only when there is no non-terminal binding (absent/canceled/
+  incomplete), and a later active `checkout.session.completed` can replace it. For the same
+  subscription id a stored `canceled` status is terminal (only a new subscription id via
+  allowed replacement can activate again), strictly older `event_created` is stale/ignored,
+  and at equal `event_created` an `incomplete` status never downgrades a non-incomplete
+  status. Unknown or unmatched-workspace events/binding conflicts are still dropped without a
+  dedicated outcome log line (pending observability). Known out-of-order limitation: if an
+  old subscription's deletion with a newer `event_created` arrives before an earlier-dated
+  `checkout.session.completed` for the replacement subscription, the checkout is stale and
+  ignored, and later events for the replacement subscription do not bind while the canceled
+  old binding is stored; a full reconciliation/event-watermark redesign is pending and this
+  slice does not claim full out-of-order subscription-lifecycle support.
 - **Logs:** metadata-only per-route line (`weft-http route=N status=CODE`); never log the
   secret, signature header, event payload, email or card data.
 
