@@ -96,9 +96,9 @@ without Weft Factory storing card/PII data or implementing direct update/cancel 
   `R-14`; the merge guard enforces gate-file owner approval on the exact current head, and the repository
   ruleset already requires the `blood`, `rules` and `postgres` checks.
 - Pending work: configuring the Stripe Customer Portal in the Stripe dashboard (allowed
-  payment methods, invoices, cancellation/plan-change options), tax/receipt flows, enforcing the
-  hosted plan server limit from `workspace_billing.server_quantity`/`plan` at server
-  registration, rate limiting/abuse controls for status/checkout/portal, pending-checkout
-  reconciliation, structured operability metrics/audit logging beyond route/status, production
-  HTTPS termination and non-loopback Postgres TLS enforcement, and end-to-end live Stripe
-  testing beyond the local mock.
+  payment methods, invoices, cancellation/plan-change options), tax/receipt flows, rate
+  limiting/abuse controls for status/checkout/portal, pending-checkout reconciliation,
+  structured operability metrics/audit logging beyond route/status, production HTTPS
+  termination and non-loopback Postgres TLS enforcement, and end-to-end live Stripe testing
+  beyond the local mock. Hosted plan server-limit enforcement is implemented at server
+  registration by `ADR-0025` (`POST /api/workspaces/{id}/servers`).

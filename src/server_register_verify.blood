@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.server_register
+
+// Offline verification for the pure server registration policy: effective hosted/self-host
+// plan limits, name and id validation, strict-but-tolerant request body parsing and the
+// role/limit registration gate. Live HTTP + Postgres behavior is exercised by
+// scripts/testing/postgres_server_register.py.
+
+priv fn repeat_text(chunk: str, times: u64) -> str {
+    let out: str = ""
+    for _i: u64 in 0u64..times { out.push(chunk) }
+    out
+}
+
+test "effective server limit follows plan and live hosted subscription state" {
+    assert MAX_SERVER_REGISTER_BODY == 8192u64
+    assert HOSTED_INCLUDED_SERVERS == 2u64
+    assert MAX_SERVER_NAME_CHARS == 200u64
+    assert SERVER_ID_PREFIX == "srv_"
+    assert SERVER_LIMIT_ERROR == "server_limit"
+    assert SERVER_NAME_TAKEN_ERROR == "server_name_taken"
+
+    assert effective_server_limit("self_host", Option.None, Option.None, false, Option.None)
+        == PlanLimit.Unlimited
+    assert effective_server_limit("enterprise", Option.None, Option.None, false, Option.None)
+        == PlanLimit.Unlimited
+    assert effective_server_limit("self_host", Option.Some { value: "hosted" }, Option.Some { value: "canceled" }, false, Option.Some { value: 1u64 })
+        == PlanLimit.Unlimited
+    assert effective_server_limit("enterprise", Option.Some { value: "hosted" }, Option.Some { value: "active" }, true, Option.Some { value: 9u64 })
+        == PlanLimit.Unlimited
+
+    // Hosted base is always 2 included servers.
+    let base = PlanLimit.Limited { max_servers: 2u64 }
+    assert effective_server_limit("hosted", Option.None, Option.None, false, Option.None) == base
+    assert effective_server_limit("hosted", Option.Some { value: "hosted" }, Option.Some { value: "active" }, true, Option.Some { value: 1u64 }) == base
+    assert effective_server_limit("hosted", Option.Some { value: "hosted" }, Option.Some { value: "active" }, true, Option.Some { value: 2u64 }) == base
+    assert effective_server_limit("hosted", Option.Some { value: "hosted" }, Option.Some { value: "active" }, false, Option.Some { value: 4u64 }) == base
+    assert effective_server_limit("hosted", Option.Some { value: "hosted" }, Option.Some { value: "canceled" }, true, Option.Some { value: 5u64 }) == base
+    assert effective_server_limit("hosted", Option.Some { value: "hosted" }, Option.Some { value: "incomplete" }, true, Option.Some { value: 5u64 }) == base
+    assert effective_server_limit("hosted", Option.Some { value: "self_host" }, Option.Some { value: "active" }, true, Option.Some { value: 8u64 }) == base
+    assert effective_server_limit("hosted", Option.Some { value: "enterprise" }, Option.Some { value: "active" }, true, Option.Some { value: 8u64 }) == base
+    assert effective_server_limit("hosted", Option.Some { value: "hosted" }, Option.None, true, Option.Some { value: 8u64 }) == base
+    assert effective_server_limit("hosted", Option.Some { value: "hosted" }, Option.Some { value: "active" }, true, Option.None) == base
+    assert effective_server_limit("bogus", Option.Some { value: "hosted" }, Option.Some { value: "active" }, true, Option.Some { value: 9u64 }) == base
+    assert effective_server_limit("", Option.None, Option.None, false, Option.None) == base
+
+    // Live hosted subscription with paid quantity > 2 raises the limit to that quantity.
+    assert effective_server_limit("hosted", Option.Some { value: "hosted" }, Option.Some { value: "active" }, true, Option.Some { value: 3u64 })
+        == PlanLimit.Limited { max_servers: 3u64 }
+    assert effective_server_limit("hosted", Option.Some { value: "hosted" }, Option.Some { value: "active" }, true, Option.Some { value: 4u64 })
+        == PlanLimit.Limited { max_servers: 4u64 }
+    assert effective_server_limit("hosted", Option.Some { value: "hosted" }, Option.Some { value: "past_due" }, true, Option.Some { value: 5u64 })
+        == PlanLimit.Limited { max_servers: 5u64 }
+    // cancel_at_period_end is not an input: the paid quantity still applies while active.
+    assert effective_server_limit("hosted", Option.Some { value: "hosted" }, Option.Some { value: "active" }, true, Option.Some { value: 100000u64 })
+        == PlanLimit.Limited { max_servers: 100000u64 }
+}
+
+test "server name and server id validation counts scalars and rejects controls" {
+    assert server_name_ok("a")
+    assert server_name_ok("Worker One")
+    assert server_name_ok(" worker ")
+    assert server_name_ok("é")
+    assert server_name_ok("worker-\u{1f600}")
+    assert server_name_ok("\u{4e16}\u{754c}")
+    assert server_name_ok(repeat_text("é", 200u64))
+    assert !server_name_ok(repeat_text("é", 201u64))
+    assert !server_name_ok(repeat_text("a", 201u64))
+    assert !server_name_ok("")
+    assert !server_name_ok("   ")
+    assert !server_name_ok("\u{3000}\u{a0}")
+    for bad in [
+        "a\u{0}b",
+        "a\u{1}b",
+        "a\tb",
+        "a\nb",
+        "a\rb",
+        "a\u{7f}b",
+        "a\u{80}b",
+        "a\u{85}b",
+        "a\u{9f}b",
+    ] {
+        assert !server_name_ok(bad)
+    }
+    let too_long_with_control: str = repeat_text("a", 200u64)
+    too_long_with_control.push("\n")
+    assert !server_name_ok(too_long_with_control)
+    // The pure validator never trims; whitespace surrounding visible text is kept as-is.
+    assert server_name_ok("  worker  ")
+
+    assert server_id_ok("srv_0123456789abcdef0123456789abcdef")
+    assert !server_id_ok("srv_0123456789abcdef0123456789abcde")
+    assert !server_id_ok("srv_0123456789abcdef0123456789abcdef0")
+    assert !server_id_ok("srv_0123456789ABCDEF0123456789abcdef")
+    assert !server_id_ok("srv-0123456789abcdef0123456789abcdef")
+    assert !server_id_ok("ws_0123456789abcdef0123456789abcdef")
+    assert !server_id_ok("")
+}
+
+test "register body parser accepts only a valid name and ignores extra fields" {
+    match parse_register_body(b"{\"name\":\"Worker One\"}") {
+        Option.Some { value: name } => assert name == "Worker One",
+        Option.None => assert false,
+    }
+    match parse_register_body(b"{\"name\":\" worker \",\"id\":\"srv_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"workspace_id\":\"ws_b\",\"plan\":\"enterprise\",\"role\":\"owner\",\"status\":\"ready\",\"channel\":\"canary\",\"delivery_mode\":\"approve\",\"total_slots\":99,\"leased_slots\":9,\"metadata\":{\"x\":\"y\"},\"connect_digest\":\"abc\"}") {
+        Option.Some { value: name } => assert name == " worker ",
+        Option.None => assert false,
+    }
+    assert parse_register_body(b"") is Option.None
+    assert parse_register_body(b"{\"name\":123}") is Option.None
+    assert parse_register_body(b"{\"name\":null}") is Option.None
+    assert parse_register_body(b"{\"name\":\"a\\u0000b\"}") is Option.None
+    assert parse_register_body(b"{\"name\":\"a\\u007fb\"}") is Option.None
+    assert parse_register_body(b"{\"name\":\"a\\nb\"}") is Option.None
+    for text in [
+        "{}",
+        "[]",
+        "\"worker\"",
+        "null",
+        "{not json",
+        "{\"name\":\"\"}",
+        "{\"name\":\"   \"}",
+        "{\"name\":\"one\",\"name\":\"two\"}",
+        "{\"other\":\"value\"}",
+        "{\"name\":\"worker\",}",
+    ] {
+        let body: [u8] = text
+        assert parse_register_body(body) is Option.None
+    }
+    let invalid_utf8: [u8] = [123u8, 34u8, 110u8, 97u8, 109u8, 101u8, 34u8, 58u8, 34u8, 0xffu8, 0xfeu8, 34u8, 125u8]
+    assert parse_register_body(invalid_utf8) is Option.None
+
+    let exact_max: str = "{\"name\":\"${repeat_text("é", 200u64)}\"}"
+    // 208 bytes + 2 JSON bytes = 210 bytes, well within the 8 KiB body cap.
+    let exact_body: [u8] = exact_max
+    match parse_register_body(exact_body) {
+        Option.Some { value: name } => assert name == repeat_text("é", 200u64),
+        Option.None => assert false,
+    }
+    let over_max: str = "{\"name\":\"${repeat_text("é", 201u64)}\"}"
+    let over_body: [u8] = over_max
+    assert parse_register_body(over_body) is Option.None
+
+    // Body limit is 8192 bytes: a valid JSON object padded with ignored fields over the cap is
+    // rejected by the parser itself, and an exactly-8192-byte body still parses.
+    let pad_len: u64 = MAX_SERVER_REGISTER_BODY - 22u64
+    let padded: str = "{\"name\":\"ok\",\"pad\":\"${repeat_text("x", pad_len)}\"}"
+    let padded_body: [u8] = padded
+    assert padded_body.len() == MAX_SERVER_REGISTER_BODY
+    assert parse_register_body(padded_body) is Option.Some
+    let too_big: str = "{\"name\":\"ok\",\"pad\":\"${repeat_text("x", pad_len + 1u64)}\"}"
+    let too_big_body: [u8] = too_big
+    assert too_big_body.len() == MAX_SERVER_REGISTER_BODY + 1u64
+    assert parse_register_body(too_big_body) is Option.None
+}
+
+test "registration gate requires admin or owner and enforces the effective limit" {
+    let limited2 = PlanLimit.Limited { max_servers: 2u64 }
+    assert evaluate_register("owner", limited2, 0u64) == RegisterDecision.Allowed
+    assert evaluate_register("owner", limited2, 1u64) == RegisterDecision.Allowed
+    assert evaluate_register("admin", limited2, 1u64) == RegisterDecision.Allowed
+    assert evaluate_register("owner", limited2, 2u64) == RegisterDecision.ServerLimit { limit: 2u64 }
+    assert evaluate_register("admin", limited2, 5u64) == RegisterDecision.ServerLimit { limit: 2u64 }
+    assert evaluate_register("member", limited2, 0u64) == RegisterDecision.ForbiddenRole
+    assert evaluate_register("member", PlanLimit.Unlimited, 0u64) == RegisterDecision.ForbiddenRole
+    assert evaluate_register("bogus", PlanLimit.Unlimited, 0u64) == RegisterDecision.ForbiddenRole
+    assert evaluate_register("", limited2, 0u64) == RegisterDecision.ForbiddenRole
+
+    let limited4 = PlanLimit.Limited { max_servers: 4u64 }
+    assert evaluate_register("owner", limited4, 3u64) == RegisterDecision.Allowed
+    assert evaluate_register("admin", limited4, 4u64) == RegisterDecision.ServerLimit { limit: 4u64 }
+
+    assert evaluate_register("owner", PlanLimit.Unlimited, 0u64) == RegisterDecision.Allowed
+    assert evaluate_register("admin", PlanLimit.Unlimited, 1000000u64) == RegisterDecision.Allowed
+}

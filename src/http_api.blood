@@ -228,6 +228,15 @@ pub struct BillingPortalBody {
     pub url: str,
 }
 
+// Metadata-only 409 payload for a hosted/effective server-limit denial
+// (`POST /api/workspaces/{id}/servers`). Carries the fixed `server_limit` code and the effective
+// limit the workspace reached; no names, bodies, ids, billing state or secrets.
+@derive(Eq, Show, std.Json)
+pub struct ServerLimitBody {
+    pub error: str,
+    pub limit: u64,
+}
+
 @derive(Eq, Show)
 pub enum StripeWebhookDecision {
     ConfigMissing,
@@ -736,6 +745,10 @@ pub fn billing_status_body(move row: mill.billing_portal_store.BillingStatus) ->
 
 pub fn billing_portal_body(move session: mill.billing_portal.PortalSession) -> BillingPortalBody {
     BillingPortalBody { url: session.url }
+}
+
+pub fn server_limit_body(limit: u64) -> ServerLimitBody {
+    ServerLimitBody { error: mill.server_register.SERVER_LIMIT_ERROR.clone(), limit: limit }
 }
 
 pub fn role_app_view(row: mill.github_apps_store.RoleAppRow) -> mill.github_apps.RoleAppView {

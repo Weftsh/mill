@@ -73,7 +73,7 @@ WEAKENING_TOKENS = (
     "#[ignore]",
 )
 EXPECTED_GATE_DIGESTS = {
-    ".github/workflows/ci.yml": "18abdea851b083e3a46741da976d28a068ff13511cf00f37328edde779d74e7a",
+    ".github/workflows/ci.yml": "9e3e93bb9dadbfd8b55027347515ff8cbcdf2dc4428c4bfc223e21323ede6612",
     "scripts/gates.sh": "4081adc996a043f232b647c654677f29a87e7ce78551d5a3b71d396d2fe88384",
     "scripts/gates-blood.sh": "12f576ee3c4f2828e410f526657bd3955aed86f42af4aab7f462eb836b61cfbd",
     "scripts/gates-rules.sh": "d156fe5ab8069d9c0199a4301c7141a2a1e9490f91f33030cea05409c80f6216",
