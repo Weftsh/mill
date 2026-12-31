@@ -82,12 +82,14 @@ CRED_BGT2 = "local-worker-cred-bgt2-placeholder"
 CRED_G1 = "local-worker-cred-grant1-placeholder"
 CRED_G2 = "local-worker-cred-grant2-placeholder"
 CRED_GX = "local-worker-cred-grant-other-tenant-placeholder"
+CRED_IN = "local-worker-cred-intake-placeholder"
+HOOK_TOKEN = "local-worker-hook-token-placeholder"
 RAW_REF_SENTINEL = "worker:" + "ghp_" + "abcdefghijklmnopqrstuvwxyz0123456789"
 RAW_REF_SENTINEL_SECRETREF = "secret-ref://" + "ghp_" + "abcdefghijklmnopqrstuvwxyz0123456789"
 ALL_SECRETS = [
     AUTH_SECRET, CRED_A1, CRED_A2, CRED_A3, CRED_B, CRED_REV, CRED_EDGE,
     CRED_C1, CRED_C2, CRED_SHIM, CRED_RESUME, CRED_DL, CRED_MAL, CRED_OTHER,
-    CRED_BGT1, CRED_BGT2, CRED_G1, CRED_G2, CRED_GX, RAW_REF_SENTINEL, RAW_REF_SENTINEL_SECRETREF,
+    CRED_BGT1, CRED_BGT2, CRED_G1, CRED_G2, CRED_GX, CRED_IN, HOOK_TOKEN, RAW_REF_SENTINEL, RAW_REF_SENTINEL_SECRETREF,
 ]
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -3810,6 +3812,179 @@ VALUES ('ws_g', 'qa', 'hosted', 102, 'weft-qa', 9102, 'pending_verification', 's
                 and CRED_A1 not in out_ws and "Bearer" not in out_ws,
                 "production shim rejects plaintext ws:// without WEFT_DEV_LOCAL",
             )
+
+            # --- Job intake: hook -> payload -> claim -> lease_granted (ADR-0028) --
+            intake_proc: subprocess.Popen[str] | None = None
+            try:
+                http_bin = tmpdir / "http_service"
+                run_checked([blood, "build", "mill.http_service.main", "-o", str(http_bin)],
+                            env=os.environ.copy(), step="blood build mill.http_service.main",
+                            timeout=300, redact=redact)
+                run_sql("UPDATE job SET hold = true WHERE workspace_id = 'ws_b';")
+                _w, proj_in, repo_in = create_fixture("intake", daily_hard=1000000, monthly_hard=10000000)
+                run_sql(
+                    "INSERT INTO server (id, workspace_id, name, status, connect_digest, connect_digest_issued_at, "
+                    f"runtime_supported) VALUES ('srv_in', 'ws_b', 'srv_in', 'offline', '{digest_for('srv_in', CRED_IN)}', now(), false); "
+                    "INSERT INTO job_intake_config (workspace_id, project_id, repo_id, stage, budget_reserve_micro_usd, "
+                    "max_tokens, max_time_seconds, environment_name) VALUES "
+                    f"('ws_b', '{proj_in}', '{repo_in}', 'builder', 4321, 5000, 700, 'node-22'), "
+                    f"('ws_b', '{proj_in}', '{repo_in}', 'qa_tester', 100, 5000, 700, NULL), "
+                    f"('ws_b', '{proj_in}', '{repo_in}', 'reviewer', 200, 5000, 700, NULL); "
+                    "INSERT INTO job_intake_model (workspace_id, project_id, repo_id, tier, position, provider, model) VALUES "
+                    f"('ws_b', '{proj_in}', '{repo_in}', 'build', 0, 'claude_cli', 'cli-model'), "
+                    f"('ws_b', '{proj_in}', '{repo_in}', 'build', 1, 'vercel', 'build-model'), "
+                    f"('ws_b', '{proj_in}', '{repo_in}', 'judgment', 0, 'vercel', 'build-model'), "
+                    f"('ws_b', '{proj_in}', '{repo_in}', 'judgment', 1, 'vercel', 'judge-model');"
+                )
+                http_port = free_port()
+                http_env = os.environ.copy()
+                for key in list(http_env):
+                    if key.startswith("WEFT_"):
+                        http_env.pop(key, None)
+                http_env.update({
+                    "WEFT_DATABASE_URL": url,
+                    "WEFT_DATABASE_SCHEMA": schema,
+                    "FACTORY_HOOK_TOKEN": HOOK_TOKEN,
+                    "WEFT_HOOK_WORKSPACE_ID": "ws_b",
+                    "WEFT_HOOK_PROJECT_ID": proj_in,
+                    "WEFT_HOOK_REPO_ID": repo_in,
+                    "WEFT_HOOK_REPO": "Weftsh/intake",
+                    "WEFT_HTTP_PORT": str(http_port),
+                    "WEFT_HOOK_PATH": "/hooks/job",
+                })
+                intake_proc = subprocess.Popen([str(http_bin)], cwd=str(ROOT), env=http_env, text=True,
+                                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                ready_deadline = time.monotonic() + 20.0
+                while time.monotonic() < ready_deadline:
+                    try:
+                        probe = http.client.HTTPConnection(HOST, http_port, timeout=1)
+                        probe.request("GET", "/healthz")
+                        ready = probe.getresponse().status == 200
+                        probe.close()
+                        if ready:
+                            break
+                    except OSError:
+                        time.sleep(0.1)
+
+                def hook(delivery: str, number: int, agent: str, *, kind: str = "issue",
+                         head_sha: str = "", extra: dict[str, Any] | None = None) -> tuple[int, str]:
+                    body: dict[str, Any] = {
+                        "version": 1, "delivery_id": delivery, "repo": "Weftsh/intake", "kind": kind,
+                        "number": number, "rule": "rule-1", "agent": agent, "label": "building",
+                        "head_sha": head_sha, "url": "https://github.com/Weftsh/intake/issues/1",
+                    }
+                    body.update(extra or {})
+                    conn = http.client.HTTPConnection(HOST, http_port, timeout=10)
+                    conn.request("POST", "/hooks/job", body=json.dumps(body).encode(), headers={
+                        "Authorization": f"Bearer {HOOK_TOKEN}", "Content-Type": "application/json",
+                    })
+                    resp = conn.getresponse()
+                    text = resp.read().decode()
+                    conn.close()
+                    job = json.loads(text).get("job_id", "") if resp.status in (200, 201, 409) else ""
+                    return resp.status, str(job)
+
+                def payload_of(job_id: str) -> str:
+                    return scalar(
+                        "SELECT concat_ws('|', coalesce(budget_reserve_micro_usd::text, '-'), "
+                        "coalesce(max_tokens::text, '-'), coalesce(max_time_seconds::text, '-'), "
+                        "coalesce(environment_name, '-'), coalesce(pr_from_fork::text, '-'), "
+                        "coalesce((SELECT string_agg(provider || '=' || model, ',' ORDER BY position) "
+                        "FROM job_model_chain c WHERE c.job_id = job.id), '-')) "
+                        f"FROM job WHERE id = '{job_id}';"
+                    )
+
+                # Stages with no config, or no usable model, are accepted with no payload at all.
+                st_missing, job_missing = hook("intake-missing", 1, "fixer")
+                st_noimage, job_noimage = hook("intake-noimage", 2, "qa_tester")
+                record(
+                    st_missing == 201 and st_noimage == 201
+                    and payload_of(job_missing) == "-|-|-|-|-|-"
+                    and payload_of(job_noimage) == "-|-|-|-|-|-",
+                    "intake without complete valid config writes no payload field or chain",
+                    f"status={st_missing},{st_noimage}",
+                )
+
+                run_sql(
+                    "CREATE FUNCTION intake_fault() RETURNS trigger LANGUAGE plpgsql AS "
+                    "$$ BEGIN RAISE EXCEPTION 'intake fault'; END $$; "
+                    "CREATE TRIGGER intake_fault_trg BEFORE INSERT ON job_model_chain "
+                    "FOR EACH ROW EXECUTE FUNCTION intake_fault();"
+                )
+                st_fault, _ = hook("intake-atomic", 3, "builder")
+                run_sql("DROP TRIGGER intake_fault_trg ON job_model_chain; DROP FUNCTION intake_fault();")
+                record(
+                    st_fault == 503
+                    and scalar(f"SELECT count(*) FROM job WHERE project_id = '{proj_in}';") == "2"
+                    and scalar(f"SELECT count(*) FROM delivery WHERE project_id = '{proj_in}';") == "2"
+                    and scalar(f"SELECT count(*) FROM outbox WHERE project_id = '{proj_in}';") == "2",
+                    "payload write failure rolls back job, delivery and outbox together",
+                    f"status={st_fault}",
+                )
+
+                untrusted = {
+                    "budget_reserve_micro_usd": 1, "max_tokens": 999999, "max_time_seconds": 999999,
+                    "environment_name": "payload-env", "pr_from_fork": False,
+                    "model_chain": [{"provider": "vercel", "model": "payload-model"}],
+                }
+                st_new, job_new = hook("intake-ok", 3, "builder", extra=untrusted)
+                expected_payload = "4321|5000|700|node-22|-|vercel=build-model,claude_cli=cli-model"
+                record(
+                    st_new == 201 and payload_of(job_new) == expected_payload
+                    and scalar(f"SELECT count(*) FROM delivery WHERE job_id = '{job_new}';") == "1"
+                    and scalar(f"SELECT count(*) FROM outbox WHERE aggregate_id = '{job_new}';") == "1",
+                    "intake commits job, delivery, outbox and server config, ignoring payload-supplied values",
+                    f"status={st_new} payload={payload_of(job_new) if job_new else ''}",
+                )
+
+                run_sql(f"UPDATE job_intake_config SET budget_reserve_micro_usd = 9999 WHERE project_id = '{proj_in}';")
+                st_replay, job_replay = hook("intake-ok", 3, "builder")
+                record(
+                    st_replay == 200 and job_replay == job_new and payload_of(job_new) == expected_payload,
+                    "delivery replay never rewrites the payload",
+                )
+
+                pr_sha = "c" * 40
+                st_pr, job_pr = hook("intake-pr", 4, "reviewer", kind="pull_request", head_sha=pr_sha)
+                record(
+                    st_pr == 201
+                    and payload_of(job_pr) == "9999|5000|700|-|-|vercel=judge-model,vercel=build-model",
+                    "PR reviewer intake routes a non-builder model first and leaves fork status unclassified",
+                    f"payload={payload_of(job_pr)}",
+                )
+                run_sql(f"UPDATE job SET hold = true WHERE id = '{job_pr}';")
+
+                in_caps = [{"kind": k, "name": n, "status": "ready"} for k, n in (
+                    ("provider", "claude_cli"), ("model", "cli-model"), ("provider", "vercel"),
+                    ("model", "build-model"), ("environment", "node-22"))]
+                in_ws, in_ack = hello_session(port, "srv_in", CRED_IN, "worker-in", caps=in_caps)
+                granted = claim(in_ws, "worker-in", int(in_ack["connection_epoch"])) or {}
+                record(
+                    granted.get("type") == "lease_granted" and granted.get("job_id") == job_new
+                    and granted.get("budget_amount_micro_usd") == 4321 and granted.get("max_tokens") == 5000
+                    and granted.get("max_time_seconds") == 700 and granted.get("environment_name") == "node-22"
+                    and granted.get("model_chain") == [
+                        {"provider": "vercel", "model": "build-model"},
+                        {"provider": "claude_cli", "model": "cli-model"}]
+                    and scalar(f"SELECT state FROM job WHERE id = '{job_new}';") == "leased",
+                    "hook -> claim -> lease_granted, past older unconfigured head-of-queue jobs",
+                    f"resp={granted}",
+                )
+                blocked = claim(in_ws, "worker-in", int(in_ack["connection_epoch"])) or {}
+                record(
+                    blocked.get("type") == "lease_none" and blocked.get("reason") == "empty"
+                    and scalar(f"SELECT count(*) FROM lease WHERE job_id IN ('{job_missing}', '{job_noimage}');") == "0",
+                    "unconfigured model jobs alone still fail closed with no lease",
+                    f"resp={blocked}",
+                )
+                in_ws.close()
+            except Exception as exc:  # noqa: BLE001
+                record(False, "job intake end-to-end", str(exc))
+            finally:
+                if intake_proc is not None:
+                    intake_proc.kill()
+                    intake_out, intake_err = intake_proc.communicate(timeout=5)
+                    child_logs.append("[http-intake]\n" + (intake_out or "") + (intake_err or ""))
 
             # --- Metadata-only DB and log scans ---------------------------------
             time.sleep(0.2)

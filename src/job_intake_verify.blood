@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.job_intake
+
+// Offline tests for job intake planning. Exhaustive loops over the stage set and the invalid
+// value classes; no `.Proved` claim. Live intake is exercised by scripts/testing/postgres_http.py
+// and postgres_worker.py.
+
+priv fn config() -> StageConfig {
+    StageConfig {
+        budget_reserve_micro_usd: 250u64,
+        max_tokens: 1000u64,
+        max_time_seconds: 60u64,
+        environment_name: Option.Some { value: "node-22" },
+        codex_first: false,
+    }
+}
+
+priv fn row(tier: str, provider: str, model: str) -> ModelRow {
+    ModelRow { tier: tier.clone(), provider: provider.clone(), model: model.clone(), image_input: true }
+}
+
+priv fn rows() -> Vec<ModelRow> {
+    [
+        row("ops", "vercel", "ops-model"),
+        row("build", "vercel", "build-model"),
+        row("build", "claude_cli", "judge-model"),
+        row("judgment", "vercel", "build-model"),
+        row("judgment", "vercel", "judge-model"),
+    ].to_vec()
+}
+
+priv fn all_names() -> Vec<str> {
+    let names: Vec<str> = []
+    for name in mill.worker_job.MODEL_STAGES { names.push(name.clone()) }
+    for name in mill.worker_job.SCRIPT_STAGES { names.push(name.clone()) }
+    names
+}
+
+test "every job stage plans exactly the routing core chain or an empty script chain" {
+    let seen: Vec<mill.routing.Stage> = []
+    for name in all_names() {
+        let .Some { value: stage } = stage_of(name) else {
+            assert false
+            return
+        }
+        assert !seen.contains(stage)
+        seen.push(stage)
+        let .Some { value: planned } = plan(name, config(), rows()) else {
+            assert false
+            return
+        }
+        assert planned.budget_reserve_micro_usd == 250u64
+        assert planned.max_tokens == 1000u64 && planned.max_time_seconds == 60u64
+        assert planned.environment_name == Option.Some { value: "node-22" }
+        let .Some { value: inputs } = routing_inputs(rows(), false) else {
+            assert false
+            return
+        }
+        for routed in mill.routing.assign(inputs) {
+            if routed.stage == stage {
+                assert planned.model_chain.len() == routed.chain.len()
+                for i: u64 in 0u64..routed.chain.len() {
+                    assert planned.model_chain[i].provider == provider_id(routed.chain[i].provider)
+                    assert planned.model_chain[i].model == routed.chain[i].model
+                }
+            }
+        }
+        assert mill.worker_job.model_chain_ok(name, planned.model_chain)
+    }
+    assert seen.len() + 1u64 == mill.routing.all_stages().len()
+    assert stage_of("feedback_classification") is Option.None
+}
+
+test "planning follows core ordering and is deterministic" {
+    let .Some { value: builder } = plan("builder", config(), rows()) else {
+            assert false
+            return
+        }
+    assert builder.model_chain.len() == 2u64
+    assert builder.model_chain[0u64].model == "build-model"
+    assert builder.model_chain[1u64].provider == "claude_cli"
+    let .Some { value: reviewer } = plan("reviewer", config(), rows()) else {
+            assert false
+            return
+        }
+    assert reviewer.model_chain[0u64].model == "judge-model"
+    let .Some { value: again } = plan("builder", config(), rows()) else {
+            assert false
+            return
+        }
+    assert builder == again
+}
+
+test "missing or invalid configuration yields no plan, never a partial or default one" {
+    let none: Vec<ModelRow> = []
+    for name in mill.worker_job.MODEL_STAGES {
+        assert plan(name, config(), none) is Option.None
+    }
+    for name in mill.worker_job.SCRIPT_STAGES {
+        let .Some { value: planned } = plan(name, config(), none) else {
+            assert false
+            return
+        }
+        assert planned.model_chain.len() == 0u64
+    }
+    let over: u64 = mill.worker_job.MAX_JOB_CAP + 1u64
+    for bad in [0u64, over] {
+        let c = config()
+        c.max_tokens = bad
+        assert plan("builder", c, rows()) is Option.None
+        let t = config()
+        t.max_time_seconds = bad
+        assert plan("builder", t, rows()) is Option.None
+    }
+    for bad in [0u64, mill.worker_job.MAX_MICRO_USD + 1u64] {
+        let c = config()
+        c.budget_reserve_micro_usd = bad
+        assert plan("merger", c, rows()) is Option.None
+    }
+    let env = config()
+    env.environment_name = Option.Some { value: "" }
+    assert plan("builder", env, rows()) is Option.None
+    for bad_row in [
+        row("utility", "vercel", "m"), row("build", "unknown", "m"), row("build", "vercel", ""),
+    ] {
+        let listed = rows()
+        listed.push(ModelRow {
+            tier: bad_row.tier.clone(), provider: bad_row.provider.clone(),
+            model: bad_row.model.clone(), image_input: true,
+        })
+        assert plan("builder", config(), listed) is Option.None
+    }
+    let many: Vec<ModelRow> = []
+    for i: u64 in 0u64..MAX_PRESET_ROWS + 1u64 { many.push(row("build", "vercel", "m${i}")) }
+    assert plan("builder", config(), many) is Option.None
+    assert plan("unknown_stage", config(), rows()) is Option.None
+}
+
+test "image stages need an image-capable model" {
+    let text_only: Vec<ModelRow> = [ModelRow {
+        tier: "judgment", provider: "vercel", model: "text-model", image_input: false,
+    }].to_vec()
+    assert plan("qa_tester", config(), text_only) is Option.None
+    assert plan("design_explorer", config(), text_only) is Option.None
+    assert plan("reviewer", config(), text_only) is Option.Some { value: _ }
+}

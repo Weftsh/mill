@@ -9,6 +9,9 @@ depends_on: [ADR-0001, ADR-0002, ADR-0006, ADR-0009, ADR-0018, TRD-04, TRD-05, T
 
 # ADR-0024: Lease-bound worker job payload and atomic budget admission
 
+> Follow-up: `ADR-0028` adds the intake producer described as missing below, and orders jobs
+> without an estimate or caps behind claimable ones.
+
 > Follow-up: `ADR-0026` bumps the wire protocol to **v3** (v1/v2 rejected) adding
 > metadata-only environment profile source/trust/approval and sorted environment-profile
 > secret names, migration `0009_environment_profile_metadata.sql`, and the worker

@@ -657,6 +657,16 @@ pub fn accept_trigger_in_tx(mut conn: pg.Conn, req: TriggerRequest) -> AcceptRes
         fail pg.Error.Protocol("delivery insert did not record the accepted trigger")
     }
 
+    // Payload fields commit with the job; incomplete configuration leaves it unclaimable.
+    let _ = mill.job_intake_store.populate_in_tx(
+        mut conn,
+        req.workspace_id.clone(),
+        req.project_id.clone(),
+        req.repo_id.clone(),
+        req.job_id.clone(),
+        req.stage.clone(),
+    )?
+
     let event_type: str = job_event_type(mill.jobs.JobState.Queued)
     let event_key: str = job_event_key(req.job_id.clone(), event_type.clone(), 0u64)
     let ordering: Option<str> = ordering_key(req.repo_id.clone(), req.kind, req.number)

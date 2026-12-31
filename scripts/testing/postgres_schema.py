@@ -64,9 +64,19 @@ REQUIRED_TABLES = {
     "github_role_app",
     "github_app_install_state",
     "github_app_grant_issue",
+    "job_intake_config",
+    "job_intake_model",
 }
 
 REQUIRED_COLUMNS = {
+    "job_intake_config": {
+        "workspace_id", "project_id", "repo_id", "stage", "budget_reserve_micro_usd", "max_tokens",
+        "max_time_seconds", "environment_name", "codex_first", "updated_at",
+    },
+    "job_intake_model": {
+        "workspace_id", "project_id", "repo_id", "tier", "position", "provider", "model",
+        "image_input", "updated_at",
+    },
     "github_app_grant_issue": {
         "workspace_id", "project_id", "job_id", "lease_id", "attempt", "server_id", "worker_id",
         "role", "app_id", "installation_id", "repo_full_name", "permissions", "issued_at", "expires_at",

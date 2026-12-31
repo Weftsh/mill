@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.job_intake_store
+
+test "intake SQL is parameterized, tenant scoped and writes only payload columns" {
+    for sql in [SQL_LOAD_CONFIG, SQL_SET_JOB_PAYLOAD, SQL_INSERT_CHAIN] {
+        assert sql.contains("$1") && !sql.contains("$${")
+    }
+    assert SQL_LOAD_CONFIG.contains("c.workspace_id = $1 AND c.project_id = $2 AND c.repo_id = $3 AND c.stage = $4")
+    assert SQL_LOAD_CONFIG.contains("m.workspace_id = c.workspace_id AND m.project_id = c.project_id AND m.repo_id = c.repo_id")
+    assert SQL_LOAD_CONFIG.contains("LIMIT 193")
+    assert mill.job_intake.MAX_PRESET_ROWS == 192u64
+    assert SQL_SET_JOB_PAYLOAD.contains("workspace_id = $1 AND project_id = $2 AND id = $3 AND state = 'queued'")
+    assert !SQL_SET_JOB_PAYLOAD.contains("pr_from_fork")
+}

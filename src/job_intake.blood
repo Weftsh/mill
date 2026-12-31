@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.job_intake
+
+// Pure job intake planning (ADR-0028): turns one repo/stage server configuration into the job
+// payload fields that claim admission requires. Chains come from `mill.routing.assign`; caps and
+// names are checked with the `mill.worker_job` claim validators. There are no defaults: any
+// missing or invalid value yields no plan at all, so the job stays fail-closed at claim.
+
+pub const MAX_PRESET_ROWS: u64 = 192u64
+
+@derive(Eq)
+pub struct StageConfig {
+    pub budget_reserve_micro_usd: u64,
+    pub max_tokens: u64,
+    pub max_time_seconds: u64,
+    pub environment_name: Option<str>,
+    pub codex_first: bool,
+}
+
+@derive(Eq)
+pub struct ModelRow {
+    pub tier: str,
+    pub provider: str,
+    pub model: str,
+    pub image_input: bool,
+}
+
+@derive(Eq)
+pub struct Plan {
+    pub budget_reserve_micro_usd: u64,
+    pub max_tokens: u64,
+    pub max_time_seconds: u64,
+    pub environment_name: Option<str>,
+    pub model_chain: Vec<mill.worker.ModelRef>,
+}
+
+/// The routing stage for a job stage name. Unknown names (and the feedback classification
+/// utility, which is not a job stage) have none.
+pub fn stage_of(name: str) -> Option<mill.routing.Stage> {
+    let stage: mill.routing.Stage = match name {
+        "coordinator" => mill.routing.Stage.Coordinator,
+        "merger" => mill.routing.Stage.Merger,
+        "issue_checker" => mill.routing.Stage.IssueChecker,
+        "deploy_watcher" => mill.routing.Stage.DeployWatcher,
+        "release_watcher" => mill.routing.Stage.ReleaseWatcher,
+        "releaser" => mill.routing.Stage.Releaser,
+        "questions" => mill.routing.Stage.Questions,
+        "scoreboard" => mill.routing.Stage.Scoreboard,
+        "builder" => mill.routing.Stage.Builder,
+        "fixer" => mill.routing.Stage.Fixer,
+        "error_fixer" => mill.routing.Stage.ErrorFixer,
+        "reviewer" => mill.routing.Stage.Reviewer,
+        "qa_tester" => mill.routing.Stage.QaTester,
+        "planner" => mill.routing.Stage.Planner,
+        "design_explorer" => mill.routing.Stage.DesignExplorer,
+        "gardener" => mill.routing.Stage.Gardener,
+        _ => return Option.None,
+    }
+    Option.Some { value: stage }
+}
+
+pub fn provider_of(name: str) -> Option<mill.routing.Provider> {
+    let provider: mill.routing.Provider = match name {
+        "vercel" => mill.routing.Provider.Vercel,
+        "openrouter" => mill.routing.Provider.OpenRouter,
+        "opencode_go" => mill.routing.Provider.OpenCodeGo,
+        "anthropic" => mill.routing.Provider.Anthropic,
+        "openai" => mill.routing.Provider.OpenAi,
+        "xai" => mill.routing.Provider.Xai,
+        "claude_cli" => mill.routing.Provider.ClaudeCli,
+        "codex_cli" => mill.routing.Provider.CodexCli,
+        _ => return Option.None,
+    }
+    Option.Some { value: provider }
+}
+
+pub fn provider_id(provider: mill.routing.Provider) -> str {
+    match provider {
+        mill.routing.Provider.Vercel => "vercel",
+        mill.routing.Provider.OpenRouter => "openrouter",
+        mill.routing.Provider.OpenCodeGo => "opencode_go",
+        mill.routing.Provider.Anthropic => "anthropic",
+        mill.routing.Provider.OpenAi => "openai",
+        mill.routing.Provider.Xai => "xai",
+        mill.routing.Provider.ClaudeCli => "claude_cli",
+        mill.routing.Provider.CodexCli => "codex_cli",
+    }
+}
+
+priv fn tier_named(name: str) -> Option<mill.routing.Tier> {
+    let tier: mill.routing.Tier = match name {
+        "ops" => mill.routing.Tier.Ops,
+        "build" => mill.routing.Tier.Build,
+        "judgment" => mill.routing.Tier.Judgment,
+        _ => return Option.None,
+    }
+    Option.Some { value: tier }
+}
+
+/// Routing inputs for one repo: the listed providers are the selected ones. Server readiness is
+/// not known at intake; claim requires ready provider and model capabilities for every entry.
+pub fn routing_inputs(rows: Vec<ModelRow>, codex_first: bool) -> Option<mill.routing.Inputs> {
+    if rows.len() > MAX_PRESET_ROWS { return Option.None }
+    let providers: Vec<mill.routing.ProviderState> = []
+    let catalog: Vec<mill.routing.CatalogEntry> = []
+    let presets: Vec<mill.routing.PresetEntry> = []
+    for row in rows {
+        let .Some { value: tier } = tier_named(row.tier.clone()) else { return Option.None }
+        let .Some { value: provider } = provider_of(row.provider.clone()) else { return Option.None }
+        if !mill.worker_job.model_name_ok(row.model.clone()) { return Option.None }
+        let listed: bool = false
+        for state in providers {
+            if state.provider == provider { listed = true }
+        }
+        if !listed { providers.push(mill.routing.ProviderState { provider: provider, ready: true }) }
+        catalog.push(mill.routing.CatalogEntry {
+            provider: provider, model: row.model.clone(), image_input: row.image_input,
+        })
+        presets.push(mill.routing.PresetEntry { tier: tier, provider: provider, model: row.model.clone() })
+    }
+    Option.Some { value: mill.routing.Inputs {
+        providers: providers,
+        catalog: catalog,
+        presets: presets,
+        overrides: [],
+        codex_first: codex_first,
+    } }
+}
+
+priv fn model_chain(stage: str, config: StageConfig, rows: Vec<ModelRow>) -> Option<Vec<mill.worker.ModelRef>> {
+    let .Some { value: routed } = stage_of(stage.clone()) else { return Option.None }
+    let chain: Vec<mill.worker.ModelRef> = Vec.new<mill.worker.ModelRef>()
+    if !mill.routing.is_model_caller(routed) { return Option.Some { value: chain } }
+    let .Some { value: inputs } = routing_inputs(rows, config.codex_first) else { return Option.None }
+    for row in mill.routing.assign(inputs) {
+        if row.stage == routed {
+            if !mill.routing.can_start(row) { return Option.None }
+            for target in row.chain {
+                chain.push(mill.worker.ModelRef {
+                    provider: provider_id(target.provider),
+                    model: target.model.clone(),
+                })
+            }
+        }
+    }
+    Option.Some { value: chain }
+}
+
+/// The complete payload for one stage, or nothing.
+pub fn plan(stage: str, config: StageConfig, rows: Vec<ModelRow>) -> Option<Plan> {
+    if !mill.worker_job.budget_amount_ok(config.budget_reserve_micro_usd)
+        || !mill.worker_job.job_cap_ok(config.max_tokens)
+        || !mill.worker_job.job_cap_ok(config.max_time_seconds)
+        || !mill.worker_job.environment_name_ok(config.environment_name) {
+        return Option.None
+    }
+    let .Some { value: chain } = model_chain(stage, config, rows) else { return Option.None }
+    if !mill.worker_job.model_chain_ok(stage, chain.clone()) { return Option.None }
+    let environment_name: Option<str> = match config.environment_name {
+        Option.Some { value } => Option.Some { value: value.clone() },
+        Option.None => Option.None,
+    }
+    Option.Some { value: Plan {
+        budget_reserve_micro_usd: config.budget_reserve_micro_usd,
+        max_tokens: config.max_tokens,
+        max_time_seconds: config.max_time_seconds,
+        environment_name: environment_name,
+        model_chain: chain,
+    } }
+}
