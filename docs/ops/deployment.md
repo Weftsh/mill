@@ -9,7 +9,7 @@ depends_on: [TRD-03, TRD-08, ADR-0001, ADR-0013, ADR-0014, ADR-0015, ADR-0016, A
 # Deployment and edge operations
 
 Operational guide for the current main control-plane HTTP service (`mill.http_service.main`,
-34 routes). Templates live in [`deploy/`](../../deploy/):
+39 routes). Templates live in [`deploy/`](../../deploy/):
 
 - [`deploy/Caddyfile.example`](../../deploy/Caddyfile.example) — Caddy automatic HTTPS reverse proxy
 - [`deploy/nginx.conf.example`](../../deploy/nginx.conf.example) — nginx TLS reverse proxy
@@ -60,7 +60,7 @@ blood run mill.http_service.main
 Install the built binary (for example `/opt/weft/bin/mill-http`) and run it under the systemd
 template with `EnvironmentFile=/etc/weft/control-plane.env` (root-owned, mode `0600`). There is no
 automatic migration runner: apply `db/migrations/0001_control_plane.sql` through
-`0005_console_auth.sql` in order to Postgres before starting.
+`0007_github_apps.sql` in order to Postgres before starting.
 
 ### Postgres (current main limit)
 

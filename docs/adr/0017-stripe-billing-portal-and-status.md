@@ -93,7 +93,7 @@ without Weft Factory storing card/PII data or implementing direct update/cancel 
 - This slice changes protected gate files (`.github/workflows/ci.yml` postgres step,
   `scripts/ci/check_rules.py` pinned digest, `scripts/ci/test_check_rules.py` fixture) and
   requires explicit human owner approval on the final head under `ADR-0008`, `INV-GATE-1` and
-  `R-14`; the merge guard does not itself enforce gate-file owner approval, and the repository
+  `R-14`; the merge guard enforces gate-file owner approval on the exact current head, and the repository
   ruleset already requires the `blood`, `rules` and `postgres` checks.
 - Pending work: configuring the Stripe Customer Portal in the Stripe dashboard (allowed
   payment methods, invoices, cancellation/plan-change options), tax/receipt flows, enforcing the
