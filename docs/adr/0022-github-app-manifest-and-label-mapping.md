@@ -18,9 +18,12 @@ validates the non-human role bot identity and label trigger metadata used by lab
 stages. That conversion involves GitHub's manifest code exchange and private-key/webhook-secret
 handling, which must run outside the control plane (`ADR-0001`, `ADR-0002`). This slice adds the
 pure, independent helper contract without a migration, control-plane HTTP route, network call or
-secret value. The onboarding slice also has a separate `mill.github_apps.manifest_json`
-generator with a different shape (no hook, events or callbacks); both generators currently
-coexist on this branch and consolidation remains pending.
+secret value. The onboarding slice originally had a separate
+`mill.github_apps.manifest_json` generator with a different shape (no hook, events or
+callbacks). It is now consolidated: `mill.github_app_manifest.self_host_manifest_json` is the
+single canonical generator used by the onboarding route (via the thin
+`mill.github_apps.manifest_json` wrapper), preserving the route's exact metadata-only output
+contract while removing the duplicate permission/JSON implementation.
 
 ## Decision
 
@@ -49,7 +52,13 @@ coexist on this branch and consolidation remains pending.
   `default_permissions` follows the onboarding-registry least-privilege matrix (`ADR-0019`) exactly
   (no admin, organization, secrets, actions or migration permissions). Manifest config accepts
   no secret-bearing field and rejects realistic secret shapes in any input, returning fixed
-  error labels with no payload.
+  error labels with no payload. `self_host_manifest_json(role, redirect_url, dev_local)` reuses
+  the same role naming, validation, strict manifest URL policy, least-privilege permission
+  matrix and JSON escaping for the onboarding route's exact self-host manifest shape (`name`,
+  `url` = redirect origin, `redirect_url`, `setup_url`, `public:false`,
+  `default_permissions`); it omits `hook_attributes`/`default_events` when no hook URL is
+  configured, never emits hook/secret/private-key fields, and keeps strict HTTPS/loopback-dev
+  URL, role, bounds and secret-shape validation.
 - **Secret-shape filter.** `secret_like` is boundary- and length-aware: PEM `-----BEGIN`/
   `-----END` markers; case-sensitive JWT-shaped `eyJ...` values with three dot-separated
   base64url segments; token-boundary GitHub prefixes (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`,
@@ -101,14 +110,19 @@ coexist on this branch and consolidation remains pending.
   remains the only poller/label-rule/webhook engine (`ADR-0013`, R-15).
 - **Not in scope / pending.** No control-plane HTTP route, migration, database write, label
   poller/engine, network call, remote manifest code exchange, live GitHub API validation,
-  installation callback, private-key/webhook-secret storage or secret values. No `.Proved` model
+  installation callback, private-key/webhook-secret storage or secret values (manifest
+  generation is consolidated on `self_host_manifest_json` for the onboarding route). No `.Proved` model
   is claimed; evidence is contract/unit tests for `INV-SEC-3`/`INV-META-1`.
 
 ## Verification
 
-`BLOOD_NO_VERDICT_CACHE=1 ./scripts/gates.sh` passes with 377 Blood tests total (340
+`BLOOD_NO_VERDICT_CACHE=1 ./scripts/gates.sh` passes with 397 Blood tests total (340
 main-module including 14 `mill.github_app_manifest` tests, 20 onboarding registry/credential
-tests and 4 `mill.worker_job` tests, 27 broker, 10 console), rule checker 85 self-tests and merge guard 116 tests. The 14 tests cover role permission/event matrices;
+tests and 4 `mill.worker_job` tests, 27 broker, 10 console), rule checker 85 self-tests and merge guard 116 tests.
+Manifest consolidation adds no new test blocks (397 total unchanged on merged main `0fd0369`, including PR #43), keeps the exact
+onboarding route output covered by `src/github_apps_verify.blood` and
+`scripts/testing/postgres_github_apps.py` (71 checks), and required no migration,
+dependency, route or protected gate/script change. The 14 tests cover role permission/event matrices;
 deterministic manifest JSON and no secret fields; no-hook vs with-hook GitHub schema shapes;
 JSON escaping/bounds/controls/unicode; HTTPS/loopback-dev URL policy, strict host labels and
 callback/setup/hook failures; secret-like input rejection and fixed error labels; innocent
@@ -119,9 +133,9 @@ grammar accept/reject including short `whsec_`/`sk-ant-` prefixes; metadata-only
 column mapping/lineage and encoded DTO non-exposure; conversion field/secret rejection; distinct
 non-human role bot identities; canonical/trigger label set validation; issue/PR numbers and
 trigger role-label consistency; and a hostile-string sweep. Local Postgres suites on the merged
-branch (`origin/main` `b5780af`, including this helper, console budget-state API/page PR #40,
-owner-approval merge guard PR #38 and GitHub App onboarding PR #41) pass: schema 25, store 46, http 34, budget/usage 23, Stripe 34,
-auth 68, checkout 59, billing portal 63, console_read 154, worker 133 and github_apps 71;
+branch (`origin/main` `0fd0369`, including this helper, console budget-state API/page PR #40,
+owner-approval merge guard PR #38, GitHub App onboarding PR #41 and console releases view PR #43) pass: schema 26, store 46, http 34, budget/usage 23, Stripe 34,
+auth 68, checkout 59, billing portal 63, console_read 154, worker 150 and github_apps 71;
 41 routes (36 main + 5 onboarding). This slice itself adds no migration, dependency or protected
 gate/workflow/checker change; the merged onboarding slice includes its own migration and gate
 updates.
