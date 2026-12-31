@@ -1,0 +1,137 @@
+# SPDX-License-Identifier: FSL-1.1-ALv2
+#
+# Production edge reverse proxy example for Weft Factory (source-available,
+# FSL-1.1-ALv2). See docs/ops/deployment.md.
+#
+# Topology: the Blood HTTP service binds 127.0.0.1:8787 (plaintext loopback).
+# nginx terminates TLS and forwards the same-origin console, API, auth and
+# webhook paths to it:
+#   /, /auth/*, /api/*, /webhooks/stripe, /healthz (plus /workspaces, /w/*,
+#   /billing, /billing/*, /assets/*)
+# All HTML, CSS, JS and JSON come from the Blood process; no static root is
+# needed.
+#
+# No secrets live in this file. Certificate paths and domain below are
+# placeholders for certbot (or a managed certificate mount). Validate with:
+#   nginx -t && systemctl reload nginx
+#
+# Prerequisites: nginx with TLS; put this file (map and both server blocks) in
+# an http {} context. For certbot HTTP-01, issue certificates with
+# `certbot certonly --webroot` (or your ACME client) before enabling the 443
+# block.
+#
+# Logging is query-free by requirement: the app logs route/status only
+# (`weft-http route=N status=CODE`), so proxy access logs are disabled and
+# nginx error logs (which cannot be reformatted) are discarded for these
+# servers. OAuth callback `code`/`state` query values must never reach disk or
+# journal logs; never restore the default `access_log`/`$request` format here.
+
+# Keep the raw percent-encoded path for safe redirects. Never use `$uri` here:
+# nginx percent-decodes `$uri`, so `%0d%0a` would become response-header CRLF
+# injection and encoded paths such as `/a%20b%3Fc` would be corrupted. This map
+# keeps the encoded path and drops only the query string, so OAuth callback
+# `code`/`state` cannot leak via redirects or logs.
+map $request_uri $weft_redirect_path {
+    ~^(?<p>[^?]*) $p;
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name mill.example.com;
+    server_tokens off;
+
+    # No access log and no request-bearing error log on the redirect server.
+    access_log off;
+    error_log /dev/null crit;
+
+    # Keep ACME HTTP-01 reachable if using webroot renewal; otherwise redirect.
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+    }
+    location / {
+        # Raw percent-encoded path with only the query string dropped; fixed
+        # `$server_name` avoids Host-header redirects and keeps encoding intact
+        # (never use decoded `$uri` here; see the map comment above).
+        return 301 https://$server_name$weft_redirect_path;
+    }
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    # On nginx >= 1.25.1 you can enable HTTP/2 with `http2 on;`.
+    server_name mill.example.com;
+    server_tokens off;
+
+    # Placeholder certificate paths (certbot or managed secret mount).
+    ssl_certificate     /etc/letsencrypt/live/mill.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/mill.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_timeout 1d;
+
+    # Query-free logging: proxy access logs are not needed (the app logs
+    # route/status only) and nginx error_log cannot strip query strings, so
+    # discard error logs at this level and at the callback location below.
+    # `code`/`state` on /auth/github/callback must never be logged.
+    access_log off;
+    error_log /dev/null crit;
+
+    # HSTS is enabled by default (no includeSubDomains/preload). Keep it for an
+    # HTTPS-only origin; remove or shorten it only if every path/subdomain is
+    # not HTTPS-only yet.
+    add_header Strict-Transport-Security "max-age=31536000" always;
+
+    # Edge ceiling above the service's 256 KiB MAX_HTTP_BODY so the app's
+    # per-route 413 responses apply: 64 KiB job hook, 8 KiB workspace create,
+    # 8 KiB checkout/portal body, 256 KiB Stripe webhook. 320k is above 256 KiB.
+    client_max_body_size 320k;
+
+    proxy_http_version 1.1;
+    proxy_pass_request_headers on;
+    proxy_pass_request_body on;
+
+    # Preserve public host, scheme and client/proxy metadata. Origin and Cookie
+    # are forwarded unchanged by default; do not strip or rewrite them. The app
+    # uses same-origin Origin checks and __Host- Secure cookies.
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Host $host;
+
+    # Preserve Set-Cookie and Location exactly (no cookie domain/path rewriting,
+    # no Location rewriting). The app emits __Host- cookies and relative 303s.
+    proxy_pass_header Set-Cookie;
+    proxy_redirect off;
+
+    # No response cache: console/API/auth responses are dynamic and carry
+    # Cache-Control: no-store from the app. Do not define proxy_cache here and
+    # do not add a static alias/root for /.
+    proxy_cache off;
+
+    # Upstream timeouts (bounded; the service does synchronous per-request
+    # Postgres I/O). /healthz is served by the app.
+    proxy_connect_timeout 5s;
+    proxy_send_timeout 60s;
+    proxy_read_timeout 60s;
+
+    # Same-origin routes. All paths go to the app.
+    location / {
+        proxy_pass http://127.0.0.1:8787;
+    }
+
+    # OAuth callback carries `code` and `state` in the query string. Restrict
+    # its error log to emerg only (no request line/URI/query is emitted at that
+    # level) in addition to the server-level discard above. Access log stays off.
+    location = /auth/github/callback {
+        error_log /dev/null emerg;
+        proxy_pass http://127.0.0.1:8787;
+    }
+
+    # Checks:
+    #   curl -fsS https://mill.example.com/healthz
+    #   curl -fsS http://127.0.0.1:8787/healthz
+}
