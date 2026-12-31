@@ -105,6 +105,7 @@ REQUIRED_COLUMNS = {
         "release_version", "model", "provider", "error_class", "failover_count", "requeue_count",
         "max_tokens", "max_time_seconds", "created_at", "updated_at", "queued_at", "started_at",
         "finished_at", "slot_weight", "environment_name", "budget_reserve_micro_usd",
+        "pr_from_fork", "pr_from_fork_head_sha",
     },
     "job_model_chain": {
         "workspace_id", "project_id", "job_id", "position", "provider", "model",
@@ -167,7 +168,7 @@ REQUIRED_COLUMNS = {
         "workspace_id", "project_id", "repo_id", "profile_hash", "profile_version",
         "last_test_status", "last_test_at", "error_class", "metadata", "updated_at",
         "profile_id", "profile_source", "source_commit", "trusted", "approval_sha",
-        "cache_key", "pr_from_fork",
+        "cache_key",
     },
     "repo_environment_secret_ref": {
         "workspace_id", "project_id", "repo_id", "position", "ref_name",
@@ -599,26 +600,35 @@ VALUES
     ('ws_legacy', 'proj_legacy', 'repo_legacy_both', 'legacy-v1', repeat('a', 64)),
     ('ws_legacy', 'proj_legacy', 'repo_legacy_version', 'legacy-v2', NULL),
     ('ws_legacy', 'proj_legacy', 'repo_legacy_hash', NULL, repeat('b', 64));
+INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage, head_sha)
+VALUES ('job_legacy_pr', 'ws_legacy', 'proj_legacy', 'repo_legacy_both', 'key:legacy_pr', 'pr', 1,
+        'reviewer', repeat('c', 40));
 """
                 )
             psql.run(path.read_text(encoding="utf-8"))
             if path.name == "0009_environment_profile_metadata.sql":
                 legacy_both = psql.scalar(
                     "SELECT coalesce(profile_version, '') || ':' || coalesce(profile_hash, '') || ':' || "
-                    "coalesce(profile_source, '') || ':' || trusted || ':' || coalesce(pr_from_fork::text, 'null') "
+                    "coalesce(profile_source, '') || ':' || trusted "
                     "FROM repo_environment_meta WHERE workspace_id = 'ws_legacy' AND repo_id = 'repo_legacy_both';"
                 )
-                if legacy_both != f"legacy-v1:{'a' * 64}:default_branch:false:null":
+                if legacy_both != f"legacy-v1:{'a' * 64}:default_branch:false":
                     raise CheckFailure(f"legacy coherent profile row not backfilled untrusted: {legacy_both}")
                 legacy_bad = psql.scalar(
                     "SELECT count(*) FROM repo_environment_meta WHERE workspace_id = 'ws_legacy' "
                     "AND repo_id IN ('repo_legacy_version', 'repo_legacy_hash') "
                     "AND profile_version IS NULL AND profile_hash IS NULL AND profile_source IS NULL "
-                    "AND NOT trusted AND pr_from_fork IS NULL;"
+                    "AND NOT trusted;"
                 )
                 if legacy_bad != "2":
                     raise CheckFailure(f"legacy incoherent profile rows not normalized to empty untrusted: {legacy_bad}")
-                psql.run("DELETE FROM workspace WHERE id = 'ws_legacy';")
+                legacy_job = psql.scalar(
+                    "SELECT count(*) FROM job WHERE id = 'job_legacy_pr' "
+                    "AND pr_from_fork IS NULL AND pr_from_fork_head_sha IS NULL;"
+                )
+                if legacy_job != "1":
+                    raise CheckFailure("legacy PR job is not left unclassified by 0009")
+                psql.run("DELETE FROM job WHERE id = 'job_legacy_pr'; DELETE FROM workspace WHERE id = 'ws_legacy';")
         current_after = psql.scalar("SELECT current_schema();")
         if current_after != psql.schema:
             raise CheckFailure(f"post-migration schema is {current_after!r}, expected {psql.schema!r}")
@@ -1928,6 +1938,34 @@ VALUES
                 "VALUES ('ws_test', 'proj_test', 'repo_test', 'v9', repeat('d', 64), 'default_branch', true)",
                 "unique_violation",
                 "duplicate repo environment metadata accepted",
+            ),
+            (
+                "INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage, head_sha, "
+                "pr_from_fork, pr_from_fork_head_sha) VALUES ('job_fork_nohead', 'ws_test', 'proj_test', 'repo_test', "
+                "'key:job_fork_nohead', 'pr', 1, 'reviewer', repeat('e', 40), false, NULL)",
+                "check_violation",
+                "fork status without a classified head SHA accepted",
+            ),
+            (
+                "INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage, head_sha, "
+                "pr_from_fork, pr_from_fork_head_sha) VALUES ('job_fork_nostatus', 'ws_test', 'proj_test', 'repo_test', "
+                "'key:job_fork_nostatus', 'pr', 1, 'reviewer', repeat('e', 40), NULL, repeat('e', 40))",
+                "check_violation",
+                "classified head SHA without fork status accepted",
+            ),
+            (
+                "INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage, head_sha, "
+                "pr_from_fork, pr_from_fork_head_sha) VALUES ('job_fork_issue', 'ws_test', 'proj_test', 'repo_test', "
+                "'key:job_fork_issue', 'issue', 1, 'reviewer', repeat('e', 40), false, repeat('e', 40))",
+                "check_violation",
+                "fork status on a non-PR job accepted",
+            ),
+            (
+                "INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage, head_sha, "
+                "pr_from_fork, pr_from_fork_head_sha) VALUES ('job_fork_badsha', 'ws_test', 'proj_test', 'repo_test', "
+                "'key:job_fork_badsha', 'pr', 1, 'reviewer', repeat('e', 40), false, 'not-a-sha')",
+                "check_violation",
+                "malformed classified head SHA accepted",
             ),
             (
                 "INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name) "

@@ -27,13 +27,24 @@ ALTER TABLE repo_environment_meta
     ADD COLUMN approval_sha text
         CHECK (approval_sha IS NULL OR approval_sha ~ '^[0-9a-f]{40}$'),
     ADD COLUMN cache_key text
-        CHECK (cache_key IS NULL OR cache_key ~ '^[0-9a-f]{64}$'),
-    ADD COLUMN pr_from_fork boolean;
+        CHECK (cache_key IS NULL OR cache_key ~ '^[0-9a-f]{64}$');
 
--- Upgrade safety for pre-0009 rows: legacy rows are untrusted by default (trusted=false) and
--- have unknown fork status (`pr_from_fork` NULL => fail-closed for PR jobs). A legacy row
--- with both profile_version and profile_hash keeps both with source default_branch; a row
--- with only one of version/hash is normalized to no profile (all three cleared) so the
+-- Fork status is a fact about one pull request at one head, never about a repository. It lives
+-- on the job and is bound to the classified head SHA: claim honors it only while that SHA equals
+-- `job.head_sha`, so unknown (NULL, including every pre-0009 job) and stale classifications are
+-- treated as forks.
+ALTER TABLE job
+    ADD COLUMN pr_from_fork boolean,
+    ADD COLUMN pr_from_fork_head_sha text
+        CHECK (pr_from_fork_head_sha IS NULL OR pr_from_fork_head_sha ~ '^[0-9a-f]{40}$'),
+    ADD CONSTRAINT job_pr_from_fork_bound_to_head
+        CHECK ((pr_from_fork IS NULL) = (pr_from_fork_head_sha IS NULL)),
+    ADD CONSTRAINT job_pr_from_fork_only_pr
+        CHECK (pr_from_fork IS NULL OR kind = 'pr');
+
+-- Upgrade safety for pre-0009 rows: legacy rows are untrusted by default (trusted=false). A
+-- legacy row with both profile_version and profile_hash keeps both with source default_branch; a
+-- row with only one of version/hash is normalized to no profile (all three cleared) so the
 -- coherence constraints below can be added without aborting on existing data.
 UPDATE repo_environment_meta
 SET profile_version = CASE
@@ -52,7 +63,6 @@ SET profile_version = CASE
 -- Coherence backstops: a present profile has a hash, version and source together; trust is
 -- only meaningful for a present profile; a trusted PR-head profile carries its human approval
 -- SHA and any untrusted profile carries no approval SHA (approval is bound to the exact head).
--- `pr_from_fork` NULL means fork status unknown and is treated fail-closed for PR jobs.
 ALTER TABLE repo_environment_meta
     ADD CONSTRAINT repo_environment_meta_profile_version_hash_coherent
         CHECK ((profile_version IS NULL) = (profile_hash IS NULL)),

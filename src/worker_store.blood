@@ -26,7 +26,7 @@ pub const SQL_DELETE_CAPABILITIES: str = "DELETE FROM server_capability WHERE wo
 pub const SQL_INSERT_CAPABILITY: str = "INSERT INTO server_capability (workspace_id, server_id, kind, name, status, reported_at) VALUES ($1, $2, $3, $4, $5, now())"
 pub const SQL_RECALC_LEASED_SLOTS: str = "UPDATE server s SET leased_slots = COALESCE((SELECT SUM(l.slot_weight)::bigint FROM lease l WHERE l.workspace_id = s.workspace_id AND l.server_id = s.id AND l.state = 'active'), 0)::int, updated_at = now() WHERE s.workspace_id = $1 AND s.id = $2 RETURNING leased_slots::text"
 pub const SQL_ACTIVE_LEASES_FOR_SERVER: str = "SELECT l.project_id, l.job_id, l.attempt::text, COALESCE(l.worker_id, ''), (l.expires_at <= now()), l.slot_weight::text, (l.acked_at IS NOT NULL), j.state FROM lease l JOIN job j ON j.workspace_id = l.workspace_id AND j.project_id = l.project_id AND j.id = l.job_id WHERE l.workspace_id = $1 AND l.server_id = $2 AND l.state = 'active' ORDER BY l.project_id ASC, l.id ASC"
-pub const SQL_SELECT_CLAIM_JOB: str = "SELECT j.id, j.project_id, j.repo_id, j.stage, j.kind, j.number, j.model, j.provider, j.slot_weight::text, j.head_sha, j.release_version, j.max_tokens::text, j.max_time_seconds::text, j.budget_reserve_micro_usd::text, j.environment_name, r.full_name, r.default_branch, rem.profile_version, rem.profile_hash, rem.profile_id, rem.profile_source, rem.source_commit, rem.trusted, rem.approval_sha, rem.cache_key, rem.pr_from_fork FROM job j JOIN repository r ON r.workspace_id = j.workspace_id AND r.id = j.repo_id LEFT JOIN repo_environment_meta rem ON rem.workspace_id = j.workspace_id AND rem.repo_id = j.repo_id WHERE j.workspace_id = $1 AND j.state = 'queued' AND j.hold = false AND j.slot_weight <= $3::int AND (j.provider IS NULL OR EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'provider' AND c.name = j.provider AND c.status = 'ready')) AND (j.model IS NULL OR EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'model' AND c.name = j.model AND c.status = 'ready')) AND (j.environment_name IS NULL OR EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'environment' AND c.name = j.environment_name AND c.status = 'ready')) AND NOT EXISTS (SELECT 1 FROM job_model_chain jmc WHERE jmc.workspace_id = j.workspace_id AND jmc.project_id = j.project_id AND jmc.job_id = j.id AND (NOT EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'provider' AND c.name = jmc.provider AND c.status = 'ready') OR NOT EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'model' AND c.name = jmc.model AND c.status = 'ready'))) ORDER BY (CASE WHEN j.priority = 'urgent' THEN 0 ELSE 1 END) ASC, j.queued_at ASC, j.id ASC LIMIT 1 FOR UPDATE OF j SKIP LOCKED"
+pub const SQL_SELECT_CLAIM_JOB: str = "SELECT j.id, j.project_id, j.repo_id, j.stage, j.kind, j.number, j.model, j.provider, j.slot_weight::text, j.head_sha, j.release_version, j.max_tokens::text, j.max_time_seconds::text, j.budget_reserve_micro_usd::text, j.environment_name, r.full_name, r.default_branch, rem.profile_version, rem.profile_hash, rem.profile_id, rem.profile_source, rem.source_commit, rem.trusted, rem.approval_sha, rem.cache_key, CASE WHEN j.kind = 'pr' AND j.pr_from_fork_head_sha = j.head_sha THEN j.pr_from_fork END FROM job j JOIN repository r ON r.workspace_id = j.workspace_id AND r.id = j.repo_id LEFT JOIN repo_environment_meta rem ON rem.workspace_id = j.workspace_id AND rem.repo_id = j.repo_id WHERE j.workspace_id = $1 AND j.state = 'queued' AND j.hold = false AND j.slot_weight <= $3::int AND (j.provider IS NULL OR EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'provider' AND c.name = j.provider AND c.status = 'ready')) AND (j.model IS NULL OR EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'model' AND c.name = j.model AND c.status = 'ready')) AND (j.environment_name IS NULL OR EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'environment' AND c.name = j.environment_name AND c.status = 'ready')) AND NOT EXISTS (SELECT 1 FROM job_model_chain jmc WHERE jmc.workspace_id = j.workspace_id AND jmc.project_id = j.project_id AND jmc.job_id = j.id AND (NOT EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'provider' AND c.name = jmc.provider AND c.status = 'ready') OR NOT EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'model' AND c.name = jmc.model AND c.status = 'ready'))) ORDER BY (CASE WHEN j.priority = 'urgent' THEN 0 ELSE 1 END) ASC, j.queued_at ASC, j.id ASC LIMIT 1 FOR UPDATE OF j SKIP LOCKED"
 pub const SQL_LOCK_CLAIM_PROJECT: str = "SELECT 1 FROM project WHERE workspace_id = $1 AND id = $2 FOR NO KEY UPDATE"
 pub const SQL_CLAIM_PROJECT_REFS: str = "SELECT DISTINCT e.val FROM project p, LATERAL jsonb_each_text(p.model_credential_refs) AS e(k, val) WHERE p.workspace_id = $1 AND p.id = $2 ORDER BY 1 LIMIT 65"
 pub const SQL_CLAIM_TOKEN_CONFIG: str = "SELECT review_token_configured, review_token_ref, qa_token_configured, qa_token_ref, build_token_configured, build_token_ref, merge_token_configured, merge_token_ref, ops_token_configured, ops_token_ref FROM workspace WHERE id = $1"
@@ -672,6 +672,10 @@ pub fn claim_job(mut conn: pg.Conn, req: ClaimRequest) -> ClaimOutcome needs {
             Option.None => return Option.Some { value: ClaimOutcome.None },
         }
 
+        // Fork status is per job and bound to its head: a PR job without a current same-repo
+        // classification is untrusted, whatever the repo-wide profile row says.
+        let untrusted_pr: bool = kind == "pr" && !(raw_pr_from_fork == Option.Some { value: false })
+
         // Resolve stored environment profile trust fail-closed through the shared env trust
         // policy metadata. Absent/incoherent/untrusted profiles fall back to no profile
         // metadata and no profile secrets; only a trusted default-branch profile may inject
@@ -715,18 +719,13 @@ pub fn claim_job(mut conn: pg.Conn, req: ClaimRequest) -> ClaimOutcome needs {
                                     env_version = Option.Some { value: v_text.clone() }
                                     env_hash = Option.Some { value: h_text.clone() }
                                     env_source = "default_branch"
-                                    env_trusted = true
                                     env_approval = Option.None
-                                    env_cache_key = raw_env_cache_key.clone()
-                                    // Fork PRs (pr_from_fork true) and PRs with unknown fork
-                                    // status (NULL) never receive profile repo secret names;
-                                    // only a known same-repo PR or non-PR job may receive them.
-                                    let profile_secrets_allowed: bool = kind != "pr"
-                                        || raw_pr_from_fork == Option.Some { value: false }
-                                    if profile_secrets_allowed {
+                                    // An untrusted PR job keeps the default-branch profile but
+                                    // gets no secret names and may not write the shared cache.
+                                    if !untrusted_pr {
+                                        env_trusted = true
+                                        env_cache_key = raw_env_cache_key.clone()
                                         env_secret_refs = normalized_env_refs.clone()
-                                    } else {
-                                        env_secret_refs = Vec.new<str>()
                                     }
                                     env_profile_id = match raw_env_profile_id.clone() {
                                         Option.Some { value: pid } => if mill.worker_job.bounded_visible(pid.clone(), 200u64) {

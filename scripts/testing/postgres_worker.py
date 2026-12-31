@@ -633,6 +633,8 @@ def main() -> int:
         environment_name: str | None = None,
         chain: list[tuple[str, str]] | None = None,
         insert_chain: bool = True,
+        from_fork: bool | None = None,
+        from_fork_head_sha: str | None = None,
     ) -> None:
         provider_sql = "NULL" if provider is None else f"'{provider}'"
         model_sql = "NULL" if model is None else f"'{model}'"
@@ -643,14 +645,17 @@ def main() -> int:
         max_time_sql = "NULL" if max_time_seconds is None else f"{max_time_seconds}"
         budget_sql = "NULL" if budget_reserve_micro_usd is None else f"{budget_reserve_micro_usd}"
         env_sql = "NULL" if environment_name is None else f"'{environment_name}'"
+        fork_sql = "NULL" if from_fork is None else ("true" if from_fork else "false")
+        fork_head_sql = "NULL" if from_fork is None else f"'{from_fork_head_sha or head_sha}'"
         run_sql(
             "INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage, "
             "state, priority, hold, provider, model, slot_weight, queued_at, head_sha, release_version, "
-            "max_tokens, max_time_seconds, budget_reserve_micro_usd, environment_name) VALUES "
+            "max_tokens, max_time_seconds, budget_reserve_micro_usd, environment_name, "
+            "pr_from_fork, pr_from_fork_head_sha) VALUES "
             f"('{job_id}', '{workspace}', '{project}', '{repo}', 'key:{job_id}', '{kind}', {number_sql}, '{stage}', "
             f"'{state}', '{priority}', {'true' if hold else 'false'}, {provider_sql}, {model_sql}, "
             f"{weight}, now() - make_interval(secs => {queued_offset}), {head_sql}, {release_sql}, "
-            f"{max_tokens_sql}, {max_time_sql}, {budget_sql}, {env_sql})"
+            f"{max_tokens_sql}, {max_time_sql}, {budget_sql}, {env_sql}, {fork_sql}, {fork_head_sql})"
         )
         if insert_chain:
             entries = chain
@@ -2266,16 +2271,16 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             )
             run_sql(
                 "INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_id, profile_version, profile_hash, "
-                "profile_source, source_commit, trusted, approval_sha, cache_key, pr_from_fork) "
+                "profile_source, source_commit, trusted, approval_sha, cache_key) "
                 f"VALUES ('ws_b', '{proj_payload}', '{repo_payload}', 'node-ts', 'v7', '{payload_hash}', "
-                f"'default_branch', '{payload_sha}', true, NULL, '{payload_hash}', false); "
+                f"'default_branch', '{payload_sha}', true, NULL, '{payload_hash}'); "
                 "INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name) VALUES "
                 f"('ws_b', '{proj_payload}', '{repo_payload}', 0, 'kms://weft/env-db'), "
                 f"('ws_b', '{proj_payload}', '{repo_payload}', 1, 'secret-ref://repo/build');"
             )
             seed_job(
                 "job_payload", workspace="ws_b", project=proj_payload, repo=repo_payload,
-                kind="pr", number=7, head_sha=payload_sha, stage="reviewer",
+                kind="pr", number=7, head_sha=payload_sha, stage="reviewer", from_fork=False,
                 release_version="2027.1.0", max_tokens=12345, max_time_seconds=900,
                 budget_reserve_micro_usd=777, environment_name="node-22",
                 provider="stub-provider", model="stub-model",
@@ -2380,22 +2385,23 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 (head_err.stderr or "").strip()[:120],
             )
 
-            # 4. Old protocol v2 (and v1) is rejected as unsupported_version (close 1002) before SQL.
-            epoch_mal_before = scalar("SELECT connection_epoch FROM server WHERE id = 'srv_mal';")
-            st_v2, _h_v2, _b_v2, ws_v2, _k_v2 = attempt_handshake(port, "srv_mal", CRED_MAL)
-            v2_code = None
-            v2_err = None
-            if st_v2 == 101 and ws_v2 is not None:
-                ws_v2.send_json({**hello_payload("worker-v2"), "v": 2})
-                v2_err = ws_v2.recv_json(2.0)
-                v2_code = ws_v2.recv_until_close(2.0)
-                ws_v2.close()
-            record(
-                st_v2 == 101 and v2_code == 1002 and v2_err is None
-                and scalar("SELECT connection_epoch FROM server WHERE id = 'srv_mal';") == epoch_mal_before,
-                "old protocol v2 hello rejected with unsupported_version close 1002 without mutation",
-                f"status={st_v2} code={v2_code} err={v2_err} epoch={epoch_mal_before}",
-            )
+            # 4. Old protocol v2 and v1 are rejected as unsupported_version (close 1002) before SQL.
+            for old_v in (2, 1):
+                epoch_mal_before = scalar("SELECT connection_epoch FROM server WHERE id = 'srv_mal';")
+                st_old, _h_old, _b_old, ws_old, _k_old = attempt_handshake(port, "srv_mal", CRED_MAL)
+                old_code = None
+                old_err = None
+                if st_old == 101 and ws_old is not None:
+                    ws_old.send_json({**hello_payload(f"worker-v{old_v}"), "v": old_v})
+                    old_err = ws_old.recv_json(2.0)
+                    old_code = ws_old.recv_until_close(2.0)
+                    ws_old.close()
+                record(
+                    st_old == 101 and old_code == 1002 and old_err is None
+                    and scalar("SELECT connection_epoch FROM server WHERE id = 'srv_mal';") == epoch_mal_before,
+                    f"old protocol v{old_v} hello rejected with unsupported_version close 1002 without mutation",
+                    f"status={st_old} code={old_code} err={old_err} epoch={epoch_mal_before}",
+                )
 
             # 5. lease_none carries bounded reason empty when no job is queued.
             empty_resp = claim(ws_b1, "worker-bgt1", epoch_b1)
@@ -2922,67 +2928,47 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             )
             complete_granted(ws_ev, "worker-bgt2", epoch_ev, "job_envv3_default")
 
-            # A2. Fork indicator + secret-ref boundary: known same-repo PR gets profile secrets
-            # (including a max-length 256-byte ref name); fork or unknown-origin PR gets none.
+            # A2. Fork status is per job and bound to the head: same-repo, fork, unclassified and
+            # stale-classification PRs are all queued in ONE repo before the first claim, and no
+            # shared row changes between claims. Only the same-repo PR may get profile secrets.
             long_ref = "worker:" + ("b" * 249)
             assert len(long_ref) == 256
             run_sql(
                 "INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name) "
-                f"VALUES ('ws_b', '{proj_ev}', '{repo_ev}', 3, '{long_ref}'); "
-                "UPDATE repo_environment_meta SET pr_from_fork = false "
-                f"WHERE workspace_id = 'ws_b' AND repo_id = '{repo_ev}';"
+                f"VALUES ('ws_b', '{proj_ev}', '{repo_ev}', 3, '{long_ref}');"
             )
             head_pr = "abababababababababababababababababababab"
-            seed_job("job_envv3_pr_same", workspace=w_ev, project=proj_ev, repo=repo_ev,
-                     kind="pr", number=15, head_sha=head_pr, environment_name="node-22",
-                     provider="stub-provider", model="stub-model", budget_reserve_micro_usd=120)
-            g_pr_same = claim(ws_ev, "worker-bgt2", epoch_ev)
-            record(
-                isinstance(g_pr_same, dict) and g_pr_same.get("type") == "lease_granted"
-                and g_pr_same.get("environment_profile_source") == "default_branch"
-                and g_pr_same.get("environment_profile_trusted") is True
-                and g_pr_same.get("environment_secret_refs") == [
-                    "kms://weft/env-db", "secret-ref://repo/build", long_ref, "worker:z/last"],
-                "same-repo PR gets trusted default-branch profile secrets including 256-byte ref name",
-                f"resp={g_pr_same}",
-            )
-            complete_granted(ws_ev, "worker-bgt2", epoch_ev, "job_envv3_pr_same")
-
-            run_sql("UPDATE repo_environment_meta SET pr_from_fork = true "
-                    f"WHERE workspace_id = 'ws_b' AND repo_id = '{repo_ev}';")
-            seed_job("job_envv3_pr_fork", workspace=w_ev, project=proj_ev, repo=repo_ev,
-                     kind="pr", number=16, head_sha=head_pr, environment_name="node-22",
-                     provider="stub-provider", model="stub-model", budget_reserve_micro_usd=120)
-            g_pr_fork = claim(ws_ev, "worker-bgt2", epoch_ev)
-            fork_wire = json.dumps(g_pr_fork)
-            record(
-                isinstance(g_pr_fork, dict) and g_pr_fork.get("type") == "lease_granted"
-                and g_pr_fork.get("environment_profile_source") == "default_branch"
-                and g_pr_fork.get("environment_profile_trusted") is True
-                and g_pr_fork.get("environment_secret_refs") == []
-                and "kms://weft/env-db" not in fork_wire
-                and long_ref not in fork_wire,
-                "fork PR from trusted default-branch profile gets no profile secret names",
-                f"resp={g_pr_fork}",
-            )
-            complete_granted(ws_ev, "worker-bgt2", epoch_ev, "job_envv3_pr_fork")
-
-            run_sql("UPDATE repo_environment_meta SET pr_from_fork = NULL "
-                    f"WHERE workspace_id = 'ws_b' AND repo_id = '{repo_ev}';")
-            seed_job("job_envv3_pr_unknown", workspace=w_ev, project=proj_ev, repo=repo_ev,
-                     kind="pr", number=17, head_sha=head_pr, environment_name="node-22",
-                     provider="stub-provider", model="stub-model", budget_reserve_micro_usd=120)
-            g_pr_unknown = claim(ws_ev, "worker-bgt2", epoch_ev)
-            record(
-                isinstance(g_pr_unknown, dict) and g_pr_unknown.get("type") == "lease_granted"
-                and g_pr_unknown.get("environment_profile_source") == "default_branch"
-                and g_pr_unknown.get("environment_profile_trusted") is True
-                and g_pr_unknown.get("environment_secret_refs") == []
-                and long_ref not in json.dumps(g_pr_unknown),
-                "PR job with unknown fork status fails closed to no profile secret names",
-                f"resp={g_pr_unknown}",
-            )
-            complete_granted(ws_ev, "worker-bgt2", epoch_ev, "job_envv3_pr_unknown")
+            head_old = "1212121212121212121212121212121212121212"
+            all_refs = ["kms://weft/env-db", "secret-ref://repo/build", long_ref, "worker:z/last"]
+            pr_cases = [
+                ("same", 15, {"from_fork": False},
+                 "same-repo PR gets trusted default-branch profile secrets including 256-byte ref name"),
+                ("fork", 16, {"from_fork": True},
+                 "fork PR in the same repo gets no profile secret names or trust"),
+                ("unknown", 17, {},
+                 "unclassified PR in the same repo fails closed to no profile secret names or trust"),
+                ("stale", 19, {"from_fork": False, "from_fork_head_sha": head_old},
+                 "same-repo classification of an older head does not apply to the new head"),
+            ]
+            for tag, number, fork_kwargs, _label in pr_cases:
+                seed_job(f"job_envv3_pr_{tag}", workspace=w_ev, project=proj_ev, repo=repo_ev,
+                         kind="pr", number=number, head_sha=head_pr, environment_name="node-22",
+                         provider="stub-provider", model="stub-model", budget_reserve_micro_usd=120,
+                         **fork_kwargs)
+            for tag, _number, _fork_kwargs, label in pr_cases:
+                granted = claim(ws_ev, "worker-bgt2", epoch_ev)
+                trusted = tag == "same"
+                record(
+                    isinstance(granted, dict) and granted.get("type") == "lease_granted"
+                    and granted.get("job_id") == f"job_envv3_pr_{tag}"
+                    and granted.get("environment_profile_source") == "default_branch"
+                    and granted.get("environment_profile_trusted") is trusted
+                    and granted.get("environment_secret_refs") == (all_refs if trusted else [])
+                    and (trusted or not any(ref in json.dumps(granted) for ref in all_refs)),
+                    label,
+                    f"resp={granted}",
+                )
+                complete_granted(ws_ev, "worker-bgt2", epoch_ev, f"job_envv3_pr_{tag}")
 
             # B. Trusted PR-head profile bound to the current head: approval sha present, but
             # PR-head profile secret names are empty (no PR-head repo profile secrets).
@@ -2991,50 +2977,56 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             head_eh = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
             run_sql(
                 "INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_id, "
-                "profile_version, profile_hash, profile_source, source_commit, trusted, approval_sha, cache_key, pr_from_fork) "
+                "profile_version, profile_hash, profile_source, source_commit, trusted, approval_sha, cache_key) "
                 f"VALUES ('ws_b', '{proj_eh}', '{repo_eh}', 'node-pr', 'vhead', '{env_v3_hash2}', "
-                f"'pr_head', '{head_eh}', true, '{head_eh}', '{env_v3_hash2}', false); "
+                f"'pr_head', '{head_eh}', true, '{head_eh}', '{env_v3_hash2}'); "
                 "INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name) VALUES "
                 f"('ws_b', '{proj_eh}', '{repo_eh}', 0, 'kms://weft/pr-secret');"
             )
-            seed_job("job_envv3_prhead", workspace=w_eh, project=proj_eh, repo=repo_eh,
-                     kind="pr", number=12, head_sha=head_eh, environment_name="node-22",
-                     provider="stub-provider", model="stub-model", budget_reserve_micro_usd=120)
-            g_eh = claim(ws_ev, "worker-bgt2", epoch_ev)
-            record(
-                isinstance(g_eh, dict) and g_eh.get("type") == "lease_granted"
-                and g_eh.get("environment_profile_version") == "vhead"
-                and g_eh.get("environment_profile_hash") == env_v3_hash2
-                and g_eh.get("environment_profile_source") == "pr_head"
-                and g_eh.get("environment_profile_trusted") is True
-                and g_eh.get("environment_approval_sha") == head_eh
-                and g_eh.get("environment_secret_refs") == []
-                and "kms://weft/pr-secret" not in json.dumps(g_eh),
-                "approved PR-head profile is trusted and gets empty profile secret names",
-                f"resp={g_eh}",
-            )
-            complete_granted(ws_ev, "worker-bgt2", epoch_ev, "job_envv3_prhead")
-
-            # B2. Fork PR with a trusted PR-head approval still falls back to empty profile
-            # (mill.env trust policy treats fork PR head as untrusted; no profile/no secrets).
-            run_sql("UPDATE repo_environment_meta SET pr_from_fork = true "
-                    f"WHERE workspace_id = 'ws_b' AND repo_id = '{repo_eh}';")
-            seed_job("job_envv3_prhead_fork", workspace=w_eh, project=proj_eh, repo=repo_eh,
-                     kind="pr", number=18, head_sha=head_eh, environment_name="node-22",
-                     provider="stub-provider", model="stub-model", budget_reserve_micro_usd=120)
-            g_eh_fork = claim(ws_ev, "worker-bgt2", epoch_ev)
-            record(
-                isinstance(g_eh_fork, dict) and g_eh_fork.get("type") == "lease_granted"
-                and g_eh_fork.get("environment_profile_version") is None
-                and g_eh_fork.get("environment_profile_hash") is None
-                and g_eh_fork.get("environment_profile_source") == ""
-                and g_eh_fork.get("environment_profile_trusted") is False
-                and g_eh_fork.get("environment_approval_sha") is None
-                and g_eh_fork.get("environment_secret_refs") == [],
-                "fork PR with stored PR-head approval falls back to empty untrusted profile",
-                f"resp={g_eh_fork}",
-            )
-            complete_granted(ws_ev, "worker-bgt2", epoch_ev, "job_envv3_prhead_fork")
+            head_eh_old = "3434343434343434343434343434343434343434"
+            eh_cases = [
+                ("same", "pr", 12, {"from_fork": False}, None),
+                ("fork", "pr", 18, {"from_fork": True},
+                 "fork PR with stored PR-head approval falls back to empty untrusted profile"),
+                ("unknown", "pr", 20, {},
+                 "unclassified PR with stored PR-head approval falls back to empty untrusted profile"),
+                ("stale", "pr", 21, {"from_fork": False, "from_fork_head_sha": head_eh_old},
+                 "stale same-repo classification cannot unlock a stored PR-head approval"),
+                ("issue", "issue", 22, {},
+                 "non-PR job never takes a PR-head profile even at the approved SHA"),
+            ]
+            for tag, kind, number, fork_kwargs, _label in eh_cases:
+                seed_job(f"job_envv3_prhead_{tag}", workspace=w_eh, project=proj_eh, repo=repo_eh,
+                         kind=kind, number=number, head_sha=head_eh, environment_name="node-22",
+                         provider="stub-provider", model="stub-model", budget_reserve_micro_usd=120,
+                         **fork_kwargs)
+            for tag, _kind, _number, _fork_kwargs, label in eh_cases:
+                g_eh = claim(ws_ev, "worker-bgt2", epoch_ev)
+                granted = (isinstance(g_eh, dict) and g_eh.get("type") == "lease_granted"
+                           and g_eh.get("job_id") == f"job_envv3_prhead_{tag}"
+                           and g_eh.get("environment_secret_refs") == []
+                           and "kms://weft/pr-secret" not in json.dumps(g_eh))
+                if tag == "same":
+                    record(
+                        granted and g_eh.get("environment_profile_version") == "vhead"
+                        and g_eh.get("environment_profile_hash") == env_v3_hash2
+                        and g_eh.get("environment_profile_source") == "pr_head"
+                        and g_eh.get("environment_profile_trusted") is True
+                        and g_eh.get("environment_approval_sha") == head_eh,
+                        "approved PR-head profile is trusted and gets empty profile secret names",
+                        f"resp={g_eh}",
+                    )
+                else:
+                    record(
+                        granted and g_eh.get("environment_profile_version") is None
+                        and g_eh.get("environment_profile_hash") is None
+                        and g_eh.get("environment_profile_source") == ""
+                        and g_eh.get("environment_profile_trusted") is False
+                        and g_eh.get("environment_approval_sha") is None,
+                        label,
+                        f"resp={g_eh}",
+                    )
+                complete_granted(ws_ev, "worker-bgt2", epoch_ev, f"job_envv3_prhead_{tag}")
 
             # C. Untrusted PR-head profile falls back to empty profile/no profile secrets.
             w_eu, proj_eu, repo_eu = create_fixture("envuntrusted", daily_hard=1000000, monthly_hard=10000000,
@@ -3042,14 +3034,14 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             head_eu = "cccccccccccccccccccccccccccccccccccccccc"
             run_sql(
                 "INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_id, "
-                "profile_version, profile_hash, profile_source, source_commit, trusted, approval_sha, cache_key, pr_from_fork) "
+                "profile_version, profile_hash, profile_source, source_commit, trusted, approval_sha, cache_key) "
                 f"VALUES ('ws_b', '{proj_eu}', '{repo_eu}', 'node-untrusted', 'vbad', '{env_v3_hash}', "
-                f"'pr_head', '{head_eu}', false, NULL, '{env_v3_hash}', false); "
+                f"'pr_head', '{head_eu}', false, NULL, '{env_v3_hash}'); "
                 "INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name) VALUES "
                 f"('ws_b', '{proj_eu}', '{repo_eu}', 0, 'kms://weft/untrusted-secret');"
             )
             seed_job("job_envv3_untrusted", workspace=w_eu, project=proj_eu, repo=repo_eu,
-                     kind="pr", number=13, head_sha=head_eu, environment_name="node-22",
+                     kind="pr", number=13, head_sha=head_eu, environment_name="node-22", from_fork=False,
                      provider="stub-provider", model="stub-model", budget_reserve_micro_usd=120)
             g_eu = claim(ws_ev, "worker-bgt2", epoch_ev)
             record(
@@ -3073,14 +3065,14 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             approval_em = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
             run_sql(
                 "INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_id, "
-                "profile_version, profile_hash, profile_source, source_commit, trusted, approval_sha, cache_key, pr_from_fork) "
+                "profile_version, profile_hash, profile_source, source_commit, trusted, approval_sha, cache_key) "
                 f"VALUES ('ws_b', '{proj_em}', '{repo_em}', 'node-stale', 'vstale', '{env_v3_hash}', "
-                f"'pr_head', '{head_em}', true, '{approval_em}', '{env_v3_hash}', false); "
+                f"'pr_head', '{head_em}', true, '{approval_em}', '{env_v3_hash}'); "
                 "INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name) VALUES "
                 f"('ws_b', '{proj_em}', '{repo_em}', 0, 'kms://weft/stale-secret');"
             )
             seed_job("job_envv3_mismatch", workspace=w_em, project=proj_em, repo=repo_em,
-                     kind="pr", number=14, head_sha=head_em, environment_name="node-22",
+                     kind="pr", number=14, head_sha=head_em, environment_name="node-22", from_fork=False,
                      provider="stub-provider", model="stub-model", budget_reserve_micro_usd=120)
             g_em = claim(ws_ev, "worker-bgt2", epoch_ev)
             record(
@@ -3426,7 +3418,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 "WHERE table_schema = current_schema() AND table_name = 'repo_environment_secret_ref';"
             )
             env_meta_expected = (
-                "approval_sha,cache_key,error_class,last_test_at,last_test_status,metadata,pr_from_fork,"
+                "approval_sha,cache_key,error_class,last_test_at,last_test_status,metadata,"
                 "profile_hash,profile_id,profile_source,profile_version,project_id,repo_id,"
                 "source_commit,trusted,updated_at,workspace_id"
             )
