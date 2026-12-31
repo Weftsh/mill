@@ -1,0 +1,1322 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.worker
+
+// Worker runtime control-plane protocol v1: pure DTOs, strict JSON validation, connection
+// credential digest, environment config validation, lease/session phase state machine and
+// metadata-only log shapes (ADR-0018, TRD-04). No sockets, Postgres or environment reads live
+// here; the gateway is in `src/worker_gateway.blood`, the store in `src/worker_store.blood`
+// and the worker client shim in `src/worker_shim.blood`.
+//
+// Security contract:
+// - The raw worker credential is carried only in the `Authorization: Bearer <credential>`
+//   header and never stored or logged. The server stores only
+//   HMAC-SHA256(WEFT_WORKER_AUTH_SECRET, "weft-worker-connect-v1:" + server_id + ":" + credential)
+//   as 64 lowercase hex characters, computed through the pinned `crypto` package over the
+//   audited `crypto.awslc` backend wired at the root. No hand-written crypto or TLS.
+// - Protocol messages are metadata only: no transcript, diff, log, prompt, frame body or
+//   secret content is a protocol field, stored, or logged.
+// - Every frame is bounded to 64 KiB, capabilities to 256 entries and lease arrays to 64.
+
+pub const PROTOCOL_VERSION: u64 = 1u64
+pub const MAX_MESSAGE_BYTES: u64 = 65536u64
+pub const MAX_CAPABILITIES: u64 = 256u64
+pub const MAX_LEASES_PER_FRAME: u64 = 64u64
+pub const MAX_ID_BYTES: u64 = 128u64
+pub const MAX_VERSION_BYTES: u64 = 128u64
+pub const MAX_IMAGE_BYTES: u64 = 256u64
+pub const MAX_CAPABILITY_NAME: u64 = 200u64
+pub const MAX_CREDENTIAL_BYTES: u64 = 2048u64
+pub const MAX_CORES: u64 = 4096u64
+pub const MAX_MEM_GB: u64 = 1_000_000u64
+pub const MAX_DISK_GB: u64 = 10_000_000u64
+pub const MAX_LEASE_SECONDS: u64 = 604800u64
+pub const DEFAULT_LEASE_SECONDS: u64 = 90u64
+pub const HEARTBEAT_FRESH_SECS: u64 = 90u64
+pub const WORKER_CONNECT_DOMAIN: str = "weft-worker-connect-v1"
+pub const DEFAULT_WS_PORT: u16 = 8788u16
+pub const DEFAULT_MAX_CONNS: u64 = 8u64
+pub const MAX_CONNS_LIMIT: u64 = 64u64
+pub const MIN_AUTH_SECRET_BYTES: u64 = 32u64
+pub const MAX_AUTH_SECRET_BYTES: u64 = 4096u64
+
+/// Bounded error classes accepted in `lease_complete.error_class`. The empty string means no
+/// error class; any other value must be one of the documented names below.
+pub const ERROR_CLASS_NAMES: [str; 8] = [
+    "sandbox_failed",
+    "runtime_error",
+    "environment_failed",
+    "timeout",
+    "cancelled",
+    "provider_error",
+    "budget_exceeded",
+    "unknown",
+]
+
+@derive(Eq, Show, std.Json)
+pub struct Capability {
+    pub kind: str,
+    pub name: str,
+    pub status: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ActiveLeaseRef {
+    pub job_id: str,
+    pub attempt: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Hello {
+    pub v: u64,
+    pub r#type: str,
+    pub worker_id: str,
+    pub worker_version: str,
+    pub opencode_image: str,
+    pub runtime_supported: bool,
+    pub cores: u64,
+    pub mem_gb: u64,
+    pub disk_gb: u64,
+    pub capabilities: Vec<Capability>,
+    pub active_leases: Vec<ActiveLeaseRef>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Heartbeat {
+    pub v: u64,
+    pub r#type: str,
+    pub worker_id: str,
+    pub connection_epoch: u64,
+    pub runtime_supported: bool,
+    pub cores: u64,
+    pub mem_gb: u64,
+    pub disk_gb: u64,
+    pub capabilities: Option<Vec<Capability>>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LeaseClaim {
+    pub v: u64,
+    pub r#type: str,
+    pub worker_id: str,
+    pub connection_epoch: u64,
+    pub lease_seconds: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LeaseAck {
+    pub v: u64,
+    pub r#type: str,
+    pub worker_id: str,
+    pub connection_epoch: u64,
+    pub job_id: str,
+    pub attempt: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LeaseStart {
+    pub v: u64,
+    pub r#type: str,
+    pub worker_id: str,
+    pub connection_epoch: u64,
+    pub job_id: str,
+    pub attempt: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LeaseRenew {
+    pub v: u64,
+    pub r#type: str,
+    pub worker_id: str,
+    pub connection_epoch: u64,
+    pub leases: Vec<ActiveLeaseRef>,
+    pub lease_seconds: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LeaseComplete {
+    pub v: u64,
+    pub r#type: str,
+    pub worker_id: str,
+    pub connection_epoch: u64,
+    pub job_id: str,
+    pub attempt: u64,
+    pub outcome: str,
+    pub error_class: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Envelope {
+    pub v: u64,
+    pub r#type: str,
+}
+
+@derive(Eq, Show)
+pub enum ClientMessage {
+    Hello { hello: Hello },
+    Heartbeat { heartbeat: Heartbeat },
+    LeaseClaim { claim: LeaseClaim },
+    LeaseAck { ack: LeaseAck },
+    LeaseStart { start: LeaseStart },
+    LeaseRenew { renew: LeaseRenew },
+    LeaseComplete { complete: LeaseComplete },
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProtocolError {
+    TooLarge,
+    Malformed,
+    UnsupportedVersion,
+    UnknownType,
+    UnknownField,
+    InvalidField,
+    TooManyCapabilities,
+    TooManyLeases,
+    InvalidCredential,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HelloAck {
+    pub v: u64,
+    pub r#type: str,
+    pub connection_epoch: u64,
+    pub server_status: str,
+    pub resumed: Vec<ActiveLeaseRef>,
+    pub lost: Vec<ActiveLeaseRef>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LeaseGranted {
+    pub v: u64,
+    pub r#type: str,
+    pub job_id: str,
+    pub attempt: u64,
+    pub slot_weight: u64,
+    pub lease_seconds: u64,
+    pub stage: str,
+    pub repo_id: str,
+    pub kind: str,
+    pub number: Option<u64>,
+    pub model: Option<str>,
+    pub provider: Option<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LeaseNone {
+    pub v: u64,
+    pub r#type: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LeaseAcked {
+    pub v: u64,
+    pub r#type: str,
+    pub job_id: str,
+    pub attempt: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LeaseStarted {
+    pub v: u64,
+    pub r#type: str,
+    pub job_id: str,
+    pub attempt: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LeaseRenewed {
+    pub v: u64,
+    pub r#type: str,
+    pub leases: Vec<ActiveLeaseRef>,
+    pub lost: Vec<ActiveLeaseRef>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LeaseCompleted {
+    pub v: u64,
+    pub r#type: str,
+    pub job_id: str,
+    pub attempt: u64,
+    pub outcome: str,
+    pub idempotent: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LeaseLost {
+    pub v: u64,
+    pub r#type: str,
+    pub job_id: str,
+    pub attempt: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HeartbeatAck {
+    pub v: u64,
+    pub r#type: str,
+    pub connection_epoch: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ErrorFrame {
+    pub v: u64,
+    pub r#type: str,
+    pub code: str,
+}
+
+pub fn error_frame(code: str) -> ErrorFrame {
+    ErrorFrame { v: PROTOCOL_VERSION, r#type: "error", code: code.clone() }
+}
+
+pub fn hello_ack(epoch: u64, status: str, resumed: Vec<ActiveLeaseRef>, lost: Vec<ActiveLeaseRef>) -> HelloAck {
+    HelloAck { v: PROTOCOL_VERSION, r#type: "hello_ack", connection_epoch: epoch,
+        server_status: status.clone(), resumed: resumed.clone(), lost: lost.clone() }
+}
+
+pub fn lease_granted(job_id: str, attempt: u64, slot_weight: u64, lease_seconds: u64,
+    stage: str, repo_id: str, kind: str, number: Option<u64>, model: Option<str>, provider: Option<str>) -> LeaseGranted {
+    LeaseGranted { v: PROTOCOL_VERSION, r#type: "lease_granted", job_id: job_id.clone(), attempt, slot_weight,
+        lease_seconds, stage: stage.clone(), repo_id: repo_id.clone(), kind: kind.clone(), number, model: model.clone(), provider: provider.clone() }
+}
+
+pub fn lease_none() -> LeaseNone {
+    LeaseNone { v: PROTOCOL_VERSION, r#type: "lease_none" }
+}
+
+pub fn lease_acked(job_id: str, attempt: u64) -> LeaseAcked {
+    LeaseAcked { v: PROTOCOL_VERSION, r#type: "lease_acked", job_id: job_id.clone(), attempt }
+}
+
+pub fn lease_started(job_id: str, attempt: u64) -> LeaseStarted {
+    LeaseStarted { v: PROTOCOL_VERSION, r#type: "lease_started", job_id: job_id.clone(), attempt }
+}
+
+pub fn lease_renewed(leases: Vec<ActiveLeaseRef>, lost: Vec<ActiveLeaseRef>) -> LeaseRenewed {
+    LeaseRenewed { v: PROTOCOL_VERSION, r#type: "lease_renewed", leases: leases.clone(), lost: lost.clone() }
+}
+
+pub fn lease_completed(job_id: str, attempt: u64, outcome: str, idempotent: bool) -> LeaseCompleted {
+    LeaseCompleted { v: PROTOCOL_VERSION, r#type: "lease_completed", job_id: job_id.clone(), attempt, outcome: outcome.clone(), idempotent }
+}
+
+pub fn lease_lost(job_id: str, attempt: u64) -> LeaseLost {
+    LeaseLost { v: PROTOCOL_VERSION, r#type: "lease_lost", job_id: job_id.clone(), attempt }
+}
+
+pub fn heartbeat_ack(epoch: u64) -> HeartbeatAck {
+    HeartbeatAck { v: PROTOCOL_VERSION, r#type: "heartbeat_ack", connection_epoch: epoch }
+}
+
+pub fn visible_text(value: str, max_len: u64) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > max_len { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+    }
+    true
+}
+
+pub fn bounded_text(value: str, max_len: u64) -> bool {
+    let n: u64 = value.len()
+    if n > max_len { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+    }
+    true
+}
+
+pub fn hex64_ok(value: str) -> bool {
+    if value.len() != 64u64 { return false }
+    for i: u64 in 0u64..64u64 {
+        let b: u8 = value.byte(i)
+        let digit: bool = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !digit { return false }
+    }
+    true
+}
+
+pub fn id_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > MAX_ID_BYTES { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 { return false }
+    }
+    true
+}
+
+pub fn capability_kind_ok(kind: str) -> bool {
+    kind == "provider" || kind == "model" || kind == "environment" || kind == "runtime"
+}
+
+pub fn capability_status_ok(status: str) -> bool {
+    status == "ready" || status == "not_installed" || status == "signed_out"
+        || status == "rate_limited" || status == "unsupported"
+}
+
+pub fn capability_ok(cap: Capability) -> bool {
+    capability_kind_ok(cap.kind) && capability_status_ok(cap.status)
+        && visible_text(cap.name, MAX_CAPABILITY_NAME)
+}
+
+pub fn capabilities_ok(caps: Vec<Capability>) -> bool {
+    if caps.len() > MAX_CAPABILITIES { return false }
+    for cap in caps {
+        if !capability_ok(cap) { return false }
+    }
+    true
+}
+
+pub fn lease_ref_ok(item: ActiveLeaseRef) -> bool {
+    id_ok(item.job_id) && item.attempt >= 1u64
+}
+
+pub fn lease_refs_ok(items: Vec<ActiveLeaseRef>) -> bool {
+    if items.len() > MAX_LEASES_PER_FRAME { return false }
+    for item in items {
+        if !lease_ref_ok(item) { return false }
+    }
+    true
+}
+
+pub fn hardware_ok(cores: u64, mem_gb: u64, disk_gb: u64) -> bool {
+    cores <= MAX_CORES && mem_gb <= MAX_MEM_GB && disk_gb <= MAX_DISK_GB
+}
+
+pub fn error_class_ok(value: str) -> bool {
+    if value.is_empty() { return true }
+    for name in ERROR_CLASS_NAMES {
+        if value == name { return true }
+    }
+    false
+}
+
+pub fn outcome_ok(outcome: str) -> bool {
+    outcome == "succeeded" || outcome == "failed" || outcome == "timed_out"
+        || outcome == "cancelled" || outcome == "environment_failed"
+}
+
+pub fn parse_outcome(outcome: str) -> Option<mill.jobs.JobState> {
+    if outcome == "succeeded" { return Option.Some { value: mill.jobs.JobState.Succeeded } }
+    if outcome == "failed" { return Option.Some { value: mill.jobs.JobState.Failed } }
+    if outcome == "timed_out" { return Option.Some { value: mill.jobs.JobState.TimedOut } }
+    if outcome == "cancelled" { return Option.Some { value: mill.jobs.JobState.Cancelled } }
+    if outcome == "environment_failed" { return Option.Some { value: mill.jobs.JobState.EnvironmentFailed } }
+    Option.None
+}
+
+pub fn lease_seconds_ok(seconds: u64) -> bool {
+    seconds >= 1u64 && seconds <= MAX_LEASE_SECONDS
+}
+
+/// Keyed HMAC-SHA256 digest of one server credential:
+/// `HMAC-SHA256(secret, "weft-worker-connect-v1:" + server_id + ":" + raw_credential)`.
+/// Returns None for a short/invalid secret, malformed server id or empty/oversized credential.
+pub fn connect_digest(secret: str, server_id: str, raw_credential: str) -> Option<str> needs { crypto.Crypto } {
+    if secret.len() < MIN_AUTH_SECRET_BYTES || secret.len() > MAX_AUTH_SECRET_BYTES { return Option.None }
+    if !id_ok(server_id) || !visible_text(raw_credential, MAX_CREDENTIAL_BYTES) { return Option.None }
+    let message: str = "${WORKER_CONNECT_DOMAIN}:${server_id}:${raw_credential}"
+    let key_bytes: [u8] = secret
+    let msg_bytes: [u8] = message
+    let tag: Option<[u8; 32]> = try {
+        Option.Some { value: crypto.hmac.sha256(key_bytes, msg_bytes)? }
+    } catch {
+        crypto.Error.AuthFailed | crypto.Error.InputTooLong | crypto.Error.InvalidKeyLength
+        | crypto.Error.InvalidNonceLength | crypto.Error.InvalidSignatureLength
+        | crypto.Error.InvalidOutputLength | crypto.Error.InvalidParams
+        | crypto.Error.Unsupported | crypto.Error.Backend => Option.None,
+    }
+    match tag {
+        Option.Some { value: digest } => {
+            let bytes: [u8] = digest
+            Option.Some { value: std.enc.hex_str(bytes) }
+        }
+        Option.None => Option.None,
+    }
+}
+
+/// Fixed-work equality for two 64-character lowercase hex digests: visits every byte with
+/// XOR/OR and has no early exit on mismatch (lengths are public 64).
+pub fn digest_eq(candidate: str, expected: str) -> bool {
+    if candidate.len() != 64u64 || expected.len() != 64u64 { return false }
+    let diff: u8 = 0u8
+    for i: u64 in 0u64..64u64 {
+        diff = diff | (candidate.byte(i) ^ expected.byte(i))
+    }
+    diff == 0u8
+}
+
+/// Extracts the raw credential from an `Authorization: Bearer <credential>` header value.
+/// Only the exact bearer scheme is accepted; extra whitespace, control bytes or oversize
+/// values are rejected. The returned string is for transient digest computation only.
+pub fn bearer_credential(header: Option<str>) -> Option<str> {
+    match header {
+        Option.Some { value } => {
+            if !value.starts_with("Bearer ") { return Option.None }
+            let token: str = value[7u64..].clone()
+            if !visible_text(token, MAX_CREDENTIAL_BYTES) { return Option.None }
+            if token.contains(" ") || token.contains("\t") { return Option.None }
+            Option.Some { value: token }
+        }
+        Option.None => Option.None,
+    }
+}
+
+pub fn server_id_header(header: Option<str>) -> Option<str> {
+    match header {
+        Option.Some { value } => if id_ok(value.clone()) { Option.Some { value: value.clone() } } else { Option.None },
+        Option.None => Option.None,
+    }
+}
+
+@derive(Eq)
+pub struct GatewayRawEnv {
+    pub database_url: Option<str>,
+    pub database_schema: Option<str>,
+    pub ws_port: Option<str>,
+    pub max_conns: Option<str>,
+    pub auth_secret: Option<str>,
+    pub dev_local: Option<str>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum GatewayConfigError {
+    MissingDatabaseUrl,
+    InvalidDatabaseUrl,
+    NonLoopbackDatabase,
+    InvalidDatabaseSchema,
+    InvalidPort,
+    InvalidMaxConns,
+    MissingAuthSecret,
+    InvalidAuthSecret,
+    InvalidProductionTls,
+}
+
+/// Validated gateway configuration. Deliberately has no `Show`: includes the HMAC secret and
+/// database URL.
+@derive(Eq)
+pub struct GatewayConfig {
+    pub database_url: str,
+    pub database_schema: Option<str>,
+    pub ws_port: u16,
+    pub max_conns: u64,
+    pub auth_secret: Option<str>,
+    pub dev_local: bool,
+}
+
+priv fn normalize_secret(value: Option<str>) -> Option<str> {
+    match value {
+        Option.Some { value } => if value.trim().is_empty() { Option.None } else { Option.Some { value: value.clone() } },
+        Option.None => Option.None,
+    }
+}
+
+priv fn parse_u64_env(value: str) -> Option<u64> {
+    if value.is_empty() { return Option.None }
+    try {
+        Option.Some { value: std.num.parse_u64(value)? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+}
+
+priv fn find_index_of(text: str, needle: str) -> Option<u64> {
+    try {
+        Option.Some { value: text.find(needle)? }
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+}
+
+priv fn url_host(url: str) -> Option<str> {
+    if url.len() == 0u64 || url.len() > 2048u64 { return Option.None }
+    let scheme_end: u64 = match find_index_of(url, "://") {
+        Option.Some { value } => value,
+        Option.None => return Option.None,
+    }
+    if scheme_end == 0u64 { return Option.None }
+    let rest: str = url[scheme_end + 3u64..].clone()
+    let slash: u64 = match find_index_of(rest.clone(), "/") {
+        Option.Some { value } => value,
+        Option.None => rest.len(),
+    }
+    let authority: str = rest[0u64..slash].clone()
+    let hostport: str = match find_index_of(authority.clone(), "@") {
+        Option.Some { value } => authority[value + 1u64..].clone(),
+        Option.None => authority,
+    }
+    if hostport.is_empty() { return Option.None }
+    let host: str = if hostport.starts_with("[") {
+        match find_index_of(hostport.clone(), "]") {
+            Option.Some { value } => hostport[1u64..value].clone(),
+            Option.None => return Option.None,
+        }
+    } else {
+        match find_index_of(hostport.clone(), ":") {
+            Option.Some { value } => hostport[0u64..value].clone(),
+            Option.None => hostport,
+        }
+    }
+    if host.is_empty() { return Option.None }
+    Option.Some { value: host }
+}
+
+pub fn database_url_loopback(url: str) -> bool {
+    match url_host(url) {
+        Option.Some { value: host } => {
+            std.text.eq_ignore_ascii_case(host, "localhost") || host == "127.0.0.1"
+                || host == "::1"
+        }
+        Option.None => false,
+    }
+}
+
+pub fn database_url_scheme_ok(url: str) -> bool {
+    url.starts_with("postgres://") || url.starts_with("postgresql://")
+}
+
+pub fn parse_gateway_config(move env: GatewayRawEnv) -> Result<GatewayConfig, GatewayConfigError> {
+    let dev_local: bool = match env.dev_local {
+        Option.Some { value } => value == "1",
+        Option.None => false,
+    }
+    let database_url: str = match env.database_url {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: GatewayConfigError.MissingDatabaseUrl },
+    }
+    if !database_url_scheme_ok(database_url.clone()) {
+        return Result.Err { error: GatewayConfigError.InvalidDatabaseUrl }
+    }
+    if !database_url_loopback(database_url.clone()) {
+        return Result.Err { error: GatewayConfigError.NonLoopbackDatabase }
+    }
+    let database_schema: Option<str> = match env.database_schema {
+        Option.Some { value } => {
+            if value.is_empty() || !mill.store.schema_ident_ok(value) {
+                return Result.Err { error: GatewayConfigError.InvalidDatabaseSchema }
+            }
+            Option.Some { value }
+        }
+        Option.None => Option.None,
+    }
+    let ws_port: u16 = match env.ws_port {
+        Option.Some { value } => {
+            let parsed: u64 = match parse_u64_env(value.clone()) {
+                Option.Some { value: p } => p,
+                Option.None => return Result.Err { error: GatewayConfigError.InvalidPort },
+            }
+            if parsed < 1u64 || parsed > 65535u64 {
+                return Result.Err { error: GatewayConfigError.InvalidPort }
+            }
+            parsed.to_u16()
+        }
+        Option.None => DEFAULT_WS_PORT,
+    }
+    let max_conns: u64 = match env.max_conns {
+        Option.Some { value } => {
+            let parsed: u64 = match parse_u64_env(value) {
+                Option.Some { value: p } => p,
+                Option.None => return Result.Err { error: GatewayConfigError.InvalidMaxConns },
+            }
+            if parsed < 1u64 || parsed > MAX_CONNS_LIMIT {
+                return Result.Err { error: GatewayConfigError.InvalidMaxConns }
+            }
+            parsed
+        }
+        Option.None => DEFAULT_MAX_CONNS,
+    }
+    // Missing, empty, whitespace-only or too-short auth secrets fail closed: the gateway
+    // refuses to start rather than accepting unauthenticated worker connections.
+    let secret_opt: Option<str> = normalize_secret(env.auth_secret)
+    let auth_secret: Option<str> = match secret_opt {
+        Option.Some { value } => {
+            if value.len() < MIN_AUTH_SECRET_BYTES || value.len() > MAX_AUTH_SECRET_BYTES {
+                return Result.Err { error: GatewayConfigError.InvalidAuthSecret }
+            }
+            Option.Some { value }
+        }
+        Option.None => return Result.Err { error: GatewayConfigError.MissingAuthSecret },
+    }
+    Result.Ok { value: GatewayConfig {
+        database_url, database_schema, ws_port, max_conns, auth_secret, dev_local,
+    } }
+}
+
+pub fn gateway_config_error_name(error: GatewayConfigError) -> str {
+    match error {
+        GatewayConfigError.MissingDatabaseUrl => "missing_database_url",
+        GatewayConfigError.InvalidDatabaseUrl => "invalid_database_url",
+        GatewayConfigError.NonLoopbackDatabase => "non_loopback_database",
+        GatewayConfigError.InvalidDatabaseSchema => "invalid_database_schema",
+        GatewayConfigError.InvalidPort => "invalid_port",
+        GatewayConfigError.InvalidMaxConns => "invalid_max_conns",
+        GatewayConfigError.MissingAuthSecret => "missing_auth_secret",
+        GatewayConfigError.InvalidAuthSecret => "invalid_auth_secret",
+        GatewayConfigError.InvalidProductionTls => "invalid_production_tls",
+    }
+}
+
+@derive(Eq)
+pub struct WorkerRawEnv {
+    pub url: Option<str>,
+    pub server_id: Option<str>,
+    pub credential: Option<str>,
+    pub credential_file: Option<str>,
+    pub worker_id: Option<str>,
+    pub worker_version: Option<str>,
+    pub opencode_image: Option<str>,
+    pub runtime_supported: Option<str>,
+    pub dev_local: Option<str>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum WorkerConfigError {
+    MissingUrl,
+    InvalidUrl,
+    InsecureNonLoopback,
+    MissingServerId,
+    InvalidServerId,
+    MissingCredential,
+    InvalidCredential,
+    MissingWorkerId,
+    InvalidWorkerId,
+    MissingWorkerVersion,
+    InvalidWorkerVersion,
+    InvalidImage,
+    InvalidDevLocal,
+}
+
+/// Validated worker shim configuration. Deliberately has no `Show`: includes the raw worker
+/// credential and URL.
+@derive(Eq)
+pub struct WorkerConfig {
+    pub url: str,
+    pub server_id: str,
+    pub credential: str,
+    pub worker_id: str,
+    pub worker_version: str,
+    pub opencode_image: str,
+    pub runtime_supported: bool,
+    pub dev_local: bool,
+}
+
+pub fn worker_url_ok(url: str, dev_local: bool) -> bool {
+    if url.len() == 0u64 || url.len() > 1024u64 { return false }
+    for i: u64 in 0u64..url.len() {
+        let b: u8 = url.byte(i)
+        if b <= 0x20u8 || b >= 0x7fu8 { return false }
+    }
+    if url.starts_with("wss://") { return true }
+    if !dev_local { return false }
+    if !url.starts_with("ws://") { return false }
+    match url_host(url) {
+        Option.Some { value: host } => {
+            std.text.eq_ignore_ascii_case(host, "localhost") || host == "127.0.0.1"
+                || host == "::1"
+        }
+        Option.None => false,
+    }
+}
+
+pub fn parse_worker_config(move env: WorkerRawEnv) -> Result<WorkerConfig, WorkerConfigError> {
+    let dev_local: bool = match env.dev_local {
+        Option.Some { value } => if value == "1" { true } else if value == "" || value == "0" { false }
+            else { return Result.Err { error: WorkerConfigError.InvalidDevLocal } },
+        Option.None => false,
+    }
+    let url: str = match env.url {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: WorkerConfigError.MissingUrl },
+    };
+    if !worker_url_ok(url.clone(), dev_local) {
+        if url.starts_with("ws://") { return Result.Err { error: WorkerConfigError.InsecureNonLoopback } }
+        return Result.Err { error: WorkerConfigError.InvalidUrl }
+    }
+    let server_id: str = match env.server_id {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: WorkerConfigError.MissingServerId },
+    }
+    if !id_ok(server_id.clone()) { return Result.Err { error: WorkerConfigError.InvalidServerId } }
+    let credential: str = match env.credential.clone() {
+        Option.Some { value } => value.clone(),
+        Option.None => match env.credential_file.clone() {
+            Option.Some { value } => {
+                if value.len() == 0u64 || value.len() > 1024u64 {
+                    return Result.Err { error: WorkerConfigError.InvalidCredential }
+                }
+                ""
+            }
+            Option.None => return Result.Err { error: WorkerConfigError.MissingCredential },
+        },
+    };
+    let has_cred: bool = match env.credential.clone() { Option.Some { value: _ } => true, Option.None => false }
+    if has_cred && !visible_text(credential.clone(), MAX_CREDENTIAL_BYTES) {
+        return Result.Err { error: WorkerConfigError.InvalidCredential }
+    }
+    let worker_id: str = match env.worker_id {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: WorkerConfigError.MissingWorkerId },
+    };
+    if !id_ok(worker_id.clone()) { return Result.Err { error: WorkerConfigError.InvalidWorkerId } }
+    let worker_version: str = match env.worker_version {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: WorkerConfigError.MissingWorkerVersion },
+    };
+    if !visible_text(worker_version.clone(), MAX_VERSION_BYTES) {
+        return Result.Err { error: WorkerConfigError.InvalidWorkerVersion }
+    }
+    let opencode_image: str = match env.opencode_image {
+        Option.Some { value } => value,
+        Option.None => "",
+    };
+    if !bounded_text(opencode_image.clone(), MAX_IMAGE_BYTES) {
+        return Result.Err { error: WorkerConfigError.InvalidImage }
+    }
+    let runtime_supported: bool = match env.runtime_supported {
+        Option.Some { value } => value == "true" || value == "1",
+        Option.None => false,
+    };
+    Result.Ok { value: WorkerConfig {
+        url, server_id, credential, worker_id, worker_version, opencode_image,
+        runtime_supported, dev_local,
+    } }
+}
+
+pub fn worker_config_error_name(error: WorkerConfigError) -> str {
+    match error {
+        WorkerConfigError.MissingUrl => "missing_url",
+        WorkerConfigError.InvalidUrl => "invalid_url",
+        WorkerConfigError.InsecureNonLoopback => "insecure_non_loopback",
+        WorkerConfigError.MissingServerId => "missing_server_id",
+        WorkerConfigError.InvalidServerId => "invalid_server_id",
+        WorkerConfigError.MissingCredential => "missing_credential",
+        WorkerConfigError.InvalidCredential => "invalid_credential",
+        WorkerConfigError.MissingWorkerId => "missing_worker_id",
+        WorkerConfigError.InvalidWorkerId => "invalid_worker_id",
+        WorkerConfigError.MissingWorkerVersion => "missing_worker_version",
+        WorkerConfigError.InvalidWorkerVersion => "invalid_worker_version",
+        WorkerConfigError.InvalidImage => "invalid_image",
+        WorkerConfigError.InvalidDevLocal => "invalid_dev_local",
+    }
+}
+
+/// Rejects unknown JSON object keys (strict validation) while leaving value validation to the
+/// typed decode. Returns false for malformed JSON or any key outside `allowed`.
+pub fn json_keys_only(text: str, allowed: [str]) -> bool {
+    let bytes: [u8] = text
+    let kind_res: Option<std.json.Kind> = try {
+        Option.Some { value: std.json.Cursor.kind(std.json.Cursor.new(bytes))? }
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    match kind_res {
+        Option.Some { value: std.json.Kind.Object } => (),
+        _ => return false,
+    }
+    let it: std.json.Cursor = std.json.Cursor.new(bytes)
+    loop {
+        let next: Option<std.json.Field> = try { it.next_field()? } catch {
+            std.json.Bad { .. } => return false,
+        }
+        let .Some { value: f } = next else { break }
+        let key: str = try { std.json.Field.key_str(f)? } catch {
+            std.json.Bad { .. } => return false,
+        }
+        let ok: bool = false
+        for candidate in allowed {
+            if key == candidate { ok = true }
+        }
+        if !ok { return false }
+        let skipped: bool = try { std.json.Cursor.skip_value(mut f.value)?; true } catch {
+            std.json.Bad { .. } => false,
+        }
+        if !skipped { return false }
+    }
+    true
+}
+
+priv fn hello_keys() -> Vec<str> {
+    [
+        "v", "type", "worker_id", "worker_version",
+        "opencode_image", "runtime_supported", "cores",
+        "mem_gb", "disk_gb", "capabilities", "active_leases",
+    ].to_vec()
+}
+
+pub fn validate_client_message(msg: ClientMessage) -> Option<ProtocolError> {
+    match msg {
+        ClientMessage.Hello { hello } => validate_hello_payload(hello),
+        ClientMessage.Heartbeat { heartbeat } => validate_heartbeat_payload(heartbeat),
+        ClientMessage.LeaseClaim { claim } => validate_claim_payload(claim),
+        ClientMessage.LeaseAck { ack } => validate_lease_ref_payload(ack.v, ack.r#type, ack.worker_id, ack.connection_epoch, ack.job_id, ack.attempt, "lease_ack"),
+        ClientMessage.LeaseStart { start } => validate_lease_ref_payload(start.v, start.r#type, start.worker_id, start.connection_epoch, start.job_id, start.attempt, "lease_start"),
+        ClientMessage.LeaseComplete { complete } => validate_complete_payload(complete),
+        ClientMessage.LeaseRenew { renew } => {
+            let pre: Option<ProtocolError> = validate_session_fields(renew.v, renew.r#type, renew.worker_id, renew.connection_epoch, "lease_renew")
+            match pre {
+                Option.Some { value: err } => Option.Some { value: err },
+                Option.None => {
+                    if !lease_seconds_ok(renew.lease_seconds) { return Option.Some { value: ProtocolError.InvalidField } }
+                    if renew.leases.len() > MAX_LEASES_PER_FRAME { return Option.Some { value: ProtocolError.TooManyLeases } }
+                    if !lease_refs_ok(renew.leases) { return Option.Some { value: ProtocolError.InvalidField } }
+                    Option.None
+                }
+            }
+        }
+    }
+}
+
+priv fn validate_session_fields(v: u64, msg_type: str, worker_id: str, epoch: u64, expected_type: str) -> Option<ProtocolError> {
+    if v != PROTOCOL_VERSION { return Option.Some { value: ProtocolError.UnsupportedVersion } }
+    if msg_type != expected_type { return Option.Some { value: ProtocolError.InvalidField } }
+    if !id_ok(worker_id) { return Option.Some { value: ProtocolError.InvalidField } }
+    if epoch < 1u64 { return Option.Some { value: ProtocolError.InvalidField } }
+    Option.None
+}
+
+pub fn validate_hello_payload(hello: Hello) -> Option<ProtocolError> {
+    if hello.v != PROTOCOL_VERSION { return Option.Some { value: ProtocolError.UnsupportedVersion } }
+    if hello.r#type != "hello" { return Option.Some { value: ProtocolError.InvalidField } }
+    if !id_ok(hello.worker_id) || !visible_text(hello.worker_version, MAX_VERSION_BYTES) {
+        return Option.Some { value: ProtocolError.InvalidField }
+    }
+    if !bounded_text(hello.opencode_image, MAX_IMAGE_BYTES) { return Option.Some { value: ProtocolError.InvalidField } }
+    if !hardware_ok(hello.cores, hello.mem_gb, hello.disk_gb) { return Option.Some { value: ProtocolError.InvalidField } }
+    if hello.capabilities.len() > MAX_CAPABILITIES { return Option.Some { value: ProtocolError.TooManyCapabilities } }
+    if !capabilities_ok(hello.capabilities) { return Option.Some { value: ProtocolError.InvalidField } }
+    if hello.active_leases.len() > MAX_LEASES_PER_FRAME { return Option.Some { value: ProtocolError.TooManyLeases } }
+    if !lease_refs_ok(hello.active_leases) { return Option.Some { value: ProtocolError.InvalidField } }
+    Option.None
+}
+
+pub fn validate_heartbeat_payload(hb: Heartbeat) -> Option<ProtocolError> {
+    let pre: Option<ProtocolError> = validate_session_fields(hb.v, hb.r#type, hb.worker_id, hb.connection_epoch, "heartbeat")
+    match pre { Option.Some { value: err } => return Option.Some { value: err }, Option.None => () }
+    if !hardware_ok(hb.cores, hb.mem_gb, hb.disk_gb) { return Option.Some { value: ProtocolError.InvalidField } }
+    match hb.capabilities {
+        Option.Some { value: caps } => {
+            if caps.len() > MAX_CAPABILITIES { return Option.Some { value: ProtocolError.TooManyCapabilities } }
+            if !capabilities_ok(caps) { return Option.Some { value: ProtocolError.InvalidField } }
+        }
+        Option.None => (),
+    }
+    Option.None
+}
+
+pub fn validate_claim_payload(claim: LeaseClaim) -> Option<ProtocolError> {
+    let pre: Option<ProtocolError> = validate_session_fields(claim.v, claim.r#type, claim.worker_id, claim.connection_epoch, "lease_claim")
+    match pre { Option.Some { value: err } => return Option.Some { value: err }, Option.None => () }
+    if !lease_seconds_ok(claim.lease_seconds) { return Option.Some { value: ProtocolError.InvalidField } }
+    Option.None
+}
+
+pub fn validate_lease_ref_payload(v: u64, msg_type: str, worker_id: str, epoch: u64,
+    job_id: str, attempt: u64, expected_type: str) -> Option<ProtocolError> {
+    let pre: Option<ProtocolError> = validate_session_fields(v, msg_type, worker_id, epoch, expected_type)
+    match pre { Option.Some { value: err } => return Option.Some { value: err }, Option.None => () }
+    if !id_ok(job_id) || attempt < 1u64 { return Option.Some { value: ProtocolError.InvalidField } }
+    Option.None
+}
+
+pub fn validate_complete_payload(msg: LeaseComplete) -> Option<ProtocolError> {
+    let pre: Option<ProtocolError> = validate_session_fields(msg.v, msg.r#type, msg.worker_id, msg.connection_epoch, "lease_complete")
+    match pre { Option.Some { value: err } => return Option.Some { value: err }, Option.None => () }
+    if !id_ok(msg.job_id) || msg.attempt < 1u64 { return Option.Some { value: ProtocolError.InvalidField } }
+    if !outcome_ok(msg.outcome.clone()) || !error_class_ok(msg.error_class.clone()) {
+        return Option.Some { value: ProtocolError.InvalidField }
+    }
+    Option.None
+}
+
+priv fn decode_typed<T: std.Json>(text: str) -> Option<T> {
+    try {
+        Option.Some { value: std.json.decode<T>(text)? }
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+/// Strictly parses one client protocol text message. Checks byte cap, Rust/JSON shape, the
+/// version/type envelope, unknown top-level keys, bounded enums/arrays and required fields.
+pub fn parse_client_message(text: str) -> Result<ClientMessage, ProtocolError> {
+    if text.len() > MAX_MESSAGE_BYTES { return Result.Err { error: ProtocolError.TooLarge } }
+    let env: Envelope = match decode_typed<Envelope>(text.clone()) {
+        Option.Some { value: e } => e,
+        Option.None => return Result.Err { error: ProtocolError.Malformed },
+    };
+    if env.v != PROTOCOL_VERSION { return Result.Err { error: ProtocolError.UnsupportedVersion } }
+    if env.r#type == "hello" {
+        if !json_keys_only(text, hello_keys()) { return Result.Err { error: ProtocolError.UnknownField } }
+        let hello: Hello = match decode_typed<Hello>(text) {
+            Option.Some { value: m } => m,
+            Option.None => return Result.Err { error: ProtocolError.Malformed },
+        };
+        match validate_hello_payload(hello.clone()) {
+            Option.None => Result.Ok { value: ClientMessage.Hello { hello: hello } },
+            Option.Some { value: e } => Result.Err { error: e },
+        }
+    } else if env.r#type == "heartbeat" {
+        if !json_keys_only(text, ["v", "type", "worker_id", "connection_epoch", "runtime_supported", "cores", "mem_gb", "disk_gb", "capabilities"]) {
+            return Result.Err { error: ProtocolError.UnknownField }
+        }
+        let msg: Heartbeat = match decode_typed<Heartbeat>(text) {
+            Option.Some { value: m } => m,
+            Option.None => return Result.Err { error: ProtocolError.Malformed },
+        };
+        match validate_heartbeat_payload(msg.clone()) {
+            Option.None => Result.Ok { value: ClientMessage.Heartbeat { heartbeat: msg } },
+            Option.Some { value: e } => Result.Err { error: e },
+        }
+    } else if env.r#type == "lease_claim" {
+        if !json_keys_only(text, ["v", "type", "worker_id", "connection_epoch", "lease_seconds"]) {
+            return Result.Err { error: ProtocolError.UnknownField }
+        }
+        let msg: LeaseClaim = match decode_typed<LeaseClaim>(text) {
+            Option.Some { value: m } => m,
+            Option.None => return Result.Err { error: ProtocolError.Malformed },
+        };
+        match validate_claim_payload(msg.clone()) {
+            Option.None => Result.Ok { value: ClientMessage.LeaseClaim { claim: msg } },
+            Option.Some { value: e } => Result.Err { error: e },
+        }
+    } else if env.r#type == "lease_ack" {
+        if !json_keys_only(text, ["v", "type", "worker_id", "connection_epoch", "job_id", "attempt"]) {
+            return Result.Err { error: ProtocolError.UnknownField }
+        }
+        let msg: LeaseAck = match decode_typed<LeaseAck>(text) {
+            Option.Some { value: m } => m,
+            Option.None => return Result.Err { error: ProtocolError.Malformed },
+        };
+        match validate_lease_ref_payload(msg.v, msg.r#type, msg.worker_id, msg.connection_epoch, msg.job_id, msg.attempt, "lease_ack") {
+            Option.None => Result.Ok { value: ClientMessage.LeaseAck { ack: msg } },
+            Option.Some { value: e } => Result.Err { error: e },
+        }
+    } else if env.r#type == "lease_start" {
+        if !json_keys_only(text, ["v", "type", "worker_id", "connection_epoch", "job_id", "attempt"]) {
+            return Result.Err { error: ProtocolError.UnknownField }
+        }
+        let msg: LeaseStart = match decode_typed<LeaseStart>(text) {
+            Option.Some { value: m } => m,
+            Option.None => return Result.Err { error: ProtocolError.Malformed },
+        };
+        match validate_lease_ref_payload(msg.v, msg.r#type, msg.worker_id, msg.connection_epoch, msg.job_id, msg.attempt, "lease_start") {
+            Option.None => Result.Ok { value: ClientMessage.LeaseStart { start: msg } },
+            Option.Some { value: e } => Result.Err { error: e },
+        }
+    } else if env.r#type == "lease_renew" {
+        if !json_keys_only(text, ["v", "type", "worker_id", "connection_epoch", "leases", "lease_seconds"]) {
+            return Result.Err { error: ProtocolError.UnknownField }
+        }
+        let msg: LeaseRenew = match decode_typed<LeaseRenew>(text) {
+            Option.Some { value: m } => m,
+            Option.None => return Result.Err { error: ProtocolError.Malformed },
+        };
+        match validate_client_message(ClientMessage.LeaseRenew { renew: msg.clone() }) {
+            Option.None => Result.Ok { value: ClientMessage.LeaseRenew { renew: msg } },
+            Option.Some { value: e } => Result.Err { error: e },
+        }
+    } else if env.r#type == "lease_complete" {
+        if !json_keys_only(text, ["v", "type", "worker_id", "connection_epoch", "job_id", "attempt", "outcome", "error_class"]) {
+            return Result.Err { error: ProtocolError.UnknownField }
+        }
+        let msg: LeaseComplete = match decode_typed<LeaseComplete>(text) {
+            Option.Some { value: m } => m,
+            Option.None => return Result.Err { error: ProtocolError.Malformed },
+        };
+        match validate_complete_payload(msg.clone()) {
+            Option.None => Result.Ok { value: ClientMessage.LeaseComplete { complete: msg } },
+            Option.Some { value: e } => Result.Err { error: e },
+        }
+    } else {
+        Result.Err { error: ProtocolError.UnknownType }
+    }
+}
+
+pub fn protocol_error_code(error: ProtocolError) -> str {
+    match error {
+        ProtocolError.TooLarge => "message_too_large",
+        ProtocolError.Malformed => "malformed",
+        ProtocolError.UnsupportedVersion => "unsupported_version",
+        ProtocolError.UnknownType => "unknown_type",
+        ProtocolError.UnknownField => "unknown_field",
+        ProtocolError.InvalidField => "invalid_field",
+        ProtocolError.TooManyCapabilities => "too_many_capabilities",
+        ProtocolError.TooManyLeases => "too_many_leases",
+        ProtocolError.InvalidCredential => "invalid_credential",
+    }
+}
+
+pub fn protocol_error_close_code(error: ProtocolError) -> u16 {
+    match error {
+        ProtocolError.TooLarge | ProtocolError.TooManyCapabilities | ProtocolError.TooManyLeases => 1009u16,
+        ProtocolError.Malformed | ProtocolError.UnknownField | ProtocolError.InvalidField
+        | ProtocolError.UnsupportedVersion | ProtocolError.UnknownType | ProtocolError.InvalidCredential => 1002u16,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure worker session lease phase state machine
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum SessionPhase {
+    AwaitingHello,
+    Ready,
+    Closed,
+}
+
+@derive(Copy, Eq, Show)
+pub enum LeasePhase {
+    Granted,
+    Acked,
+    Started,
+}
+
+@derive(Eq, Show)
+pub struct LeaseState {
+    pub job_id: str,
+    pub attempt: u64,
+    pub phase: LeasePhase,
+    pub slot_weight: u64,
+    pub deadline_secs: u64,
+}
+
+@derive(Eq, Show)
+pub struct WorkerSession {
+    pub phase: SessionPhase,
+    pub worker_id: str,
+    pub connection_epoch: u64,
+    pub runtime_supported: bool,
+    pub draining: bool,
+    pub last_heartbeat_at: u64,
+    pub leases: Map<str, LeaseState>,
+}
+
+priv fn new_session() -> WorkerSession {
+    WorkerSession {
+        phase: SessionPhase.AwaitingHello,
+        worker_id: "",
+        connection_epoch: 0u64,
+        runtime_supported: false,
+        draining: false,
+        last_heartbeat_at: 0u64,
+        leases: Map.new<str, LeaseState>(),
+    }
+}
+
+priv fn lease_key(job_id: str, attempt: u64) -> str {
+    "${job_id}:${attempt}"
+}
+
+/// hello transitions AwaitingHello -> Ready on a fresh (non-stale) server epoch; an existing
+/// Ready session cannot re-hello without a new connection epoch.
+priv fn session_hello(mut s: WorkerSession, worker_id: str, runtime_supported: bool, epoch: u64, now: u64) -> bool {
+    if !(s.phase is SessionPhase.AwaitingHello) || epoch == 0u64 || !id_ok(worker_id) { return false }
+    s.phase = SessionPhase.Ready
+    s.worker_id = worker_id.clone()
+    s.connection_epoch = epoch
+    s.runtime_supported = runtime_supported
+    s.draining = false
+    s.last_heartbeat_at = now
+    s.leases = Map.new<str, LeaseState>()
+    true
+}
+
+priv fn session_hello_resume(mut s: WorkerSession, worker_id: str, runtime_supported: bool, epoch: u64, now: u64,
+    active: Vec<ActiveLeaseRef>) -> bool {
+    if !(s.phase is SessionPhase.AwaitingHello) || epoch == 0u64 || !id_ok(worker_id) || !lease_refs_ok(active) { return false }
+    s.phase = SessionPhase.Ready
+    s.worker_id = worker_id.clone()
+    s.connection_epoch = epoch
+    s.runtime_supported = runtime_supported
+    s.draining = false
+    s.last_heartbeat_at = now
+    s.leases = Map.new<str, LeaseState>()
+    for ref in active {
+        s.leases.insert(lease_key(ref.job_id.clone(), ref.attempt), LeaseState {
+            job_id: ref.job_id.clone(), attempt: ref.attempt, phase: LeasePhase.Acked,
+            slot_weight: 1u64, deadline_secs: 0u64,
+        })
+    }
+    true
+}
+
+priv fn session_epoch_matches(s: WorkerSession, epoch: u64) -> bool {
+    (s.phase is SessionPhase.Ready) && s.connection_epoch == epoch && epoch >= 1u64
+}
+
+priv fn session_heartbeat(mut s: WorkerSession, epoch: u64, runtime_supported: bool, now: u64) -> bool {
+    if !session_epoch_matches(s.clone(), epoch) { return false }
+    s.runtime_supported = runtime_supported
+    s.last_heartbeat_at = now
+    true
+}
+
+priv fn heartbeat_fresh(last_heartbeat_at: u64, now: u64) -> bool {
+    now >= last_heartbeat_at && now - last_heartbeat_at <= HEARTBEAT_FRESH_SECS
+}
+
+/// Claim is allowed only in Ready state, at the session's live epoch, when the server reports
+/// runtime support, is not draining, and the heartbeat is fresh (<=90s). Mirrors the control
+/// plane's server-side gate in `worker_store.claim_job`.
+priv fn session_can_claim(s: WorkerSession, epoch: u64, now: u64) -> bool {
+    session_epoch_matches(s.clone(), epoch) && s.runtime_supported && !s.draining
+        && heartbeat_fresh(s.last_heartbeat_at, now)
+}
+
+/// Slot admission mirroring `mill.slots.can_lease`: positive weight must fit in free slots.
+pub fn claim_fits(total_slots: u64, leased_slots: u64, slot_weight: u64) -> bool {
+    mill.slots.can_lease(total_slots, leased_slots, slot_weight)
+}
+
+priv fn session_grant(mut s: WorkerSession, job_id: str, attempt: u64, slot_weight: u64, lease_seconds: u64, now: u64) -> bool {
+    if !(s.phase is SessionPhase.Ready) || !id_ok(job_id) || attempt < 1u64 { return false }
+    if !lease_seconds_ok(lease_seconds) || slot_weight < 1u64 || slot_weight > 1024u64 { return false }
+    let key: str = lease_key(job_id.clone(), attempt)
+    if s.leases.contains(key) { return false }
+    s.leases.insert(key, LeaseState {
+        job_id: job_id.clone(), attempt: attempt, phase: LeasePhase.Granted,
+        slot_weight: slot_weight, deadline_secs: now + lease_seconds,
+    })
+    true
+}
+
+priv fn session_ack(mut s: WorkerSession, job_id: str, attempt: u64, now: u64, lease_seconds: u64) -> bool {
+    let key: str = lease_key(job_id, attempt)
+    match s.leases.lookup(key.clone()) {
+        Option.Some { value: lease } => {
+            if !(lease.phase is LeasePhase.Granted) { return false }
+            if lease.deadline_secs < now { return false }
+            s.leases.insert(key, LeaseState {
+                job_id: lease.job_id.clone(), attempt: lease.attempt, phase: LeasePhase.Acked,
+                slot_weight: lease.slot_weight, deadline_secs: now + lease_seconds,
+            })
+            true
+        }
+        Option.None => false,
+    }
+}
+
+/// Prepare is permitted only after the server acked the granted lease.
+priv fn session_prepare_allowed(s: WorkerSession, job_id: str, attempt: u64) -> bool {
+    match s.leases.lookup(lease_key(job_id, attempt)) {
+        Option.Some { value: lease } => lease.phase is LeasePhase.Acked,
+        Option.None => false,
+    }
+}
+
+/// Start is permitted only after the lease was acked and the local runtime prepared it
+/// (the caller invokes only after prepare succeeds).
+priv fn session_start(mut s: WorkerSession, job_id: str, attempt: u64, now: u64) -> bool {
+    let key: str = lease_key(job_id, attempt)
+    match s.leases.lookup(key.clone()) {
+        Option.Some { value: lease } => {
+            if !(lease.phase is LeasePhase.Acked) { return false }
+            if lease.deadline_secs < now { return false }
+            s.leases.insert(key, LeaseState {
+                job_id: lease.job_id.clone(), attempt: lease.attempt, phase: LeasePhase.Started,
+                slot_weight: lease.slot_weight, deadline_secs: lease.deadline_secs,
+            })
+            true
+        }
+        Option.None => false,
+    }
+}
+
+priv fn session_renew(mut s: WorkerSession, job_id: str, attempt: u64, now: u64, lease_seconds: u64) -> bool {
+    let key: str = lease_key(job_id, attempt)
+    match s.leases.lookup(key.clone()) {
+        Option.Some { value: lease } => {
+            if lease.phase is LeasePhase.Granted || lease.deadline_secs < now { return false }
+            s.leases.insert(key, LeaseState {
+                job_id: lease.job_id.clone(), attempt: lease.attempt, phase: lease.phase,
+                slot_weight: lease.slot_weight, deadline_secs: now + lease_seconds,
+            })
+            true
+        }
+        Option.None => false,
+    }
+}
+
+priv fn session_complete(mut s: WorkerSession, job_id: str, attempt: u64, now: u64) -> bool {
+    let key: str = lease_key(job_id, attempt)
+    match s.leases.lookup(key.clone()) {
+        Option.Some { value: lease } => {
+            s.leases.remove(key)
+            true
+        }
+        Option.None => false,
+    }
+}
+
+/// Marks a lease lost/aborted (server lease_lost, expiry self-fence or disconnect) and removes
+/// it from the active map.
+priv fn session_lost(mut s: WorkerSession, job_id: str, attempt: u64) -> bool {
+    let key: str = lease_key(job_id, attempt)
+    match s.leases.remove(key) {
+        Option.Some { value: _ } => true,
+        Option.None => false,
+    }
+}
+
+/// A stale connection epoch aborts all local leases and requires a fresh hello.
+priv fn session_stale_epoch(mut s: WorkerSession, epoch: u64) -> bool {
+    if epoch == 0u64 || epoch == s.connection_epoch { return false }
+    s.leases = Map.new<str, LeaseState>()
+    s.phase = SessionPhase.AwaitingHello
+    s.connection_epoch = 0u64
+    s.last_heartbeat_at = 0u64
+    true
+}
+
+/// Reconnect validation: local active leases not reported as resumed by the server at the new
+/// epoch are lost; resumed leases must match job id + attempt exactly. Returns the lost list.
+priv fn reconnect_validate(local: Vec<ActiveLeaseRef>, server_resumed: Vec<ActiveLeaseRef>,
+    epoch: u64) -> (Vec<ActiveLeaseRef>, Vec<ActiveLeaseRef>) {
+    let kept: Vec<ActiveLeaseRef> = Vec.new<ActiveLeaseRef>()
+    let lost: Vec<ActiveLeaseRef> = Vec.new<ActiveLeaseRef>()
+    if epoch == 0u64 {
+        for item in local { lost.push(item.clone()) }
+        return (kept, lost)
+    }
+    for item in local {
+        let matched: bool = false
+        for resumed in server_resumed {
+            if resumed.job_id == item.job_id && resumed.attempt == item.attempt { matched = true }
+        }
+        if matched { kept.push(item.clone()) } else { lost.push(item.clone()) }
+    }
+    (kept, lost)
+}
+
+/// Local deadline self-fence: any lease whose local deadline passed returns true so the worker
+/// aborts execution and treats the lease as lost.
+priv fn session_expired(s: WorkerSession, now: u64) -> Vec<ActiveLeaseRef> {
+    let out: Vec<ActiveLeaseRef> = Vec.new<ActiveLeaseRef>()
+    for key in s.leases.keys_view() {
+        match s.leases.lookup(key.clone()) {
+            Option.Some { value: lease } => {
+                if lease.deadline_secs <= now {
+                    out.push(ActiveLeaseRef { job_id: lease.job_id.clone(), attempt: lease.attempt })
+                }
+            }
+            Option.None => (),
+        }
+    }
+    out
+}
+
+/// Metadata-only log line shape: route/status or event/server/result only. Never accepts or
+/// emits a credential, header, request frame, payload, body, transcript or diff.
+pub fn gateway_log(event: str, result: str) -> str {
+    "weft-worker-gateway event=${event} result=${result}"
+}
+
+pub fn gateway_request_log(route: u32, status: u16) -> str {
+    "weft-worker-gateway route=${route} status=${status}"
+}
+
+pub fn session_log(server_id: str, event: str, result: str) -> str {
+    "weft-worker-session server=${server_id} event=${event} result=${result}"
+}

@@ -1,0 +1,1190 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.worker_gateway
+
+// Worker gateway executable (`mill.worker_gateway.main`): loopback HTTP + RFC 6455 WebSocket
+// endpoint for the worker runtime protocol v1 (ADR-0018, TRD-04).
+//
+// It uses `pkg/http` `Exchange` + `serve_exchange_on` for the HTTP listener, `check_head` auth
+// before the upgrade, `Outcome.Upgrade` + `DetachedConn` for the 101 hand-off, and a bounded
+// per-connection WebSocket codec built on `http.ws_decode_frame` / `http.ws_encode_frame`
+// (masked client frames required, text JSON only, max 64 KiB message/frame, ping/pong/close,
+// fragment reassembly, preserved buffered tail). Bounded task workers (`WEFT_WORKER_MAX_CONNS`
+// threads) handle connections concurrently; each protocol operation opens a fresh Postgres
+// connection and transaction. Logs are metadata only: no credentials, headers, frames or
+// bodies. Production TLS terminates at Caddy/nginx/Cloudflare or is wired via audited
+// `tls.awslc` at the root; no disabled-TLS layer is provided here.
+//
+// Caveat: `pkg/http`'s `websocket_accept_key` uses its package-internal SHA-1 helper; this
+// module does not call any crypto primitive directly, and handshake accept computation stays
+// inside the pinned dependency boundary. `Outcome.Upgrade` under the
+// package's TLS reactor currently returns 501; local/dev gateway runs plaintext loopback with
+// TLS termination in front (R-13).
+
+pub const ROUTE_HEALTH: u32 = 0u32
+pub const ROUTE_WS: u32 = 1u32
+pub const MAX_FRAME_BYTES: u64 = 65536u64
+pub const MAX_MESSAGE_BYTES: u64 = 65536u64
+pub const READ_TIMEOUT_MS: u64 = 200u64
+pub const WRITE_TIMEOUT_MS: u64 = 2000u64
+
+@derive(Eq, Show, std.Json)
+pub struct HealthBody {
+    pub status: str,
+    pub service: str,
+    pub metadata_only: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ErrorBody {
+    pub error: str,
+}
+
+pub fn health_body() -> HealthBody {
+    HealthBody { status: "ok", service: "weft-worker-gateway", metadata_only: true }
+}
+
+pub fn metadata_response(move response: http.Response) -> http.Response {
+    response
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+pub fn json_response<T: std.Json>(status: u16, value: T) -> http.Response {
+    metadata_response(http.Response.json<T>(status, value))
+}
+
+pub fn error_response(status: u16, code: str) -> http.Response {
+    json_response(status, ErrorBody { error: code.clone() })
+}
+
+@derive(Eq, Show)
+pub enum WsMessage {
+    NeedMore,
+    Text { text: str },
+    Ping { payload: Vec<u8> },
+    Pong { payload: Vec<u8> },
+    Close { code: u16 },
+    Fail { code: u16 },
+}
+
+@derive(Eq, Show)
+pub struct WsServerState {
+    pub buf: Vec<u8>,
+    pub fragment_kind: u8,
+    pub fragment: Vec<u8>,
+}
+
+pub fn ws_state_new(initial: Vec<u8>) -> WsServerState {
+    WsServerState { buf: initial.clone(), fragment_kind: 0u8, fragment: Vec.new<u8>() }
+}
+
+pub fn ws_feed(mut state: WsServerState, data: [u8]) -> () {
+    if data.len() > 0u64 { state.buf.push_bytes(data) }
+}
+
+priv fn close_code_from_payload(payload: [u8]) -> u16 {
+    if payload.len() >= 2u64 {
+        (payload[0].to_u16() << 8u16) | payload[1].to_u16()
+    } else {
+        1000u16
+    }
+}
+
+priv fn consume_prefix(mut state: WsServerState, n: u64) -> () {
+    if n >= state.buf.len() {
+        state.buf.clear()
+        return
+    }
+    let rest: u64 = state.buf.len() - n
+    state.buf.copy_within(0u64, n, rest)
+    state.buf.truncate(rest)
+}
+
+/// Decodes and validates the next RFC 6455 frame/event from the bounded connection buffer.
+/// Client frames must be masked; binary and non-text data frames close with 1003; protocol
+/// violations close with 1002; oversized frames/messages close with 1009.
+pub fn ws_next(mut state: WsServerState) -> WsMessage {
+    let view: [u8] = state.buf.view_of()
+    let decoded: http.WsDecoded = http.ws_decode_frame(view, MAX_FRAME_BYTES)
+    match decoded {
+        http.WsDecoded.Incomplete => WsMessage.NeedMore,
+        http.WsDecoded.TooLarge { len: _, max: _ } => WsMessage.Fail { code: 1009u16 },
+        http.WsDecoded.Malformed => WsMessage.Fail { code: 1002u16 },
+        http.WsDecoded.Frame { frame, consumed } => {
+            if !frame.masked {
+                consume_prefix(mut state, consumed)
+                return WsMessage.Fail { code: 1002u16 }
+            }
+            let opcode: u8 = frame.opcode
+            let fin: bool = frame.fin
+            let payload: Vec<u8> = frame.payload
+            consume_prefix(mut state, consumed)
+            if opcode == http.WS_OPCODE_PING {
+                return WsMessage.Ping { payload: payload }
+            }
+            if opcode == http.WS_OPCODE_PONG {
+                return WsMessage.Pong { payload: payload }
+            }
+            if opcode == http.WS_OPCODE_CLOSE {
+                return WsMessage.Close { code: close_code_from_payload(payload.view_of()) }
+            }
+            if opcode == http.WS_OPCODE_BINARY {
+                return WsMessage.Fail { code: 1003u16 }
+            }
+            if opcode == http.WS_OPCODE_CONTINUATION {
+                if state.fragment_kind == 0u8 { return WsMessage.Fail { code: 1002u16 } }
+                if payload.len() > MAX_MESSAGE_BYTES - state.fragment.len() {
+                    return WsMessage.Fail { code: 1009u16 }
+                }
+                state.fragment.push_bytes(payload.view_of())
+                if !fin { return WsMessage.NeedMore }
+                let kind: u8 = state.fragment_kind
+                state.fragment_kind = 0u8
+                let full: Vec<u8> = std.mem.replace(mut state.fragment, Vec.new<u8>())
+                if kind == 2u8 { return WsMessage.Fail { code: 1003u16 } }
+                let text: Option<str> = try {
+                    Option.Some { value: std.bytes.to_str(full.view_of())? }
+                } catch {
+                    std.Malformed { .. } => Option.None,
+                }
+                match text {
+                    Option.Some { value: t } => WsMessage.Text { text: t },
+                    Option.None => WsMessage.Fail { code: 1007u16 },
+                }
+            } else if opcode == http.WS_OPCODE_TEXT {
+                if state.fragment_kind != 0u8 { return WsMessage.Fail { code: 1002u16 } }
+                if payload.len() > MAX_MESSAGE_BYTES { return WsMessage.Fail { code: 1009u16 } }
+                if fin {
+                    let text: Option<str> = try {
+                        Option.Some { value: std.bytes.to_str(payload.view_of())? }
+                    } catch {
+                        std.Malformed { .. } => Option.None,
+                    }
+                    match text {
+                        Option.Some { value: t } => WsMessage.Text { text: t },
+                        Option.None => WsMessage.Fail { code: 1007u16 },
+                    }
+                } else {
+                    state.fragment_kind = 1u8
+                    state.fragment = payload
+                    WsMessage.NeedMore
+                }
+            } else {
+                WsMessage.Fail { code: 1002u16 }
+            }
+        }
+    }
+}
+
+pub fn ws_text_frame(text: str) -> std.bytes.Bytes {
+    let bytes: [u8] = text
+    http.ws_encode_frame(true, http.WS_OPCODE_TEXT, bytes, Option.None)
+}
+
+pub fn ws_pong_frame(payload: Vec<u8>) -> std.bytes.Bytes {
+    http.ws_encode_frame(true, http.WS_OPCODE_PONG, payload.view_of(), Option.None)
+}
+
+pub fn ws_close_frame(code: u16) -> std.bytes.Bytes {
+    let payload: [u8; 2] = [(code >> 8u16).to_u8(), code.to_u8()]
+    http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, payload, Option.None)
+}
+
+@derive(Eq, Show)
+pub struct AuthEntry {
+    pub request_id: u64,
+    pub workspace_id: str,
+    pub server_id: str,
+}
+
+@derive(Eq, Show)
+pub struct ConnJob {
+    pub fd: i32,
+    pub buffered: Vec<u8>,
+    pub workspace_id: str,
+    pub server_id: str,
+}
+
+pub struct ConnPoolState {
+    pub jobs: Vec<ConnJob>,
+    pub auth: Vec<AuthEntry>,
+    pub active: u64,
+    pub cap: u64,
+}
+
+pub struct ConnPool {
+    pub inner: std.sync.Shared<std.sync.Mutex<ConnPoolState>>,
+}
+
+pub fn conn_pool_new(cap: u64) -> ConnPool {
+    ConnPool { inner: std.sync.Shared.new_mutex<ConnPoolState>(ConnPoolState {
+        jobs: Vec.new<ConnJob>(), auth: Vec.new<AuthEntry>(), active: 0u64, cap: cap,
+    }) }
+}
+
+pub fn conn_pool_share(pool: ConnPool) -> ConnPool {
+    ConnPool { inner: std.sync.Shared.share<std.sync.Mutex<ConnPoolState>>(pool.inner) }
+}
+
+pub fn conn_pool_release(move pool: ConnPool) {
+    std.sync.Shared.release_mutex_with<ConnPoolState>(move pool.inner, |move st: ConnPoolState| {
+        let _ = st.jobs
+        let _ = st.auth
+    })
+}
+
+pub fn conn_pool_reserve(pool: ConnPool) -> bool {
+    std.sync.Shared.with_mutex<ConnPoolState, bool>(pool.inner, |mut st: ConnPoolState| -> bool {
+        if st.active >= st.cap { false } else { st.active += 1u64; true }
+    })
+}
+
+pub fn conn_pool_cancel(pool: ConnPool) {
+    std.sync.Shared.with_mutex<ConnPoolState, ()>(pool.inner, |mut st: ConnPoolState| {
+        if st.active > 0u64 { st.active -= 1u64 }
+    })
+}
+
+pub fn conn_pool_stash_auth(pool: ConnPool, entry: AuthEntry) {
+    std.sync.Shared.with_mutex<ConnPoolState, ()>(pool.inner, |mut st: ConnPoolState| {
+        st.auth.push(AuthEntry { request_id: entry.request_id,
+            workspace_id: entry.workspace_id.clone(), server_id: entry.server_id.clone() })
+    })
+}
+
+pub fn conn_pool_take_auth(pool: ConnPool, request_id: u64) -> Option<AuthEntry> {
+    std.sync.Shared.with_mutex<ConnPoolState, Option<AuthEntry>>(pool.inner, |mut st: ConnPoolState| -> Option<AuthEntry> {
+        for i in 0u64..st.auth.len() {
+            if st.auth[i].request_id == request_id {
+                let found: AuthEntry = AuthEntry {
+                    request_id: st.auth[i].request_id,
+                    workspace_id: st.auth[i].workspace_id.clone(),
+                    server_id: st.auth[i].server_id.clone(),
+                }
+                let kept: Vec<AuthEntry> = Vec.new<AuthEntry>()
+                for j in 0u64..st.auth.len() {
+                    if j != i {
+                        kept.push(AuthEntry { request_id: st.auth[j].request_id,
+                            workspace_id: st.auth[j].workspace_id.clone(),
+                            server_id: st.auth[j].server_id.clone() })
+                    }
+                }
+                st.auth = kept
+                return Option.Some { value: found }
+            }
+        }
+        Option.None
+    })
+}
+
+pub fn conn_pool_push(pool: ConnPool, move job: ConnJob) {
+    std.sync.Shared.with_mutex<ConnPoolState, ()>(pool.inner, |mut st: ConnPoolState| {
+        st.jobs.push(move job)
+    })
+}
+
+pub fn conn_pool_pop(pool: ConnPool) -> Option<ConnJob> {
+    std.sync.Shared.with_mutex<ConnPoolState, Option<ConnJob>>(pool.inner, |mut st: ConnPoolState| -> Option<ConnJob> {
+        if st.jobs.len() == 0u64 { return Option.None }
+        let picked: Option<ConnJob> = Option.None
+        let kept: Vec<ConnJob> = Vec.new<ConnJob>()
+        for i in 0u64..st.jobs.len() {
+            if i == 0u64 {
+                picked = Option.Some { value: ConnJob {
+                    fd: st.jobs[i].fd, buffered: st.jobs[i].buffered.clone(),
+                    workspace_id: st.jobs[i].workspace_id.clone(), server_id: st.jobs[i].server_id.clone(),
+                } }
+            } else {
+                kept.push(ConnJob {
+                    fd: st.jobs[i].fd, buffered: st.jobs[i].buffered.clone(),
+                    workspace_id: st.jobs[i].workspace_id.clone(), server_id: st.jobs[i].server_id.clone(),
+                })
+            }
+        }
+        st.jobs = kept
+        picked
+    })
+}
+
+pub fn conn_pool_done(pool: ConnPool) {
+    std.sync.Shared.with_mutex<ConnPoolState, ()>(pool.inner, |mut st: ConnPoolState| {
+        if st.active > 0u64 { st.active -= 1u64 }
+    })
+}
+
+@derive(Eq, Show)
+pub enum AuthDecision {
+    Authorized { workspace_id: str },
+    MissingAuth,
+    Forbidden,
+    StoreUnavailable,
+}
+
+pub fn auth_error_response(decision: AuthDecision) -> http.Response {
+    match decision {
+        AuthDecision.MissingAuth => error_response(401u16, "unauthorized"),
+        AuthDecision.Forbidden => error_response(403u16, "forbidden"),
+        AuthDecision.StoreUnavailable => error_response(503u16, "store_unavailable"),
+        AuthDecision.Authorized { .. } => error_response(401u16, "unauthorized"),
+    }
+}
+
+/// Authenticates one worker connection head: requires `X-Weft-Server-Id` and
+/// `Authorization: Bearer <credential>`, resolves the server by id only, and compares the
+/// stored HMAC digest in Blood with fixed-work `digest_eq`. Unknown server, missing digest,
+/// revoked server and wrong credential all return the same generic `Forbidden` (no oracle).
+/// Database failures map to `StoreUnavailable` (503). Never logs any credential or header.
+pub fn authenticate_worker(cfg: mill.worker.GatewayConfig, server_id: Option<str>,
+    authorization: Option<str>) -> AuthDecision needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let .Some { value: sid } = mill.worker.server_id_header(server_id) else {
+        return AuthDecision.MissingAuth
+    }
+    let .Some { value: credential } = mill.worker.bearer_credential(authorization) else {
+        return AuthDecision.MissingAuth
+    }
+    let .Some { value: secret } = cfg.auth_secret.clone() else {
+        return AuthDecision.StoreUnavailable
+    }
+    let .Some { value: candidate } = mill.worker.connect_digest(secret, sid.clone(), credential) else {
+        return AuthDecision.Forbidden
+    }
+    let resolved: Option<Option<mill.worker_store.ServerAuth>> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url.clone())?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let auth: Option<mill.worker_store.ServerAuth> = mill.worker_store.resolve_server(mut conn, sid.clone())?
+        Option.Some { value: auth }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    match resolved {
+        Option.None => AuthDecision.StoreUnavailable,
+        Option.Some { value: Option.None } => AuthDecision.Forbidden,
+        Option.Some { value: Option.Some { value: auth } } => {
+            if auth.revoked || auth.status == "removed" { return AuthDecision.Forbidden }
+            match auth.connect_digest {
+                Option.Some { value: stored } => {
+                    if !mill.worker.hex64_ok(stored.clone()) {
+                        return AuthDecision.Forbidden
+                    }
+                    if mill.worker.digest_eq(candidate.clone(), stored) {
+                        AuthDecision.Authorized { workspace_id: auth.workspace_id.clone() }
+                    } else {
+                        AuthDecision.Forbidden
+                    }
+                }
+                Option.None => AuthDecision.Forbidden,
+            }
+        }
+    }
+}
+
+pub fn websocket_handshake_ok(req: http.Request) -> bool {
+    if !req.head.is_upgrade() { return false }
+    match req.head.upgrade_protocol(req.rx.view_of()) {
+        Option.Some { value: protocol } => {
+            if !std.text.eq_ignore_ascii_case(protocol, "websocket") { return false }
+        }
+        Option.None => return false,
+    }
+    match req.header("Sec-WebSocket-Version") {
+        Option.Some { value: v } => if v != "13" { return false },
+        Option.None => return false,
+    }
+    match req.header("Sec-WebSocket-Key") {
+        Option.Some { value: key } => !http.websocket_accept_key(key).is_empty(),
+        Option.None => false,
+    }
+}
+
+pub fn upgrade_head(key: str) -> Option<http.ResponseHead> {
+    let accept: str = http.websocket_accept_key(key)
+    if accept.is_empty() { return Option.None }
+    try {
+        Option.Some { value: http.ResponseHead.new(101u16)
+            .with_header("Upgrade", "websocket")?
+            .with_header("Connection", "Upgrade")?
+            .with_header("Sec-WebSocket-Accept", accept)? }
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => Option.None,
+    }
+}
+
+pub fn conn_pool_has_auth(pool: ConnPool, request_id: u64) -> bool {
+    std.sync.Shared.with_mutex<ConnPoolState, bool>(pool.inner, |mut st: ConnPoolState| -> bool {
+        for entry in st.auth {
+            if entry.request_id == request_id { return true }
+        }
+        false
+    })
+}
+
+pub fn conn_pool_drop_auth(pool: ConnPool, request_id: u64) {
+    std.sync.Shared.with_mutex<ConnPoolState, ()>(pool.inner, |mut st: ConnPoolState| {
+        let kept: Vec<AuthEntry> = Vec.new<AuthEntry>()
+        for entry in st.auth {
+            if entry.request_id != request_id {
+                kept.push(AuthEntry { request_id: entry.request_id,
+                    workspace_id: entry.workspace_id.clone(), server_id: entry.server_id.clone() })
+            }
+        }
+        st.auth = kept
+    })
+}
+
+layer GatewayExchange(cfg: mill.worker.GatewayConfig, pool: ConnPool): http.Exchange needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/healthz", ROUTE_HEALTH)?
+        b.add(http.Method.Get, "/worker/ws", ROUTE_WS, http.RoutePolicy { route_kind: http.RouteKind.Upgrade })?
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if req.route_id() == ROUTE_HEALTH {
+            return http.ExchangeHeadVerdict.ProceedNoContinue
+        }
+        if !websocket_handshake_ok(req) {
+            std.sys.Stdio.eprintln(mill.worker.gateway_request_log(req.route_id(), 400u16))
+            return http.ExchangeHeadVerdict.Reply(error_response(400u16, "bad_request"))
+        }
+        let decision: AuthDecision = authenticate_worker(cfg.clone(),
+            req.header("X-Weft-Server-Id"), req.header("Authorization"))
+        match decision {
+            AuthDecision.Authorized { workspace_id } => {
+                let server_id: str = mill.worker.server_id_header(req.header("X-Weft-Server-Id")) ?? ""
+                conn_pool_stash_auth(pool, AuthEntry {
+                    request_id: meta.request_id, workspace_id: workspace_id.clone(), server_id: server_id.clone(),
+                })
+                http.ExchangeHeadVerdict.ProceedNoContinue
+            }
+            AuthDecision.MissingAuth | AuthDecision.Forbidden | AuthDecision.StoreUnavailable => {
+                let response: http.Response = auth_error_response(decision)
+                std.sys.Stdio.eprintln(mill.worker.gateway_request_log(req.route_id(), response.status))
+                http.ExchangeHeadVerdict.Reply(response)
+            }
+        }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.route_id() == ROUTE_HEALTH {
+            let response: http.Response = json_response(200u16, health_body())
+            std.sys.Stdio.eprintln(mill.worker.gateway_request_log(ROUTE_HEALTH, response.status))
+            return http.Outcome.Reply(response)
+        }
+        if !conn_pool_has_auth(pool, meta.request_id) {
+            return http.Outcome.Reply(error_response(401u16, "unauthorized"))
+        }
+        if !conn_pool_reserve(pool) {
+            conn_pool_drop_auth(pool, meta.request_id)
+            return http.Outcome.Reply(error_response(503u16, "too_many_connections"))
+        }
+        let key: Option<str> = req.header("Sec-WebSocket-Key")
+        let .Some { value: k } = key else {
+            conn_pool_cancel(pool)
+            conn_pool_drop_auth(pool, meta.request_id)
+            return http.Outcome.Reply(error_response(400u16, "bad_request"))
+        }
+        match upgrade_head(k) {
+            Option.Some { value: head } => {
+                std.sys.Stdio.eprintln(mill.worker.gateway_request_log(ROUTE_WS, 101u16))
+                http.Outcome.Upgrade { head: head, flight: http.FlightId.new(meta.request_id) }
+            }
+            Option.None => {
+                conn_pool_cancel(pool)
+                conn_pool_drop_auth(pool, meta.request_id)
+                http.Outcome.Reply(error_response(400u16, "bad_request"))
+            }
+        }
+    }
+
+    fn on_upgrade(meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let .Some { value: auth } = conn_pool_take_auth(pool, meta.request_id) else {
+            let (fd, _buf): (std.os.Fd, std.bytes.Bytes) = http.DetachedConn.into_fd(move detached)
+            std.sys.Net.close_quiet(move fd)
+            return Option.None
+        }
+        let (_id, fd_raw, buffered): (http.ConnId, i32, std.bytes.Bytes) = http.DetachedConn.into_raw(move detached)
+        let job: ConnJob = ConnJob {
+            fd: fd_raw, buffered: std.bytes.Bytes.into_vec(move buffered),
+            workspace_id: auth.workspace_id, server_id: auth.server_id,
+        }
+        conn_pool_push(pool, move job)
+        Option.None
+    }
+}
+
+fn map_hello(cfg: mill.worker.GatewayConfig, req: mill.worker_store.HelloRequest) -> Option<mill.worker_store.HelloOutcome> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url.clone())?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        mill.worker_store.start_session(mut conn, req)?
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+}
+
+fn map_heartbeat(cfg: mill.worker.GatewayConfig, req: mill.worker_store.HeartbeatRequest) -> Option<mill.worker_store.HeartbeatOutcome> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url.clone())?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let out: mill.worker_store.HeartbeatOutcome = mill.worker_store.heartbeat(mut conn, req)?
+        Option.Some { value: out }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+}
+
+fn map_claim(cfg: mill.worker.GatewayConfig, req: mill.worker_store.ClaimRequest) -> Option<mill.worker_store.ClaimOutcome> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url.clone())?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let out: mill.worker_store.ClaimOutcome = mill.worker_store.claim_job(mut conn, req)?
+        Option.Some { value: out }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+}
+
+fn map_ack(cfg: mill.worker.GatewayConfig, req: mill.worker_store.LeaseOpRequest) -> Option<mill.worker_store.LeaseOpOutcome> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url.clone())?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        Option.Some { value: mill.worker_store.ack_lease(mut conn, req)? }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+}
+
+fn map_start(cfg: mill.worker.GatewayConfig, req: mill.worker_store.LeaseOpRequest) -> Option<mill.worker_store.LeaseOpOutcome> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url.clone())?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        Option.Some { value: mill.worker_store.start_lease_for_server(mut conn, req)? }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+}
+
+fn map_renew(cfg: mill.worker.GatewayConfig, req: mill.worker_store.RenewRequest) -> Option<mill.worker_store.RenewOutcome> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url.clone())?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        Option.Some { value: mill.worker_store.renew_leases_for_server(mut conn, req)? }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+}
+
+fn map_complete(cfg: mill.worker.GatewayConfig, req: mill.worker_store.CompleteOpRequest) -> Option<mill.worker_store.CompleteOutcome> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url.clone())?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        Option.Some { value: mill.worker_store.complete_lease_for_server(mut conn, req)? }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+}
+
+pub struct ConnCtx {
+    pub workspace_id: str,
+    pub server_id: str,
+    pub worker_id: str,
+    pub connection_epoch: u64,
+    pub hello_done: bool,
+}
+
+pub fn conn_ctx_new(workspace_id: str, server_id: str) -> ConnCtx {
+    ConnCtx { workspace_id: workspace_id.clone(), server_id: server_id.clone(), worker_id: "", connection_epoch: 0u64, hello_done: false }
+}
+
+pub fn encode_json<T: std.Json>(value: T) -> std.bytes.Bytes {
+    let text: str = std.json.encode(value)
+    ws_text_frame(text)
+}
+
+fn send_wire(mut sock: http.Socket, data: [u8]) -> bool needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls,
+} {
+    let dl: u64 = http.read_deadline(std.sys.Clock.now(), WRITE_TIMEOUT_MS)
+    try {
+        sock.write_all(data, dl)?
+        true
+    } catch {
+        std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. }
+        | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. }
+        | tls.Error.Disabled => false,
+    }
+}
+
+fn send_json<T: std.Json>(mut sock: http.Socket, value: T) -> bool needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls,
+} {
+    let frame: std.bytes.Bytes = encode_json(value)
+    send_wire(mut sock, frame.view_of())
+}
+
+fn send_close(mut sock: http.Socket, code: u16) -> () needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls,
+} {
+    let frame: std.bytes.Bytes = ws_close_frame(code)
+    let _ = send_wire(mut sock, frame.view_of())
+}
+
+fn send_error(mut sock: http.Socket, code: str) -> () needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls,
+} {
+    let _ = send_json(mut sock, mill.worker.error_frame(code))
+}
+
+fn session_fields_match(ctx: ConnCtx, worker_id: str, epoch: u64) -> bool {
+    ctx.hello_done && ctx.worker_id == worker_id && ctx.connection_epoch == epoch
+}
+
+/// Handles one client protocol message and sends the metadata-only response(s). Returns
+/// `(ctx, close_code)` where `Some(code)` means a policy violation must close the connection.
+fn dispatch_message(cfg: mill.worker.GatewayConfig, orig: ConnCtx, mut sock: http.Socket,
+    msg: mill.worker.ClientMessage) -> (ConnCtx, Option<u16>) needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls,
+} {
+    let ctx: ConnCtx = ConnCtx {
+        workspace_id: orig.workspace_id.clone(), server_id: orig.server_id.clone(),
+        worker_id: orig.worker_id.clone(), connection_epoch: orig.connection_epoch,
+        hello_done: orig.hello_done,
+    }
+    match msg {
+        mill.worker.ClientMessage.Hello { hello } => {
+            if ctx.hello_done {
+                send_error(mut sock, "already_hello")
+                return (ctx, Option.Some { value: 1008u16 })
+            }
+            let req: mill.worker_store.HelloRequest = mill.worker_store.HelloRequest {
+                workspace_id: ctx.workspace_id.clone(), server_id: ctx.server_id.clone(),
+                worker_id: hello.worker_id.clone(), worker_version: hello.worker_version.clone(),
+                opencode_image: hello.opencode_image.clone(), runtime_supported: hello.runtime_supported,
+                cores: hello.cores, mem_gb: hello.mem_gb, disk_gb: hello.disk_gb,
+                capabilities: hello.capabilities.clone(), active_leases: hello.active_leases.clone(),
+            }
+            match map_hello(cfg.clone(), req) {
+                Option.Some { value: out } => {
+                    let updated: ConnCtx = ConnCtx {
+                        workspace_id: ctx.workspace_id.clone(), server_id: ctx.server_id.clone(),
+                        worker_id: hello.worker_id.clone(), connection_epoch: out.connection_epoch,
+                        hello_done: true,
+                    }
+                    let _ = send_json(mut sock, mill.worker.hello_ack(out.connection_epoch, out.status.clone(), out.resumed.clone(), out.lost.clone()))
+                    (updated, Option.None)
+                }
+                Option.None => {
+                    send_error(mut sock, "hello_rejected")
+                    (ctx, Option.Some { value: 1008u16 })
+                }
+            }
+        }
+        mill.worker.ClientMessage.Heartbeat { heartbeat } => {
+            if !session_fields_match(ctx.clone(), heartbeat.worker_id.clone(), heartbeat.connection_epoch) {
+                send_error(mut sock, "stale_epoch")
+                return (ctx, Option.Some { value: 1008u16 })
+            }
+            let req: mill.worker_store.HeartbeatRequest = mill.worker_store.HeartbeatRequest {
+                workspace_id: ctx.workspace_id.clone(), server_id: ctx.server_id.clone(),
+                worker_id: ctx.worker_id.clone(), connection_epoch: ctx.connection_epoch,
+                runtime_supported: heartbeat.runtime_supported, cores: heartbeat.cores,
+                mem_gb: heartbeat.mem_gb, disk_gb: heartbeat.disk_gb,
+                capabilities: heartbeat.capabilities.clone(),
+            }
+            match map_heartbeat(cfg.clone(), req) {
+                Option.Some { value: out } => match out {
+                    mill.worker_store.HeartbeatOutcome.Accepted => {
+                        let _ = send_json(mut sock, mill.worker.heartbeat_ack(ctx.connection_epoch))
+                        (ctx, Option.None)
+                    }
+                    mill.worker_store.HeartbeatOutcome.StaleEpoch => {
+                        send_error(mut sock, "stale_epoch")
+                        (ctx, Option.Some { value: 1008u16 })
+                    }
+                    mill.worker_store.HeartbeatOutcome.Revoked => {
+                        send_error(mut sock, "revoked")
+                        (ctx, Option.Some { value: 1008u16 })
+                    }
+                    mill.worker_store.HeartbeatOutcome.NotFound => {
+                        send_error(mut sock, "not_found")
+                        (ctx, Option.Some { value: 1008u16 })
+                    }
+                    mill.worker_store.HeartbeatOutcome.Invalid => {
+                        send_error(mut sock, "invalid_field")
+                        (ctx, Option.None)
+                    }
+                },
+                Option.None => {
+                    send_error(mut sock, "store_unavailable")
+                    (ctx, Option.None)
+                }
+            }
+        }
+        mill.worker.ClientMessage.LeaseClaim { claim } => {
+            if !session_fields_match(ctx.clone(), claim.worker_id.clone(), claim.connection_epoch) {
+                send_error(mut sock, "stale_epoch")
+                return (ctx, Option.Some { value: 1008u16 })
+            }
+            let req: mill.worker_store.ClaimRequest = mill.worker_store.ClaimRequest {
+                workspace_id: ctx.workspace_id.clone(), server_id: ctx.server_id.clone(),
+                worker_id: ctx.worker_id.clone(), connection_epoch: ctx.connection_epoch,
+                lease_seconds: claim.lease_seconds,
+            }
+            match map_claim(cfg.clone(), req) {
+                Option.Some { value: out } => match out {
+                    mill.worker_store.ClaimOutcome.Granted { job } => {
+                        let _ = send_json(mut sock, mill.worker.lease_granted(
+                            job.job_id.clone(), job.attempt, job.slot_weight, job.lease_seconds,
+                            job.stage.clone(), job.repo_id.clone(), job.kind.clone(), job.number,
+                            job.model.clone(), job.provider.clone()))
+                        (ctx, Option.None)
+                    }
+                    mill.worker_store.ClaimOutcome.None => {
+                        let _ = send_json(mut sock, mill.worker.lease_none())
+                        (ctx, Option.None)
+                    }
+                    mill.worker_store.ClaimOutcome.NotReady => {
+                        send_error(mut sock, "not_ready")
+                        (ctx, Option.None)
+                    }
+                    mill.worker_store.ClaimOutcome.RuntimeUnsupported => {
+                        let _ = send_json(mut sock, mill.worker.lease_none())
+                        (ctx, Option.None)
+                    }
+                    mill.worker_store.ClaimOutcome.StaleEpoch => {
+                        send_error(mut sock, "stale_epoch")
+                        (ctx, Option.Some { value: 1008u16 })
+                    }
+                    mill.worker_store.ClaimOutcome.Revoked => {
+                        send_error(mut sock, "revoked")
+                        (ctx, Option.Some { value: 1008u16 })
+                    }
+                    mill.worker_store.ClaimOutcome.NotFound => {
+                        send_error(mut sock, "not_found")
+                        (ctx, Option.Some { value: 1008u16 })
+                    }
+                    mill.worker_store.ClaimOutcome.Invalid => {
+                        send_error(mut sock, "invalid_field")
+                        (ctx, Option.None)
+                    }
+                },
+                Option.None => {
+                    send_error(mut sock, "store_unavailable")
+                    (ctx, Option.None)
+                }
+            }
+        }
+        mill.worker.ClientMessage.LeaseAck { ack } => {
+            if !session_fields_match(ctx.clone(), ack.worker_id.clone(), ack.connection_epoch) {
+                send_error(mut sock, "stale_epoch")
+                return (ctx, Option.Some { value: 1008u16 })
+            }
+            let op: mill.worker_store.LeaseOpRequest = mill.worker_store.LeaseOpRequest {
+                workspace_id: ctx.workspace_id.clone(), server_id: ctx.server_id.clone(),
+                worker_id: ctx.worker_id.clone(), connection_epoch: ctx.connection_epoch,
+                job_id: ack.job_id.clone(), attempt: ack.attempt,
+            }
+            match map_ack(cfg.clone(), op) {
+                Option.Some { value: res } => match res {
+                    mill.worker_store.LeaseOpOutcome.Accepted | mill.worker_store.LeaseOpOutcome.Idempotent => {
+                        let _ = send_json(mut sock, mill.worker.lease_acked(ack.job_id.clone(), ack.attempt))
+                        (ctx, Option.None)
+                    }
+                    mill.worker_store.LeaseOpOutcome.Lost => {
+                        let _ = send_json(mut sock, mill.worker.lease_lost(ack.job_id.clone(), ack.attempt))
+                        (ctx, Option.None)
+                    }
+                    mill.worker_store.LeaseOpOutcome.StaleEpoch => {
+                        send_error(mut sock, "stale_epoch")
+                        (ctx, Option.Some { value: 1008u16 })
+                    }
+                    mill.worker_store.LeaseOpOutcome.Revoked => {
+                        send_error(mut sock, "revoked")
+                        (ctx, Option.Some { value: 1008u16 })
+                    }
+                    mill.worker_store.LeaseOpOutcome.NotFound => {
+                        send_error(mut sock, "not_found")
+                        (ctx, Option.Some { value: 1008u16 })
+                    }
+                    mill.worker_store.LeaseOpOutcome.Invalid => {
+                        send_error(mut sock, "invalid_state")
+                        (ctx, Option.None)
+                    }
+                },
+                Option.None => { send_error(mut sock, "store_unavailable"); (ctx, Option.None) }
+            }
+        }
+        mill.worker.ClientMessage.LeaseStart { start } => {
+            if !session_fields_match(ctx.clone(), start.worker_id.clone(), start.connection_epoch) {
+                send_error(mut sock, "stale_epoch")
+                return (ctx, Option.Some { value: 1008u16 })
+            }
+            let op: mill.worker_store.LeaseOpRequest = mill.worker_store.LeaseOpRequest {
+                workspace_id: ctx.workspace_id.clone(), server_id: ctx.server_id.clone(),
+                worker_id: ctx.worker_id.clone(), connection_epoch: ctx.connection_epoch,
+                job_id: start.job_id.clone(), attempt: start.attempt,
+            }
+            match map_start(cfg.clone(), op) {
+                Option.Some { value: res } => match res {
+                    mill.worker_store.LeaseOpOutcome.Accepted | mill.worker_store.LeaseOpOutcome.Idempotent => {
+                        let _ = send_json(mut sock, mill.worker.lease_started(start.job_id.clone(), start.attempt))
+                        (ctx, Option.None)
+                    }
+                    mill.worker_store.LeaseOpOutcome.Lost => {
+                        let _ = send_json(mut sock, mill.worker.lease_lost(start.job_id.clone(), start.attempt))
+                        (ctx, Option.None)
+                    }
+                    mill.worker_store.LeaseOpOutcome.StaleEpoch => {
+                        send_error(mut sock, "stale_epoch")
+                        (ctx, Option.Some { value: 1008u16 })
+                    }
+                    mill.worker_store.LeaseOpOutcome.Revoked => {
+                        send_error(mut sock, "revoked")
+                        (ctx, Option.Some { value: 1008u16 })
+                    }
+                    mill.worker_store.LeaseOpOutcome.NotFound => {
+                        send_error(mut sock, "not_found")
+                        (ctx, Option.Some { value: 1008u16 })
+                    }
+                    mill.worker_store.LeaseOpOutcome.Invalid => {
+                        send_error(mut sock, "invalid_state")
+                        (ctx, Option.None)
+                    }
+                },
+                Option.None => { send_error(mut sock, "store_unavailable"); (ctx, Option.None) }
+            }
+        }
+        mill.worker.ClientMessage.LeaseRenew { renew } => {
+            if !session_fields_match(ctx.clone(), renew.worker_id.clone(), renew.connection_epoch) {
+                send_error(mut sock, "stale_epoch")
+                return (ctx, Option.Some { value: 1008u16 })
+            }
+            let req: mill.worker_store.RenewRequest = mill.worker_store.RenewRequest {
+                workspace_id: ctx.workspace_id.clone(), server_id: ctx.server_id.clone(),
+                worker_id: ctx.worker_id.clone(), connection_epoch: ctx.connection_epoch,
+                lease_seconds: renew.lease_seconds, leases: renew.leases.clone(),
+            }
+            match map_renew(cfg.clone(), req) {
+                Option.Some { value: out } => {
+                    if out.stale_epoch {
+                        send_error(mut sock, "stale_epoch")
+                        return (ctx, Option.Some { value: 1008u16 })
+                    }
+                    if out.revoked {
+                        send_error(mut sock, "revoked")
+                        return (ctx, Option.Some { value: 1008u16 })
+                    }
+                    if out.not_found {
+                        send_error(mut sock, "not_found")
+                        return (ctx, Option.Some { value: 1008u16 })
+                    }
+                    let _ = send_json(mut sock, mill.worker.lease_renewed(out.renewed.clone(), out.lost.clone()))
+                    for item in out.lost {
+                        let _ = send_json(mut sock, mill.worker.lease_lost(item.job_id.clone(), item.attempt))
+                    }
+                    (ctx, Option.None)
+                }
+                Option.None => { send_error(mut sock, "store_unavailable"); (ctx, Option.None) }
+            }
+        }
+        mill.worker.ClientMessage.LeaseComplete { complete } => {
+            if !session_fields_match(ctx.clone(), complete.worker_id.clone(), complete.connection_epoch) {
+                send_error(mut sock, "stale_epoch")
+                return (ctx, Option.Some { value: 1008u16 })
+            }
+            let op: mill.worker_store.LeaseOpRequest = mill.worker_store.LeaseOpRequest {
+                workspace_id: ctx.workspace_id.clone(), server_id: ctx.server_id.clone(),
+                worker_id: ctx.worker_id.clone(), connection_epoch: ctx.connection_epoch,
+                job_id: complete.job_id.clone(), attempt: complete.attempt,
+            }
+            let req: mill.worker_store.CompleteOpRequest = mill.worker_store.CompleteOpRequest {
+                op: op, outcome: complete.outcome.clone(), error_class: complete.error_class.clone(),
+            }
+            match map_complete(cfg.clone(), req) {
+                Option.Some { value: out } => match out.status {
+                    mill.worker_store.LeaseOpOutcome.Accepted | mill.worker_store.LeaseOpOutcome.Idempotent => {
+                        let _ = send_json(mut sock, mill.worker.lease_completed(
+                            complete.job_id.clone(), complete.attempt, out.outcome.clone(), out.idempotent))
+                        (ctx, Option.None)
+                    }
+                    mill.worker_store.LeaseOpOutcome.Lost => {
+                        let _ = send_json(mut sock, mill.worker.lease_lost(complete.job_id.clone(), complete.attempt))
+                        (ctx, Option.None)
+                    }
+                    mill.worker_store.LeaseOpOutcome.StaleEpoch => {
+                        send_error(mut sock, "stale_epoch")
+                        (ctx, Option.Some { value: 1008u16 })
+                    }
+                    mill.worker_store.LeaseOpOutcome.Revoked => {
+                        send_error(mut sock, "revoked")
+                        (ctx, Option.Some { value: 1008u16 })
+                    }
+                    mill.worker_store.LeaseOpOutcome.NotFound => {
+                        send_error(mut sock, "not_found")
+                        (ctx, Option.Some { value: 1008u16 })
+                    }
+                    mill.worker_store.LeaseOpOutcome.Invalid => {
+                        send_error(mut sock, "invalid_state")
+                        (ctx, Option.None)
+                    }
+                },
+                Option.None => { send_error(mut sock, "store_unavailable"); (ctx, Option.None) }
+            }
+        }
+    }
+}
+
+pub enum ReadResult {
+    Got { n: u64 },
+    Timeout,
+    EndedOrError,
+}
+
+fn read_socket(mut sock: http.Socket, mut into: std.bytes.Bytes, deadline: u64) -> ReadResult needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls,
+} {
+    try {
+        let n: u64 = sock.read(mut into, 16384u64, deadline)?
+        if n == 0u64 { ReadResult.EndedOrError } else { ReadResult.Got { n: n } }
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            std.sys.IoKind.TimedOut => ReadResult.Timeout,
+            _ => ReadResult.EndedOrError,
+        },
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. }
+        | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => ReadResult.EndedOrError,
+    }
+}
+
+fn handle_connection(cfg: mill.worker.GatewayConfig, job: ConnJob) needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls,
+} {
+    let fd: std.os.Fd = std.os.from_raw(job.fd)
+    let sock_opt: Option<http.Socket> = try {
+        Option.Some { value: http.Socket.from_fd(move fd)? }
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let .Some { value: sock } = sock_opt else { return }
+    defer sock.close()
+    let mut_state: WsServerState = ws_state_new(job.buffered.clone())
+    let mut_ctx: ConnCtx = conn_ctx_new(job.workspace_id.clone(), job.server_id.clone())
+    if job.buffered.len() > 0u64 {
+        // Preserved buffered bytes are consumed by the first ws_next call below.
+    }
+    std.sys.Stdio.eprintln(mill.worker.session_log(job.server_id.clone(), "connection", "open"))
+    let running: bool = true
+    while running {
+        let drained: bool = false
+        while !drained {
+            let action: WsMessage = ws_next(mut mut_state)
+            match action {
+                WsMessage.NeedMore => drained = true,
+                WsMessage.Ping { payload } => {
+                    let frame: std.bytes.Bytes = ws_pong_frame(payload)
+                    let _ = send_wire(mut sock, frame.view_of())
+                }
+                WsMessage.Pong { payload: _ } => (),
+                WsMessage.Close { code } => {
+                    send_close(mut sock, code)
+                    drained = true
+                    // stop outer loop via running flag
+                    return
+                }
+                WsMessage.Fail { code } => {
+                    send_close(mut sock, code)
+                    return
+                }
+                WsMessage.Text { text } => {
+                    match mill.worker.parse_client_message(text) {
+                        Result.Err { error: e } => {
+                            let code: u16 = mill.worker.protocol_error_close_code(e)
+                            send_close(mut sock, code)
+                            return
+                        }
+                        Result.Ok { value: msg } => {
+                            let (next_ctx, close_opt): (ConnCtx, Option<u16>) = dispatch_message(
+                                cfg, mut_ctx, mut sock, msg)
+                            mut_ctx = next_ctx
+                            match close_opt {
+                                Option.Some { value: code } => {
+                                    send_close(mut sock, code)
+                                    return
+                                }
+                                Option.None => (),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let dl: u64 = http.read_deadline(std.sys.Clock.now(), READ_TIMEOUT_MS)
+        match read_socket(mut sock, mut chunk, dl) {
+            ReadResult.Got { n: _ } => ws_feed(mut mut_state, chunk.view_of()),
+            ReadResult.Timeout => (),
+            ReadResult.EndedOrError => {
+                let _ = running
+                return
+            }
+        }
+    }
+}
+
+fn conn_worker(cfg: mill.worker.GatewayConfig, pool: ConnPool) needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls, std.tasks.Tasks,
+} {
+    while !std.tasks.scope_cancelled() {
+        match conn_pool_pop(pool) {
+            Option.Some { value: job } => {
+                handle_connection(cfg, job)
+                conn_pool_done(pool)
+            }
+            Option.None => {
+                try {
+                    std.tasks.sleep(std.time.millis(5i64))?
+                } catch {
+                    std.tasks.Cancelled { .. } => {
+                        std.sys.Stdio.eprintln(mill.worker.gateway_log("worker", "cancelled"))
+                    },
+                }
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll,
+    std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals,
+} {
+    let raw: mill.worker.GatewayRawEnv = mill.worker.GatewayRawEnv {
+        database_url: std.sys.Env.var("WEFT_DATABASE_URL"),
+        database_schema: std.sys.Env.var("WEFT_DATABASE_SCHEMA"),
+        ws_port: std.sys.Env.var("WEFT_WORKER_WS_PORT"),
+        max_conns: std.sys.Env.var("WEFT_WORKER_MAX_CONNS"),
+        auth_secret: std.sys.Env.var("WEFT_WORKER_AUTH_SECRET"),
+        dev_local: std.sys.Env.var("WEFT_DEV_LOCAL"),
+    }
+    let cfg: mill.worker.GatewayConfig = match mill.worker.parse_gateway_config(raw) {
+        Result.Ok { value } => value,
+        Result.Err { error: e } => {
+            std.sys.Stdio.eprintln("weft-worker-gateway config error: ${mill.worker.gateway_config_error_name(e)}")
+            return 1u8
+        }
+    }
+    std.sys.Stdio.eprintln("weft-worker-gateway listening on http://127.0.0.1:${cfg.ws_port}")
+    let pool: ConnPool = conn_pool_new(cfg.max_conns)
+    let worker_pool: ConnPool = conn_pool_share(pool)
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        tls.awslc.Sys, tls.awslc.Live,
+        http.DnsLookup,
+        http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None,
+        GatewayExchange(cfg.clone(), pool),
+    } {
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _i in 0u64..cfg.max_conns {
+                let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    conn_worker(cfg, worker_pool)
+                }
+                tasks.push_linear(move t)
+            }
+            try {
+                let listener: std.os.Fd = http.listen(cfg.ws_port)?
+                defer { std.sys.Net.close(move listener) ?? () }
+                let options: http.ServeOptions = http.ServeOptions {}
+                http.serve_exchange_on(listener, options)?
+            } catch {
+                _ => {
+                    std.sys.Stdio.eprintln(mill.worker.gateway_log("serve", "error"))
+                },
+            }
+            for t in move tasks {
+                std.tasks.Task.join_ok<()>(move t)
+            }
+        }
+    }
+    conn_pool_release(worker_pool)
+    conn_pool_release(pool)
+    0u8
+}

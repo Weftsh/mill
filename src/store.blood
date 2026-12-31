@@ -31,6 +31,8 @@ pub const SQL_COMPLETE_JOB: str = "UPDATE job SET state = $4, finished_at = now(
 pub const SQL_EXPIRE_LEASE: str = "UPDATE lease SET state = 'expired', expired_at = now() WHERE id = $1 AND workspace_id = $2 AND project_id = $3 AND job_id = $4 AND state = 'active'"
 pub const SQL_REQUEUE_JOB: str = "UPDATE job SET state = 'queued', requeue_count = 1, queued_at = now(), updated_at = now() WHERE workspace_id = $1 AND project_id = $2 AND id = $3 AND requeue_count = 0"
 pub const SQL_TIMEOUT_JOB: str = "UPDATE job SET state = 'timed_out', updated_at = now(), finished_at = now() WHERE workspace_id = $1 AND project_id = $2 AND id = $3"
+pub const SQL_EXPIRE_ACCOUNT_SERVER: str = "UPDATE server s SET leased_slots = GREATEST(s.leased_slots - l.slot_weight, 0), updated_at = now() FROM lease l WHERE l.id = $1::bigint AND l.workspace_id = $2 AND l.state = 'expired' AND l.workspace_id = s.workspace_id AND l.server_id = s.id"
+pub const SQL_EXPIRE_ATTEMPT: str = "UPDATE job_attempt SET state = 'timed_out', error_class = CASE WHEN error_class IS NULL OR error_class = '' THEN 'timeout' ELSE error_class END, finished_at = COALESCE(finished_at, now()), updated_at = now() WHERE workspace_id = $1 AND job_id = $2 AND attempt = $3::int AND state IN ('leased', 'running')"
 pub const SQL_DUE_LEASES: str = "SELECT job_id, attempt, project_id FROM lease WHERE workspace_id = $1 AND state = 'active' AND expires_at <= now() ORDER BY id LIMIT 100"
 pub const SQL_POLL_OUTBOX: str = "SELECT id, project_id, aggregate_type, aggregate_id, event_type, event_key, ordering_key, payload::text, attempts FROM outbox WHERE workspace_id = $1 AND dispatched_at IS NULL ORDER BY ordering_key NULLS FIRST, id ASC LIMIT $2"
 pub const SQL_CLAIM_OUTBOX: str = "WITH heads AS (SELECT DISTINCT ON (COALESCE(ordering_key, aggregate_type || ':' || aggregate_id)) id FROM outbox WHERE workspace_id = $1 AND dispatched_at IS NULL ORDER BY COALESCE(ordering_key, aggregate_type || ':' || aggregate_id) ASC, id ASC), picked AS (SELECT o.id FROM outbox o JOIN heads h ON h.id = o.id WHERE o.workspace_id = $1 AND o.dispatched_at IS NULL ORDER BY o.id ASC LIMIT $2 FOR UPDATE OF o SKIP LOCKED), updated AS (UPDATE outbox o SET attempts = o.attempts + 1 FROM picked p WHERE o.id = p.id AND o.workspace_id = $1 AND o.dispatched_at IS NULL RETURNING o.id, o.project_id, o.aggregate_type, o.aggregate_id, o.event_type, o.event_key, o.ordering_key, o.payload::text AS payload, o.attempts) SELECT id, project_id, aggregate_type, aggregate_id, event_type, event_key, ordering_key, payload, attempts FROM updated ORDER BY id ASC"
@@ -992,6 +994,17 @@ priv fn expire_lease_core(mut conn: pg.Conn, req: LeaseRef, require_due: bool) -
         pg.Param.text(req.job_id.clone()),
     ], 0u64, pg.PrepareMode.None)?
     if !affected(expired) { return ExpireOutcome.Rejected }
+    // Released slot weight exactly once on the active->expired transition and mark the
+    // ended attempt metadata. The lease UPDATE above is the single winner gate.
+    let _ = conn.exec(SQL_EXPIRE_ACCOUNT_SERVER, [
+        pg.Param.text("${lease_id}"),
+        pg.Param.text(req.workspace_id.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    let _ = conn.exec(SQL_EXPIRE_ATTEMPT, [
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(req.job_id.clone()),
+        pg.Param.text("${req.epoch}"),
+    ], 0u64, pg.PrepareMode.None)?
 
     let next_state: mill.jobs.JobState = expiry_state(requeued)
     let outcome: ExpireOutcome = if next_state is mill.jobs.JobState.TimedOut {

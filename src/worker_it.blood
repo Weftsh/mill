@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.worker_it
+
+// Local Postgres integration driver for the worker runtime slice. Used by
+// scripts/testing/postgres_worker.py against a disposable schema to invoke the shared due-lease
+// expiry sweep (which decrements server.leased_slots by lease slot weight and updates
+// job_attempt metadata exactly once). Never started by `blood test` or a production binary; it
+// wires audited crypto.awslc plus test-only tls.Disabled for plaintext loopback Postgres.
+
+fn run(url: str, schema: str, workspace_id: str) -> u8 needs {
+    std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    try {
+        let conn: pg.Conn = mill.store.connect(url)?
+        defer conn.close()
+        mill.store.use_schema(mut conn, schema)?
+        let applied: u64 = mill.worker_store.expire_due_leases(mut conn, workspace_id)?
+        std.sys.Stdio.eprintln("WORKER_SWEEP applied=${applied}")
+        0u8
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("worker_it: database operation failed")
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll,
+    std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} {
+    let url: Option<str> = std.sys.Env.var("WEFT_TEST_DATABASE_URL")
+    let schema: Option<str> = std.sys.Env.var("WEFT_TEST_SCHEMA")
+    let workspace_id: str = std.sys.Env.var("WEFT_WORKER_SWEEP_WORKSPACE") ?? "ws_a"
+    match (url, schema) {
+        (Option.Some { value: db_url }, Option.Some { value: schema_name }) => {
+            provide { crypto.awslc.Sys, crypto.awslc.Live, tls.Disabled } {
+                run(db_url, schema_name, workspace_id)
+            }
+        }
+        (Option.None, _) => {
+            std.sys.Stdio.eprintln("WEFT_TEST_DATABASE_URL is not set")
+            1u8
+        }
+        (_, Option.None) => {
+            std.sys.Stdio.eprintln("WEFT_TEST_SCHEMA is not set")
+            1u8
+        }
+    }
+}

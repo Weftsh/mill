@@ -1,0 +1,876 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.worker_store
+
+// Transactional Postgres persistence for the worker runtime protocol (ADR-0018, TRD-04,
+// migration 0006_worker_runtime.sql).
+//
+// Every SQL string is a compile-time constant with positional parameters ($1...). Tenant-scoped
+// statements filter by authenticated workspace_id and server_id; the only unprefixed lookup is
+// `resolve_server(server_id)` (the gateway authenticates by server id + digest before any
+// workspace is known). The digest is computed and compared in Blood; no raw credential, bearer
+// header, frame body, transcript, diff, log or secret value is ever passed to SQL or stored.
+// Lock order for lease mutations is server -> job -> lease.
+
+pub const SQL_RESOLVE_SERVER: str = "SELECT id, workspace_id, connect_digest, (connect_revoked_at IS NOT NULL), status, connection_epoch::text, total_slots::text, leased_slots::text, runtime_supported FROM server WHERE id = $1"
+pub const SQL_SET_CONNECT_DIGEST: str = "UPDATE server SET connect_digest = $3, connect_digest_issued_at = now(), connect_revoked_at = NULL, updated_at = now() WHERE workspace_id = $1 AND id = $2 RETURNING id"
+pub const SQL_REVOKE_CONNECTION: str = "UPDATE server SET connect_revoked_at = now(), updated_at = now() WHERE workspace_id = $1 AND id = $2 RETURNING id"
+pub const SQL_LOCK_SERVER: str = "SELECT id, workspace_id, (connect_revoked_at IS NOT NULL), status, connection_epoch::text, total_slots::text, leased_slots::text, runtime_supported, (last_heartbeat_at IS NOT NULL AND last_heartbeat_at >= now() - make_interval(secs => $3::int)) FROM server WHERE workspace_id = $1 AND id = $2 FOR UPDATE"
+pub const SQL_START_SESSION_UPDATE: str = "UPDATE server SET worker_version = $3, opencode_image = $4, metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{worker_id}', to_jsonb($5::text), true), connection_epoch = connection_epoch + 1, runtime_supported = $6::boolean, reported_cores = $7::int, reported_mem_gb = $8::int, reported_disk_gb = $9::int, total_slots = $10::int, leased_slots = GREATEST(leased_slots, 0), status = CASE WHEN status = 'offline' THEN 'ready' ELSE status END, last_heartbeat_at = now(), updated_at = now() WHERE workspace_id = $1 AND id = $2 AND connect_revoked_at IS NULL RETURNING connection_epoch::text, status"
+pub const SQL_HEARTBEAT_UPDATE: str = "UPDATE server SET runtime_supported = $4::boolean, reported_cores = $5::int, reported_mem_gb = $6::int, reported_disk_gb = $7::int, total_slots = $8::int, last_heartbeat_at = now(), updated_at = now() WHERE workspace_id = $1 AND id = $2 AND connection_epoch = $3::bigint AND connect_revoked_at IS NULL RETURNING connection_epoch::text"
+pub const SQL_LOCK_HEARTBEAT_ONLY: str = "UPDATE server SET last_heartbeat_at = now(), updated_at = now() WHERE workspace_id = $1 AND id = $2 AND connection_epoch = $3::bigint AND connect_revoked_at IS NULL RETURNING connection_epoch::text"
+pub const SQL_DELETE_CAPABILITIES: str = "DELETE FROM server_capability WHERE workspace_id = $1 AND server_id = $2"
+pub const SQL_INSERT_CAPABILITY: str = "INSERT INTO server_capability (workspace_id, server_id, kind, name, status, reported_at) VALUES ($1, $2, $3, $4, $5, now())"
+pub const SQL_RECALC_LEASED_SLOTS: str = "UPDATE server s SET leased_slots = COALESCE((SELECT SUM(l.slot_weight)::bigint FROM lease l WHERE l.workspace_id = s.workspace_id AND l.server_id = s.id AND l.state = 'active'), 0)::int, updated_at = now() WHERE s.workspace_id = $1 AND s.id = $2 RETURNING leased_slots::text"
+pub const SQL_ACTIVE_LEASES_FOR_SERVER: str = "SELECT project_id, job_id, attempt::text, COALESCE(worker_id, ''), (expires_at <= now()), slot_weight::text FROM lease WHERE workspace_id = $1 AND server_id = $2 AND state = 'active' ORDER BY id"
+pub const SQL_SELECT_CLAIM_JOB: str = "SELECT j.id, j.project_id, j.repo_id, j.stage, j.kind, j.number, j.model, j.provider, j.slot_weight::text FROM job j WHERE j.workspace_id = $1 AND j.state = 'queued' AND j.hold = false AND j.slot_weight <= $3::int AND (j.provider IS NULL OR EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'provider' AND c.name = j.provider AND c.status = 'ready')) AND (j.model IS NULL OR EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'model' AND c.name = j.model AND c.status = 'ready')) ORDER BY (CASE WHEN j.priority = 'urgent' THEN 0 ELSE 1 END) ASC, j.queued_at ASC, j.id ASC LIMIT 1 FOR UPDATE OF j SKIP LOCKED"
+pub const SQL_SET_LEASE_SLOT_WEIGHT: str = "UPDATE lease SET slot_weight = $3::int WHERE id = $1 AND workspace_id = $2 AND state = 'active'"
+pub const SQL_ADD_LEASED_SLOTS: str = "UPDATE server SET leased_slots = leased_slots + $3::int, updated_at = now() WHERE workspace_id = $1 AND id = $2 AND leased_slots + $3::int <= total_slots RETURNING leased_slots::text"
+pub const SQL_SUB_LEASED_SLOTS: str = "UPDATE server SET leased_slots = GREATEST(leased_slots - $3::int, 0), updated_at = now() WHERE workspace_id = $1 AND id = $2 RETURNING leased_slots::text"
+pub const SQL_INSERT_ATTEMPT: str = "INSERT INTO job_attempt (workspace_id, project_id, repo_id, job_id, attempt, state, server_id, worker_id, provider, model) VALUES ($1, $2, $3, $4, $5::int, 'leased', $6, $7, $8, $9) ON CONFLICT (job_id, attempt) DO NOTHING"
+pub const SQL_UPDATE_ATTEMPT_STATE: str = "UPDATE job_attempt SET state = $5, error_class = CASE WHEN $6 = '' THEN error_class ELSE $6 END, started_at = CASE WHEN $5 = 'running' AND started_at IS NULL THEN now() ELSE started_at END, finished_at = CASE WHEN $5 IN ('succeeded', 'failed', 'timed_out', 'cancelled', 'skipped', 'environment_failed') THEN now() ELSE finished_at END, updated_at = now() WHERE workspace_id = $1 AND job_id = $2 AND attempt = $3::int AND server_id = $4 AND state IN ('leased', 'running')"
+pub const SQL_LOOKUP_LEASE_PROJECT: str = "SELECT project_id FROM lease WHERE workspace_id = $1 AND server_id = $2 AND worker_id = $3 AND job_id = $4 AND attempt = $5::int ORDER BY id DESC LIMIT 1"
+pub const SQL_LOCK_ACTIVE_LEASE_OWNER: str = "SELECT id, (expires_at <= now()), (acked_at IS NOT NULL), slot_weight::text FROM lease WHERE workspace_id = $1 AND project_id = $2 AND job_id = $3 AND attempt = $4::int AND state = 'active' AND server_id = $5 AND worker_id = $6 FOR UPDATE"
+pub const SQL_LOCK_LEASE_ANY_OWNER: str = "SELECT state, slot_weight::text FROM lease WHERE workspace_id = $1 AND project_id = $2 AND job_id = $3 AND attempt = $4::int AND server_id = $5 AND worker_id = $6 ORDER BY id DESC LIMIT 1 FOR UPDATE"
+pub const SQL_ACK_LEASE: str = "UPDATE lease SET acked_at = COALESCE(acked_at, now()) WHERE id = $1 AND workspace_id = $2 AND state = 'active'"
+pub const SQL_COMPLETE_JOB_ERROR: str = "UPDATE job SET error_class = CASE WHEN $4 = '' THEN NULL ELSE $4 END, updated_at = now() WHERE workspace_id = $1 AND project_id = $2 AND id = $3"
+pub const SQL_JOB_TERMINAL_STATE: str = "SELECT state FROM job WHERE workspace_id = $1 AND project_id = $2 AND id = $3"
+
+@derive(Eq, Show)
+pub struct ServerAuth {
+    pub server_id: str,
+    pub workspace_id: str,
+    pub connect_digest: Option<str>,
+    pub revoked: bool,
+    pub status: str,
+    pub connection_epoch: u64,
+    pub total_slots: u64,
+    pub leased_slots: u64,
+    pub runtime_supported: bool,
+}
+
+@derive(Eq, Show)
+pub struct HelloRequest {
+    pub workspace_id: str,
+    pub server_id: str,
+    pub worker_id: str,
+    pub worker_version: str,
+    pub opencode_image: str,
+    pub runtime_supported: bool,
+    pub cores: u64,
+    pub mem_gb: u64,
+    pub disk_gb: u64,
+    pub capabilities: Vec<mill.worker.Capability>,
+    pub active_leases: Vec<mill.worker.ActiveLeaseRef>,
+}
+
+@derive(Eq, Show)
+pub struct HelloOutcome {
+    pub connection_epoch: u64,
+    pub status: str,
+    pub resumed: Vec<mill.worker.ActiveLeaseRef>,
+    pub lost: Vec<mill.worker.ActiveLeaseRef>,
+}
+
+@derive(Eq, Show)
+pub struct HeartbeatRequest {
+    pub workspace_id: str,
+    pub server_id: str,
+    pub worker_id: str,
+    pub connection_epoch: u64,
+    pub runtime_supported: bool,
+    pub cores: u64,
+    pub mem_gb: u64,
+    pub disk_gb: u64,
+    pub capabilities: Option<Vec<mill.worker.Capability>>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum HeartbeatOutcome {
+    Accepted,
+    StaleEpoch,
+    Revoked,
+    NotFound,
+    Invalid,
+}
+
+@derive(Eq, Show)
+pub struct ClaimRequest {
+    pub workspace_id: str,
+    pub server_id: str,
+    pub worker_id: str,
+    pub connection_epoch: u64,
+    pub lease_seconds: u64,
+}
+
+@derive(Eq, Show)
+pub struct ClaimedJob {
+    pub job_id: str,
+    pub project_id: str,
+    pub repo_id: str,
+    pub stage: str,
+    pub kind: str,
+    pub number: Option<u64>,
+    pub model: Option<str>,
+    pub provider: Option<str>,
+    pub attempt: u64,
+    pub slot_weight: u64,
+    pub lease_seconds: u64,
+}
+
+@derive(Eq, Show)
+pub enum ClaimOutcome {
+    Granted { job: ClaimedJob },
+    None,
+    NotReady,
+    StaleEpoch,
+    Revoked,
+    RuntimeUnsupported,
+    NotFound,
+    Invalid,
+}
+
+@derive(Eq, Show)
+pub struct LeaseOpRequest {
+    pub workspace_id: str,
+    pub server_id: str,
+    pub worker_id: str,
+    pub connection_epoch: u64,
+    pub job_id: str,
+    pub attempt: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum LeaseOpOutcome {
+    Accepted,
+    Idempotent,
+    Lost,
+    StaleEpoch,
+    Revoked,
+    NotFound,
+    Invalid,
+}
+
+@derive(Eq, Show)
+pub struct RenewRequest {
+    pub workspace_id: str,
+    pub server_id: str,
+    pub worker_id: str,
+    pub connection_epoch: u64,
+    pub lease_seconds: u64,
+    pub leases: Vec<mill.worker.ActiveLeaseRef>,
+}
+
+@derive(Eq, Show)
+pub struct RenewOutcome {
+    pub stale_epoch: bool,
+    pub revoked: bool,
+    pub not_found: bool,
+    pub renewed: Vec<mill.worker.ActiveLeaseRef>,
+    pub lost: Vec<mill.worker.ActiveLeaseRef>,
+}
+
+@derive(Eq, Show)
+pub struct CompleteOpRequest {
+    pub op: LeaseOpRequest,
+    pub outcome: str,
+    pub error_class: str,
+}
+
+@derive(Eq, Show)
+pub struct CompleteOutcome {
+    pub status: LeaseOpOutcome,
+    pub idempotent: bool,
+    pub outcome: str,
+}
+
+priv fn text_cell(cell: Option<Vec<u8>>) -> Option<str> {
+    match cell {
+        Option.Some { value } => {
+            try {
+                Option.Some { value: std.bytes.to_str(value.view_of())? }
+            } catch {
+                std.Malformed { .. } => Option.None,
+            }
+        }
+        Option.None => Option.None,
+    }
+}
+
+priv fn text_or_empty(cell: Option<Vec<u8>>) -> str {
+    match text_cell(cell.clone()) {
+        Option.Some { value } => value,
+        Option.None => "",
+    }
+}
+
+priv fn parse_u64_text(text: str) -> Option<u64> {
+    if text.is_empty() { return Option.None }
+    try {
+        Option.Some { value: std.num.parse_u64(text)? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+}
+
+priv fn parse_i64_text(text: str) -> Option<i64> {
+    if text.is_empty() { return Option.None }
+    try {
+        Option.Some { value: std.num.parse_i64(text)? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+}
+
+priv fn bool_cell(cell: Option<Vec<u8>>) -> bool {
+    let text: str = text_or_empty(cell)
+    text == "t" || text == "true"
+}
+
+priv fn has_row(result: pg.QueryResult) -> bool {
+    result.rows.len() > 0u64
+}
+
+pub fn resolve_server(mut conn: pg.Conn, server_id: str) -> Option<ServerAuth> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !mill.worker.id_ok(server_id.clone()) { return Option.None }
+    let result: pg.QueryResult = conn.query(SQL_RESOLVE_SERVER, [
+        pg.Param.text(server_id),
+    ], 0u64, pg.PrepareMode.None)?
+    if result.rows.len() == 0u64 { return Option.None }
+    let row = result.rows[0u64]
+    let id: str = text_or_empty(row[0u64].clone())
+    let ws: str = text_or_empty(row[1u64].clone())
+    let digest: Option<str> = text_cell(row[2u64].clone())
+    let revoked: bool = bool_cell(row[3u64].clone())
+    let status: str = text_or_empty(row[4u64].clone())
+    let epoch: u64 = parse_u64_text(text_or_empty(row[5u64].clone())) ?? 0u64
+    let total: u64 = parse_u64_text(text_or_empty(row[6u64].clone())) ?? 0u64
+    let leased: u64 = parse_u64_text(text_or_empty(row[7u64].clone())) ?? 0u64
+    let supported: bool = bool_cell(row[8u64].clone())
+    if id.is_empty() || ws.is_empty() { return Option.None }
+    Option.Some { value: ServerAuth {
+        server_id: id, workspace_id: ws, connect_digest: digest, revoked, status,
+        connection_epoch: epoch, total_slots: total, leased_slots: leased, runtime_supported: supported,
+    } }
+}
+
+pub fn set_connect_digest(mut conn: pg.Conn, workspace_id: str, server_id: str, digest: str) -> bool needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !mill.worker.id_ok(workspace_id.clone()) || !mill.worker.id_ok(server_id.clone())
+        || !mill.worker.hex64_ok(digest.clone()) { return false }
+    let result: pg.QueryResult = conn.query(SQL_SET_CONNECT_DIGEST, [
+        pg.Param.text(workspace_id),
+        pg.Param.text(server_id),
+        pg.Param.text(digest),
+    ], 0u64, pg.PrepareMode.None)?
+    has_row(result)
+}
+
+pub fn revoke_connection(mut conn: pg.Conn, workspace_id: str, server_id: str) -> bool needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !mill.worker.id_ok(workspace_id.clone()) || !mill.worker.id_ok(server_id.clone()) { return false }
+    let result: pg.QueryResult = conn.query(SQL_REVOKE_CONNECTION, [
+        pg.Param.text(workspace_id),
+        pg.Param.text(server_id),
+    ], 0u64, pg.PrepareMode.None)?
+    has_row(result)
+}
+
+priv fn replace_capabilities(mut conn: pg.Conn, workspace_id: str, server_id: str,
+    capabilities: Vec<mill.worker.Capability>) needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    let _ = conn.exec(SQL_DELETE_CAPABILITIES, [
+        pg.Param.text(workspace_id),
+        pg.Param.text(server_id),
+    ], 0u64, pg.PrepareMode.None)?
+    for cap in capabilities {
+        let _ = conn.exec(SQL_INSERT_CAPABILITY, [
+            pg.Param.text(workspace_id),
+            pg.Param.text(server_id),
+            pg.Param.text(cap.kind),
+            pg.Param.text(cap.name),
+            pg.Param.text(cap.status),
+        ], 0u64, pg.PrepareMode.None)?
+    }
+}
+
+priv fn active_ref_present(items: Vec<mill.worker.ActiveLeaseRef>, job_id: str, attempt: u64) -> bool {
+    for item in items {
+        if item.job_id == job_id && item.attempt == attempt { return true }
+    }
+    false
+}
+
+/// Starts/reconnects one worker session in a single transaction: locks the server row,
+/// increments `connection_epoch` (fencing the old connection), updates worker metadata/version,
+/// reported capacity and `total_slots` (via `mill.slots.capacity`), replaces capabilities and
+/// reconciles active leases. Only active leases owned by the same server+worker, unexpired and
+/// matching a client-reported job/attempt are resumed; others are expired/requeued (once) and
+/// returned in `lost`. A client-reported active lease missing from the DB is also `lost`.
+pub fn start_session(mut conn: pg.Conn, req: HelloRequest) -> Option<HelloOutcome> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !mill.worker.id_ok(req.workspace_id.clone()) || !mill.worker.id_ok(req.server_id.clone())
+        || !mill.worker.id_ok(req.worker_id.clone())
+        || !mill.worker.visible_text(req.worker_version.clone(), mill.worker.MAX_VERSION_BYTES)
+        || !mill.worker.bounded_text(req.opencode_image.clone(), mill.worker.MAX_IMAGE_BYTES)
+        || !mill.worker.hardware_ok(req.cores, req.mem_gb, req.disk_gb)
+        || !mill.worker.capabilities_ok(req.capabilities.clone())
+        || !mill.worker.lease_refs_ok(req.active_leases.clone()) {
+        return Option.None
+    }
+    conn.tx<Option<HelloOutcome>>(|mut c: pg.Conn| -> Option<HelloOutcome> {
+        let locked: pg.QueryResult = c.query(SQL_LOCK_SERVER, [
+            pg.Param.text(req.workspace_id.clone()),
+            pg.Param.text(req.server_id.clone()),
+            pg.Param.text("90"),
+        ], 0u64, pg.PrepareMode.None)?
+        if !has_row(locked) { return Option.None }
+        let row = locked.rows[0u64]
+        let revoked: bool = bool_cell(row[2u64].clone())
+        let status: str = text_or_empty(row[3u64].clone())
+        if revoked || status == "removed" { return Option.None }
+        let slots: u64 = mill.slots.capacity(req.cores, req.mem_gb, req.disk_gb, Option.None).slots
+        let updated: pg.QueryResult = c.query(SQL_START_SESSION_UPDATE, [
+            pg.Param.text(req.workspace_id.clone()),
+            pg.Param.text(req.server_id.clone()),
+            pg.Param.text(req.worker_version.clone()),
+            pg.Param.text(req.opencode_image.clone()),
+            pg.Param.text(req.worker_id.clone()),
+            pg.Param.text(if req.runtime_supported { "true" } else { "false" }),
+            pg.Param.text("${req.cores}"),
+            pg.Param.text("${req.mem_gb}"),
+            pg.Param.text("${req.disk_gb}"),
+            pg.Param.text("${slots}"),
+        ], 0u64, pg.PrepareMode.None)?
+        if !has_row(updated) { return Option.None }
+        let epoch: u64 = parse_u64_text(text_or_empty(updated.rows[0u64][0u64].clone())) ?? 0u64
+        let new_status: str = text_or_empty(updated.rows[0u64][1u64].clone())
+        replace_capabilities(mut c, req.workspace_id.clone(), req.server_id.clone(), req.capabilities.clone())?
+
+        let resumed: Vec<mill.worker.ActiveLeaseRef> = Vec.new<mill.worker.ActiveLeaseRef>()
+        let lost: Vec<mill.worker.ActiveLeaseRef> = Vec.new<mill.worker.ActiveLeaseRef>()
+        // Candidate active leases on this server (no row lock here: expire_lease_in_tx takes
+        // job -> lease locks in the shared order).
+        let active: pg.QueryResult = c.query(SQL_ACTIVE_LEASES_FOR_SERVER, [
+            pg.Param.text(req.workspace_id.clone()),
+            pg.Param.text(req.server_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        for row_i in active.rows {
+            let project_id: str = text_or_empty(row_i[0u64].clone())
+            let job_id: str = text_or_empty(row_i[1u64].clone())
+            let attempt: u64 = parse_u64_text(text_or_empty(row_i[2u64].clone())) ?? 0u64
+            let lease_worker: str = text_or_empty(row_i[3u64].clone())
+            let due: bool = bool_cell(row_i[4u64].clone())
+            let eligible: bool = lease_worker == req.worker_id
+                && !due && attempt >= 1u64
+                && active_ref_present(req.active_leases.clone(), job_id.clone(), attempt)
+            if eligible {
+                resumed.push(mill.worker.ActiveLeaseRef { job_id: job_id.clone(), attempt: attempt })
+            } else {
+                // Expire the stale lease through the shared store helper (requeue once /
+                // timed_out, attempt + slot weight accounting).
+                let out: mill.store.ExpireOutcome = mill.store.expire_lease_in_tx(mut c, mill.store.LeaseRef {
+                    workspace_id: req.workspace_id.clone(),
+                    project_id: project_id,
+                    job_id: job_id.clone(),
+                    epoch: attempt,
+                })?
+                if out != mill.store.ExpireOutcome.Rejected {
+                    lost.push(mill.worker.ActiveLeaseRef { job_id: job_id.clone(), attempt: attempt })
+                }
+            }
+        }
+        // Client-reported leases missing from the server active set are also lost.
+        for item in req.active_leases.clone() {
+            let found_db: bool = false
+            for res in resumed.clone() {
+                if res.job_id == item.job_id && res.attempt == item.attempt { found_db = true }
+            }
+            let already_lost: bool = false
+            for l in lost.clone() {
+                if l.job_id == item.job_id && l.attempt == item.attempt { already_lost = true }
+            }
+            if !found_db && !already_lost {
+                lost.push(item.clone())
+            }
+        }
+        let _ = c.query(SQL_RECALC_LEASED_SLOTS, [
+            pg.Param.text(req.workspace_id.clone()),
+            pg.Param.text(req.server_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        Option.Some { value: HelloOutcome {
+            connection_epoch: epoch, status: new_status, resumed: resumed, lost: lost,
+        } }
+    })?
+}
+
+/// Heartbeat: verifies session epoch and non-revoked server, refreshes capacity/capabilities
+/// and `last_heartbeat_at`. Never reads or writes `leased_slots` from the worker.
+pub fn heartbeat(mut conn: pg.Conn, req: HeartbeatRequest) -> HeartbeatOutcome needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !mill.worker.id_ok(req.workspace_id.clone()) || !mill.worker.id_ok(req.server_id.clone())
+        || !mill.worker.id_ok(req.worker_id.clone()) || req.connection_epoch < 1u64
+        || !mill.worker.hardware_ok(req.cores, req.mem_gb, req.disk_gb) {
+        return HeartbeatOutcome.Invalid
+    }
+    match req.capabilities.clone() {
+        Option.Some { value: caps } => if !mill.worker.capabilities_ok(caps) { return HeartbeatOutcome.Invalid },
+        Option.None => (),
+    }
+    let outcome: Option<HeartbeatOutcome> = conn.tx<Option<HeartbeatOutcome>>(|mut c: pg.Conn| -> Option<HeartbeatOutcome> {
+        let locked: pg.QueryResult = c.query(SQL_LOCK_SERVER, [
+            pg.Param.text(req.workspace_id.clone()),
+            pg.Param.text(req.server_id.clone()),
+            pg.Param.text("90"),
+        ], 0u64, pg.PrepareMode.None)?
+        if !has_row(locked) { return Option.Some { value: HeartbeatOutcome.NotFound } }
+        let row = locked.rows[0u64]
+        let revoked: bool = bool_cell(row[2u64].clone())
+        if revoked { return Option.Some { value: HeartbeatOutcome.Revoked } }
+        let epoch: u64 = parse_u64_text(text_or_empty(row[4u64].clone())) ?? 0u64
+        if epoch != req.connection_epoch { return Option.Some { value: HeartbeatOutcome.StaleEpoch } }
+        let slots: u64 = mill.slots.capacity(req.cores, req.mem_gb, req.disk_gb, Option.None).slots
+        let updated: pg.QueryResult = c.query(SQL_HEARTBEAT_UPDATE, [
+            pg.Param.text(req.workspace_id.clone()),
+            pg.Param.text(req.server_id.clone()),
+            pg.Param.text("${req.connection_epoch}"),
+            pg.Param.text(if req.runtime_supported { "true" } else { "false" }),
+            pg.Param.text("${req.cores}"),
+            pg.Param.text("${req.mem_gb}"),
+            pg.Param.text("${req.disk_gb}"),
+            pg.Param.text("${slots}"),
+        ], 0u64, pg.PrepareMode.None)?
+        if !has_row(updated) { return Option.Some { value: HeartbeatOutcome.StaleEpoch } }
+        match req.capabilities.clone() {
+            Option.Some { value: caps } =>
+                replace_capabilities(mut c, req.workspace_id.clone(), req.server_id.clone(), caps)?,
+            Option.None => (),
+        }
+        Option.Some { value: HeartbeatOutcome.Accepted }
+    })?
+    outcome ?? HeartbeatOutcome.Invalid
+}
+
+/// Claims one eligible queued job for this authenticated server/worker as a new lease.
+/// Checks epoch/revocation/ready/runtime_supported/fresh heartbeat (<=90s), locks the server,
+/// picks the highest-priority oldest queued job that is not held, fits in free slots and has
+/// ready provider/model capabilities when the job names them, calls the shared
+/// `mill.store.acquire_lease_in_tx`, records job_attempt metadata and updates leased_slots.
+pub fn claim_job(mut conn: pg.Conn, req: ClaimRequest) -> ClaimOutcome needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !mill.worker.id_ok(req.workspace_id.clone()) || !mill.worker.id_ok(req.server_id.clone())
+        || !mill.worker.id_ok(req.worker_id.clone()) || req.connection_epoch < 1u64
+        || !mill.worker.lease_seconds_ok(req.lease_seconds) {
+        return ClaimOutcome.Invalid
+    }
+    let outcome: Option<ClaimOutcome> = conn.tx<Option<ClaimOutcome>>(|mut c: pg.Conn| -> Option<ClaimOutcome> {
+        let locked: pg.QueryResult = c.query(SQL_LOCK_SERVER, [
+            pg.Param.text(req.workspace_id.clone()),
+            pg.Param.text(req.server_id.clone()),
+            pg.Param.text("90"),
+        ], 0u64, pg.PrepareMode.None)?
+        if !has_row(locked) { return Option.Some { value: ClaimOutcome.NotFound } }
+        let row = locked.rows[0u64]
+        let revoked: bool = bool_cell(row[2u64].clone())
+        if revoked { return Option.Some { value: ClaimOutcome.Revoked } }
+        let status: str = text_or_empty(row[3u64].clone())
+        let epoch: u64 = parse_u64_text(text_or_empty(row[4u64].clone())) ?? 0u64
+        if epoch != req.connection_epoch { return Option.Some { value: ClaimOutcome.StaleEpoch } }
+        if status != "ready" { return Option.Some { value: ClaimOutcome.NotReady } }
+        let runtime_supported: bool = bool_cell(row[7u64].clone())
+        if !runtime_supported { return Option.Some { value: ClaimOutcome.RuntimeUnsupported } }
+        let fresh: bool = bool_cell(row[8u64].clone())
+        if !fresh { return Option.Some { value: ClaimOutcome.NotReady } }
+        let total: u64 = parse_u64_text(text_or_empty(row[5u64].clone())) ?? 0u64
+        let leased: u64 = parse_u64_text(text_or_empty(row[6u64].clone())) ?? 0u64
+        let free: u64 = mill.slots.free_slots(total, leased)
+        if free == 0u64 { return Option.Some { value: ClaimOutcome.None } }
+
+        let picked: pg.QueryResult = c.query(SQL_SELECT_CLAIM_JOB, [
+            pg.Param.text(req.workspace_id.clone()),
+            pg.Param.text(req.server_id.clone()),
+            pg.Param.text("${free}"),
+        ], 0u64, pg.PrepareMode.None)?
+        if !has_row(picked) { return Option.Some { value: ClaimOutcome.None } }
+        let prow = picked.rows[0u64]
+        let job_id: str = text_or_empty(prow[0u64].clone())
+        let project_id: str = text_or_empty(prow[1u64].clone())
+        let repo_id: str = text_or_empty(prow[2u64].clone())
+        let stage: str = text_or_empty(prow[3u64].clone())
+        let kind: str = text_or_empty(prow[4u64].clone())
+        let number: Option<u64> = match parse_u64_text(text_or_empty(prow[5u64].clone())) {
+            Option.Some { value: n } => Option.Some { value: n },
+            Option.None => Option.None,
+        }
+        let model: Option<str> = text_cell(prow[6u64].clone())
+        let provider: Option<str> = text_cell(prow[7u64].clone())
+        let weight: u64 = parse_u64_text(text_or_empty(prow[8u64].clone())) ?? 0u64
+        if weight < 1u64 || weight > 1024u64 || !mill.worker.claim_fits(total, leased, weight) {
+            return Option.Some { value: ClaimOutcome.None }
+        }
+        let grant: Option<mill.store.LeaseGrant> = mill.store.acquire_lease_in_tx(mut c, mill.store.LeaseRequest {
+            workspace_id: req.workspace_id.clone(),
+            project_id: project_id.clone(),
+            job_id: job_id.clone(),
+            server_id: req.server_id.clone(),
+            worker_id: req.worker_id.clone(),
+            lease_seconds: req.lease_seconds,
+        })?
+        let .Some { value: g } = grant else {
+            return Option.Some { value: ClaimOutcome.None }
+        }
+        let _ = c.exec(SQL_SET_LEASE_SLOT_WEIGHT, [
+            pg.Param.text("${g.lease_id}"),
+            pg.Param.text(req.workspace_id.clone()),
+            pg.Param.text("${weight}"),
+        ], 0u64, pg.PrepareMode.None)?
+        let slots_updated: pg.QueryResult = c.query(SQL_ADD_LEASED_SLOTS, [
+            pg.Param.text(req.workspace_id.clone()),
+            pg.Param.text(req.server_id.clone()),
+            pg.Param.text("${weight}"),
+        ], 0u64, pg.PrepareMode.None)?
+        if !has_row(slots_updated) {
+            fail pg.Error.Protocol("leased_slots capacity changed under server lock")
+        }
+        let _ = c.exec(SQL_INSERT_ATTEMPT, [
+            pg.Param.text(req.workspace_id.clone()),
+            pg.Param.text(project_id.clone()),
+            pg.Param.text(repo_id.clone()),
+            pg.Param.text(job_id.clone()),
+            pg.Param.text("${g.epoch}"),
+            pg.Param.text(req.server_id.clone()),
+            pg.Param.text(req.worker_id.clone()),
+            pg.Param.text(provider.clone() ?? ""),
+            pg.Param.text(model.clone() ?? ""),
+        ], 0u64, pg.PrepareMode.None)?
+        Option.Some { value: ClaimOutcome.Granted { job: ClaimedJob {
+            job_id: job_id, project_id: project_id, repo_id: repo_id, stage: stage, kind: kind,
+            number: number, model: model, provider: provider, attempt: g.epoch,
+            slot_weight: weight, lease_seconds: req.lease_seconds,
+        } } }
+    })?
+    outcome ?? ClaimOutcome.Invalid
+}
+
+@derive(Copy, Eq, Show)
+priv enum ServerGate {
+    Ok,
+    NotFound,
+    Revoked,
+    StaleEpoch,
+}
+
+priv fn server_gate(mut c: pg.Conn, workspace_id: str, server_id: str, epoch_req: u64) -> ServerGate needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    let locked: pg.QueryResult = c.query(SQL_LOCK_SERVER, [
+        pg.Param.text(workspace_id),
+        pg.Param.text(server_id),
+        pg.Param.text("90"),
+    ], 0u64, pg.PrepareMode.None)?
+    if !has_row(locked) { return ServerGate.NotFound }
+    let row = locked.rows[0u64]
+    if bool_cell(row[2u64].clone()) { return ServerGate.Revoked }
+    let epoch: u64 = parse_u64_text(text_or_empty(row[4u64].clone())) ?? 0u64
+    if epoch != epoch_req { return ServerGate.StaleEpoch }
+    ServerGate.Ok
+}
+
+priv fn lookup_project(mut c: pg.Conn, op: LeaseOpRequest) -> Option<str> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    let res: pg.QueryResult = c.query(SQL_LOOKUP_LEASE_PROJECT, [
+        pg.Param.text(op.workspace_id.clone()),
+        pg.Param.text(op.server_id.clone()),
+        pg.Param.text(op.worker_id.clone()),
+        pg.Param.text(op.job_id.clone()),
+        pg.Param.text("${op.attempt}"),
+    ], 0u64, pg.PrepareMode.None)?
+    if !has_row(res) { return Option.None }
+    let project_id: str = text_or_empty(res.rows[0u64][0u64].clone())
+    if project_id.is_empty() { return Option.None }
+    Option.Some { value: project_id }
+}
+
+/// Acknowledges one granted lease belonging to the authenticated server/worker/job/attempt.
+/// Requires an active, unexpired lease; sets `acked_at` idempotently.
+pub fn ack_lease(mut conn: pg.Conn, op: LeaseOpRequest) -> LeaseOpOutcome needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !op_ok(op.clone()) { return LeaseOpOutcome.Invalid }
+    let outcome: Option<LeaseOpOutcome> = conn.tx<Option<LeaseOpOutcome>>(|mut c: pg.Conn| -> Option<LeaseOpOutcome> {
+        match server_gate(mut c, op.workspace_id.clone(), op.server_id.clone(), op.connection_epoch)? {
+            ServerGate.NotFound => return Option.Some { value: LeaseOpOutcome.NotFound },
+            ServerGate.Revoked => return Option.Some { value: LeaseOpOutcome.Revoked },
+            ServerGate.StaleEpoch => return Option.Some { value: LeaseOpOutcome.StaleEpoch },
+            ServerGate.Ok => (),
+        }
+        let .Some { value: project_id } = lookup_project(mut c, op.clone())? else {
+            return Option.Some { value: LeaseOpOutcome.Lost }
+        }
+        // Lock order: server -> job -> lease.
+        let jobs: pg.QueryResult = c.query(mill.store.SQL_SELECT_JOB_STATE, [
+            pg.Param.text(op.workspace_id.clone()),
+            pg.Param.text(project_id.clone()),
+            pg.Param.text(op.job_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if !has_row(jobs) { return Option.Some { value: LeaseOpOutcome.Lost } }
+        let state: str = text_or_empty(jobs.rows[0u64][0u64].clone())
+        if state != "leased" && state != "running" { return Option.Some { value: LeaseOpOutcome.Lost } }
+        let lease: pg.QueryResult = c.query(SQL_LOCK_ACTIVE_LEASE_OWNER, [
+            pg.Param.text(op.workspace_id.clone()),
+            pg.Param.text(project_id.clone()),
+            pg.Param.text(op.job_id.clone()),
+            pg.Param.text("${op.attempt}"),
+            pg.Param.text(op.server_id.clone()),
+            pg.Param.text(op.worker_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if !has_row(lease) { return Option.Some { value: LeaseOpOutcome.Lost } }
+        let lease_id: i64 = parse_i64_text(text_or_empty(lease.rows[0u64][0u64].clone())) ?? -1i64
+        let due: bool = bool_cell(lease.rows[0u64][1u64].clone())
+        if lease_id < 0i64 || due { return Option.Some { value: LeaseOpOutcome.Lost } }
+        let _ = c.exec(SQL_ACK_LEASE, [
+            pg.Param.text("${lease_id}"),
+            pg.Param.text(op.workspace_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        Option.Some { value: LeaseOpOutcome.Accepted }
+    })?
+    outcome ?? LeaseOpOutcome.Invalid
+}
+
+/// Starts one acknowledged, unexpired lease owned by the authenticated server/worker by
+/// delegating to `mill.store.start_lease_in_tx`, and updates job_attempt metadata.
+pub fn start_lease_for_server(mut conn: pg.Conn, op: LeaseOpRequest) -> LeaseOpOutcome needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !op_ok(op.clone()) { return LeaseOpOutcome.Invalid }
+    let outcome: Option<LeaseOpOutcome> = conn.tx<Option<LeaseOpOutcome>>(|mut c: pg.Conn| -> Option<LeaseOpOutcome> {
+        match server_gate(mut c, op.workspace_id.clone(), op.server_id.clone(), op.connection_epoch)? {
+            ServerGate.NotFound => return Option.Some { value: LeaseOpOutcome.NotFound },
+            ServerGate.Revoked => return Option.Some { value: LeaseOpOutcome.Revoked },
+            ServerGate.StaleEpoch => return Option.Some { value: LeaseOpOutcome.StaleEpoch },
+            ServerGate.Ok => (),
+        }
+        let .Some { value: project_id } = lookup_project(mut c, op.clone())? else {
+            return Option.Some { value: LeaseOpOutcome.Lost }
+        }
+        let jobs: pg.QueryResult = c.query(mill.store.SQL_SELECT_JOB_STATE, [
+            pg.Param.text(op.workspace_id.clone()),
+            pg.Param.text(project_id.clone()),
+            pg.Param.text(op.job_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if !has_row(jobs) { return Option.Some { value: LeaseOpOutcome.Lost } }
+        let lease: pg.QueryResult = c.query(SQL_LOCK_ACTIVE_LEASE_OWNER, [
+            pg.Param.text(op.workspace_id.clone()),
+            pg.Param.text(project_id.clone()),
+            pg.Param.text(op.job_id.clone()),
+            pg.Param.text("${op.attempt}"),
+            pg.Param.text(op.server_id.clone()),
+            pg.Param.text(op.worker_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if !has_row(lease) { return Option.Some { value: LeaseOpOutcome.Lost } }
+        let due: bool = bool_cell(lease.rows[0u64][1u64].clone())
+        let acked: bool = bool_cell(lease.rows[0u64][2u64].clone())
+        if due { return Option.Some { value: LeaseOpOutcome.Lost } }
+        if !acked { return Option.Some { value: LeaseOpOutcome.Invalid } }
+        let started: bool = mill.store.start_lease_in_tx(mut c, mill.store.LeaseRef {
+            workspace_id: op.workspace_id.clone(),
+            project_id: project_id.clone(),
+            job_id: op.job_id.clone(),
+            epoch: op.attempt,
+        })?
+        if !started { return Option.Some { value: LeaseOpOutcome.Invalid } }
+        let _ = c.exec(SQL_UPDATE_ATTEMPT_STATE, [
+            pg.Param.text(op.workspace_id.clone()),
+            pg.Param.text(op.job_id.clone()),
+            pg.Param.text("${op.attempt}"),
+            pg.Param.text(op.server_id.clone()),
+            pg.Param.text("running"),
+            pg.Param.text(""),
+        ], 0u64, pg.PrepareMode.None)?
+        Option.Some { value: LeaseOpOutcome.Accepted }
+    })?
+    outcome ?? LeaseOpOutcome.Invalid
+}
+
+/// Renews up to 64 leases owned by the authenticated server/worker in one transaction via the
+/// shared `mill.store.renew_lease_in_tx` (which refuses elapsed leases). Any ref not owned by
+/// this server/worker or already elapsed is returned in `lost`.
+pub fn renew_leases_for_server(mut conn: pg.Conn, req: RenewRequest) -> RenewOutcome needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    let out: RenewOutcome = RenewOutcome {
+        stale_epoch: false, revoked: false, not_found: false,
+        renewed: Vec.new<mill.worker.ActiveLeaseRef>(), lost: Vec.new<mill.worker.ActiveLeaseRef>(),
+    }
+    if !mill.worker.id_ok(req.workspace_id.clone()) || !mill.worker.id_ok(req.server_id.clone())
+        || !mill.worker.id_ok(req.worker_id.clone()) || req.connection_epoch < 1u64
+        || !mill.worker.lease_seconds_ok(req.lease_seconds)
+        || !mill.worker.lease_refs_ok(req.leases.clone()) {
+        return out
+    }
+    let result: Option<RenewOutcome> = conn.tx<Option<RenewOutcome>>(|mut c: pg.Conn| -> Option<RenewOutcome> {
+        let mut_s: RenewOutcome = RenewOutcome {
+            stale_epoch: false, revoked: false, not_found: false,
+            renewed: Vec.new<mill.worker.ActiveLeaseRef>(), lost: Vec.new<mill.worker.ActiveLeaseRef>(),
+        }
+        match server_gate(mut c, req.workspace_id.clone(), req.server_id.clone(), req.connection_epoch)? {
+            ServerGate.NotFound => { mut_s.not_found = true; return Option.Some { value: mut_s } }
+            ServerGate.Revoked => { mut_s.revoked = true; return Option.Some { value: mut_s } }
+            ServerGate.StaleEpoch => { mut_s.stale_epoch = true; return Option.Some { value: mut_s } }
+            ServerGate.Ok => (),
+        }
+        for item in req.leases.clone() {
+            let op: LeaseOpRequest = LeaseOpRequest {
+                workspace_id: req.workspace_id.clone(), server_id: req.server_id.clone(),
+                worker_id: req.worker_id.clone(), connection_epoch: req.connection_epoch,
+                job_id: item.job_id.clone(), attempt: item.attempt,
+            }
+            let .Some { value: project_id } = lookup_project(mut c, op)? else {
+                mut_s.lost.push(item.clone())
+                continue
+            }
+            let _jobs: pg.QueryResult = c.query(mill.store.SQL_SELECT_JOB_STATE, [
+                pg.Param.text(req.workspace_id.clone()),
+                pg.Param.text(project_id.clone()),
+                pg.Param.text(item.job_id.clone()),
+            ], 0u64, pg.PrepareMode.None)?
+            let lease: pg.QueryResult = c.query(SQL_LOCK_ACTIVE_LEASE_OWNER, [
+                pg.Param.text(req.workspace_id.clone()),
+                pg.Param.text(project_id.clone()),
+                pg.Param.text(item.job_id.clone()),
+                pg.Param.text("${item.attempt}"),
+                pg.Param.text(req.server_id.clone()),
+                pg.Param.text(req.worker_id.clone()),
+            ], 0u64, pg.PrepareMode.None)?
+            if !has_row(lease) || bool_cell(lease.rows[0u64][1u64].clone()) {
+                mut_s.lost.push(item.clone())
+                continue
+            }
+            let ok: bool = mill.store.renew_lease_in_tx(mut c, mill.store.RenewRequest {
+                workspace_id: req.workspace_id.clone(), project_id: project_id,
+                job_id: item.job_id.clone(), epoch: item.attempt, lease_seconds: req.lease_seconds,
+            })?
+            if ok { mut_s.renewed.push(item.clone()) } else { mut_s.lost.push(item.clone()) }
+        }
+        Option.Some { value: mut_s }
+    })?
+    result ?? out
+}
+
+/// Completes one lease owned by the authenticated server/worker. Requires active lease unless
+/// the same lease is already terminal for the same owner/outcome (idempotent complete, no
+/// second slot decrement). Maps error_class to the job row and updates job_attempt.
+pub fn complete_lease_for_server(mut conn: pg.Conn, req: CompleteOpRequest) -> CompleteOutcome needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    let invalid: CompleteOutcome = CompleteOutcome { status: LeaseOpOutcome.Invalid, idempotent: false, outcome: req.outcome.clone() }
+    let op: LeaseOpRequest = req.op.clone()
+    if !op_ok(op.clone()) || !mill.worker.outcome_ok(req.outcome.clone())
+        || !mill.worker.error_class_ok(req.error_class.clone()) {
+        return invalid
+    }
+    let result: Option<CompleteOutcome> = conn.tx<Option<CompleteOutcome>>(|mut c: pg.Conn| -> Option<CompleteOutcome> {
+        match server_gate(mut c, op.workspace_id.clone(), op.server_id.clone(), op.connection_epoch)? {
+            ServerGate.NotFound => return Option.Some { value: CompleteOutcome { status: LeaseOpOutcome.NotFound, idempotent: false, outcome: req.outcome.clone() } },
+            ServerGate.Revoked => return Option.Some { value: CompleteOutcome { status: LeaseOpOutcome.Revoked, idempotent: false, outcome: req.outcome.clone() } },
+            ServerGate.StaleEpoch => return Option.Some { value: CompleteOutcome { status: LeaseOpOutcome.StaleEpoch, idempotent: false, outcome: req.outcome.clone() } },
+            ServerGate.Ok => (),
+        }
+        let .Some { value: project_id } = lookup_project(mut c, op.clone())? else {
+            return Option.Some { value: CompleteOutcome { status: LeaseOpOutcome.Lost, idempotent: false, outcome: req.outcome.clone() } }
+        }
+        // Lock order: server -> job -> lease.
+        let jobs: pg.QueryResult = c.query(mill.store.SQL_SELECT_JOB_STATE, [
+            pg.Param.text(op.workspace_id.clone()),
+            pg.Param.text(project_id.clone()),
+            pg.Param.text(op.job_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if !has_row(jobs) {
+            return Option.Some { value: CompleteOutcome { status: LeaseOpOutcome.Lost, idempotent: false, outcome: req.outcome.clone() } }
+        }
+        let current_state: str = text_or_empty(jobs.rows[0u64][0u64].clone())
+        let active: pg.QueryResult = c.query(SQL_LOCK_ACTIVE_LEASE_OWNER, [
+            pg.Param.text(op.workspace_id.clone()),
+            pg.Param.text(project_id.clone()),
+            pg.Param.text(op.job_id.clone()),
+            pg.Param.text("${op.attempt}"),
+            pg.Param.text(op.server_id.clone()),
+            pg.Param.text(op.worker_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if has_row(active) {
+            let weight: u64 = parse_u64_text(text_or_empty(active.rows[0u64][3u64].clone())) ?? 0u64
+            let .Some { value: job_outcome } = mill.worker.parse_outcome(req.outcome.clone()) else {
+                return Option.Some { value: invalid.clone() }
+            }
+            let done: bool = mill.store.complete_lease_in_tx(mut c, mill.store.CompleteRequest {
+                workspace_id: op.workspace_id.clone(), project_id: project_id.clone(),
+                job_id: op.job_id.clone(), epoch: op.attempt, outcome: job_outcome,
+            })?
+            if !done {
+                return Option.Some { value: CompleteOutcome { status: LeaseOpOutcome.Invalid, idempotent: false, outcome: req.outcome.clone() } }
+            }
+            let _ = c.query(SQL_COMPLETE_JOB_ERROR, [
+                pg.Param.text(op.workspace_id.clone()),
+                pg.Param.text(project_id.clone()),
+                pg.Param.text(op.job_id.clone()),
+                pg.Param.text(req.error_class.clone()),
+            ], 0u64, pg.PrepareMode.None)?
+            let _ = c.exec(SQL_UPDATE_ATTEMPT_STATE, [
+                pg.Param.text(op.workspace_id.clone()),
+                pg.Param.text(op.job_id.clone()),
+                pg.Param.text("${op.attempt}"),
+                pg.Param.text(op.server_id.clone()),
+                pg.Param.text(req.outcome.clone()),
+                pg.Param.text(req.error_class.clone()),
+            ], 0u64, pg.PrepareMode.None)?
+            let _ = c.query(SQL_SUB_LEASED_SLOTS, [
+                pg.Param.text(op.workspace_id.clone()),
+                pg.Param.text(op.server_id.clone()),
+                pg.Param.text("${weight}"),
+            ], 0u64, pg.PrepareMode.None)?
+            Option.Some { value: CompleteOutcome { status: LeaseOpOutcome.Accepted, idempotent: false, outcome: req.outcome.clone() } }
+        } else {
+            // Already terminal? Idempotent only when the same owner's lease row exists and the
+            // job is in the requested terminal state (no second slot decrement).
+            let any: pg.QueryResult = c.query(SQL_LOCK_LEASE_ANY_OWNER, [
+                pg.Param.text(op.workspace_id.clone()),
+                pg.Param.text(project_id.clone()),
+                pg.Param.text(op.job_id.clone()),
+                pg.Param.text("${op.attempt}"),
+                pg.Param.text(op.server_id.clone()),
+                pg.Param.text(op.worker_id.clone()),
+            ], 0u64, pg.PrepareMode.None)?
+            if has_row(any) && current_state == req.outcome.clone() {
+                Option.Some { value: CompleteOutcome { status: LeaseOpOutcome.Idempotent, idempotent: true, outcome: current_state } }
+            } else {
+                Option.Some { value: CompleteOutcome { status: LeaseOpOutcome.Lost, idempotent: false, outcome: req.outcome.clone() } }
+            }
+        }
+    })?
+    result ?? invalid
+}
+
+priv fn op_ok(op: LeaseOpRequest) -> bool {
+    mill.worker.id_ok(op.workspace_id) && mill.worker.id_ok(op.server_id)
+        && mill.worker.id_ok(op.worker_id) && op.connection_epoch >= 1u64
+        && mill.worker.id_ok(op.job_id) && op.attempt >= 1u64
+}
+
+/// Expires due active leases for one workspace through the shared store sweep (which now
+/// decrements server.leased_slots by lease slot_weight and updates job_attempt metadata once).
+pub fn expire_due_leases(mut conn: pg.Conn, workspace_id: str) -> u64 needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !mill.worker.id_ok(workspace_id.clone()) { return 0u64 }
+    mill.store.expire_due_leases(mut conn, workspace_id)?
+}

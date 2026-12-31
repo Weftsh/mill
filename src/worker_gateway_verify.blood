@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.worker_gateway
+
+// Offline verification for the bounded WebSocket server codec and gateway pure helpers.
+// Live handshake/auth/protocol/Postgres behavior is exercised by scripts/testing/postgres_worker.py.
+
+priv const MASK: [u8; 4] = [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+
+priv fn masked(opcode: u8, fin: bool, payload: [u8]) -> Vec<u8> {
+    let bytes: std.bytes.Bytes = http.ws_encode_frame(fin, opcode, payload, Option.Some { value: MASK })
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+test "ws codec requires masked text, decodes fragmented text, ping/pong and close" {
+    let state: WsServerState = ws_state_new(Vec.new<u8>())
+    // Nothing buffered -> NeedMore.
+    match ws_next(mut state.clone()) {
+        WsMessage.NeedMore => (),
+        _ => assert false,
+    }
+    // Masked unfragmented text.
+    let f0: Vec<u8> = masked(http.WS_OPCODE_TEXT, true, b"{\"v\":1}")
+    ws_feed(mut state, f0.view_of())
+    match ws_next(mut state) {
+        WsMessage.Text { text } => assert text == "{\"v\":1}",
+        _ => assert false,
+    }
+    // Fragmented text reassembles.
+    let f1: Vec<u8> = masked(http.WS_OPCODE_TEXT, false, b"hel")
+    ws_feed(mut state, f1.view_of())
+    match ws_next(mut state) {
+        WsMessage.NeedMore => (),
+        _ => assert false,
+    }
+    let f2: Vec<u8> = masked(http.WS_OPCODE_CONTINUATION, true, b"lo")
+    ws_feed(mut state, f2.view_of())
+    match ws_next(mut state) {
+        WsMessage.Text { text } => assert text == "hello",
+        _ => assert false,
+    }
+    // Ping and pong.
+    let f3: Vec<u8> = masked(http.WS_OPCODE_PING, true, b"hb")
+    ws_feed(mut state, f3.view_of())
+    match ws_next(mut state) {
+        WsMessage.Ping { payload } => assert payload == [104u8, 98u8],
+        _ => assert false,
+    }
+    let f4: Vec<u8> = masked(http.WS_OPCODE_PONG, true, b"ok")
+    ws_feed(mut state, f4.view_of())
+    match ws_next(mut state) {
+        WsMessage.Pong { payload } => assert payload == [111u8, 107u8],
+        _ => assert false,
+    }
+    // Close code parsed.
+    let f5: Vec<u8> = masked(http.WS_OPCODE_CLOSE, true, b"\x03\xe8")
+    ws_feed(mut state, f5.view_of())
+    match ws_next(mut state) {
+        WsMessage.Close { code } => assert code == 1000u16,
+        _ => assert false,
+    }
+    // Oversized frame payload closes with 1009 before allocation.
+    let big: Vec<u8> = Vec.filled(MAX_FRAME_BYTES + 1u64, 65u8)
+    let frame: Vec<u8> = masked(http.WS_OPCODE_TEXT, true, big.view_of())
+    let big_state: WsServerState = ws_state_new(frame)
+    match ws_next(mut big_state) {
+        WsMessage.Fail { code } => assert code == 1009u16,
+        _ => assert false,
+    }
+}
+
+test "ws codec rejects unmasked client frames, binary data, invalid continuation and UTF-8" {
+    // Unmasked client frame is a protocol violation (1002).
+    let unmasked: std.bytes.Bytes = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, b"{}", Option.None)
+    let s1: WsServerState = ws_state_new(std.bytes.Bytes.into_vec(move unmasked))
+    match ws_next(mut s1) {
+        WsMessage.Fail { code } => assert code == 1002u16,
+        _ => assert false,
+    }
+    // Binary client frame is unsupported data (1003).
+    let s2: WsServerState = ws_state_new(masked(http.WS_OPCODE_BINARY, true, b"\x01\x02"))
+    match ws_next(mut s2) {
+        WsMessage.Fail { code } => assert code == 1003u16,
+        _ => assert false,
+    }
+    // Continuation without a started message is a protocol error.
+    let s3: WsServerState = ws_state_new(masked(http.WS_OPCODE_CONTINUATION, true, b"x"))
+    match ws_next(mut s3) {
+        WsMessage.Fail { code } => assert code == 1002u16,
+        _ => assert false,
+    }
+    // Fragmented UTF-8 split across frames is validated after reassembly.
+    let s4: WsServerState = ws_state_new(masked(http.WS_OPCODE_TEXT, false, b"\xc3"))
+    match ws_next(mut s4) {
+        WsMessage.NeedMore => (),
+        _ => assert false,
+    }
+    let f6: Vec<u8> = masked(http.WS_OPCODE_CONTINUATION, true, b"\xa9")
+    ws_feed(mut s4, f6.view_of())
+    match ws_next(mut s4) {
+        WsMessage.Text { text } => assert text == "é",
+        _ => assert false,
+    }
+    let bad_state: WsServerState = ws_state_new(masked(http.WS_OPCODE_TEXT, false, b"\xff"))
+    match ws_next(mut bad_state) {
+        WsMessage.NeedMore => (),
+        _ => assert false,
+    }
+    let f7: Vec<u8> = masked(http.WS_OPCODE_CONTINUATION, true, b"\xfe")
+    ws_feed(mut bad_state, f7.view_of())
+    match ws_next(mut bad_state) {
+        WsMessage.Fail { code } => assert code == 1007u16,
+        _ => assert false,
+    }
+    // Server frames are unmasked and close code is 2-byte big endian.
+    let close: std.bytes.Bytes = ws_close_frame(1009u16)
+    assert close.len() == 4u64
+    assert close.view_of()[2] == 3u8 && close.view_of()[3] == 241u8
+    let text: std.bytes.Bytes = ws_text_frame("{}")
+    assert text.len() == 4u64 && text.view_of()[0] == 0x81u8
+    let pong: std.bytes.Bytes = ws_pong_frame(b"p".to_vec())
+    assert pong.view_of()[0] == 0x8au8
+    let head: Option<http.ResponseHead> = upgrade_head("dGhlIHNhbXBsZSBub25jZQ==")
+    match head {
+        Option.Some { value: h } => {
+            assert h.status == 101u16
+            assert h.header("Upgrade") == Option.Some { value: "websocket" }
+            assert h.header("Sec-WebSocket-Accept") == Option.Some { value: "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" }
+        }
+        Option.None => assert false,
+    }
+    assert upgrade_head("not-a-key") is Option.None
+    assert health_body().service == "weft-worker-gateway"
+    assert error_response(401u16, "unauthorized").status == 401u16
+}
