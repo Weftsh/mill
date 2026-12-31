@@ -67,7 +67,6 @@ Read [`AGENTS.md`](../AGENTS.md) first. Then load only the context packet and ca
 | [`adr/0013-reuse-opencode-webhook-plugins.md`](adr/0013-reuse-opencode-webhook-plugins.md) | Reuse MIT opencode-github-triggers + job hook and opencode-slack-notify; do not rebuild |
 | [`adr/0014-stripe-hosted-checkout-billing.md`](adr/0014-stripe-hosted-checkout-billing.md) | Stripe Hosted Checkout and metadata-only billing webhook |
 | [`adr/0015-github-oauth-console-login.md`](adr/0015-github-oauth-console-login.md) | Hosted GitHub OAuth console login and workspace membership |
-| [`adr/0016-stripe-checkout-session-creation.md`](adr/0016-stripe-checkout-session-creation.md) | Authenticated owner-only Stripe Checkout Session creation and metadata-only client |
 
 ## Invariants and context packets
 

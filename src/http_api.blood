@@ -245,12 +245,15 @@ priv fn parse_database_url(url: str) -> Option<pg.Config> {
     parsed
 }
 
-/// Local-only service guard: the runnable entrypoint wires audited `crypto.awslc` for
-/// HMAC (Stripe webhook and auth digests) and audited `tls.awslc` for TLS 1.3 (outbound GitHub
-/// OAuth HTTPS and Postgres TLS), with no `tls.Disabled` layer, so only loopback database hosts
-/// are accepted by this local/dev service. Local loopback Postgres tests use a server with SSL
-/// off; production non-loopback Postgres uses audited TLS or a TLS proxy. Query-string
-/// connection overrides (for example `host=`) are rejected by `pg.Config.from_url`.
+/// Local-only service guard: this local/dev service accepts only loopback database hosts
+/// because production non-loopback Postgres wiring/sslmode enforcement remains pending. The
+/// runnable entrypoint wires audited `crypto.awslc` for HMAC (Stripe webhook and auth digests)
+/// and audited `tls.awslc` for TLS 1.3 (outbound GitHub OAuth HTTPS and Postgres TLS when
+/// negotiated), with no `tls.Disabled` layer; local loopback Postgres tests use a server with SSL
+/// off. Production non-loopback Postgres must require TLS explicitly (`sslmode=require` or
+/// `verify-full`) or use a TLS proxy because pinned `pg` defaults to `sslmode=prefer`, which can
+/// fall back to plaintext if the server declines TLS. Query-string connection overrides (for
+/// example `host=`) are rejected by `pg.Config.from_url`.
 pub fn loopback_db_host(host: str) -> bool {
     host == "localhost" || host == "127.0.0.1" || host == "::1"
 }

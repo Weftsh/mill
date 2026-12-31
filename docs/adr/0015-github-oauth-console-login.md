@@ -81,9 +81,13 @@ HTTPS terminated at Caddy/nginx/Cloudflare (`R-13`).
   backend) and fail-closed defaults (HTTPS only, no private IPs); in explicit `WEFT_DEV_LOCAL=1`
   mode only, the client permits loopback HTTP for the local mock GitHub test server. The root
   entrypoint no longer provides test-only `tls.Disabled`; the local loopback Postgres test
-  database runs with SSL off so the same audited TLS layer can stay wired for production
-  outbound TLS and Postgres TLS. Production HTTPS for the console itself still terminates at
-  Caddy/nginx/Cloudflare (`R-13`). `tls.awslc` is pinned in `package.blood`/`package.lock`
+  database runs with SSL off, and the same audited TLS layer is wired for outbound TLS and for
+  Postgres TLS when a connection negotiates it. This local/dev service rejects non-loopback
+  database hosts; production non-loopback Postgres wiring remains pending and must require TLS
+  explicitly (`sslmode=require` or `verify-full`) or use a TLS proxy because pinned `pg` defaults
+  to `sslmode=prefer`, which can fall back to plaintext if the server declines TLS. Production
+  HTTPS for the console itself still terminates at Caddy/nginx/Cloudflare (`R-13`).
+  `tls.awslc` is pinned in `package.blood`/`package.lock`
   and shares the same `anomalyco/awslc` archive as `crypto.awslc`; its package README marks the
   binding/shim early pre-alpha/unaudited and makes no FIPS claim.
 - **Workspace tenant boundary:** migration `0005_console_auth.sql` adds metadata-only
@@ -127,11 +131,14 @@ HTTPS terminated at Caddy/nginx/Cloudflare (`R-13`).
   management, session/account revocation and deletion/export flows, SSO/enterprise/GitHub
   org/team mapping, profile/login-change history, last-seen retention policy, audit-event
   logging beyond route/status, same-origin/JSON enforcement on future session-mutating API
-  routes, and production HTTPS termination/edge configuration. Access tokens are transient and
-  the first-party token string is zeroized after use; response-body and HTTP client header
-  copies are dropped with the request but not explicitly wiped by first-party code. Real TLS to
-  GitHub and TLS Postgres are wired through `tls.awslc` but not exercised against live endpoints
-  in local/CI tests (tests use loopback HTTP mock GitHub and loopback Postgres with SSL off). This slice changes
+  routes, production HTTPS termination/edge configuration, production non-loopback Postgres
+  wiring with explicit `sslmode=require`/`verify-full` (or TLS proxy) enforcement (pinned `pg`
+  defaults to `sslmode=prefer`, which can fall back to plaintext if the server declines TLS),
+  and live TLS integration testing. Access tokens are transient and the first-party token string
+  is zeroized after use; response-body and HTTP client header copies are dropped with the request
+  but not explicitly wiped by first-party code. Real TLS to GitHub and Postgres TLS when
+  negotiated are wired through `tls.awslc` but not exercised against live endpoints in local/CI
+  tests (tests use loopback HTTP mock GitHub and loopback Postgres with SSL off). This slice changes
   protected gate files (`.github/workflows/ci.yml` postgres step, `scripts/ci/check_rules.py`
   pinned digest) and requires human owner approval on the current head under `ADR-0008`,
   `INV-GATE-1` and `R-14`; the merge guard does not itself enforce gate-file owner approval.
