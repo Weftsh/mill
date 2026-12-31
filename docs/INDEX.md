@@ -79,6 +79,7 @@ Read [`AGENTS.md`](../AGENTS.md) first. Then load only the context packet and ca
 | [`adr/0019-github-app-onboarding-registry.md`](adr/0019-github-app-onboarding-registry.md) | Metadata-only GitHub App onboarding registry, self-host manifests and install state |
 | [`adr/0020-hosted-console-ui.md`](adr/0020-hosted-console-ui.md) | Hosted console UI: Blood server-rendered HTML, metadata pages including budget-state panels, minimal JS action glue, CSP and no Node build chain |
 | [`adr/0021-github-app-credential-boundary.md`](adr/0021-github-app-credential-boundary.md) | Pure GitHub App credential boundary contract, strict KMS/secret-ref grammar, TTL caps, lease/replay binding and signer capability gate |
+| [`adr/0022-github-app-manifest-and-label-mapping.md`](adr/0022-github-app-manifest-and-label-mapping.md) | Pure offline GitHub App manifest/provisioning-conversion and role bot label/trigger helpers (first ADR number not reserved by open branches) |
 
 ## Invariants and context packets
 

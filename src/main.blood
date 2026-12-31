@@ -564,6 +564,67 @@ priv fn console_smoke() -> bool {
         && mill.console.budget_state(plan) == mill.console.BudgetState.Open
 }
 
+/// Checks pure GitHub App manifest, provisioning conversion and label/trigger helpers.
+priv fn github_app_manifest_smoke() -> bool {
+    let callbacks: Vec<str> = ["https://mill.example.com/auth/github/callback"].to_vec()
+    let cfg = match mill.github_app_manifest.default_manifest_config(
+        "review",
+        "https://mill.example.com",
+        "https://mill.example.com/github/apps/install/callback",
+        callbacks,
+        Option.None,
+        Option.None,
+        false,
+    ) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => return false,
+    }
+    let manifest: str = match mill.github_app_manifest.manifest_json(cfg) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => return false,
+    }
+    let record = match mill.github_app_manifest.convert_provisioning(mill.github_app_manifest.ManifestProvisioning {
+        role: "review",
+        app_id: 103u64,
+        app_slug: "weft-factory-review",
+        repo: "Weftsh/mill",
+        signing_key_ref: "kms://weft/review-signing",
+        webhook_secret_ref: Option.None,
+    }) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => return false,
+    }
+    let trigger = match mill.github_app_manifest.validate_trigger(mill.github_app_manifest.TriggerMetadata {
+        repo: "Weftsh/mill",
+        kind: "pull_request",
+        number: 1u64,
+        label: "needs-review",
+        role: "review",
+    }) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => return false,
+    }
+    let identities: Vec<mill.github_app_manifest.RoleBotIdentity> = [
+        mill.github_app_manifest.RoleBotIdentity { role: "build", app_slug: "weft-factory-build", bot_login: "weft-factory-build[bot]", account_id: 101u64 },
+        mill.github_app_manifest.RoleBotIdentity { role: "qa", app_slug: "weft-factory-qa", bot_login: "weft-factory-qa[bot]", account_id: 102u64 },
+        mill.github_app_manifest.RoleBotIdentity { role: "review", app_slug: "weft-factory-review", bot_login: "weft-factory-review[bot]", account_id: 103u64 },
+        mill.github_app_manifest.RoleBotIdentity { role: "merge", app_slug: "weft-factory-merge", bot_login: "weft-factory-merge[bot]", account_id: 104u64 },
+        mill.github_app_manifest.RoleBotIdentity { role: "ops", app_slug: "weft-factory-ops", bot_login: "weft-factory-ops[bot]", account_id: 105u64 },
+    ].to_vec()
+    mill.github_app_manifest.roles().len() == 5u64
+        && manifest.contains("\"request_oauth_on_install\":false")
+        && !manifest.contains("\"hook_attributes\"")
+        && !manifest.contains("\"default_events\"")
+        && !manifest.lower().contains("secret")
+        && record.owner == "Weftsh" && record.repo == "mill"
+        && trigger.label == "needs-review"
+        && mill.github_app_manifest.label_set_ok(["needs-review"].to_vec())
+        && mill.github_app_manifest.role_bot_identities_valid(identities)
+        && mill.github_app_manifest.manifest_error_label(mill.github_app_manifest.ManifestError.InvalidRole) == "invalid_role"
+        && mill.github_app_manifest.provisioning_error_label(mill.github_app_manifest.ProvisioningError.InvalidRepo) == "invalid_repo"
+        && mill.github_app_manifest.trigger_error_label(mill.github_app_manifest.TriggerError.InvalidLabel) == "invalid_label"
+}
+
 /// Checks pure hosted-auth validation/config/cookie/redirect helpers without crypto or sockets.
 priv fn auth_smoke() -> bool {
     let raw = mill.auth.AuthRawEnv {
@@ -689,6 +750,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let http_service: str = if http_smoke() { "" } else { " http=broken" }
     let ledger: str = if ledger_store_smoke() { "" } else { " ledger=broken" }
     let auth: str = if auth_smoke() { "" } else { " auth=broken" }
+    let manifest: str = if github_app_manifest_smoke() { "" } else { " manifest=broken" }
     let github_app_credentials: str = if github_app_credentials_smoke() { "" } else { " github-app-credentials=broken" }
-    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${console_tui}${hook}${env}${broker}${usage}${posthog}${store}${http_service}${ledger}${auth}${github_app_credentials}\n")?
+    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${console_tui}${hook}${env}${broker}${usage}${posthog}${store}${http_service}${ledger}${auth}${manifest}${github_app_credentials}\n")?
 }

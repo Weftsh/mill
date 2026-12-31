@@ -35,7 +35,7 @@ decision uses the next free number, ADR-0020.
   U+061C, U+180E, covered bidi/format scalars (U+200B–U+200F, U+202A–U+202E, U+2060–U+206F, U+FEFF, U+FFF9–U+FFFB, U+E0000–U+E007F; not every Unicode `Cf` scalar) and invalid UTF-8
   tails with an ellipsis bound) and then HTML escaping in strict data/attribute contexts. No inline scripts, handlers or styles are emitted;
   assets are served from `/assets/console.css` and `/assets/console.js`.
-- **Routes and authorization.** `src/http_service.blood` adds `GET /w/{id}/budgets`, `GET /api/workspaces/{id}/budgets` and the other hosted UI routes (34 total; the new budgets API/page routes use ids 32-33 to keep existing ids stable):
+- **Routes and authorization.** `src/http_service.blood` adds `GET /w/{id}/budgets`, `GET /api/workspaces/{id}/budgets` and the other hosted UI routes (39 total on this branch; the new budgets API/page routes use ids 32-33 to keep existing ids stable):
   - `GET /`: signed-out GitHub sign-in page with a plain `<a href="/auth/github/login">Sign in with
     GitHub</a>` (no consumer Claude/ChatGPT OAuth); a live session redirects `303` to `/workspaces`.
   - `GET /workspaces`: sign-in required (`401` HTML page), lists only member workspaces
@@ -113,7 +113,7 @@ decision uses the next free number, ADR-0020.
   CSP/header constants, no source/card/secret content) plus `src/console_read_verify.blood`
   (8 tests including budget query/DTO validation), `src/console_read_store_verify.blood` (3 tests
   including budget SQL allowlist/scoping/order), `src/http_service_verify.blood` route/header/asset
-  assertions (39 routes, ids 32-38) and the extended `scripts/testing/postgres_console_read.py`
+  assertions (39 routes; hosted UI/budget ids 19-33) and the extended `scripts/testing/postgres_console_read.py`
   (127 real-service checks: 70 read-API checks including budgets auth/404/strict query/allowlist/
   exact-string/large-value/tenant/project-filter checks plus 57 hosted-UI checks covering
   session/redirects, workspace list/create form, overview/projects/jobs/servers/usage/budgets/
@@ -123,10 +123,11 @@ decision uses the next free number, ADR-0020.
   billing error-mapping order, hostile metadata escaping (including U+061C/U+2028/U+2029 and the
   covered bidi/format controls), metadata-only logs and cleanup). No new `.Proved` model is
   claimed; these are contract/integration tests (`INV-META-1`, `INV-SEC-4`). No new migration/index
-  and no protected gate/workflow/checker files are changed. 352 Blood tests total (315 main-module
+  and no protected gate/workflow/checker files are changed. 366 Blood tests total (329 main-module
   including worker 5, worker_store 2, worker_gateway 3, worker_shim 6, worker_it 1, console_read 8,
-  console_read_store 3 and console_web 29; plus 27 broker and 10 console); checker 83 self-tests
-  and merge guard 56 tests are unchanged.
+  console_read_store 3 and console_web 29, plus `github_app_manifest` 14 and GitHub App
+  onboarding/credential 20; plus 27 broker and 10 console); checker 85 self-tests and merge guard
+  116 tests pass.
 - Pending: invite/member management UI, checkout/portal multi-step polish and rate limiting,
   logout UX polish, budget reservation detail/updates/releases/PostHog/needs-a-person/
   environment-profile views once backed by APIs, live source proxy/`@opencode/ui` source views,

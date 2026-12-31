@@ -76,10 +76,11 @@ stored, returned or logged in the control plane.
   outside the control plane.
 - **Transactional store (`src/github_apps_store.blood`).** All SQL is compile-time constant
   positional parameters and workspace-scoped; list/get project refs only as configured
-  booleans. Self-host registration takes a workspace-wide advisory lock, enforces unique
-  `(workspace_id, app_id)` in SQL with unique-violation fallback to `app_not_distinct`
-  (`409`), and rejects changing `app_id` while an active verified binding exists (`409
-  app_installed`); pending claims are cleared when `app_id` changes. Install start stores
+  booleans. Self-host registration takes a workspace-wide advisory lock, checks for duplicate
+  `(workspace_id, app_id)` under that lock and returns `app_not_distinct` (`409`), with the DB
+  unique index/constraint as the race-safe backstop, and rejects changing `app_id` while an
+  active verified binding exists (`409 app_installed`); pending claims are cleared when `app_id`
+  changes. Install start stores
   only the digest + 10-minute expiry bound to workspace/user/role/source. Callback verifies
   the live session, query/cookie fixed-work equality and live digest; `bind_installation`
   runs one transaction locking the state row, workspace-owner membership and role row,
@@ -130,7 +131,7 @@ stored, returned or logged in the control plane.
 
 ## Verification
 
-Offline Blood tests (`./scripts/gates.sh`, 352 tests total): `src/github_apps_verify.blood` 4
+Offline Blood tests (`./scripts/gates.sh`, 366 tests total): `src/github_apps_verify.blood` 4
 tests (hosted env config/IDs/slugs/refs/URL rules, install state digest/cookie/URL/callback
 strict query parsing, deterministic per-role manifests with no secret fields, strict
 registration body allowlist and metadata views) and `src/github_apps_store_verify.blood` 2 tests
@@ -149,5 +150,5 @@ flags/URL, callback replay/expired/tampered/cross-user/non-owner/pending-claim/a
 behaviour with no partial writes or lockout, pending-self-host update, metadata-only list no
 refs, logs and DB scans with no raw state/PEM/sentinel values, and temp-schema cleanup. It runs in the required CI `postgres`
 job. Protected gate changes (`.github/workflows/ci.yml`, `scripts/ci/check_rules.py`,
-`scripts/ci/test_check_rules.py`) require human owner approval on the current head
-(`ADR-0008`/`INV-GATE-1`/`R-14`); the merge guard enforces human owner approval on the exact current head.
+`scripts/ci/test_check_rules.py`) require human owner approval on the exact current head
+(`ADR-0008`/`INV-GATE-1`/`R-14`), enforced by `scripts/agents/merge_pr.py`.
