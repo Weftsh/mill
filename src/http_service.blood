@@ -64,6 +64,7 @@ pub const ROUTE_API_WORKSPACE_GITHUB_APP_INSTALL: u32 = 37u32
 pub const ROUTE_GITHUB_APP_INSTALL_CALLBACK: u32 = 38u32
 pub const ROUTE_API_WORKSPACE_RELEASES: u32 = 39u32
 pub const ROUTE_WORKSPACE_RELEASES_PAGE: u32 = 40u32
+pub const ROUTE_API_WORKSPACE_SERVERS_CREATE: u32 = 41u32
 
 /// Single metadata-only log line shape: no token, URL, headers, body or payload fields.
 pub fn log_line(route: u32, status: u16) -> str {
@@ -167,6 +168,7 @@ pub fn build_routes(mut b: http.RouterBuilder, hook_path: str) fails { http.Rout
     b.add(http.Method.Get, mill.console_read.PROJECTS_PATTERN, ROUTE_API_WORKSPACE_PROJECTS)?
     b.add(http.Method.Get, mill.console_read.JOBS_PATTERN, ROUTE_API_WORKSPACE_JOBS)?
     b.add(http.Method.Get, mill.console_read.SERVERS_PATTERN, ROUTE_API_WORKSPACE_SERVERS)?
+    b.add(http.Method.Post, mill.console_read.SERVERS_PATTERN, ROUTE_API_WORKSPACE_SERVERS_CREATE)?
     b.add(http.Method.Get, mill.console_read.USAGE_PATTERN, ROUTE_API_WORKSPACE_USAGE)?
     b.add(http.Method.Get, mill.console_read.OVERVIEW_PATTERN, ROUTE_API_WORKSPACE_OVERVIEW)?
     b.add(http.Method.Get, mill.console_read.BUDGETS_PATTERN, ROUTE_API_WORKSPACE_BUDGETS)?
@@ -1253,6 +1255,32 @@ priv fn store_console_servers(
     outcome
 }
 
+priv fn store_register_server(
+    cfg: mill.http_api.ServiceConfig,
+    req: mill.server_register_store.RegisterServerRequest,
+) -> Option<mill.server_register_store.RegisterOutcome> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<mill.server_register_store.RegisterOutcome> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let result: mill.server_register_store.RegisterOutcome =
+            mill.server_register_store.register_server(mut conn, req.clone())?
+        Option.Some { value: result }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
 priv fn store_console_usage(
     cfg: mill.http_api.ServiceConfig,
     workspace_id: str,
@@ -1438,6 +1466,63 @@ priv fn handle_api_workspace_servers(
             if !mill.console_read.servers_response_ok(body) { return error_response(503u16) }
             json_response(200u16, body)
         }
+    }
+}
+
+priv fn handle_api_workspace_servers_create(
+    cfg: mill.http_api.ServiceConfig,
+    req: http.Request,
+) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let user: mill.auth_store.SessionUser = match authenticate_session(cfg.clone(), req) {
+        Result.Ok { value } => value,
+        Result.Err { error: status } => return error_response(status),
+    }
+    let .Some { value: auth } = cfg.auth_config.clone() else { return error_response(503u16) }
+    if !mill.auth.origin_matches(auth.expected_origin.clone(), req.header("Origin")) {
+        return error_response(403u16)
+    }
+    if !mill.auth.content_type_is_json(req.header("Content-Type")) {
+        return error_response(415u16)
+    }
+    let workspace_opt: Option<str> = req.param(0u64)
+    let .Some { value: workspace_id } = workspace_opt else { return error_response(404u16) }
+    if !mill.auth.workspace_id_ok(workspace_id.clone()) { return error_response(404u16) }
+    let body: [u8] = req.body_bytes()
+    if body.len() > mill.server_register.MAX_SERVER_REGISTER_BODY { return error_response(413u16) }
+    let .Some { value: name } = mill.server_register.parse_register_body(body) else {
+        return error_response(400u16)
+    }
+    let random: str = match random_token_hex(16u64) {
+        Option.Some { value } => value,
+        Option.None => return error_response(503u16),
+    }
+    let server_id: str = "srv_${random}"
+    let register_req: mill.server_register_store.RegisterServerRequest =
+        mill.server_register_store.RegisterServerRequest {
+            workspace_id: workspace_id,
+            github_user_id: user.github_user_id,
+            server_id: server_id,
+            name: name,
+        }
+    match store_register_server(cfg, register_req) {
+        Option.None => error_response(503u16),
+        Option.Some { value: mill.server_register_store.RegisterOutcome.Created { server } } => {
+            if !mill.console_read.server_view_ok(server.clone()) { return error_response(503u16) }
+            json_response(201u16, server)
+        }
+        Option.Some { value: mill.server_register_store.RegisterOutcome.NotFound } =>
+            error_response(404u16),
+        Option.Some { value: mill.server_register_store.RegisterOutcome.ForbiddenRole } =>
+            error_response(403u16),
+        Option.Some { value: mill.server_register_store.RegisterOutcome.ServerLimit { limit } } =>
+            json_response(409u16, mill.http_api.server_limit_body(limit)),
+        Option.Some { value: mill.server_register_store.RegisterOutcome.NameTaken } =>
+            error_response_code(409u16, mill.server_register.SERVER_NAME_TAKEN_ERROR.clone()),
+        Option.Some { value: mill.server_register_store.RegisterOutcome.Invalid } =>
+            error_response(400u16),
     }
 }
 
@@ -2402,6 +2487,7 @@ layer ControlPlaneApp(move cfg: mill.http_api.ServiceConfig): http.App needs {
             ROUTE_API_WORKSPACE_PROJECTS => handle_api_workspace_projects(cfg, req),
             ROUTE_API_WORKSPACE_JOBS => handle_api_workspace_jobs(cfg, req),
             ROUTE_API_WORKSPACE_SERVERS => handle_api_workspace_servers(cfg, req),
+            ROUTE_API_WORKSPACE_SERVERS_CREATE => handle_api_workspace_servers_create(cfg, req),
             ROUTE_API_WORKSPACE_USAGE => handle_api_workspace_usage(cfg, req),
             ROUTE_API_WORKSPACE_OVERVIEW => handle_api_workspace_overview(cfg, req),
             ROUTE_API_WORKSPACE_BUDGETS => handle_api_workspace_budgets(cfg, req),

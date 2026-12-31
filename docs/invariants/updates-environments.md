@@ -20,6 +20,6 @@ depends_on: [TRD-05, TRD-09, ADR-0011]
 
 ## Notes
 
-- Environment profile schema parsing, trust-gate decision, cache key and redaction are first-party Blood with models/property tests (`ADR-0010`, `ADR-0011`); the worker runner/metadata/protocol v3 slice is in `ADR-0025` (stored trust metadata fixture/test only, profile content not stored, fake/local runtime dev/test only, protocol v3 breaking, no shared cache persistence).
+- Environment profile schema parsing, trust-gate decision, cache key and redaction are first-party Blood with models/property tests (`ADR-0010`, `ADR-0011`); the worker runner/metadata/protocol v3 slice is in `ADR-0026` (stored trust metadata fixture/test only, profile content not stored, fake/local runtime dev/test only, protocol v3 breaking, no shared cache persistence).
 - Release verification wraps AWS-LC signature/HMAC primitives; tests use fixed vectors. Never hand-write crypto.
 - Update signing key custody and canary promotion criteria remain open (`docs/STATUS.md`).

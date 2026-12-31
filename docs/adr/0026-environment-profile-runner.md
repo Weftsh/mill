@@ -1,5 +1,5 @@
 ---
-id: ADR-0025
+id: ADR-0026
 status: Accepted
 date: 2026-12-31
 requirements: [PRD-2, PRD-13, PRD-31, PRD-32]
@@ -7,7 +7,7 @@ invariants: [INV-ENV-1, INV-ENV-2, INV-ENV-3, INV-ENV-4, INV-SEC-6, INV-META-1]
 depends_on: [ADR-0001, ADR-0002, ADR-0011, ADR-0018, ADR-0024, TRD-04, TRD-05]
 ---
 
-# ADR-0025: Environment profile metadata, protocol v3 and worker lifecycle runner
+# ADR-0026: Environment profile metadata, protocol v3 and worker lifecycle runner
 
 ## Context
 
@@ -110,12 +110,12 @@ boundaries until the real rootless sandbox/OpenCode adapter and credential broke
   completion retry/resume semantics are preserved and logs contain no secret refs/values. The shim profile is explicit and empty because profile
   script content is not stored in this slice; real worker checkout/default-branch fetch and
   secret value resolution remain pending.
-- **Tests/evidence:** offline Blood 401 tests (new `env_runner_verify` 18 tests,
+- **Tests/evidence:** offline Blood 407 tests (new `env_runner_verify` 18 tests,
   `worker_shim_verify` 10 tests, `worker_job_verify` 5, `worker_verify` 6; existing counts
   updated), `postgres_schema.py` 26 checks (33 tables, 382 required columns, 401 scanned
   columns; legacy 0008->0009 upgrade/backfill normalization, environment metadata
   coherence/trust/approval/`pr_from_fork`, secret-ref grammar, composite FK/cascade), and
-  `postgres_worker.py` 154 checks (133 v2-era updated to v3 + 21 new: default-branch
+  `postgres_worker.py` 154 checks (154 v2-era updated to v3 + 21 new: default-branch
   source/trust/approval/ordered sorted env refs including a 256-byte ref, approved PR-head
   empty env secrets, same-repo PR profile refs, fork PR and unknown-fork PR empty profile
   refs, fork PR-head fallback empty profile, untrusted/mismatched approval/untrusted

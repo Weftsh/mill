@@ -9,7 +9,7 @@ depends_on: [ADR-0001, ADR-0002, ADR-0006, ADR-0009, ADR-0018, TRD-04, TRD-05, T
 
 # ADR-0024: Lease-bound worker job payload and atomic budget admission
 
-> Follow-up: `ADR-0025` bumps the wire protocol to **v3** (v1/v2 rejected) adding
+> Follow-up: `ADR-0026` bumps the wire protocol to **v3** (v1/v2 rejected) adding
 > metadata-only environment profile source/trust/approval and sorted environment-profile
 > secret names, migration `0009_environment_profile_metadata.sql`, and the worker
 > environment-profile lifecycle runner built on `src/env.blood`. The v2 payload/budget
@@ -32,7 +32,7 @@ harnesses apply all available migrations in sorted order, preserving GitHub App 
 ## Decision
 
 - **Protocol v2 is a breaking version bump.** `PROTOCOL_VERSION` was `2` in this slice
-  (now `3` after `ADR-0025`; v1/v2 frames are rejected as `unsupported_version`). Parsers are strict
+  (now `3` after `ADR-0026`; v1/v2 frames are rejected as `unsupported_version`). Parsers are strict
   (unknown/duplicate top-level keys rejected, bounded fields, and raw-JSON shape validation
   rejects unknown, duplicate, missing or non-string keys nested inside every `model_chain`
   entry), so additive fields to `lease_granted`
@@ -146,7 +146,7 @@ harnesses apply all available migrations in sorted order, preserving GitHub App 
 
 ## Verification
 
-`./scripts/gates.sh`: Blood `check`, `lint`, `test --frozen` 401 tests (worker 6,
+`./scripts/gates.sh`: Blood `check`, `lint`, `test --frozen` 407 tests (worker 6,
 worker_job 5, worker_store 2, worker_gateway 3, worker_shim 10, worker_it 1), checker 85
 self-tests, merge guard 116 tests; no new `.Proved` claim. Live Postgres:
 `scripts/testing/postgres_schema.py` 26 checks (33 tables, 382 required columns,
@@ -177,7 +177,7 @@ script changes are made.
 
 Real sandbox/OpenCode runtime adapter; worker credential broker/secret-store value
 resolution and consumption of the expanded payload; environment profile runner pending
-items are tracked in `ADR-0025` (protocol v3 metadata and fake/local runner slice now
+items are tracked in `ADR-0026` (protocol v3 metadata and fake/local runner slice now
 exist; profile content/source fetch, real rootless runtime, GitHub fork/approval ingestion
 and shared cache persistence still pending); durable local worker state/reconnect
 reconciliation across restart; worker usage reporting and late-usage reconciliation;

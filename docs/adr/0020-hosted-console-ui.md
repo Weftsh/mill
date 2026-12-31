@@ -140,7 +140,7 @@ decision uses the next free number, ADR-0020.
   escaping/empty/truncation states) plus `src/console_read_verify.blood` (11 tests including
   budgets/releases query and DTO validation), `src/console_read_store_verify.blood` (4 tests
   including budget/release SQL allowlist/scoping/order), `src/http_service_verify.blood`
-  route/header/asset assertions (41 routes; hosted UI/budget/release ids 19-33 and 39-40) and the
+  route/header/asset assertions (42 routes; hosted UI/budget/release ids 19-33 and 39-40) and the
   extended `scripts/testing/postgres_console_read.py` (154 real-service checks: 83 read-API checks
   including budgets/releases auth/404/strict query/allowlist/exact-string/large-value/tenant/
   project-filter/workspace-rollout checks plus 71 hosted-UI checks covering session/redirects,
@@ -154,7 +154,7 @@ decision uses the next free number, ADR-0020.
   `INV-SEC-4`, `INV-UPD-1`/`INV-UPD-2` read-view inputs only). No new migration/index and no gate
   scripts, workflow or checker files are changed; `scripts/testing/postgres_console_read.py` is a
   protected `scripts/testing/**` path and requires human owner approval on the exact current head
-  (`R-14`, `INV-GATE-1`). 401 Blood tests total (364 main-module including worker 6, worker_job 5,
+  (`R-14`, `INV-GATE-1`). 407 Blood tests total (370 main-module including worker 6, worker_job 5,
   worker_store 2, worker_gateway 3, worker_shim 10, worker_it 1, console_read 11,
   console_read_store 4 and console_web 32, plus `github_app_manifest` 14 and GitHub App
   onboarding/credential 20; plus 27 broker and 10 console); checker 85 self-tests and merge guard

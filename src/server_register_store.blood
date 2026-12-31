@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.server_register_store
+
+// Transactional Postgres store for hosted/self-host server registration (ADR-0025, TRD-03,
+// TRD-11, PRD-2, PRD-7, PRD-38).
+//
+// Every SQL statement is a compile-time constant with positional parameters ($1...). The whole
+// registration runs inside one transaction: the workspace row is locked `FOR NO KEY UPDATE`
+// (which serializes concurrent registrations and billing-state updates for the same workspace),
+// membership/plan/billing metadata is read tenant-scoped, the effective server limit is
+// evaluated against all existing server rows regardless of status, duplicates are checked and
+// the metadata-only server row is inserted with server-chosen defaults. No Stripe customer or
+// subscription id values, JSONB settings/metadata, credential columns or secrets are selected
+// or written; only the boolean `stripe_subscription_id IS NOT NULL` gate is read from
+// `workspace_billing`. Credential columns (`connect_digest`, `connection_epoch`, ...) are left
+// at their schema defaults (NULL/0) and never touched.
+
+pub const SQL_LOCK_WORKSPACE: str = "SELECT id FROM workspace WHERE id = $1 FOR NO KEY UPDATE"
+pub const SQL_REGISTER_CONTEXT: str = "SELECT w.plan, wm.role, b.plan, b.status, b.server_quantity::text, (b.stripe_subscription_id IS NOT NULL) FROM workspace w JOIN workspace_member wm ON wm.workspace_id = w.id AND wm.github_user_id = $2::bigint LEFT JOIN workspace_billing b ON b.workspace_id = w.id WHERE w.id = $1"
+pub const SQL_COUNT_SERVERS: str = "SELECT count(*)::text FROM server WHERE workspace_id = $1"
+pub const SQL_SERVER_NAME_EXISTS: str = "SELECT 1 FROM server WHERE workspace_id = $1 AND name = $2"
+pub const SQL_INSERT_SERVER: str = "INSERT INTO server (id, workspace_id, name, status, channel, delivery_mode, total_slots, leased_slots, reserved_slots, metadata) VALUES ($1, $2, $3, 'offline', 'stable', 'automatic', 1, 0, 0, '{}'::jsonb) RETURNING id, name, status, channel, delivery_mode, worker_version, opencode_image, current_version, previous_version, total_slots::text, leased_slots::text, reserved_slots::text, last_heartbeat_at::text, created_at::text, updated_at::text"
+
+@derive(Eq, Show)
+pub struct RegisterServerRequest {
+    pub workspace_id: str,
+    pub github_user_id: u64,
+    pub server_id: str,
+    pub name: str,
+}
+
+@derive(Eq, Show)
+pub enum RegisterOutcome {
+    Created { server: mill.console_read.ServerView },
+    NotFound,
+    ForbiddenRole,
+    ServerLimit { limit: u64 },
+    NameTaken,
+    Invalid,
+}
+
+@derive(Eq, Show)
+priv struct RegisterContext {
+    pub plan: str,
+    pub role: str,
+    pub billing_plan: Option<str>,
+    pub billing_status: Option<str>,
+    pub has_subscription_id: bool,
+    pub server_quantity: Option<u64>,
+}
+
+priv fn text_cell(cell: Option<Vec<u8>>) -> Option<str> {
+    match cell {
+        Option.Some { value } => {
+            let parsed: Option<str> = try {
+                Option.Some { value: std.bytes.to_str(value.view_of())? }
+            } catch {
+                std.Malformed { .. } => Option.None,
+            }
+            parsed
+        }
+        Option.None => Option.None,
+    }
+}
+
+priv fn text_or_empty(cell: Option<Vec<u8>>) -> str {
+    match text_cell(cell) {
+        Option.Some { value } => value,
+        Option.None => "",
+    }
+}
+
+priv fn parse_u64_text(text: str) -> Option<u64> {
+    if text.is_empty() { return Option.None }
+    let parsed: Option<u64> = try {
+        Option.Some { value: std.num.parse_u64(text)? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    parsed
+}
+
+priv fn bool_cell(cell: Option<Vec<u8>>) -> bool {
+    let text: str = text_or_empty(cell)
+    text == "t" || text == "true"
+}
+
+priv fn has_row(result: pg.QueryResult) -> bool {
+    result.rows.len() > 0u64
+}
+
+/// Decodes and protocol-validates the tenant-scoped registration context row. Inconsistent
+/// billing columns (row absent but fields non-null, unknown plan/status, quantity out of the
+/// schema's 1..100000 range) return None so the transaction fails closed as a protocol error
+/// instead of granting a limit.
+priv fn decode_context(row: Vec<Option<Vec<u8>>>) -> Option<RegisterContext> {
+    if row.len() < 6u64 { return Option.None }
+    let plan: str = text_or_empty(row[0u64].clone())
+    let role: str = text_or_empty(row[1u64].clone())
+    let billing_plan: Option<str> = text_cell(row[2u64].clone())
+    let billing_status: Option<str> = text_cell(row[3u64].clone())
+    let quantity_text: Option<str> = text_cell(row[4u64].clone())
+    let has_subscription_id: bool = bool_cell(row[5u64].clone())
+    if !mill.billing.plan_ok(plan.clone()) || !mill.auth.role_ok(role.clone()) {
+        return Option.None
+    }
+    match billing_plan.clone() {
+        Option.None => {
+            if billing_status.is_some() || quantity_text.is_some() || has_subscription_id {
+                return Option.None
+            }
+            Option.Some { value: RegisterContext {
+                plan: plan,
+                role: role,
+                billing_plan: Option.None,
+                billing_status: Option.None,
+                has_subscription_id: false,
+                server_quantity: Option.None,
+            } }
+        }
+        Option.Some { value: bplan } => {
+            if !mill.billing.plan_ok(bplan.clone()) { return Option.None }
+            let status: str = match billing_status {
+                Option.Some { value: text } => {
+                    if !mill.billing.status_ok(text.clone()) { return Option.None }
+                    text
+                }
+                Option.None => return Option.None,
+            }
+            let quantity: u64 = match quantity_text {
+                Option.Some { value: text } => match parse_u64_text(text) {
+                    Option.Some { value: q } => {
+                        if q < 1u64 || q > mill.billing.MAX_SERVER_QUANTITY { return Option.None }
+                        q
+                    }
+                    Option.None => return Option.None,
+                },
+                Option.None => return Option.None,
+            }
+            Option.Some { value: RegisterContext {
+                plan: plan,
+                role: role,
+                billing_plan: Option.Some { value: bplan },
+                billing_status: Option.Some { value: status },
+                has_subscription_id: has_subscription_id,
+                server_quantity: Option.Some { value: quantity },
+            } }
+        }
+    }
+}
+
+priv fn decode_server_row(result: pg.QueryResult) -> Option<mill.console_read.ServerView> {
+    if result.rows.len() != 1u64 { return Option.None }
+    decode_server_cells(result.rows[0u64].clone())
+}
+
+priv fn decode_server_cells(row: Vec<Option<Vec<u8>>>) -> Option<mill.console_read.ServerView> {
+    if row.len() < 15u64 { return Option.None }
+    let id: str = text_or_empty(row[0u64].clone())
+    let name: str = text_or_empty(row[1u64].clone())
+    let status: str = text_or_empty(row[2u64].clone())
+    let channel: str = text_or_empty(row[3u64].clone())
+    let delivery_mode: str = text_or_empty(row[4u64].clone())
+    let worker_version: Option<str> = text_cell(row[5u64].clone())
+    let opencode_image: Option<str> = text_cell(row[6u64].clone())
+    let current_version: Option<str> = text_cell(row[7u64].clone())
+    let previous_version: Option<str> = text_cell(row[8u64].clone())
+    let total_slots: u64 = match parse_u64_text(text_or_empty(row[9u64].clone())) {
+        Option.Some { value } => value,
+        Option.None => return Option.None,
+    }
+    let leased_slots: u64 = match parse_u64_text(text_or_empty(row[10u64].clone())) {
+        Option.Some { value } => value,
+        Option.None => return Option.None,
+    }
+    let reserved_slots: u64 = match parse_u64_text(text_or_empty(row[11u64].clone())) {
+        Option.Some { value } => value,
+        Option.None => return Option.None,
+    }
+    let last_heartbeat_at: Option<str> = text_cell(row[12u64].clone())
+    let created_at: str = text_or_empty(row[13u64].clone())
+    let updated_at: str = text_or_empty(row[14u64].clone())
+    let view: mill.console_read.ServerView = mill.console_read.ServerView {
+        id: id,
+        name: name,
+        status: status,
+        channel: channel,
+        delivery_mode: delivery_mode,
+        worker_version: worker_version,
+        opencode_image: opencode_image,
+        current_version: current_version,
+        previous_version: previous_version,
+        total_slots: total_slots,
+        leased_slots: leased_slots,
+        reserved_slots: reserved_slots,
+        free_slots: mill.slots.free_slots(total_slots, leased_slots),
+        last_heartbeat_at: last_heartbeat_at,
+        created_at: created_at,
+        updated_at: updated_at,
+    }
+    if !mill.console_read.server_view_ok(view.clone()) { return Option.None }
+    Option.Some { value: view }
+}
+
+/// Registers one metadata-only server row for a workspace. Returns `Created` with the exact
+/// metadata-only view on success, or a typed denial (`NotFound`, `ForbiddenRole`, `ServerLimit`,
+/// `NameTaken`, `Invalid`) without partial writes. The unique `(workspace_id, name)` and
+/// workspace row lock are the concurrency/backstop guards.
+pub fn register_server(
+    mut conn: pg.Conn,
+    req: RegisterServerRequest,
+) -> RegisterOutcome needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !mill.auth.workspace_id_ok(req.workspace_id.clone())
+        || !mill.server_register.server_id_ok(req.server_id.clone())
+        || !mill.server_register.server_name_ok(req.name.clone())
+        || req.github_user_id == 0u64
+        || req.github_user_id > mill.auth.MAX_USER_ID {
+        return RegisterOutcome.Invalid
+    }
+    conn.tx<RegisterOutcome>(|mut c: pg.Conn| -> RegisterOutcome {
+        let lock_res: pg.QueryResult = c.query(SQL_LOCK_WORKSPACE, [
+            pg.Param.text(req.workspace_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if lock_res.rows.len() == 0u64 { return RegisterOutcome.NotFound }
+        let context_res: pg.QueryResult = c.query(SQL_REGISTER_CONTEXT, [
+            pg.Param.text(req.workspace_id.clone()),
+            pg.Param.text("${req.github_user_id}"),
+        ], 0u64, pg.PrepareMode.None)?
+        if context_res.rows.len() == 0u64 { return RegisterOutcome.NotFound }
+        let context: RegisterContext = match decode_context(context_res.rows[0u64].clone()) {
+            Option.Some { value: ctx } => ctx,
+            Option.None => fail pg.Error.Protocol("server registration context is invalid"),
+        }
+        if !mill.auth.role_at_least(context.role.clone(), "admin") {
+            return RegisterOutcome.ForbiddenRole
+        }
+        let limit: mill.server_register.PlanLimit = mill.server_register.effective_server_limit(
+            context.plan.clone(),
+            context.billing_plan.clone(),
+            context.billing_status.clone(),
+            context.has_subscription_id,
+            context.server_quantity,
+        )
+        let count_res: pg.QueryResult = c.query(SQL_COUNT_SERVERS, [
+            pg.Param.text(req.workspace_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if count_res.rows.len() == 0u64 {
+            fail pg.Error.Protocol("server count query returned no row")
+        }
+        let count: u64 = match parse_u64_text(text_or_empty(count_res.rows[0u64][0u64].clone())) {
+            Option.Some { value } => value,
+            Option.None => fail pg.Error.Protocol("server count is invalid"),
+        }
+        match mill.server_register.evaluate_register(context.role.clone(), limit, count) {
+            mill.server_register.RegisterDecision.ForbiddenRole => return RegisterOutcome.ForbiddenRole,
+            mill.server_register.RegisterDecision.ServerLimit { limit: max_servers } =>
+                return RegisterOutcome.ServerLimit { limit: max_servers },
+            mill.server_register.RegisterDecision.Allowed => (),
+        }
+        let name_res: pg.QueryResult = c.query(SQL_SERVER_NAME_EXISTS, [
+            pg.Param.text(req.workspace_id.clone()),
+            pg.Param.text(req.name.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if has_row(name_res) { return RegisterOutcome.NameTaken }
+        let inserted: pg.QueryResult = c.query(SQL_INSERT_SERVER, [
+            pg.Param.text(req.server_id.clone()),
+            pg.Param.text(req.workspace_id.clone()),
+            pg.Param.text(req.name.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        match decode_server_row(inserted) {
+            Option.Some { value: view } => RegisterOutcome.Created { server: view },
+            Option.None => fail pg.Error.Protocol("server registration returned an invalid row"),
+        }
+    })?
+}

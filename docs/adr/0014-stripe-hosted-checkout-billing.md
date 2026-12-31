@@ -108,10 +108,10 @@ raw payloads.
   idempotency, ordering, cross-workspace mismatch, metadata-only storage/logs and HTTP +
   Postgres integration (`scripts/testing/postgres_stripe_webhook.py`). No new `.Proved` model
   is claimed; these are contract/integration tests (`INV-BILL-1`).
-- Pending work: provisioning/enforcement of hosted plan server limits from
-  `workspace_billing.server_quantity`/`plan`, cancellation/refund handling beyond the listed
-  events and the Stripe Customer Portal, tax/receipt flows, checkout/portal configuration, rate
-  limiting and pending-checkout reconciliation. The local HTTP service serves plaintext
+- Pending work: cancellation/refund handling beyond the listed events and the Stripe Customer
+  Portal, tax/receipt flows, checkout/portal configuration, rate limiting and pending-checkout
+  reconciliation. Hosted plan server-limit enforcement is implemented at server registration
+  by `ADR-0025` (`POST /api/workspaces/{id}/servers`). The local HTTP service serves plaintext
   loopback HTTP only and its root entrypoint wires audited `crypto.awslc` (HMAC) and audited
   `tls.awslc` (TLS 1.3 for outbound GitHub OAuth/Stripe HTTPS and Postgres TLS when
   negotiated), with no `tls.Disabled` layer; local loopback Postgres tests use a server with SSL

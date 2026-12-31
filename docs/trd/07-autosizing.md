@@ -12,6 +12,17 @@ depends_on: [ADR-0003, TRD-04, PRD-05]
 
 Hosted includes 2 registered servers; extra servers cost $3/month each (prorated). Team is not priced or built. Self-hosted has no plan cap. The control plane refuses registration above the limit and names the limit.
 
+Server registration (`POST /api/workspaces/{id}/servers`, `ADR-0025`) enforces the effective
+limit under a workspace row lock before inserting a metadata-only offline server:
+`self_host`/`enterprise` are uncapped; Hosted defaults to the included 2 and only raises to the
+paid `workspace_billing.server_quantity` when the billing plan is `hosted`, status is `active`
+or `past_due`, a subscription id is stored and quantity is above 2 (floor 2). Missing, canceled,
+incomplete, no-subscription-id, non-hosted or malformed billing rows and unknown plans fail
+closed to 2; `cancel_at_period_end` is ignored. All existing server rows count regardless of
+status. Owner/admin registrations only; duplicate name in the same workspace returns `409
+server_name_taken`; an over-limit request returns `409 {"error":"server_limit","limit":N}` with
+no mutation and existing rows untouched.
+
 ## Capacity formula (corrected)
 
 Each server reports logical cores, **total** memory and **total** disk on the worktree volume on registration and heartbeat. Capacity is computed from totals minus fixed reserves, never from momentary free/available memory or disk (`ADR-0003`):
@@ -37,7 +48,7 @@ free_slots   = slots - leased_slots
 - Actual use is cgroup-enforced per job: a job exceeding its memory/CPU/disk allocation is killed as failed and alerts; it must not cause host OOM or fill the disk. Weight is the reservation, not a limit on host use beyond the reservation.
 - `total_disk_gb` is the worktree volume capacity, not free bytes. Host runtime/container overhead is part of the reserves.
 - Weights are in `prd/05-stages-and-routing.md`. Value in brackets (4) applies when the repo has `Cargo.toml` or a Playwright config.
-- Placement: the online server with the most free slots that fits the weight and has required providers/environment. Stages can be pinned to a server. In the implemented worker claim slice (`ADR-0024`, `ADR-0025`), admission requires ready `provider`/`model` capabilities for the job's named provider/model and every `job_model_chain` entry plus a ready `environment` capability when `environment_name` is set; a selected job that fails budget admission leaves the job queued with `lease_none` `budget_blocked` and zero slot mutation; missing payload metadata (`job_model_chain`, caps, estimate) fails closed (`empty`/`budget_blocked`) until intake/scheduler populates it, leaving new jobs queued at the head. Environment profile metadata/trust is resolved fail-closed at claim (untrusted/absent/incoherent falls back to an empty profile with no profile secret refs); the worker runs prepare/services/healthcheck only after `lease_ack` and before `lease_start`, and `environment_failed` completion from an acked-not-started lease releases the slot weight and linked budget reservation once with no `started_at` or model call.
+- Placement: the online server with the most free slots that fits the weight and has required providers/environment. Stages can be pinned to a server. In the implemented worker claim slice (`ADR-0024`, `ADR-0026`), admission requires ready `provider`/`model` capabilities for the job's named provider/model and every `job_model_chain` entry plus a ready `environment` capability when `environment_name` is set; a selected job that fails budget admission leaves the job queued with `lease_none` `budget_blocked` and zero slot mutation; missing payload metadata (`job_model_chain`, caps, estimate) fails closed (`empty`/`budget_blocked`) until intake/scheduler populates it, leaving new jobs queued at the head. Environment profile metadata/trust is resolved fail-closed at claim (untrusted/absent/incoherent falls back to an empty profile with no profile secret refs); the worker runs prepare/services/healthcheck only after `lease_ack` and before `lease_start`, and `environment_failed` completion from an acked-not-started lease releases the slot weight and linked budget reservation once with no `started_at` or model call.
 - Local CLI concurrency limit (default 1 per CLI per server) is checked in addition to slots and still counts toward slots.
 
 ## Examples
