@@ -65,6 +65,10 @@ pub const ROUTE_GITHUB_APP_INSTALL_CALLBACK: u32 = 38u32
 pub const ROUTE_API_WORKSPACE_RELEASES: u32 = 39u32
 pub const ROUTE_WORKSPACE_RELEASES_PAGE: u32 = 40u32
 pub const ROUTE_API_WORKSPACE_SERVERS_CREATE: u32 = 41u32
+pub const ROUTE_API_WORKSPACE_MEMBERS: u32 = 42u32
+pub const ROUTE_API_WORKSPACE_MEMBER_UPDATE: u32 = 43u32
+pub const ROUTE_API_WORKSPACE_MEMBER_DELETE: u32 = 44u32
+pub const ROUTE_WORKSPACE_MEMBERS_PAGE: u32 = 45u32
 
 /// Single metadata-only log line shape: no token, URL, headers, body or payload fields.
 pub fn log_line(route: u32, status: u16) -> str {
@@ -193,6 +197,10 @@ pub fn build_routes(mut b: http.RouterBuilder, hook_path: str) fails { http.Rout
     b.add(http.Method.Put, mill.http_api.API_WORKSPACE_GITHUB_APP_PATTERN, ROUTE_API_WORKSPACE_GITHUB_APP)?
     b.add(http.Method.Post, mill.http_api.API_WORKSPACE_GITHUB_APP_INSTALL_PATTERN, ROUTE_API_WORKSPACE_GITHUB_APP_INSTALL)?
     b.add(http.Method.Get, mill.http_api.GITHUB_APP_INSTALL_CALLBACK_PATH, ROUTE_GITHUB_APP_INSTALL_CALLBACK)?
+    b.add(http.Method.Get, mill.members.MEMBERS_PATTERN, ROUTE_API_WORKSPACE_MEMBERS)?
+    b.add(http.Method.Patch, mill.members.MEMBER_PATTERN, ROUTE_API_WORKSPACE_MEMBER_UPDATE)?
+    b.add(http.Method.Delete, mill.members.MEMBER_PATTERN, ROUTE_API_WORKSPACE_MEMBER_DELETE)?
+    b.add(http.Method.Get, mill.console_web.WORKSPACE_MEMBERS_PATTERN, ROUTE_WORKSPACE_MEMBERS_PAGE)?
 }
 
 priv fn execute_trigger(cfg: mill.http_api.ServiceConfig, trigger: mill.store.TriggerRequest) -> http.Response needs {
@@ -2456,6 +2464,178 @@ priv fn handle_github_app_install_callback(
     }
 }
 
+// Workspace member management (ADR-0015, ADR-0020). Any member may list; only owners may change
+// roles or remove members, with the same-origin check used by other session mutations.
+
+priv fn store_list_members(
+    cfg: mill.http_api.ServiceConfig,
+    github_user_id: u64,
+    workspace_id: str,
+) -> Option<Option<mill.members.MembersResponse>> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<Option<mill.members.MembersResponse>> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let body: Option<mill.members.MembersResponse> =
+            mill.members_store.list_members(mut conn, github_user_id, workspace_id.clone())?
+        Option.Some { value: body }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
+priv fn store_change_member(
+    cfg: mill.http_api.ServiceConfig,
+    change: mill.members_store.ChangeRequest,
+) -> Option<mill.members_store.ChangeOutcome> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<mill.members_store.ChangeOutcome> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let result: mill.members_store.ChangeOutcome =
+            mill.members_store.change_member(mut conn, change.clone())?
+        Option.Some { value: result }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
+priv fn handle_api_workspace_members(
+    cfg: mill.http_api.ServiceConfig,
+    req: http.Request,
+) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let user: mill.auth_store.SessionUser = match authenticate_session(cfg.clone(), req) {
+        Result.Ok { value } => value,
+        Result.Err { error: status } => return error_response(status),
+    }
+    let .Some { value: workspace_id } = req.param(0u64) else { return error_response(404u16) }
+    if !mill.auth.workspace_id_ok(workspace_id.clone()) { return error_response(404u16) }
+    let .Some { value: query } = request_query(req) else { return error_response(400u16) }
+    match mill.console_read.parse_no_query(query) {
+        Result.Ok { value: _ } => (),
+        Result.Err { error: _ } => return error_response(400u16),
+    }
+    match store_list_members(cfg, user.github_user_id, workspace_id) {
+        Option.None => error_response(503u16),
+        Option.Some { value: Option.None } => error_response(404u16),
+        Option.Some { value: Option.Some { value: body } } => {
+            if !mill.members.members_response_ok(body) { return error_response(503u16) }
+            json_response(200u16, body)
+        }
+    }
+}
+
+/// PATCH (`remove` false) and DELETE (`remove` true) of one member.
+priv fn handle_api_workspace_member_change(
+    cfg: mill.http_api.ServiceConfig,
+    req: http.Request,
+    remove: bool,
+) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let user: mill.auth_store.SessionUser = match authenticate_session(cfg.clone(), req) {
+        Result.Ok { value } => value,
+        Result.Err { error: status } => return error_response(status),
+    }
+    let .Some { value: auth } = cfg.auth_config.clone() else { return error_response(503u16) }
+    if !mill.auth.origin_matches(auth.expected_origin.clone(), req.header("Origin")) {
+        return error_response(403u16)
+    }
+    let .Some { value: workspace_id } = req.param(0u64) else { return error_response(404u16) }
+    if !mill.auth.workspace_id_ok(workspace_id.clone()) { return error_response(404u16) }
+    let .Some { value: target_text } = req.param(1u64) else { return error_response(404u16) }
+    let .Some { value: target_user_id } = mill.members.parse_github_user_id(target_text) else {
+        return error_response(404u16)
+    }
+    let .Some { value: query } = request_query(req) else { return error_response(400u16) }
+    match mill.console_read.parse_no_query(query) {
+        Result.Ok { value: _ } => (),
+        Result.Err { error: _ } => return error_response(400u16),
+    }
+    let new_role: Option<str> = if remove {
+        Option.None
+    } else {
+        if !mill.auth.content_type_is_json(req.header("Content-Type")) {
+            return error_response(415u16)
+        }
+        let body: [u8] = req.body_bytes()
+        if body.len() > mill.members.MAX_MEMBER_BODY { return error_response(413u16) }
+        let .Some { value: role } = mill.members.parse_role_body(body) else {
+            return error_response(400u16)
+        }
+        Option.Some { value: role }
+    }
+    let change: mill.members_store.ChangeRequest = mill.members_store.ChangeRequest {
+        workspace_id: workspace_id,
+        actor_user_id: user.github_user_id,
+        target_user_id: target_user_id,
+        new_role: new_role,
+    }
+    match store_change_member(cfg, change) {
+        Option.None => error_response(503u16),
+        Option.Some { value: mill.members_store.ChangeOutcome.Updated { member } } =>
+            json_response(200u16, member),
+        Option.Some { value: mill.members_store.ChangeOutcome.Removed } =>
+            metadata_response(http.Response.no_content()),
+        Option.Some { value: mill.members_store.ChangeOutcome.NotFound } => error_response(404u16),
+        Option.Some { value: mill.members_store.ChangeOutcome.ForbiddenRole } => error_response(403u16),
+        Option.Some { value: mill.members_store.ChangeOutcome.LastOwner } =>
+            error_response_code(409u16, mill.members.LAST_OWNER_ERROR.clone()),
+        Option.Some { value: mill.members_store.ChangeOutcome.Invalid } => error_response(400u16),
+    }
+}
+
+priv fn handle_workspace_members_page(
+    cfg: mill.http_api.ServiceConfig,
+    req: http.Request,
+) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let context: WorkspacePageContext = match authorize_console_workspace_page(cfg.clone(), req) {
+        Result.Ok { value } => value,
+        Result.Err { error: status } => return html_error_response(status),
+    }
+    let .Some { value: query } = request_query(req) else { return html_error_response(400u16) }
+    match mill.console_read.parse_no_query(query) {
+        Result.Ok { value: _ } => (),
+        Result.Err { error: _ } => return html_error_response(400u16),
+    }
+    match store_list_members(cfg, context.github_user_id, context.workspace.id.clone()) {
+        Option.None => html_error_response(503u16),
+        Option.Some { value: Option.None } => html_error_response(404u16),
+        Option.Some { value: Option.Some { value: body } } => {
+            if !mill.members.members_response_ok(body) { return html_error_response(503u16) }
+            let viewer: str = "${context.github_user_id}"
+            html_response(200u16, mill.console_web.members_page(context.workspace, body, viewer))
+        }
+    }
+}
+
 layer ControlPlaneApp(move cfg: mill.http_api.ServiceConfig): http.App needs {
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
     std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls, http.Client,
@@ -2507,6 +2687,10 @@ layer ControlPlaneApp(move cfg: mill.http_api.ServiceConfig): http.App needs {
             ROUTE_API_WORKSPACE_GITHUB_APP_INSTALL => handle_api_workspace_github_app_install(cfg, req),
             ROUTE_GITHUB_APP_INSTALL_CALLBACK => handle_github_app_install_callback(cfg, req),
             ROUTE_WORKSPACE_BILLING_PAGE => handle_workspace_billing_page(cfg, req),
+            ROUTE_API_WORKSPACE_MEMBERS => handle_api_workspace_members(cfg, req),
+            ROUTE_API_WORKSPACE_MEMBER_UPDATE => handle_api_workspace_member_change(cfg, req, false),
+            ROUTE_API_WORKSPACE_MEMBER_DELETE => handle_api_workspace_member_change(cfg, req, true),
+            ROUTE_WORKSPACE_MEMBERS_PAGE => handle_workspace_members_page(cfg, req),
             ROUTE_BILLING => html_response(200u16, mill.console_web.billing_landing_page()),
             ROUTE_BILLING_SUCCESS => html_response(200u16, mill.console_web.billing_success_page()),
             ROUTE_BILLING_CANCEL => html_response(200u16, mill.console_web.billing_cancel_page()),

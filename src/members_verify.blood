@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.members
+
+// Offline tests for the pure member-management policy and DTOs. These are example-based tests,
+// not proofs; the transactional path is exercised by scripts/testing/postgres_console_read.py.
+
+priv fn view(id: str, login: str, role: str) -> MemberView {
+    MemberView {
+        github_user_id: id.clone(),
+        login: login.clone(),
+        role: role.clone(),
+        created_at: "2026-12-20T10:00:00.000000Z",
+    }
+}
+
+priv fn some(value: str) -> Option<str> {
+    Option.Some { value: value.clone() }
+}
+
+test "member ids are canonical positive bigint decimals" {
+    assert parse_github_user_id("1") == Option.Some { value: 1u64 }
+    assert parse_github_user_id("9223372036854775807") == Option.Some { value: 9223372036854775807u64 }
+    for bad in ["", "0", "01", "-1", "+1", " 1", "1 ", "1a", "9223372036854775808", "99999999999999999999"] {
+        assert parse_github_user_id(bad) is Option.None
+    }
+}
+
+test "role body accepts exactly one valid role field" {
+    assert parse_role_body("{\"role\":\"owner\"}") == some("owner")
+    assert parse_role_body("{\"role\":\"admin\"}") == some("admin")
+    assert parse_role_body(" { \"role\" : \"member\" } ") == some("member")
+    for bad in [
+        "", "{}", "[]", "\"admin\"", "not json", "{\"role\":\"root\"}", "{\"role\":\"Owner\"}",
+        "{\"role\":1}", "{\"role\":null}", "{\"role\":\"admin\",\"x\":1}",
+        "{\"role\":\"admin\",\"role\":\"owner\"}", "{\"Role\":\"admin\"}",
+    ] {
+        assert parse_role_body(bad) is Option.None
+    }
+    let long: str = "{\"role\":\"admin\"}"
+    for _i: u64 in 0u64..MAX_MEMBER_BODY { long.push(" ") }
+    assert parse_role_body(long) is Option.None
+}
+
+test "only owners change roles and the last owner cannot be demoted" {
+    for actor in ["admin", "member", ""] {
+        assert evaluate_change(actor, some("member"), 2u64, "admin") == MemberGate.ForbiddenRole
+        assert evaluate_remove(actor, some("member"), 2u64) == MemberGate.ForbiddenRole
+    }
+    assert evaluate_change("owner", Option.None, 1u64, "admin") == MemberGate.TargetNotFound
+    assert evaluate_change("owner", some("member"), 1u64, "root") == MemberGate.InvalidRole
+    assert evaluate_change("owner", some("owner"), 1u64, "admin") == MemberGate.LastOwner
+    assert evaluate_change("owner", some("owner"), 1u64, "member") == MemberGate.LastOwner
+    assert evaluate_change("owner", some("owner"), 1u64, "owner") == MemberGate.Allowed
+    assert evaluate_change("owner", some("owner"), 2u64, "member") == MemberGate.Allowed
+    assert evaluate_change("owner", some("member"), 1u64, "owner") == MemberGate.Allowed
+}
+
+test "removal keeps at least one owner" {
+    assert evaluate_remove("owner", Option.None, 1u64) == MemberGate.TargetNotFound
+    assert evaluate_remove("owner", some("owner"), 1u64) == MemberGate.LastOwner
+    assert evaluate_remove("owner", some("owner"), 2u64) == MemberGate.Allowed
+    assert evaluate_remove("owner", some("admin"), 1u64) == MemberGate.Allowed
+    assert evaluate_remove("owner", some("member"), 1u64) == MemberGate.Allowed
+}
+
+test "member DTO validation and JSON allowlist" {
+    assert member_view_ok(view("1001", "alice", "owner"))
+    assert !member_view_ok(view("0", "alice", "owner"))
+    assert !member_view_ok(view("1001", "<script>", "owner"))
+    assert !member_view_ok(view("1001", "alice", "root"))
+    assert !timestamp_ok("2026-12-20 10:00:00+00")
+    let response: MembersResponse = MembersResponse {
+        workspace_id: "ws_a",
+        members: [view("1001", "alice", "owner")].to_vec(),
+    }
+    assert members_response_ok(response.clone())
+    let json: str = std.json.encode<MembersResponse>(response)
+    assert json == "{\"workspace_id\":\"ws_a\",\"members\":[{\"github_user_id\":\"1001\",\"login\":\"alice\",\"role\":\"owner\",\"created_at\":\"2026-12-20T10:00:00.000000Z\"}]}"
+}

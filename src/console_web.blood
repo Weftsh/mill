@@ -23,6 +23,7 @@ pub const WORKSPACE_USAGE_PATTERN: str = "/w/{id}/usage"
 pub const WORKSPACE_BUDGETS_PATTERN: str = "/w/{id}/budgets"
 pub const WORKSPACE_RELEASES_PATTERN: str = "/w/{id}/releases"
 pub const WORKSPACE_BILLING_PATTERN: str = "/w/{id}/billing"
+pub const WORKSPACE_MEMBERS_PATTERN: str = "/w/{id}/members"
 pub const BILLING_PATH: str = "/billing"
 pub const BILLING_SUCCESS_PATH: str = "/billing/success"
 pub const BILLING_CANCEL_PATH: str = "/billing/cancel"
@@ -50,6 +51,7 @@ pub const MSG_WORKSPACE_NOT_FOUND: str = "The requested workspace was not found.
 pub const MSG_INVALID_REQUEST: str = "The request is not valid."
 pub const MSG_UNAVAILABLE: str = "The service is temporarily unavailable."
 pub const MSG_OWNER_BILLING_NOTE: str = "Only the workspace owner can start checkout or manage billing."
+pub const MSG_MEMBERS_READ_ONLY: str = "Only the workspace owner can change roles or remove members."
 pub const MSG_BREAKDOWN_TRUNCATED: str = "Showing the first 200 breakdown rows; totals cover all matching usage."
 pub const MSG_ROLLOUTS_TRUNCATED: str = "Showing the first 200 server rollout rows ordered by server id; additional workspace rollouts may be omitted."
 
@@ -424,13 +426,14 @@ fn workspace_header(workspace: mill.auth_store.WorkspaceRow, active: str) -> htm
     let budgets: html.Html = anchor("Budgets", workspace_path(workspace.id.clone(), "budgets"), if active == "budgets" { "nav-link active" } else { "nav-link" })
     let releases: html.Html = anchor("Updates", workspace_path(workspace.id.clone(), "releases"), if active == "releases" { "nav-link active" } else { "nav-link" })
     let billing: html.Html = anchor("Billing", workspace_path(workspace.id.clone(), "billing"), if active == "billing" { "nav-link active" } else { "nav-link" })
+    let members: html.Html = anchor("Members", workspace_path(workspace.id.clone(), "members"), if active == "members" { "nav-link active" } else { "nav-link" })
     let all_link: html.Html = anchor("All workspaces", WORKSPACES_PATH, "nav-link")
     html.strict"""
 <header class="workspace-header">
 <p class="brand"><a href="/">Weft Factory</a></p>
 <p class="workspace-meta"><span class="workspace-name">$name</span> <span class="badge">Plan: $plan</span> <span class="badge">Role: $role</span></p>
 </header>
-<nav class="workspace-nav" aria-label="Workspace">$overview $projects $jobs $servers $usage $budgets $releases $billing $all_link</nav>
+<nav class="workspace-nav" aria-label="Workspace">$overview $projects $jobs $servers $usage $budgets $releases $members $billing $all_link</nav>
 <div class="side-foot"><button type="button" class="button ghost" data-action="logout">Sign out</button></div>
 """ ?? html.Html.empty()
 }
@@ -510,12 +513,13 @@ pub fn workspaces_page(workspaces: Vec<mill.auth_store.WorkspaceRow>) -> html.Ht
         let usage: html.Html = anchor("Usage", workspace_path(id.clone(), "usage"), "button ghost")
         let budgets: html.Html = anchor("Budgets", workspace_path(id.clone(), "budgets"), "button ghost")
         let releases: html.Html = anchor("Updates", workspace_path(id.clone(), "releases"), "button ghost")
+        let members: html.Html = anchor("Members", workspace_path(id.clone(), "members"), "button ghost")
         let billing: html.Html = anchor("Billing", workspace_path(id.clone(), "billing"), "button ghost")
         let card: html.Html = (html.strict"""
 <li class="workspace-card">
 <h2>$name</h2>
 <p><span class="badge">Plan: $plan</span> <span class="badge">Role: $role</span></p>
-<p class="card-links">$overview $projects $jobs $servers $usage $budgets $releases $billing</p>
+<p class="card-links">$overview $projects $jobs $servers $usage $budgets $releases $members $billing</p>
 </li>
 """) ?? html.Html.empty()
         list_buf.html(card)
@@ -1213,6 +1217,95 @@ $rollout_section
     workspace_shell(workspace, "releases", "Updates", content)
 }
 
+priv fn role_tone(value: str) -> str {
+    if value == "owner" { "tone-track" }
+    else if value == "admin" { "tone-ok" }
+    else { "tone-neutral" }
+}
+
+// The whole select is one fixed template per current role: html.strict does not accept
+// interpolated option elements inside a select.
+priv fn role_select(select_id: str, current: str) -> html.Html {
+    if current == "owner" {
+        (html.strict"<select id=\"$select_id\" name=\"role\"><option value=\"owner\" selected>owner</option><option value=\"admin\">admin</option><option value=\"member\">member</option></select>") ?? html.Html.empty()
+    } else if current == "admin" {
+        (html.strict"<select id=\"$select_id\" name=\"role\"><option value=\"owner\">owner</option><option value=\"admin\" selected>admin</option><option value=\"member\">member</option></select>") ?? html.Html.empty()
+    } else {
+        (html.strict"<select id=\"$select_id\" name=\"role\"><option value=\"owner\">owner</option><option value=\"admin\">admin</option><option value=\"member\" selected>member</option></select>") ?? html.Html.empty()
+    }
+}
+
+priv fn member_controls(workspace_id: str, member: mill.members.MemberView, is_self: bool) -> html.Html {
+    let user_id: str = display_text(member.github_user_id.clone())
+    let login: str = display_text(member.login.clone())
+    let endpoint: str = "/api/workspaces/${encode_path_segment(workspace_id)}/members/${encode_path_segment(member.github_user_id.clone())}"
+    let select_id: str = "role-${user_id}"
+    let self_value: str = if is_self { "true" } else { "false" }
+    let select: html.Html = role_select(select_id.clone(), member.role.clone())
+    (html.strict"""
+<div class="member-actions">
+<label class="sr-only" for="$select_id">Role for $login</label>
+$select
+<button type="button" class="button ghost" data-member-action="role" data-endpoint="$endpoint" data-role-select="$select_id" aria-label="Change role for $login">Change role</button>
+<button type="button" class="button ghost" data-member-action="remove" data-endpoint="$endpoint" data-self="$self_value" data-login="$login" aria-label="Remove $login">Remove</button>
+</div>
+""") ?? html.Html.empty()
+}
+
+/// Workspace members: every member sees the list; owners also get role and removal controls,
+/// which call the owner-only JSON API through the fixed console script.
+pub fn members_page(
+    workspace: mill.auth_store.WorkspaceRow,
+    members: mill.members.MembersResponse,
+    viewer_user_id: str,
+) -> html.Html {
+    let owner: bool = workspace.role == "owner"
+    let buf: html.Buffer = html.Buffer.new()
+    let count: u64 = members.members.len()
+    for i: u64 in 0u64..count {
+        let member = members.members[i]
+        let login: str = display_text(member.login)
+        let user_id: str = display_text(member.github_user_id)
+        let role: str = display_text(member.role)
+        let tone: str = role_tone(member.role)
+        let since: str = display_text(member.created_at)
+        let is_self: bool = member.github_user_id == viewer_user_id
+        let you: str = if is_self { "(you)" } else { "" }
+        let controls: html.Html = if owner {
+            let inner: html.Html = member_controls(workspace.id, member, is_self)
+            (html.strict"<td>$inner</td>") ?? html.Html.empty()
+        } else {
+            html.Html.empty()
+        }
+        let row: html.Html = (html.strict"""
+<tr class="$tone"><td>$login <span class="muted">$you</span></td><td><code>$user_id</code></td><td><span class="badge">$role</span></td><td>$since</td>$controls</tr>
+""") ?? html.Html.empty()
+        buf.html(row)
+    }
+    let rows: html.Html = buf.finish()
+    let controls_head: html.Html = if owner {
+        (html.strict"<th scope=\"col\">Manage</th>") ?? html.Html.empty()
+    } else {
+        html.Html.empty()
+    }
+    let note: html.Html = if owner {
+        (html.strict"<p id=\"members-message\" class=\"status\" role=\"status\" aria-live=\"polite\"></p>") ?? html.Html.empty()
+    } else {
+        let text: str = MSG_MEMBERS_READ_ONLY
+        (html.strict"<p class=\"notice\">$text</p>") ?? html.Html.empty()
+    }
+    let content: html.Html = (html.strict"""
+$note
+<div class="table-wrap">
+<table class="data-table members-table">
+<thead><tr><th scope="col">Login</th><th scope="col">GitHub user id</th><th scope="col">Role</th><th scope="col">Member since (UTC)</th>$controls_head</tr></thead>
+<tbody>$rows</tbody>
+</table>
+</div>
+""") ?? html.Html.empty()
+    workspace_shell(workspace, "members", "Members", content)
+}
+
 pub fn billing_page(
     workspace: mill.auth_store.WorkspaceRow,
     billing: mill.billing_portal_store.BillingStatus,
@@ -1440,7 +1533,7 @@ pub fn console_css_text() -> str {
     out.push(".stats dd.num-lg { font-size: clamp(17px, 1.5vw, 20px); letter-spacing: -.3px; }\n")
     out.push(".stats dd.num-xl { font-size: clamp(15px, 1.2vw, 18px); letter-spacing: -.2px; }\n")
     out.push(".stats dd.num-xxl { font-size: clamp(11px, 1vw, 13px); letter-spacing: 0; }\n")
-    out.push(".table-wrap { width: 100%; margin-bottom: var(--s5); overflow-x: auto; border: 1px solid var(--line); border-radius: var(--r-card); background: var(--surface); }\n")
+    out.push(".table-wrap { width: 100%; margin-bottom: var(--s5); overflow-x: auto; border: 1px solid var(--line); border-radius: var(--r-card); background: var(--surface); position: relative; }\n")
     out.push(".data-table { width: 100%; border-collapse: collapse; font-size: 13px; }\n")
     out.push(".jobs-table { min-width: 1000px; }\n")
     out.push(".usage-table { min-width: 700px; }\n")
@@ -1448,6 +1541,10 @@ pub fn console_css_text() -> str {
     out.push(".releases-table { min-width: 900px; }\n")
     out.push(".rollouts-table { min-width: 1040px; }\n")
     out.push(".states-table { min-width: 0; }\n")
+    out.push(".members-table { min-width: 760px; }\n")
+    out.push(".member-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s3); }\n")
+    out.push(".member-actions select { width: auto; min-width: 120px; height: 36px; }\n")
+    out.push(".sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }\n")
     out.push(".data-table th, .data-table td { padding: 11px 12px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line-soft); overflow-wrap: break-word; }\n")
     out.push(".data-table th { background: var(--column); border-bottom-color: var(--line); color: var(--ink-3); font: 500 12px/1.3 var(--font-ui); white-space: nowrap; }\n")
     out.push(".data-table tbody tr:last-child td { border-bottom: 0; }\n")
@@ -1609,6 +1706,56 @@ pub fn console_js_text() -> str {
     out.push("    button.disabled = false;\n")
     out.push("  });\n")
     out.push("}\n")
+    out.push("function memberErrorMessage(status, code) {\n")
+    out.push("  if (status === 409 && code === 'last_owner') { return 'A workspace must keep at least one owner.'; }\n")
+    out.push("  if (status === 404) { return 'That member or workspace was not found. Reload the page.'; }\n")
+    out.push("  return errorMessage(status, code);\n")
+    out.push("}\n")
+    out.push("function resetRoleSelect(select) {\n")
+    out.push("  if (!select) { return; }\n")
+    out.push("  for (let i = 0; i < select.options.length; i++) {\n")
+    out.push("    select.options[i].selected = select.options[i].defaultSelected;\n")
+    out.push("  }\n")
+    out.push("}\n")
+    out.push("function runMemberAction(button) {\n")
+    out.push("  const endpoint = button.getAttribute('data-endpoint') || '';\n")
+    out.push("  if (endpoint.indexOf('..') !== -1 || !/^\\/api\\/workspaces\\/[^\\/?#]+\\/members\\/[1-9][0-9]{0,18}$/.test(endpoint)) {\n")
+    out.push("    setMessage('members-message', errorMessage(400, 'bad_request'));\n")
+    out.push("    return;\n")
+    out.push("  }\n")
+    out.push("  const options = { credentials: 'same-origin', headers: { 'Accept': 'application/json' } };\n")
+    out.push("  const removing = button.getAttribute('data-member-action') === 'remove';\n")
+    out.push("  let select = null;\n")
+    out.push("  if (removing) {\n")
+    out.push("    const login = button.getAttribute('data-login') || 'this member';\n")
+    out.push("    if (!window.confirm('Remove ' + login + ' from the workspace?')) { return; }\n")
+    out.push("    options.method = 'DELETE';\n")
+    out.push("  } else {\n")
+    out.push("    select = document.getElementById(button.getAttribute('data-role-select') || '');\n")
+    out.push("    if (!select) { return; }\n")
+    out.push("    options.method = 'PATCH';\n")
+    out.push("    options.headers['Content-Type'] = 'application/json';\n")
+    out.push("    options.body = JSON.stringify({ role: select.value });\n")
+    out.push("  }\n")
+    out.push("  button.disabled = true;\n")
+    out.push("  fetch(endpoint, options).then(readJson).then(function (result) {\n")
+    out.push("    if (!result.ok) {\n")
+    out.push("      setMessage('members-message', memberErrorMessage(result.status, result.data.error));\n")
+    out.push("      resetRoleSelect(select);\n")
+    out.push("      button.disabled = false;\n")
+    out.push("      return;\n")
+    out.push("    }\n")
+    out.push("    if (removing && button.getAttribute('data-self') === 'true') {\n")
+    out.push("      window.location.assign('/workspaces');\n")
+    out.push("      return;\n")
+    out.push("    }\n")
+    out.push("    window.location.reload();\n")
+    out.push("  }).catch(function () {\n")
+    out.push("    setMessage('members-message', 'The service is temporarily unavailable.');\n")
+    out.push("    resetRoleSelect(select);\n")
+    out.push("    button.disabled = false;\n")
+    out.push("  });\n")
+    out.push("}\n")
     out.push("function logout() {\n")
     out.push("  postJson('/auth/logout', '{}').then(function () {\n")
     out.push("    window.location.assign('/');\n")
@@ -1662,6 +1809,8 @@ pub fn console_js_text() -> str {
     out.push("    logout();\n")
     out.push("    return;\n")
     out.push("  }\n")
+    out.push("  const member = target.closest('button[data-member-action]');\n")
+    out.push("  if (member) { runMemberAction(member); return; }\n")
     out.push("  const button = target.closest('button[data-billing-action]');\n")
     out.push("  if (button) { runBillingAction(button); }\n")
     out.push("});\n")
