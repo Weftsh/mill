@@ -29,6 +29,8 @@ pub const SQL_RENEW_LEASE: str = "UPDATE lease SET heartbeat_at = now(), expires
 pub const SQL_RELEASE_LEASE: str = "UPDATE lease SET state = 'released', released_at = now() WHERE id = $1 AND workspace_id = $2 AND project_id = $3 AND job_id = $4 AND state = 'active'"
 pub const SQL_COMPLETE_JOB: str = "UPDATE job SET state = $4, finished_at = now(), updated_at = now() WHERE workspace_id = $1 AND project_id = $2 AND id = $3"
 pub const SQL_EXPIRE_LEASE: str = "UPDATE lease SET state = 'expired', expired_at = now() WHERE id = $1 AND workspace_id = $2 AND project_id = $3 AND job_id = $4 AND state = 'active'"
+pub const SQL_LOOKUP_ACTIVE_LEASE_SERVER: str = "SELECT server_id FROM lease WHERE workspace_id = $1 AND project_id = $2 AND job_id = $3 AND attempt = $4::int AND state = 'active'"
+pub const SQL_LOCK_SERVER_ROW: str = "SELECT id FROM server WHERE workspace_id = $1 AND id = $2 FOR UPDATE"
 pub const SQL_REQUEUE_JOB: str = "UPDATE job SET state = 'queued', requeue_count = 1, queued_at = now(), updated_at = now() WHERE workspace_id = $1 AND project_id = $2 AND id = $3 AND requeue_count = 0"
 pub const SQL_TIMEOUT_JOB: str = "UPDATE job SET state = 'timed_out', updated_at = now(), finished_at = now() WHERE workspace_id = $1 AND project_id = $2 AND id = $3"
 pub const SQL_EXPIRE_ACCOUNT_SERVER: str = "UPDATE server s SET leased_slots = GREATEST(s.leased_slots - l.slot_weight, 0), updated_at = now() FROM lease l WHERE l.id = $1::bigint AND l.workspace_id = $2 AND l.state = 'expired' AND l.workspace_id = s.workspace_id AND l.server_id = s.id"
@@ -961,6 +963,24 @@ priv fn expire_lease_core(mut conn: pg.Conn, req: LeaseRef, require_due: bool) -
     std.sys.Net, std.sys.Poll, tls.Tls,
 } fails { pg.Error } {
     if !lease_ref_ok(req.clone()) { return ExpireOutcome.Rejected }
+    // Lock order is server -> job -> lease, matching every worker lease operation (claim,
+    // ack, start, renew, complete, heartbeat/session). Look up the server id without a row
+    // lock, then lock the server row before the job/lease locks so expiry/accounting cannot
+    // invert against a concurrent lease_complete holding server then waiting on the job.
+    let lease_srv: pg.QueryResult = conn.query(SQL_LOOKUP_ACTIVE_LEASE_SERVER, [
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(req.project_id.clone()),
+        pg.Param.text(req.job_id.clone()),
+        pg.Param.text("${req.epoch}"),
+    ], 0u64, pg.PrepareMode.None)?
+    if lease_srv.rows.len() != 1u64 { return ExpireOutcome.Rejected }
+    let server_id: str = text_or_empty(lease_srv.rows[0u64][0u64].clone())
+    if server_id.is_empty() { return ExpireOutcome.Rejected }
+    let srv_locked: pg.QueryResult = conn.query(SQL_LOCK_SERVER_ROW, [
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(server_id.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    if srv_locked.rows.len() != 1u64 { return ExpireOutcome.Rejected }
     let jobs: pg.QueryResult = conn.query(SQL_SELECT_JOB_STATE, [
         pg.Param.text(req.workspace_id.clone()),
         pg.Param.text(req.project_id.clone()),

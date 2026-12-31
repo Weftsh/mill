@@ -26,6 +26,35 @@ pub const MAX_FRAME_BYTES: u64 = 65536u64
 pub const MAX_MESSAGE_BYTES: u64 = 65536u64
 pub const READ_TIMEOUT_MS: u64 = 200u64
 pub const WRITE_TIMEOUT_MS: u64 = 2000u64
+pub const DEFAULT_HELLO_TIMEOUT_MS: u64 = 10000u64
+pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 45000u64
+pub const MIN_TIMEOUT_MS: u64 = 50u64
+pub const MAX_TIMEOUT_MS: u64 = 3_600_000u64
+
+@derive(Copy, Eq, Show)
+pub struct ConnLimits {
+    pub hello_timeout_ms: u64,
+    pub idle_timeout_ms: u64,
+}
+
+pub fn conn_limits_new(hello_timeout_ms: u64, idle_timeout_ms: u64) -> ConnLimits {
+    ConnLimits {
+        hello_timeout_ms: std.num.clamp<u64>(hello_timeout_ms, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS),
+        idle_timeout_ms: std.num.clamp<u64>(idle_timeout_ms, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS),
+    }
+}
+
+pub fn elapsed_ms(start_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= start_ns { (now_ns - start_ns) / 1_000_000u64 } else { 0u64 }
+}
+
+pub fn hello_expired(hello_done: bool, start_ns: u64, now_ns: u64, limits: ConnLimits) -> bool {
+    !hello_done && elapsed_ms(start_ns, now_ns) >= limits.hello_timeout_ms
+}
+
+pub fn idle_expired(hello_done: bool, last_activity_ns: u64, now_ns: u64, limits: ConnLimits) -> bool {
+    hello_done && elapsed_ms(last_activity_ns, now_ns) >= limits.idle_timeout_ms
+}
 
 @derive(Eq, Show, std.Json)
 pub struct HealthBody {
@@ -195,6 +224,7 @@ pub struct AuthEntry {
     pub request_id: u64,
     pub workspace_id: str,
     pub server_id: str,
+    pub token: u64,
 }
 
 @derive(Eq, Show)
@@ -203,13 +233,21 @@ pub struct ConnJob {
     pub buffered: Vec<u8>,
     pub workspace_id: str,
     pub server_id: str,
+    pub token: u64,
+}
+
+@derive(Eq, Show)
+pub struct ConnSlot {
+    pub token: u64,
+    pub server_id: str,
 }
 
 pub struct ConnPoolState {
     pub jobs: Vec<ConnJob>,
     pub auth: Vec<AuthEntry>,
-    pub active: u64,
+    pub slots: Vec<ConnSlot>,
     pub cap: u64,
+    pub next_token: u64,
 }
 
 pub struct ConnPool {
@@ -218,7 +256,8 @@ pub struct ConnPool {
 
 pub fn conn_pool_new(cap: u64) -> ConnPool {
     ConnPool { inner: std.sync.Shared.new_mutex<ConnPoolState>(ConnPoolState {
-        jobs: Vec.new<ConnJob>(), auth: Vec.new<AuthEntry>(), active: 0u64, cap: cap,
+        jobs: Vec.new<ConnJob>(), auth: Vec.new<AuthEntry>(), slots: Vec.new<ConnSlot>(),
+        cap: cap, next_token: 0u64,
     }) }
 }
 
@@ -230,25 +269,54 @@ pub fn conn_pool_release(move pool: ConnPool) {
     std.sync.Shared.release_mutex_with<ConnPoolState>(move pool.inner, |move st: ConnPoolState| {
         let _ = st.jobs
         let _ = st.auth
+        let _ = st.slots
     })
 }
 
-pub fn conn_pool_reserve(pool: ConnPool) -> bool {
+priv fn conn_pool_remove_token(mut st: ConnPoolState, token: u64) -> () {
+    let kept: Vec<ConnSlot> = Vec.new<ConnSlot>()
+    for slot in st.slots {
+        if slot.token != token {
+            kept.push(ConnSlot { token: slot.token, server_id: slot.server_id.clone() })
+        }
+    }
+    st.slots = kept
+}
+
+/// Reserves a connection token for an authenticated server. A new connection supersedes any
+/// existing connection for the same server immediately (removing its token so it closes
+/// promptly); excess connections beyond `cap` get None (503).
+pub fn conn_pool_reserve(pool: ConnPool, server_id: str) -> Option<u64> {
+    std.sync.Shared.with_mutex<ConnPoolState, Option<u64>>(pool.inner, |mut st: ConnPoolState| -> Option<u64> {
+        let kept: Vec<ConnSlot> = Vec.new<ConnSlot>()
+        for slot in st.slots {
+            if slot.server_id != server_id {
+                kept.push(ConnSlot { token: slot.token, server_id: slot.server_id.clone() })
+            }
+        }
+        st.slots = kept
+        if st.slots.len() >= st.cap { return Option.None }
+        let token: u64 = st.next_token + 1u64
+        st.next_token = token
+        st.slots.push(ConnSlot { token: token, server_id: server_id.clone() })
+        Option.Some { value: token }
+    })
+}
+
+pub fn conn_pool_is_current(pool: ConnPool, token: u64) -> bool {
     std.sync.Shared.with_mutex<ConnPoolState, bool>(pool.inner, |mut st: ConnPoolState| -> bool {
-        if st.active >= st.cap { false } else { st.active += 1u64; true }
-    })
-}
-
-pub fn conn_pool_cancel(pool: ConnPool) {
-    std.sync.Shared.with_mutex<ConnPoolState, ()>(pool.inner, |mut st: ConnPoolState| {
-        if st.active > 0u64 { st.active -= 1u64 }
+        for slot in st.slots {
+            if slot.token == token { return true }
+        }
+        false
     })
 }
 
 pub fn conn_pool_stash_auth(pool: ConnPool, entry: AuthEntry) {
     std.sync.Shared.with_mutex<ConnPoolState, ()>(pool.inner, |mut st: ConnPoolState| {
         st.auth.push(AuthEntry { request_id: entry.request_id,
-            workspace_id: entry.workspace_id.clone(), server_id: entry.server_id.clone() })
+            workspace_id: entry.workspace_id.clone(), server_id: entry.server_id.clone(),
+            token: entry.token })
     })
 }
 
@@ -260,13 +328,14 @@ pub fn conn_pool_take_auth(pool: ConnPool, request_id: u64) -> Option<AuthEntry>
                     request_id: st.auth[i].request_id,
                     workspace_id: st.auth[i].workspace_id.clone(),
                     server_id: st.auth[i].server_id.clone(),
+                    token: st.auth[i].token,
                 }
                 let kept: Vec<AuthEntry> = Vec.new<AuthEntry>()
                 for j in 0u64..st.auth.len() {
                     if j != i {
                         kept.push(AuthEntry { request_id: st.auth[j].request_id,
-                            workspace_id: st.auth[j].workspace_id.clone(),
-                            server_id: st.auth[j].server_id.clone() })
+                            workspace_id: st.auth[j].workspace_id.clone(), server_id: st.auth[j].server_id.clone(),
+                            token: st.auth[j].token })
                     }
                 }
                 st.auth = kept
@@ -293,11 +362,13 @@ pub fn conn_pool_pop(pool: ConnPool) -> Option<ConnJob> {
                 picked = Option.Some { value: ConnJob {
                     fd: st.jobs[i].fd, buffered: st.jobs[i].buffered.clone(),
                     workspace_id: st.jobs[i].workspace_id.clone(), server_id: st.jobs[i].server_id.clone(),
+                    token: st.jobs[i].token,
                 } }
             } else {
                 kept.push(ConnJob {
                     fd: st.jobs[i].fd, buffered: st.jobs[i].buffered.clone(),
                     workspace_id: st.jobs[i].workspace_id.clone(), server_id: st.jobs[i].server_id.clone(),
+                    token: st.jobs[i].token,
                 })
             }
         }
@@ -306,9 +377,9 @@ pub fn conn_pool_pop(pool: ConnPool) -> Option<ConnJob> {
     })
 }
 
-pub fn conn_pool_done(pool: ConnPool) {
+pub fn conn_pool_done(pool: ConnPool, token: u64) {
     std.sync.Shared.with_mutex<ConnPoolState, ()>(pool.inner, |mut st: ConnPoolState| {
-        if st.active > 0u64 { st.active -= 1u64 }
+        conn_pool_remove_token(mut st, token)
     })
 }
 
@@ -419,28 +490,6 @@ pub fn upgrade_head(key: str) -> Option<http.ResponseHead> {
     }
 }
 
-pub fn conn_pool_has_auth(pool: ConnPool, request_id: u64) -> bool {
-    std.sync.Shared.with_mutex<ConnPoolState, bool>(pool.inner, |mut st: ConnPoolState| -> bool {
-        for entry in st.auth {
-            if entry.request_id == request_id { return true }
-        }
-        false
-    })
-}
-
-pub fn conn_pool_drop_auth(pool: ConnPool, request_id: u64) {
-    std.sync.Shared.with_mutex<ConnPoolState, ()>(pool.inner, |mut st: ConnPoolState| {
-        let kept: Vec<AuthEntry> = Vec.new<AuthEntry>()
-        for entry in st.auth {
-            if entry.request_id != request_id {
-                kept.push(AuthEntry { request_id: entry.request_id,
-                    workspace_id: entry.workspace_id.clone(), server_id: entry.server_id.clone() })
-            }
-        }
-        st.auth = kept
-    })
-}
-
 layer GatewayExchange(cfg: mill.worker.GatewayConfig, pool: ConnPool): http.Exchange needs {
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
     std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls,
@@ -465,6 +514,7 @@ layer GatewayExchange(cfg: mill.worker.GatewayConfig, pool: ConnPool): http.Exch
                 let server_id: str = mill.worker.server_id_header(req.header("X-Weft-Server-Id")) ?? ""
                 conn_pool_stash_auth(pool, AuthEntry {
                     request_id: meta.request_id, workspace_id: workspace_id.clone(), server_id: server_id.clone(),
+                    token: 0u64,
                 })
                 http.ExchangeHeadVerdict.ProceedNoContinue
             }
@@ -482,30 +532,25 @@ layer GatewayExchange(cfg: mill.worker.GatewayConfig, pool: ConnPool): http.Exch
             std.sys.Stdio.eprintln(mill.worker.gateway_request_log(ROUTE_HEALTH, response.status))
             return http.Outcome.Reply(response)
         }
-        if !conn_pool_has_auth(pool, meta.request_id) {
+        let .Some { value: auth } = conn_pool_take_auth(pool, meta.request_id) else {
             return http.Outcome.Reply(error_response(401u16, "unauthorized"))
-        }
-        if !conn_pool_reserve(pool) {
-            conn_pool_drop_auth(pool, meta.request_id)
-            return http.Outcome.Reply(error_response(503u16, "too_many_connections"))
         }
         let key: Option<str> = req.header("Sec-WebSocket-Key")
         let .Some { value: k } = key else {
-            conn_pool_cancel(pool)
-            conn_pool_drop_auth(pool, meta.request_id)
             return http.Outcome.Reply(error_response(400u16, "bad_request"))
         }
-        match upgrade_head(k) {
-            Option.Some { value: head } => {
-                std.sys.Stdio.eprintln(mill.worker.gateway_request_log(ROUTE_WS, 101u16))
-                http.Outcome.Upgrade { head: head, flight: http.FlightId.new(meta.request_id) }
-            }
-            Option.None => {
-                conn_pool_cancel(pool)
-                conn_pool_drop_auth(pool, meta.request_id)
-                http.Outcome.Reply(error_response(400u16, "bad_request"))
-            }
+        let .Some { value: head } = upgrade_head(k) else {
+            return http.Outcome.Reply(error_response(400u16, "bad_request"))
         }
+        let .Some { value: token } = conn_pool_reserve(pool, auth.server_id.clone()) else {
+            return http.Outcome.Reply(error_response(503u16, "too_many_connections"))
+        }
+        conn_pool_stash_auth(pool, AuthEntry {
+            request_id: meta.request_id, workspace_id: auth.workspace_id.clone(),
+            server_id: auth.server_id.clone(), token: token,
+        })
+        std.sys.Stdio.eprintln(mill.worker.gateway_request_log(ROUTE_WS, 101u16))
+        http.Outcome.Upgrade { head: head, flight: http.FlightId.new(meta.request_id) }
     }
 
     fn on_upgrade(meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
@@ -514,10 +559,15 @@ layer GatewayExchange(cfg: mill.worker.GatewayConfig, pool: ConnPool): http.Exch
             std.sys.Net.close_quiet(move fd)
             return Option.None
         }
+        if !conn_pool_is_current(pool, auth.token) {
+            let (fd, _buf): (std.os.Fd, std.bytes.Bytes) = http.DetachedConn.into_fd(move detached)
+            std.sys.Net.close_quiet(move fd)
+            return Option.None
+        }
         let (_id, fd_raw, buffered): (http.ConnId, i32, std.bytes.Bytes) = http.DetachedConn.into_raw(move detached)
         let job: ConnJob = ConnJob {
             fd: fd_raw, buffered: std.bytes.Bytes.into_vec(move buffered),
-            workspace_id: auth.workspace_id, server_id: auth.server_id,
+            workspace_id: auth.workspace_id, server_id: auth.server_id, token: auth.token,
         }
         conn_pool_push(pool, move job)
         Option.None
@@ -1032,7 +1082,7 @@ fn read_socket(mut sock: http.Socket, mut into: std.bytes.Bytes, deadline: u64) 
     }
 }
 
-fn handle_connection(cfg: mill.worker.GatewayConfig, job: ConnJob) needs {
+fn handle_connection(cfg: mill.worker.GatewayConfig, pool: ConnPool, limits: ConnLimits, job: ConnJob) needs {
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
     std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls,
 } {
@@ -1046,12 +1096,34 @@ fn handle_connection(cfg: mill.worker.GatewayConfig, job: ConnJob) needs {
     defer sock.close()
     let mut_state: WsServerState = ws_state_new(job.buffered.clone())
     let mut_ctx: ConnCtx = conn_ctx_new(job.workspace_id.clone(), job.server_id.clone())
+    let connected_ns: u64 = std.sys.Clock.now()
+    let last_activity_ns: u64 = connected_ns
     if job.buffered.len() > 0u64 {
         // Preserved buffered bytes are consumed by the first ws_next call below.
+    }
+    if !conn_pool_is_current(pool, job.token) {
+        send_close(mut sock, 1008u16)
+        return
     }
     std.sys.Stdio.eprintln(mill.worker.session_log(job.server_id.clone(), "connection", "open"))
     let running: bool = true
     while running {
+        let now_ns: u64 = std.sys.Clock.now()
+        if !conn_pool_is_current(pool, job.token) {
+            send_close(mut sock, 1008u16)
+            std.sys.Stdio.eprintln(mill.worker.session_log(job.server_id.clone(), "connection", "superseded"))
+            return
+        }
+        if hello_expired(mut_ctx.hello_done, connected_ns, now_ns, limits) {
+            send_close(mut sock, 1008u16)
+            std.sys.Stdio.eprintln(mill.worker.session_log(job.server_id.clone(), "connection", "hello_timeout"))
+            return
+        }
+        if idle_expired(mut_ctx.hello_done, last_activity_ns, now_ns, limits) {
+            send_close(mut sock, 1008u16)
+            std.sys.Stdio.eprintln(mill.worker.session_log(job.server_id.clone(), "connection", "idle_timeout"))
+            return
+        }
         let drained: bool = false
         while !drained {
             let action: WsMessage = ws_next(mut mut_state)
@@ -1065,7 +1137,6 @@ fn handle_connection(cfg: mill.worker.GatewayConfig, job: ConnJob) needs {
                 WsMessage.Close { code } => {
                     send_close(mut sock, code)
                     drained = true
-                    // stop outer loop via running flag
                     return
                 }
                 WsMessage.Fail { code } => {
@@ -1080,6 +1151,7 @@ fn handle_connection(cfg: mill.worker.GatewayConfig, job: ConnJob) needs {
                             return
                         }
                         Result.Ok { value: msg } => {
+                            last_activity_ns = std.sys.Clock.now()
                             let (next_ctx, close_opt): (ConnCtx, Option<u16>) = dispatch_message(
                                 cfg, mut_ctx, mut sock, msg)
                             mut_ctx = next_ctx
@@ -1108,15 +1180,16 @@ fn handle_connection(cfg: mill.worker.GatewayConfig, job: ConnJob) needs {
     }
 }
 
-fn conn_worker(cfg: mill.worker.GatewayConfig, pool: ConnPool) needs {
+fn conn_worker(cfg: mill.worker.GatewayConfig, pool: ConnPool, limits: ConnLimits) needs {
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
     std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls, std.tasks.Tasks,
 } {
     while !std.tasks.scope_cancelled() {
         match conn_pool_pop(pool) {
             Option.Some { value: job } => {
-                handle_connection(cfg, job)
-                conn_pool_done(pool)
+                let token: u64 = job.token
+                handle_connection(cfg, pool, limits, job)
+                conn_pool_done(pool, token)
             }
             Option.None => {
                 try {
@@ -1128,6 +1201,22 @@ fn conn_worker(cfg: mill.worker.GatewayConfig, pool: ConnPool) needs {
                 }
             }
         }
+    }
+}
+
+priv fn env_timeout_ms(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        Option.Some { value } => {
+            if value.is_empty() { return fallback }
+            let parsed: Option<u64> = try {
+                Option.Some { value: std.num.parse_u64(value)? }
+            } catch {
+                std.Malformed { .. } => Option.None,
+                std.Overflow { .. } => Option.None,
+            }
+            parsed ?? fallback
+        }
+        Option.None => fallback,
     }
 }
 
@@ -1150,6 +1239,10 @@ pub fn main() -> u8 needs {
             return 1u8
         }
     }
+    let limits: ConnLimits = conn_limits_new(
+        env_timeout_ms("WEFT_WORKER_HELLO_TIMEOUT_MS", DEFAULT_HELLO_TIMEOUT_MS),
+        env_timeout_ms("WEFT_WORKER_IDLE_TIMEOUT_MS", DEFAULT_IDLE_TIMEOUT_MS),
+    )
     std.sys.Stdio.eprintln("weft-worker-gateway listening on http://127.0.0.1:${cfg.ws_port}")
     let pool: ConnPool = conn_pool_new(cfg.max_conns)
     let worker_pool: ConnPool = conn_pool_share(pool)
@@ -1165,7 +1258,7 @@ pub fn main() -> u8 needs {
             let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             for _i in 0u64..cfg.max_conns {
                 let t: std.tasks.Task<(), std.tasks.NoError> = fork {
-                    conn_worker(cfg, worker_pool)
+                    conn_worker(cfg, worker_pool, limits)
                 }
                 tasks.push_linear(move t)
             }

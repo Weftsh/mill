@@ -30,7 +30,11 @@ adapter, credential broker or environment profile runner.
   returns 101 with `Sec-WebSocket-Accept = http.websocket_accept_key(key)`, and `on_upgrade`
   takes the `DetachedConn`, preserves its buffered tail and hands the raw descriptor to a
   bounded connection worker. `WEFT_WORKER_MAX_CONNS` (default 8, max 64) bounds concurrent
-  connections; excess handshakes get 503 without a 101. Reed and the wire codec are bounded:
+  connections; excess handshakes get 503 without a 101. A new authenticated connection for the
+  same server supersedes the previous token immediately and the old connection is closed 1008
+  promptly. Hello deadline (`WEFT_WORKER_HELLO_TIMEOUT_MS`, default 10000) and idle protocol
+  deadline (`WEFT_WORKER_IDLE_TIMEOUT_MS`, default 45000) close silent/stale connections 1008 so
+  dropped links cannot exhaust the connection cap. Read loops and the wire codec are bounded:
   client frames must be masked, only text JSON data is accepted, frames/messages are capped at
   64 KiB, ping/pong/close and fragmented text reassembly are handled with `http.ws_decode_frame`
   and `http.ws_encode_frame`, malformed/protocol errors close 1002, unsupported data closes
@@ -98,17 +102,25 @@ adapter, credential broker or environment profile runner.
   elapsed leases and returns lost; complete maps outcome/error_class, releases weight exactly
   once, emits outbox events and is idempotent for already-terminal same-owner completions.
   `src/store.blood` expiry now releases `server.leased_slots` by lease `slot_weight` and
-  updates `job_attempt` once on the active->expired transition; `worker_store.expire_due_leases`
-  exposes the shared sweep.
+  updates `job_attempt` once on the active->expired transition; `src/store.blood` expiry locks server -> job -> lease consistently with every worker lease
+  operation (expiry reads the lease server id, locks the server row first, then job/lease) and
+  `worker_store.expire_due_leases` exposes the shared sweep. Worker complete refuses elapsed
+  leases as `lease_lost`, and the idempotent-complete branch accepts only a `released` lease
+  (an expired attempt is never treated as completed). Duplicate `(kind, name)` capabilities are
+  rejected in pure validation before SQL.
 - **Shim and runtime boundary:** `mill.worker_shim.main` (`src/worker_shim.blood`) uses
   `http.WsConn.connect`, sends hello (including active leases after reconnect), heartbeat,
   claim, ack, start, renew and complete; it never logs credential, headers or frame bodies. A
   pure client state map tracks Granted -> Acked -> Prepared -> Started plus suspended/lost,
   local deadline self-fence aborts work and loses leases, disconnect cancels runtime work and
   reconnects with backoff; reconnect hello reports suspended leases and resumes/removes them
-  using `hello_ack.resumed/lost`. `WorkerRuntime` is the adapter trait; the first-slice
-  `SpyRuntime` records prepare/start/cancel events, refuses start before prepare, and exposes
-  explicit completion settings only for the stub/test. The real sandbox/OpenCode adapter is
+  using `hello_ack.resumed/lost`. Resumed leases return to `Granted` (pending a fresh
+  `lease_ack`); only after the server `lease_acked` reply does the shim call `prepare` once,
+  then `lease_start` for a leased job or local `Started`/`start` for a job that was already
+  running before the drop (no duplicate prepare and no redundant `lease_start`). `WorkerRuntime`
+  is the adapter trait; the first-slice `SpyRuntime` records prepare/start/cancel events,
+  refuses start before prepare, and exposes explicit completion settings only for the
+  stub/test. The real sandbox/OpenCode adapter and durable state across process restart are
   pending.
 - **Language/tooling:** all first-party logic is Blood; `http.Exchange`/`DetachedConn` upgrade
   loop was spiked and works on loopback; no external WebSocket dependency is added because the
@@ -116,25 +128,29 @@ adapter, credential broker or environment profile runner.
 
 ## Verification
 
-Offline Blood tests (`./scripts/gates.sh`, 283 tests total): `src/worker_verify.blood` 5,
-`src/worker_store_verify.blood` 2, `src/worker_gateway_verify.blood` 2,
-`src/worker_shim_verify.blood` 4, `src/worker_it_verify.blood` 1 cover strict protocol parsing,
+Offline Blood tests (`./scripts/gates.sh`, 297 tests total): `src/worker_verify.blood` 5,
+`src/worker_store_verify.blood` 2, `src/worker_gateway_verify.blood` 3,
+`src/worker_shim_verify.blood` 5, `src/worker_it_verify.blood` 1 cover strict protocol parsing,
 digest/domain separation, config fail-closed/loopback rules, session lease phases/claim
 eligibility/deadline/reconnect, bounded WebSocket codec (masking, fragmentation, UTF-8,
 oversize/close codes), SpyRuntime prepare/start ordering and SQL scoping/locking. No new
 `.Proved` model is claimed (contract tests only). Live Postgres + WebSocket integration:
 `scripts/testing/postgres_worker.py` creates a temp schema applying `0001`-`0006`, builds and
 runs the gateway/shim/sweep driver on loopback with placeholder test-only HMAC digests, and
-passes 66 checks covering handshake/auth missing/malformed/wrong/revoked/unknown generic/no
+passes 78 checks covering handshake/auth missing/malformed/wrong/revoked/unknown generic/no
 leak, 101 accept-key, hello epoch/capacity/status/capabilities replacement/unsupported
-runtime, heartbeat freshness/revocation, claim priority/hold/weight/free-slot/provider+model
-capability filters, two-worker concurrency/no duplicate lease, ack/start/renew/complete
-outcomes/error_class/idempotence, stale epoch/wrong server/wrong worker fencing, exact slot
-accounting, due expiry requeue-once/timed_out/slot release/no double decrement, reconnect
-resume/lost/old-epoch fence, shim e2e with credential file and runtime-supported gating,
-malformed/oversized close codes 1002/1003/1008/1009, connection cap 503/release, fail-closed
-missing auth secret/non-loopback DB/production ws:// shim, metadata-only logs/DB scan and
-cleanup. Added to the required CI `postgres` job.
+runtime/duplicate capability rejection, heartbeat freshness/revocation, claim
+priority/hold/weight/free-slot/provider+model capability filters, two-worker
+concurrency/no duplicate lease, ack/start/renew/complete outcomes/error_class/idempotence,
+elapsed-lease complete refusal (unswept and expired-match), stale epoch/wrong server/wrong
+worker/superseded-connection fencing, exact slot accounting, due expiry
+requeue-once/timed_out/slot release/no double decrement, reconnect resume/lost/old-epoch
+fence, hello/idle timeout closing silent connections and same-server supersede freeing cap,
+live shim TCP-drop resume/restart/complete + next-job claim with single prepare/start,
+expiry-vs-complete lock-order concurrency with separate processes, shim e2e with credential
+file and runtime-supported gating, malformed/oversized close codes 1002/1003/1008/1009,
+connection cap 503/release, fail-closed missing auth secret/non-loopback DB/production ws://
+shim, metadata-only logs/DB scan and cleanup. Added to the required CI `postgres` job.
 
 ## Pending
 

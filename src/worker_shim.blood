@@ -136,6 +136,7 @@ pub struct ClientLease {
     pub phase: ClientLeasePhase,
     pub deadline_secs: u64,
     pub started_at_secs: u64,
+    pub resume_running: bool,
 }
 
 @derive(Eq, Show)
@@ -187,11 +188,22 @@ pub fn client_grant(mut state: ClientState, granted: mill.worker.LeaseGranted, n
     }
     state.leases.insert(key, ClientLease {
         item: item, phase: ClientLeasePhase.Granted,
-        deadline_secs: now + granted.lease_seconds, started_at_secs: 0u64,
+        deadline_secs: now + granted.lease_seconds, started_at_secs: 0u64, resume_running: false,
     })
     true
 }
 
+/// Returns true if the lease was already running on the server before disconnect and must be
+/// restarted locally after the resumed ack (the server is already `running`; no lease_start).
+pub fn client_resume_running(state: ClientState, job_id: str, attempt: u64) -> bool {
+    match state.leases.lookup(client_lease_key(job_id, attempt)) {
+        Option.Some { value: lease } => lease.resume_running,
+        Option.None => false,
+    }
+}
+
+/// Handles the server `lease_acked` reply for a newly granted lease (phase Granted) or for a
+/// resumed lease re-acknowledged after hello (phase Acked). Returns the work item to prepare.
 pub fn client_on_acked(mut state: ClientState, job_id: str, attempt: u64, now: u64) -> Option<WorkItem> {
     let key: str = client_lease_key(job_id, attempt)
     match state.leases.lookup(key.clone()) {
@@ -201,7 +213,7 @@ pub fn client_on_acked(mut state: ClientState, job_id: str, attempt: u64, now: u
             state.leases.insert(key, ClientLease {
                 item: lease.item.clone(), phase: ClientLeasePhase.Acked,
                 deadline_secs: if lease.deadline_secs < now { now + 1u64 } else { lease.deadline_secs },
-                started_at_secs: lease.started_at_secs,
+                started_at_secs: lease.started_at_secs, resume_running: lease.resume_running,
             })
             Option.Some { value: item }
         }
@@ -217,6 +229,7 @@ pub fn client_on_prepared(mut state: ClientState, job_id: str, attempt: u64) -> 
             state.leases.insert(key, ClientLease {
                 item: lease.item.clone(), phase: ClientLeasePhase.Prepared,
                 deadline_secs: lease.deadline_secs, started_at_secs: lease.started_at_secs,
+                resume_running: lease.resume_running,
             })
             true
         }
@@ -232,7 +245,7 @@ pub fn client_on_started(mut state: ClientState, job_id: str, attempt: u64, now:
             let item: WorkItem = lease.item.clone()
             state.leases.insert(key, ClientLease {
                 item: lease.item.clone(), phase: ClientLeasePhase.Started,
-                deadline_secs: lease.deadline_secs, started_at_secs: now,
+                deadline_secs: lease.deadline_secs, started_at_secs: now, resume_running: false,
             })
             Option.Some { value: item }
         }
@@ -271,6 +284,7 @@ pub fn client_apply_renewed(mut state: ClientState, renewed: Vec<mill.worker.Act
                 state.leases.insert(key, ClientLease {
                     item: lease.item.clone(), phase: lease.phase,
                     deadline_secs: now + lease_secs, started_at_secs: lease.started_at_secs,
+                    resume_running: lease.resume_running,
                 })
             }
             Option.None => (),
@@ -318,9 +332,15 @@ pub fn client_suspend_all(mut state: ClientState) -> Vec<WorkItem> {
         match state.leases.lookup(key.clone()) {
             Option.Some { value: lease } => {
                 if !(lease.phase is ClientLeasePhase.Suspended) { out.push(lease.item.clone()) }
+                let was_running: bool = if lease.phase is ClientLeasePhase.Suspended {
+                    lease.resume_running
+                } else {
+                    lease.phase is ClientLeasePhase.Started
+                }
                 let updated: ClientLease = ClientLease {
                     item: lease.item.clone(), phase: ClientLeasePhase.Suspended,
                     deadline_secs: lease.deadline_secs, started_at_secs: lease.started_at_secs,
+                    resume_running: was_running,
                 }
                 state.leases.insert(key.clone(), move updated)
             }
@@ -336,8 +356,9 @@ pub struct ConnResumeResult {
     pub lost: Vec<WorkItem>,
 }
 
-/// Applies a hello_ack to the local active lease map. Leases the server resumed become Acked
-/// again (the caller re-runs prepare/start); all others are removed and returned as lost.
+/// Applies a hello_ack to the local active lease map. Leases the server resumed become
+/// Granted (pending a fresh lease_ack; the caller re-runs prepare/start only after the
+/// lease_acked reply); all others are removed and returned as lost.
 pub fn client_apply_hello_ack(mut state: ClientState, ack: mill.worker.HelloAck, now: u64) -> ConnResumeResult {
     state.connection_epoch = ack.connection_epoch
     state.hello_acked = true
@@ -359,9 +380,15 @@ pub fn client_apply_hello_ack(mut state: ClientState, ack: mill.worker.HelloAck,
                 }
                 if matched {
                     resumed_work.push(lease.item.clone())
+                    let was_running: bool = if lease.phase is ClientLeasePhase.Suspended {
+                        lease.resume_running
+                    } else {
+                        lease.phase is ClientLeasePhase.Started
+                    }
                     let updated: ClientLease = ClientLease {
-                        item: lease.item.clone(), phase: ClientLeasePhase.Acked,
+                        item: lease.item.clone(), phase: ClientLeasePhase.Granted,
                         deadline_secs: now + DEFAULT_LEASE_SECS, started_at_secs: 0u64,
+                        resume_running: was_running,
                     }
                     state.leases.insert(key.clone(), move updated)
                 } else {
@@ -448,6 +475,11 @@ pub fn parse_server_message(text: str) -> Option<ServerMessage> {
 
 pub fn shim_log(event: str, result: str) -> str {
     "weft-worker-shim event=${event} result=${result}"
+}
+
+/// Metadata-only runtime event log (job id + event/result, never item content/secret).
+pub fn shim_runtime_log(event: str, job_id: str, result: str) -> str {
+    "weft-worker-shim event=${event} job=${job_id} result=${result}"
 }
 
 fn now_secs() -> u64 needs { std.sys.Clock } {
@@ -743,15 +775,14 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                                     let res: ConnResumeResult = client_apply_hello_ack(mut mut_state, ack, now)
                                     for item in res.lost { runtime.cancel(item) }
                                     for item in res.resumed {
-                                        // Re-prepare only after the server resumed the lease.
-                                        if runtime.prepare(item.clone()) {
-                                            let ack_frame: mill.worker.LeaseAck = mill.worker.LeaseAck {
-                                                v: mill.worker.PROTOCOL_VERSION, r#type: "lease_ack",
-                                                worker_id: cfg.worker_id.clone(), connection_epoch: mut_state.connection_epoch,
-                                                job_id: item.job_id.clone(), attempt: item.attempt,
-                                            }
-                                            let _ = send_json(mut conn, ack_frame)
+                                        // Re-acknowledge each resumed lease; prepare/start happens
+                                        // only after the server confirms lease_acked.
+                                        let ack_frame: mill.worker.LeaseAck = mill.worker.LeaseAck {
+                                            v: mill.worker.PROTOCOL_VERSION, r#type: "lease_ack",
+                                            worker_id: cfg.worker_id.clone(), connection_epoch: mut_state.connection_epoch,
+                                            job_id: item.job_id.clone(), attempt: item.attempt,
                                         }
+                                        let _ = send_json(mut conn, ack_frame)
                                     }
                                 }
                                 ServerMessage.HeartbeatAck => (),
@@ -767,9 +798,15 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                                 }
                                 ServerMessage.LeaseNone => (),
                                 ServerMessage.LeaseAcked { ack } => {
+                                    let resumed_running: bool = client_resume_running(
+                                        mut_state.clone(), ack.job_id.clone(), ack.attempt)
                                     match client_on_acked(mut mut_state, ack.job_id.clone(), ack.attempt, now) {
                                         Option.Some { value: item } => {
-                                            if !runtime.prepare(item.clone()) {
+                                            let prepared: bool = runtime.prepare(item.clone())
+                                            std.sys.Stdio.eprintln(shim_runtime_log(
+                                                "runtime_prepare", item.job_id.clone(),
+                                                if prepared { "ok" } else { "failed" }))
+                                            if !prepared {
                                                 let frame: mill.worker.LeaseComplete = mill.worker.LeaseComplete {
                                                     v: mill.worker.PROTOCOL_VERSION, r#type: "lease_complete",
                                                     worker_id: cfg.worker_id.clone(), connection_epoch: mut_state.connection_epoch,
@@ -779,12 +816,36 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                                                 let _ = send_json(mut conn, frame)
                                                 let _ = client_remove(mut mut_state, item.job_id.clone(), item.attempt)
                                             } else if client_on_prepared(mut mut_state, item.job_id.clone(), item.attempt) {
-                                                let start: mill.worker.LeaseStart = mill.worker.LeaseStart {
-                                                    v: mill.worker.PROTOCOL_VERSION, r#type: "lease_start",
-                                                    worker_id: cfg.worker_id.clone(), connection_epoch: mut_state.connection_epoch,
-                                                    job_id: item.job_id.clone(), attempt: item.attempt,
+                                                if resumed_running {
+                                                    // Server job is already running: restart runtime
+                                                    // locally without a new lease_start.
+                                                    match client_on_started(mut mut_state, item.job_id.clone(), item.attempt, now) {
+                                                        Option.Some { value: started_item } => {
+                                                            let started_ok: bool = runtime.start(started_item.clone())
+                                                            std.sys.Stdio.eprintln(shim_runtime_log(
+                                                                "runtime_start", started_item.job_id.clone(),
+                                                                if started_ok { "ok" } else { "failed" }))
+                                                            if !started_ok {
+                                                                let frame: mill.worker.LeaseComplete = mill.worker.LeaseComplete {
+                                                                    v: mill.worker.PROTOCOL_VERSION, r#type: "lease_complete",
+                                                                    worker_id: cfg.worker_id.clone(), connection_epoch: mut_state.connection_epoch,
+                                                                    job_id: started_item.job_id.clone(), attempt: started_item.attempt,
+                                                                    outcome: "failed", error_class: "runtime_error",
+                                                                }
+                                                                let _ = send_json(mut conn, frame)
+                                                                let _ = client_remove(mut mut_state, started_item.job_id.clone(), started_item.attempt)
+                                                            }
+                                                        }
+                                                        Option.None => (),
+                                                    }
+                                                } else {
+                                                    let start: mill.worker.LeaseStart = mill.worker.LeaseStart {
+                                                        v: mill.worker.PROTOCOL_VERSION, r#type: "lease_start",
+                                                        worker_id: cfg.worker_id.clone(), connection_epoch: mut_state.connection_epoch,
+                                                        job_id: item.job_id.clone(), attempt: item.attempt,
+                                                    }
+                                                    let _ = send_json(mut conn, start)
                                                 }
-                                                let _ = send_json(mut conn, start)
                                             }
                                         }
                                         Option.None => (),
@@ -793,7 +854,11 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                                 ServerMessage.LeaseStarted { started } => {
                                     match client_on_started(mut mut_state, started.job_id.clone(), started.attempt, now) {
                                         Option.Some { value: item } => {
-                                            if !runtime.start(item.clone()) {
+                                            let started_ok: bool = runtime.start(item.clone())
+                                            std.sys.Stdio.eprintln(shim_runtime_log(
+                                                "runtime_start", item.job_id.clone(),
+                                                if started_ok { "ok" } else { "failed" }))
+                                            if !started_ok {
                                                 let frame: mill.worker.LeaseComplete = mill.worker.LeaseComplete {
                                                     v: mill.worker.PROTOCOL_VERSION, r#type: "lease_complete",
                                                     worker_id: cfg.worker_id.clone(), connection_epoch: mut_state.connection_epoch,

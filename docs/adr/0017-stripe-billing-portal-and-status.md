@@ -61,7 +61,9 @@ without Weft Factory storing card/PII data or implementing direct update/cancel 
   weft-factory`. Form fields are only `customer=<stored customer id>` and
   `return_url=<console_url>/billing`; the form string is zeroized and no card/email/PII/secret
   is sent. Response requires HTTP `200` JSON object with an absolute `url` (HTTPS required;
-  loopback HTTP only in explicit dev mode) and bounded length; all other fields (portal session
+  loopback HTTP only in explicit dev mode; optional valid RFC 3986 fragment preserved verbatim
+  through the shared response-URL validator, while config URLs reject fragments) and bounded
+  length; all other fields (portal session
   id, customer, email, etc.) are ignored. Success returns `200` metadata-only `{"url": "..."}`
   with `no-store`/`nosniff`. Upstream non-200, network failure, malformed/oversized response or
   invalid URL fails closed `502 {"error":"portal_failed"}` without leaking the key, customer id,

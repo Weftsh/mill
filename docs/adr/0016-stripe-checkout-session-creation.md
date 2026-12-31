@@ -41,7 +41,7 @@ audited `crypto.awslc`/`tls.awslc` boundary (`R-13`).
   loopback `WEFT_DEV_LOCAL=1`), optional `STRIPE_API_BASE` defaulting to
   `https://api.stripe.com` (non-default HTTP/loopback overrides accepted only with
   `WEFT_DEV_LOCAL=1`, otherwise rejected fail closed). Price IDs must have `price_` shape and
-  URLs must be absolute with no userinfo/fragment. Missing/invalid checkout config affects only
+  configuration URLs must be absolute with no userinfo/fragment. Missing/invalid checkout config affects only
   this route; health, auth, job-hook, jobs and Stripe webhook routes keep working. Config values
   and secrets are never logged.
 - **Body and preconditions:** JSON body cap 8 KiB (`MAX_CHECKOUT_BODY`); only optional integer
@@ -73,7 +73,9 @@ audited `crypto.awslc`/`tls.awslc` boundary (`R-13`).
   `workspace_billing.stripe_customer_id` exists it is reused as `customer`. No card, email,
   customer name, secret or arbitrary payload is sent or stored; the form string is zeroized.
 - **Response and errors:** require Stripe HTTP `200` JSON object with `id` starting `cs_` (safe
-  bounded id chars), absolute `url` (HTTPS required; loopback HTTP only in explicit dev mode) and
+  bounded id chars), absolute `url` (HTTPS required; loopback HTTP only in explicit dev mode; an
+  optional valid RFC 3986 fragment is preserved verbatim for the client redirect and never
+  appended to a request target, while configuration URLs continue to reject fragments) and
   optional `expires_at` in `1..9_000_000_000`; any other fields are ignored and never logged or
   returned. Success returns `200` metadata-only `{id, url, expires_at}` with
   `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. Stripe non-200, network
@@ -90,10 +92,11 @@ audited `crypto.awslc`/`tls.awslc` boundary (`R-13`).
   crypto/TLS. Local integration uses a loopback mock Stripe HTTP server only under
   `WEFT_DEV_LOCAL=1`.
 - **Verification:** pure config/body/origin/gate/form/response policy in `src/checkout.blood`
-  (`src/checkout_verify.blood`, 5 tests) and store SQL contract in
+  (`src/checkout_verify.blood`, 6 tests, including production Stripe fragment URL acceptance and
+  invalid fragment/config-fragment rejection) and store SQL contract in
   `src/checkout_store.blood` (`src/checkout_store_verify.blood`, 1 test), HTTP policy/route
   tests in `src/http_api_verify.blood`/`src/http_service_verify.blood`, and live HTTP + Postgres
-  integration in `scripts/testing/postgres_checkout.py` (58 local checks: temporary schema,
+  integration in `scripts/testing/postgres_checkout.py` (59 local checks: temporary schema,
   seeded sessions/memberships/billing rows, loopback mock Stripe, config/network variants,
   metadata-only DB/log scans and cleanup). No new `.Proved` model is claimed; these are contract/integration tests
   (`INV-BILL-1`, `INV-META-1`).

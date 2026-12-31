@@ -51,6 +51,9 @@ test "protocol hello parses and rejects malformed, unknown and out-of-range fiel
     assert parse_client_message(bad_kind) == Result.Err { error: ProtocolError.InvalidField }
     let bad_status: str = hello_text().replace("\"ready\"", "\"unknown\"")
     assert parse_client_message(bad_status) == Result.Err { error: ProtocolError.InvalidField }
+    // Duplicate (kind, name) capabilities are rejected during validation (not a PK failure).
+    let dup_cap: str = hello_text().replace("\"status\":\"ready\"}", "\"status\":\"ready\"},{\"kind\":\"provider\",\"name\":\"anthropic\",\"status\":\"ready\"}")
+    assert parse_client_message(dup_cap) == Result.Err { error: ProtocolError.InvalidField }
     let too_big: str = ""
     for _i: u64 in 0u64..MAX_MESSAGE_BYTES + 1u64 { too_big.push("a") }
     assert parse_client_message(too_big) == Result.Err { error: ProtocolError.TooLarge }

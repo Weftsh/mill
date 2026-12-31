@@ -90,6 +90,6 @@ pub fn parse_portal_session_response(body: [u8], dev_local: bool) -> Option<Port
     if !root.is_object() { return Option.None }
     let .Some { value: url_node } = root.get("url") else { return Option.None }
     let .Some { value: url } = url_node.as_str() else { return Option.None }
-    if !mill.checkout.checkout_url_ok(url.clone(), dev_local) { return Option.None }
+    if !mill.checkout.response_url_ok(url.clone(), dev_local) { return Option.None }
     Option.Some { value: PortalSession { url: url } }
 }
