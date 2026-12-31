@@ -1,0 +1,469 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.docker_runtime
+
+// Offline contract and fault-injection tests for the Docker sandbox (ADR-0030, INV-SEC-1). The
+// scripted layer answers instead of Docker; live isolation is checked by
+// scripts/testing/docker_sandbox.py.
+
+priv const IMAGE: str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const SECRET_REF: str = "worker:db"
+priv const SECRET_VALUE: str = "sentinel-docker-secret-0123456789"
+priv const HASH: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+/// `docker info` of a healthy rootless host, with one `field` replaced by `value`.
+priv fn info_with(field: str, value: str) -> str {
+    let fields: Vec<str> = [
+        "ServerVersion", "\"29.8.2\"", "CgroupVersion", "\"2\"", "CgroupDriver", "\"systemd\"",
+        "MemoryLimit", "true", "SwapLimit", "true", "CpuCfsPeriod", "true", "CpuCfsQuota", "true",
+        "PidsLimit", "true", "SecurityOptions", "[\"name=seccomp,profile=builtin\",\"name=rootless\"]",
+    ].to_vec()
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if fields[i] != field {
+            out.push("\"${fields[i]}\":${fields[i + 1u64]}")
+        } else if !value.is_empty() {
+            out.push("\"${fields[i]}\":${value}")
+        }
+        i += 2u64
+    }
+    "{${std.text.join(out, ",")}}"
+}
+
+/// Fails (with `code`) every invocation whose joined argv contains `needle`; a healthy host
+/// otherwise.
+priv layer DockerCli.Scripted(move needle: str, move code: u64): DockerCli {
+    fn run(inv: Invocation) -> CliResult {
+        if !needle.is_empty() && joined(inv.clone()).contains(needle) {
+            return CliResult { code: code, out: "boom", timed_out: false, overflow: false }
+        }
+        if inv.args[0u64] == "info" {
+            return reply(0u64, info_with("", ""))
+        }
+        cli_ok()
+    }
+}
+
+priv fn reply(code: u64, out: str) -> CliResult {
+    CliResult { code: code, out: out.clone(), timed_out: false, overflow: false }
+}
+
+priv fn joined(inv: Invocation) -> str {
+    std.text.join(inv.args.clone(), " ")
+}
+
+priv fn brokered() -> DockerConfig {
+    let base: DockerConfig = default_config(IMAGE)
+    DockerConfig {
+        image: base.image.clone(), network: Network.Broker { container: "weft-broker-1" },
+        memory_mb: base.memory_mb, cpus_milli: 1500u64, pids: base.pids,
+        workspace_mb: base.workspace_mb, home_mb: base.home_mb, tmp_mb: base.tmp_mb,
+        wall_secs: base.wall_secs, step_timeout_secs: base.step_timeout_secs,
+        health_attempts: base.health_attempts, require_rootless: true,
+    }
+}
+
+priv fn plan(job: str) -> Option<mill.env_runner.EnvPlan> {
+    let profile: mill.env.Profile = mill.env.Profile {
+        prepare: ["step-one", "step-two"].to_vec(), start: ["start-one"].to_vec(),
+        healthcheck: "health-one",
+        env: [
+            mill.env.literal_entry("NODE_ENV", "test"),
+            mill.env.secret_entry("DATABASE_URL", SECRET_REF),
+        ].to_vec(),
+        services: Vec.new<str>(), network: Vec.new<str>(),
+    }
+    match mill.env_runner.build_plan(mill.env_runner.PlanRequest {
+        job_id: job.clone(), attempt: 1u64, explicit_profile: true, profile: profile,
+        layers: Vec.new<Vec<mill.env.EnvEntry>>(),
+        available_secrets: [SECRET_REF.clone()].to_vec(),
+        injection_plan: [SECRET_REF.clone()].to_vec(),
+        trusted: true, profile_source: "default_branch",
+        cache_inputs: mill.env.cache_inputs("r", "w", HASH, HASH, HASH, "local", "docker"),
+    }) {
+        Result.Ok { value } => Option.Some { value: value },
+        Result.Err { .. } => Option.None,
+    }
+}
+
+priv fn values() -> Vec<mill.env.SecretValue> {
+    [mill.env.SecretValue { name: SECRET_REF.clone(), value: SECRET_VALUE.clone() }].to_vec()
+}
+
+priv fn count(run: EnvRun, needle: str) -> u64 {
+    let n: u64 = 0u64
+    for inv in run.executed.clone() {
+        if joined(inv.clone()).contains(needle) { n += 1u64 }
+    }
+    n
+}
+
+priv fn ready(run: EnvRun) -> bool {
+    run.outcome is .Ready { .. }
+}
+
+test "image references must be immutable" {
+    assert image_ok(IMAGE)
+    assert image_ok("ghcr.io/weftsh/sandbox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert !image_ok("debian:latest")
+    assert !image_ok("latest")
+    assert !image_ok("debian:trixie-slim")
+    assert !image_ok("-v@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert !image_ok("a b@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert !image_ok("sha256:abc")
+}
+
+test "names are deterministic and refuse anything outside the safe alphabet" {
+    assert sandbox_name("job-1_A", 2u64) == Option.Some { value: "weft-job-job-1_A-a2" }
+    assert network_name("job-1_A", 2u64) == Option.Some { value: "weft-net-job-1_A-a2" }
+    assert sandbox_name("", 1u64) is .None
+    assert sandbox_name("a b", 1u64) is .None
+    assert sandbox_name("a/b", 1u64) is .None
+    assert sandbox_name("a;rm", 1u64) is .None
+    assert sandbox_name("a\nb", 1u64) is .None
+    assert sandbox_name("job", 0u64) is .None
+    assert sandbox_name("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 1u64) is .None
+}
+
+test "configuration bounds fail closed" {
+    assert config_check(brokered()) is .None
+    assert config_check(default_config("debian:latest")) == Option.Some { value: ConfigError.UnpinnedImage }
+    let base: DockerConfig = brokered()
+    let bad_broker: DockerConfig = DockerConfig {
+        image: base.image.clone(), network: Network.Broker { container: "--privileged" },
+        memory_mb: base.memory_mb, cpus_milli: base.cpus_milli, pids: base.pids,
+        workspace_mb: base.workspace_mb, home_mb: base.home_mb, tmp_mb: base.tmp_mb,
+        wall_secs: base.wall_secs, step_timeout_secs: base.step_timeout_secs,
+        health_attempts: base.health_attempts, require_rootless: true,
+    }
+    assert config_check(bad_broker) == Option.Some { value: ConfigError.InvalidBroker }
+    let unlimited: DockerConfig = DockerConfig {
+        image: base.image.clone(), network: Network.Offline,
+        memory_mb: 0u64, cpus_milli: base.cpus_milli, pids: base.pids,
+        workspace_mb: base.workspace_mb, home_mb: base.home_mb, tmp_mb: base.tmp_mb,
+        wall_secs: base.wall_secs, step_timeout_secs: base.step_timeout_secs,
+        health_attempts: base.health_attempts, require_rootless: true,
+    }
+    assert config_check(unlimited) == Option.Some { value: ConfigError.InvalidLimit }
+}
+
+test "host support needs rootless unless waived and tolerates CLI warnings" {
+    assert host_supported(info_with("", ""), true)
+    assert host_supported("WARNING: something\n${info_with("", "")}\n", true)
+    let rootful: str = info_with("SecurityOptions", "[\"name=seccomp,profile=builtin\"]")
+    assert !host_supported(rootful, true)
+    assert host_supported(rootful, false)
+    assert host_supported(info_with("CgroupDriver", "\"cgroupfs\""), true)
+    assert host_supported(info_with("ServerVersion", "\"28.0.0-rc.1\""), true)
+}
+
+test "a host missing any isolation support is refused" {
+    for bad: str in [
+        info_with("ServerVersion", "\"27.5.1\""), info_with("ServerVersion", "\"\""),
+        info_with("ServerVersion", "\"dev\""), info_with("ServerVersion", ""),
+        info_with("CgroupVersion", "\"1\""), info_with("CgroupVersion", ""),
+        info_with("CgroupDriver", "\"none\""), info_with("CgroupDriver", ""),
+        info_with("MemoryLimit", "false"), info_with("MemoryLimit", ""),
+        info_with("SwapLimit", "false"), info_with("SwapLimit", ""),
+        info_with("CpuCfsPeriod", "false"), info_with("CpuCfsQuota", "false"),
+        info_with("CpuCfsQuota", "null"), info_with("PidsLimit", "false"), info_with("PidsLimit", ""),
+        info_with("SecurityOptions", "[\"name=rootless\"]"),
+        info_with("SecurityOptions", "[\"name=seccomp,profile=unconfined\",\"name=rootless\"]"),
+        info_with("SecurityOptions", "null"), info_with("SecurityOptions", ""),
+        "", "{}", "2 [\"name=rootless\"]", "Cannot connect to the Docker daemon",
+    ] {
+        assert !host_supported(bad.clone(), false)
+    }
+}
+
+test "run argv hardens the container and mounts nothing from the host" {
+    let inv: Invocation = create_invocation(brokered(), "weft-job-x-a1", "weft-net-x-a1")
+    let line: str = " ${joined(inv.clone())} "
+    for needed in [
+        " --user 10001:10001 ", " --read-only ", " --cap-drop ALL ", " --security-opt no-new-privileges ",
+        " --memory 4096m ", " --memory-swap 4096m ", " --cpus 1.500 ", " --pids-limit 512 ",
+        " --network weft-net-x-a1 ", " --pull never ", " --entrypoint sleep ",
+    ] {
+        assert line.contains(needed)
+    }
+    for banned in [
+        " -v ", " --volume", " --mount", "--privileged", "--publish", " -p ", "docker.sock",
+        "--pid ", "--network host", "--cap-add", "--device", "unconfined", "--userns", "latest",
+    ] {
+        assert !line.contains(banned)
+    }
+    let create: str = joined(network_create_invocation("weft-net-x-a1"))
+    assert create.contains("--internal")
+    assert create.contains("gateway_mode_ipv4=isolated")
+}
+
+test "secret values and job-chosen secret names never reach the CLI" {
+    let env: Vec<mill.env.ResolvedEntry> = [
+        mill.env.ResolvedEntry { key: "DOCKER_HOST", value: SECRET_VALUE.clone(), secret: true },
+        mill.env.ResolvedEntry { key: "NODE_ENV", value: "test", secret: false },
+    ].to_vec()
+    assert job_env_ok(env.clone())
+    let inv: Invocation = exec_invocation("weft-job-x-a1", env, STEP_SCRIPT, ["1", "a; 'b' \"c\" $$(d)"].to_vec(), 5u64)
+    let line: str = joined(inv.clone())
+    assert line.contains("--env WEFT_SECRET_0 ")
+    assert !line.contains("--env DOCKER_HOST")
+    assert line.contains("--env NODE_ENV=test ")
+    assert !line.contains(SECRET_VALUE)
+    assert inv.secrets.len() == 1u64
+    assert inv.secrets[0u64].key == "WEFT_SECRET_0"
+    // Job text stays one argv element after the constant script.
+    assert inv.args[inv.args.len() - 1u64] == "a; 'b' \"c\" $$(d)"
+    assert secret_alias_ok("WEFT_SECRET_0")
+    assert secret_alias_ok("WEFT_SECRET_127")
+    for key: str in ["PATH", "DOCKER_HOST", "LD_PRELOAD", "GODEBUG", "WEFT_SECRET_", "WEFT_SECRET_1A",
+        "weft_secret_1", "WEFT_SECRET_10000", "A=B"] {
+        assert !secret_alias_ok(key.clone())
+    }
+    for key: str in ["OPENCODE_SERVER_PASSWORD", "OPENCODE_CONFIG_CONTENT", "WEFT_BROKER_TOKEN", "A=B", "-x"] {
+        assert !job_env_ok([mill.env.ResolvedEntry { key: key.clone(), value: "x", secret: false }].to_vec())
+    }
+}
+
+test "lifecycle runs each command once and reaches ready" {
+    provide { DockerCli.Scripted("", 0u64) } {
+        let p: mill.env_runner.EnvPlan = plan("job-1") ?? { assert false; return }
+        let run: EnvRun = run_environment(brokered(), p, values())
+        assert ready(run)
+        assert run.executed.len() == 9u64
+        assert count(run.clone(), "info --format") == 1u64
+        assert count(run.clone(), "network create") == 1u64
+        assert count(run.clone(), "network connect --alias weft-broker") == 1u64
+        assert count(run.clone(), "create --pull never") == 1u64
+        assert count(run.clone(), "start weft-job-job-1-a1") == 1u64
+        assert count(run.clone(), "step-one") == 1u64
+        assert count(run.clone(), "step-two") == 1u64
+        assert count(run.clone(), "start-one") == 1u64
+        assert count(run.clone(), "health-one") == 1u64
+        assert count(run.clone(), "rm --force") == 0u64
+        assert count(run.clone(), SECRET_VALUE) == 0u64
+    }
+}
+
+/// Runs the lifecycle with `needle` failing and checks what was removed.
+priv fn fails_and_removes(needle: str, containers: u64, networks: u64) -> bool {
+    let good: bool = false
+    provide { DockerCli.Scripted(needle.clone(), 1u64) } {
+        let p: mill.env_runner.EnvPlan = plan("job-1") ?? { return false }
+        let run: EnvRun = run_environment(brokered(), p, values())
+        good = !ready(run) && count(run.clone(), needle) >= 1u64
+            && count(run.clone(), "rm --force --volumes weft-job-job-1-a1") == containers
+            && count(run.clone(), "network rm weft-net-job-1-a1") == networks
+    }
+    good
+}
+
+test "a failure removes exactly what the run created" {
+    for needle: str in ["info --format", "network create"] {
+        assert fails_and_removes(needle.clone(), 0u64, 0u64)
+    }
+    for needle: str in ["network connect", "create --pull never"] {
+        assert fails_and_removes(needle.clone(), 0u64, 1u64)
+    }
+    for needle: str in ["start weft-job", "step-one", "step-two", "start-one", "health-one"] {
+        assert fails_and_removes(needle.clone(), 1u64, 1u64)
+    }
+}
+
+/// A live run of job-1 attempt 1 already holds both names.
+priv layer DockerCli.Taken(move broker: bool): DockerCli {
+    fn run(inv: Invocation) -> CliResult {
+        if inv.args[0u64] == "info" { return reply(0u64, info_with("", "")) }
+        if joined(inv.clone()).contains("network create") || inv.args[0u64] == "create" {
+            return reply(1u64, "already exists")
+        }
+        cli_ok()
+    }
+}
+
+test "a second run of a live job and attempt is refused and removes nothing" {
+    let offline: DockerConfig = default_config(IMAGE)
+    for cfg: DockerConfig in [brokered(), offline] {
+        provide { DockerCli.Taken(true) } {
+            let p: mill.env_runner.EnvPlan = plan("job-1") ?? { assert false; return }
+            let run: EnvRun = run_environment(cfg.clone(), p, values())
+            assert !ready(run)
+            assert !run.cleanup_failed
+            for needle: str in ["rm --force", "network rm", "network disconnect", "kill ", "exec "] {
+                assert count(run, needle) == 0u64
+            }
+        }
+    }
+}
+
+/// Every step floods the host.
+priv layer DockerCli.Flood(move out: str, move overflow: bool): DockerCli {
+    fn run(inv: Invocation) -> CliResult {
+        if inv.args[0u64] == "info" { return reply(0u64, info_with("", "")) }
+        if inv.args[0u64] != "exec" { return cli_ok() }
+        CliResult { code: 0u64, out: out.clone(), timed_out: false, overflow: overflow }
+    }
+}
+
+test "an overflowing step fails and its sandbox is removed" {
+    provide { DockerCli.Flood("", true) } {
+        let p: mill.env_runner.EnvPlan = plan("job-1") ?? { assert false; return }
+        let run: EnvRun = run_environment(brokered(), p, values())
+        assert !ready(run)
+        assert count(run.clone(), "step-two") == 0u64
+        assert count(run.clone(), "rm --force") == 1u64
+    }
+    provide { DockerCli.Flood("", true) } {
+        let done: mill.env_runner.StepResult =
+            exec(brokered(), "job-1", 1u64, "yes", Vec.new<mill.env.ResolvedEntry>())
+        assert done.outcome == mill.env_runner.StepOutcome.Failed
+    }
+}
+
+test "retained output is bounded across every step of a run" {
+    let big: str = std.text.join(Vec.new<str>(), "")
+    let chunk: Vec<str> = Vec.new<str>()
+    for i: u64 in 0u64..2048u64 { chunk.push("0123456789abcdef") }
+    big = std.text.join(chunk, "")
+    assert big.len() == 32768u64
+    let kept: u64 = 0u64
+    for i: u64 in 0u64..128u64 {
+        let held: CliResult = retain(reply(0u64, big.clone()), kept)
+        kept += held.out.len()
+    }
+    // 128 steps of 32 KiB, never more than the cap plus one short marker per withheld step.
+    assert kept <= MAX_RETAINED_BYTES + 128u64 * SMALL_OUTPUT_BYTES
+    assert retain(reply(0u64, big.clone()), MAX_RETAINED_BYTES).out == "output withheld: total limit"
+    assert retain(reply(0u64, "info"), MAX_RETAINED_BYTES).out == "info"
+    provide { DockerCli.Flood(big.clone(), false) } {
+        let p: mill.env_runner.EnvPlan = plan("job-1") ?? { assert false; return }
+        let run: EnvRun = run_environment(brokered(), p, values())
+        assert ready(run)
+        assert run.retained_bytes <= MAX_RETAINED_BYTES + 128u64 * SMALL_OUTPUT_BYTES
+    }
+}
+
+test "the host stops reading at the cap and kills the writer" {
+    provide { std.sys.Host } {
+        let flood: std.sys.Command = std.sys.command("sh")
+        std.sys.arg(mut flood, "-c")
+        std.sys.arg(mut flood, "exec yes weft-flood")
+        let over: CliResult = run_bounded(flood, 30u64, 65536u64)
+        assert over.overflow && over.out.is_empty() && over.code != 0u64
+        let small: std.sys.Command = std.sys.command("sh")
+        std.sys.arg(mut small, "-c")
+        std.sys.arg(mut small, "echo out; echo err >&2; exit 3")
+        let done: CliResult = run_bounded(small, 30u64, 65536u64)
+        assert done.code == 3u64 && !done.overflow && !done.timed_out
+        assert done.out == "out\nerr\n"
+        let hang: std.sys.Command = std.sys.command("sh")
+        std.sys.arg(mut hang, "-c")
+        std.sys.arg(mut hang, "exec sleep 20")
+        assert run_bounded(hang, 1u64, 65536u64).timed_out
+    }
+}
+
+test "a step past its deadline is a timeout and kills the sandbox" {
+    provide { DockerCli.Scripted("step-two", 124u64) } {
+        let p: mill.env_runner.EnvPlan = plan("job-1") ?? { assert false; return }
+        let run: EnvRun = run_environment(brokered(), p, values())
+        let class: str = match run.outcome.clone() {
+            mill.env_runner.RunOutcome.EnvironmentFailed { failing_step_class, .. } => failing_step_class.clone(),
+            _ => "",
+        }
+        assert class == "prepare_timeout"
+        assert count(run.clone(), "kill weft-job-job-1-a1") == 1u64
+        assert count(run.clone(), "rm --force") == 1u64
+        assert count(run.clone(), "start-one") == 0u64
+    }
+}
+
+test "invalid job ids and images run no docker command at all" {
+    provide { DockerCli.Scripted("", 0u64) } {
+        let bad: mill.env_runner.EnvPlan = plan("job:1") ?? { assert false; return }
+        let run: EnvRun = run_environment(brokered(), bad, values())
+        assert !ready(run)
+        assert run.executed.len() == 0u64
+        let p: mill.env_runner.EnvPlan = plan("job-1") ?? { assert false; return }
+        let unpinned: EnvRun = run_environment(default_config("debian:latest"), p, values())
+        assert !ready(unpinned)
+        assert unpinned.executed.len() == 0u64
+        assert !cleanup(brokered(), "bad id", 1u64)
+    }
+}
+
+test "only the named object being already gone counts as removed" {
+    let all: Vec<Invocation> = cleanup_invocations(brokered(), "weft-job-x-a1", "weft-net-x-a1")
+    assert removed(all[0u64].clone(), reply(1u64, "Error response from daemon: No such container: weft-job-x-a1\n"))
+    assert removed(all[1u64].clone(), reply(1u64, "Error response from daemon: network weft-net-x-a1 not found"))
+    assert removed(all[1u64].clone(), reply(1u64, "Error response from daemon: No such container: weft-broker-1"))
+    assert removed(all[1u64].clone(), reply(1u64,
+        "Error response from daemon: container abc is not connected to network weft-net-x-a1"))
+    assert removed(all[2u64].clone(), reply(1u64, "Error response from daemon: network weft-net-x-a1 not found"))
+    for inv in all {
+        for wrong: str in [
+            "docker: context not found", "context \"remote\" not found", "docker: command not found",
+            "No such container: other", "network other not found", "permission denied",
+        ] {
+            assert !removed(inv, reply(1u64, wrong.clone()))
+        }
+        assert !removed(inv, CliResult { code: 0u64, out: "", timed_out: true, overflow: false })
+        assert !removed(inv, CliResult { code: 0u64, out: "", timed_out: false, overflow: true })
+    }
+    provide { DockerCli.Scripted("", 0u64) } {
+        assert cleanup(brokered(), "job-1", 1u64)
+        assert cleanup(brokered(), "job-1", 1u64)
+    }
+    provide { DockerCli.Scripted("rm --force", 1u64) } {
+        assert !cleanup(brokered(), "job-1", 1u64)
+    }
+}
+
+test "ready cleanup happens exactly once" {
+    provide { DockerCli.Scripted("", 0u64) } {
+        let p: mill.env_runner.EnvPlan = plan("job-1") ?? { assert false; return }
+        let run: EnvRun = run_environment(brokered(), p, values())
+        let life: mill.env.Lifecycle = match run.outcome.clone() {
+            mill.env_runner.RunOutcome.Ready { info } => info.lifecycle,
+            _ => mill.env.new_lifecycle(),
+        }
+        let next: Option<mill.env.Lifecycle> = cleanup_ready(brokered(), "job-1", 1u64, life)
+        let done: mill.env.Lifecycle = next ?? { assert false; return }
+        assert cleanup_ready(brokered(), "job-1", 1u64, done) is .None
+    }
+}
+
+priv layer DockerCli.Echo(move out: str): DockerCli {
+    fn run(inv: Invocation) -> CliResult {
+        reply(0u64, out.clone())
+    }
+}
+
+test "direct exec scrubs the secrets it injected" {
+    let env: Vec<mill.env.ResolvedEntry> =
+        [mill.env.ResolvedEntry { key: "TOKEN", value: SECRET_VALUE.clone(), secret: true }].to_vec()
+    provide { DockerCli.Echo("got ${SECRET_VALUE} here") } {
+        let done: mill.env_runner.StepResult = exec(brokered(), "job-1", 1u64, "env", env)
+        assert done.outcome == mill.env_runner.StepOutcome.Ok
+        assert done.logs[0u64] == "got *** here"
+    }
+}
+
+/// Answers `exec` with `code` and logs each docker subcommand to the captured stderr.
+priv layer DockerCli.Late(move code: u64): DockerCli needs { std.sys.Stdio } {
+    fn run(inv: Invocation) -> CliResult {
+        std.sys.Stdio.eprintln(inv.args[0u64].clone())
+        if inv.args[0u64] == "exec" { reply(code, "") } else { cli_ok() }
+    }
+}
+
+test "direct exec kills the sandbox when its command times out" {
+    for code: u64 in [0u64, 1u64, 124u64] {
+        provide { std.sys.Stdio.Capture, DockerCli.Late(code) } {
+            let done: mill.env_runner.StepResult =
+                exec(brokered(), "job-1", 1u64, "sleep 1000 &", Vec.new<mill.env.ResolvedEntry>())
+            let expected: str = if code == 124u64 { "exec\nkill\n" } else { "exec\n" }
+            assert std.sys.Stdio.CaptureControl.stderr_text()? == expected
+            assert (done.outcome == mill.env_runner.StepOutcome.TimedOut) == (code == 124u64)
+        }
+    }
+}

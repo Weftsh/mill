@@ -12,6 +12,8 @@ depends_on: [TRD-01]
 
 Checked against `anomalyco/opencode` v2.7.0 and OpenCode docs; `sst/opencode` redirects there. Pin by image digest.
 
+The worker adapter (`ADR-0030`) pins the v2.7.0 release binary by SHA-256 in `sandbox/Dockerfile` and calls `opencode serve` on sandbox loopback with `docker exec` and `curl`; it does not use `@opencode/client`.
+
 | Need | OpenCode piece | Use in Weft Factory |
 |---|---|---|
 | Headless server | `opencode serve`; image `ghcr.io/anomalyco/opencode:<digest>` | One process per worker on localhost; per-worker random password, never a fixed shared password |
