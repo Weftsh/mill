@@ -46,6 +46,7 @@ priv fn expect_auth(move result: Result<AuthConfig, AuthConfigError>) -> AuthCon
                 console_url: "/",
                 dev_local: false,
                 cookie_secure: true,
+                expected_origin: "https://console.example",
                 authorize_url: DEFAULT_AUTHORIZE_URL,
                 token_url: DEFAULT_TOKEN_URL,
                 user_url: DEFAULT_USER_URL,
@@ -68,6 +69,7 @@ test "parse_auth_config defaults, prod/dev endpoint rules and fail-closed errors
     assert prod.console_url == "/"
     assert !prod.dev_local
     assert prod.cookie_secure
+    assert prod.expected_origin == "https://console.example"
     assert prod.authorize_url == DEFAULT_AUTHORIZE_URL
     assert prod.token_url == DEFAULT_TOKEN_URL
     assert prod.user_url == DEFAULT_USER_URL
@@ -75,6 +77,7 @@ test "parse_auth_config defaults, prod/dev endpoint rules and fail-closed errors
     let dev: AuthConfig = expect_auth(parse_auth_config(dev_auth_env()))
     assert dev.dev_local
     assert !dev.cookie_secure
+    assert dev.expected_origin == "http://127.0.0.1:8787"
     assert dev.redirect_uri == "http://127.0.0.1:8787/auth/github/callback"
 
     // Production rejects loopback HTTP and non-default overrides.
@@ -259,7 +262,10 @@ test "OAuth URLs, cookies, callback query, token/user parsing and workspace body
         Option.Some { value } => value,
         Option.None => { assert false; "" }
     }
+    assert prod_cookie.starts_with("__Host-weft_session=${state}")
     assert prod_cookie.contains("Secure") && prod_cookie.contains("HttpOnly")
+    assert prod_cookie.contains("SameSite=Lax") && prod_cookie.contains("Path=/")
+    assert !prod_cookie.contains("Domain")
     let header: str = "other=1; weft_session=${state}; x=y"
     match cookie_token(Option.Some { value: header }, SESSION_COOKIE) {
         Option.Some { value } => assert value == state,
@@ -323,4 +329,60 @@ test "OAuth URLs, cookies, callback query, token/user parsing and workspace body
     assert parse_workspace_create(b"{\"name\":123}").is_none()
     assert parse_workspace_create(b"{}").is_none()
     assert parse_workspace_create(b"not json").is_none()
+}
+
+test "production cookies use __Host- prefix and CSRF origin/content-type checks" {
+    let prod: AuthConfig = expect_auth(parse_auth_config(auth_env()))
+    assert prod.cookie_secure
+    assert state_cookie_name(prod.clone()) == SECURE_STATE_COOKIE
+    assert session_cookie_name(prod.clone()) == SECURE_SESSION_COOKIE
+    assert SECURE_STATE_COOKIE == "__Host-weft_oauth_state"
+    assert SECURE_SESSION_COOKIE == "__Host-weft_session"
+    let state: str = hex64()
+    let secure_state_cookie: str = match state_cookie(prod.clone(), state.clone()) {
+        Option.Some { value } => value,
+        Option.None => { assert false; "" }
+    }
+    assert secure_state_cookie.starts_with("__Host-weft_oauth_state=${state};")
+    assert secure_state_cookie.contains("Path=/")
+    assert secure_state_cookie.contains("Secure")
+    assert secure_state_cookie.contains("HttpOnly")
+    assert secure_state_cookie.contains("SameSite=Lax")
+    assert !secure_state_cookie.contains("Domain")
+    let secure_clear: str = match clear_cookie(prod.clone(), session_cookie_name(prod.clone())) {
+        Option.Some { value } => value,
+        Option.None => { assert false; "" }
+    }
+    assert secure_clear.starts_with("__Host-weft_session=;") && secure_clear.contains("Max-Age=0")
+    assert secure_clear.contains("Secure") && secure_clear.contains("Path=/")
+
+    let dev: AuthConfig = expect_auth(parse_auth_config(dev_auth_env()))
+    assert !dev.cookie_secure
+    assert state_cookie_name(dev.clone()) == STATE_COOKIE
+    assert session_cookie_name(dev.clone()) == SESSION_COOKIE
+    let dev_state_cookie: str = match state_cookie(dev, state) {
+        Option.Some { value } => value,
+        Option.None => { assert false; "" }
+    }
+    assert dev_state_cookie.starts_with("weft_oauth_state=")
+    assert !dev_state_cookie.contains("Secure")
+
+    assert origin_matches("https://console.example", Option.Some { value: "https://console.example" })
+    assert origin_matches("https://console.example", Option.Some { value: "HTTPS://CONSOLE.EXAMPLE" })
+    assert !origin_matches("https://console.example", Option.Some { value: "https://evil.example" })
+    assert !origin_matches("https://console.example", Option.Some { value: "https://console.example.evil" })
+    assert !origin_matches("https://console.example", Option.Some { value: "https://console.example/" })
+    assert !origin_matches("https://console.example", Option.Some { value: "" })
+    assert !origin_matches("https://console.example", Option.None)
+    assert origin_matches("http://127.0.0.1:8787", Option.Some { value: "http://127.0.0.1:8787" })
+    assert !origin_matches("http://127.0.0.1:8787", Option.Some { value: "http://localhost:8787" })
+
+    assert content_type_is_json(Option.Some { value: "application/json" })
+    assert content_type_is_json(Option.Some { value: "Application/JSON; charset=utf-8" })
+    assert content_type_is_json(Option.Some { value: " application/json ; charset=UTF-8" })
+    assert !content_type_is_json(Option.None)
+    assert !content_type_is_json(Option.Some { value: "" })
+    assert !content_type_is_json(Option.Some { value: "text/plain" })
+    assert !content_type_is_json(Option.Some { value: "application/jsonp" })
+    assert !content_type_is_json(Option.Some { value: "application/x-www-form-urlencoded" })
 }

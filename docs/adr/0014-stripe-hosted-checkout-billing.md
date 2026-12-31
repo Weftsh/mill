@@ -109,7 +109,8 @@ raw payloads.
 - Pending work: checkout-session creation route and Stripe secret-key handling (thin
   stateless bridge, no domain logic), provisioning/enforcement of hosted plan server limits
   from `workspace_billing.server_quantity`/`plan`, cancellation/refund handling beyond the
-  listed events, tax/receipt flows and rate limiting. The local HTTP service still serves
-  plaintext loopback HTTP and uses test-only `tls.Disabled` only for its loopback Postgres
-  connection; production HTTPS terminates at Caddy/nginx/Cloudflare and Postgres TLS/audited
-  TLS or proxy remains pending.
+  listed events, tax/receipt flows and rate limiting. The local HTTP service serves plaintext
+  loopback HTTP only and its root entrypoint wires audited `crypto.awslc` (HMAC) and audited
+  `tls.awslc` (TLS 1.3 for outbound GitHub OAuth HTTPS and Postgres TLS), with no `tls.Disabled`
+  layer; local loopback Postgres tests use a server with SSL off. Production HTTPS terminates at
+  Caddy/nginx/Cloudflare and non-loopback Postgres uses audited TLS or a TLS proxy.

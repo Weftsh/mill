@@ -44,9 +44,10 @@ HTTPS terminated at Caddy/nginx/Cloudflare (`R-13`).
   non-Secure cookies.
 - **State, nonce and replay protection:** `GET /auth/github/login` generates a 256-bit random
   state nonce, stores only its keyed HMAC-SHA256 hex digest in `console_login_nonce` with a
-  10-minute expiry, sets an `HttpOnly; SameSite=Lax; Path=/` state cookie (Secure by default;
-  `Max-Age=600`) and redirects `302` to GitHub authorize with `client_id`, `redirect_uri`,
-  `scope=read:user`, `state` (and `response_type=code`). `GET /auth/github/callback` requires
+  10-minute expiry, sets an `HttpOnly; SameSite=Lax; Path=/` state cookie named
+  `__Host-weft_oauth_state` in Secure mode or non-prefixed `weft_oauth_state` only for explicit
+  loopback HTTP dev mode (`Max-Age=600`) and redirects `302` to GitHub authorize with
+  `client_id`, `redirect_uri`, `scope=read:user`, `state` (and `response_type=code`). `GET /auth/github/callback` requires
   the query `state` to equal the state cookie using fixed-work equality, then consumes the
   nonce atomically (`UPDATE ... WHERE consumed_at IS NULL AND expires_at > now() RETURNING`),
   so replay, already-consumed and expired nonces return `401`; missing/mismatched state or
@@ -61,8 +62,10 @@ HTTPS terminated at Caddy/nginx/Cloudflare (`R-13`).
 - **Session cookies and digests only:** on success the callback creates a new 256-bit random
   session token, stores only its domain-separated keyed HMAC-SHA256 hex digest in
   `console_login_session` with the configured expiry, and sets an
-  `HttpOnly; SameSite=Lax; Path=/` session cookie (Secure by default, non-Secure only for
-  explicit loopback dev mode, `Max-Age=<ttl>`). No caller-supplied session is accepted. Each
+  `HttpOnly; SameSite=Lax; Path=/` session cookie named `__Host-weft_session` in Secure mode or
+  non-prefixed `weft_session` only for explicit loopback HTTP dev mode (`Max-Age=<ttl>`). The
+  `__Host-` prefix requires Secure, Path=/ and no Domain, preventing sibling-subdomain cookie
+  tossing; production uses it by default. No caller-supplied session is accepted. Each
   successful login revokes the user's previous active sessions (rotation); old session
   tokens stop working immediately. `POST /auth/logout` revokes the current session digest and
   clears the session cookie idempotently (`204`). `GET /api/me` resolves a live unrevoked,
@@ -118,12 +121,17 @@ HTTPS terminated at Caddy/nginx/Cloudflare (`R-13`).
   `src/http_service_verify.blood`, `scripts/testing/postgres_schema.py`,
   `scripts/testing/postgres_auth.py`). No new `.Proved` model is claimed; these are
   contract/integration tests (`INV-META-1`, `INV-SEC-4`).
-- Pending work: login/callback rate limiting and abuse controls, workspace invites/member
-  management UI/API, additional roles/ownership transfer, multi-session/device management,
-  session/account revocation and deletion/export flows, SSO/enterprise/GitHub org/team mapping,
-  profile/login-change history, last-seen retention policy, audit-event logging beyond
-  route/status, CSRF protection beyond SameSite=Lax + state cookie for future state-changing
-  API routes, and production HTTPS termination/audited edge configuration. This slice changes
+- Pending work: login/callback rate limiting and abuse controls, expired nonce/session row
+  purge or retention policy (rows currently expire logically but are not deleted), workspace
+  invites/member management UI/API, additional roles/ownership transfer, multi-session/device
+  management, session/account revocation and deletion/export flows, SSO/enterprise/GitHub
+  org/team mapping, profile/login-change history, last-seen retention policy, audit-event
+  logging beyond route/status, same-origin/JSON enforcement on future session-mutating API
+  routes, and production HTTPS termination/edge configuration. Access tokens are transient and
+  the first-party token string is zeroized after use; response-body and HTTP client header
+  copies are dropped with the request but not explicitly wiped by first-party code. Real TLS to
+  GitHub and TLS Postgres are wired through `tls.awslc` but not exercised against live endpoints
+  in local/CI tests (tests use loopback HTTP mock GitHub and loopback Postgres with SSL off). This slice changes
   protected gate files (`.github/workflows/ci.yml` postgres step, `scripts/ci/check_rules.py`
   pinned digest) and requires human owner approval on the current head under `ADR-0008`,
   `INV-GATE-1` and `R-14`; the merge guard does not itself enforce gate-file owner approval.

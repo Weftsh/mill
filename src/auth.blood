@@ -23,6 +23,8 @@ pub const DEFAULT_USER_URL: str = "https://api.github.com/user"
 pub const OAUTH_SCOPE: str = "read:user"
 pub const STATE_COOKIE: str = "weft_oauth_state"
 pub const SESSION_COOKIE: str = "weft_session"
+pub const SECURE_STATE_COOKIE: str = "__Host-weft_oauth_state"
+pub const SECURE_SESSION_COOKIE: str = "__Host-weft_session"
 pub const DEFAULT_CONSOLE_URL: str = "/"
 pub const NONCE_TTL_SECS: u64 = 600u64
 pub const DEFAULT_SESSION_TTL_SECS: u64 = 604800u64
@@ -60,6 +62,7 @@ pub struct AuthConfig {
     pub console_url: str,
     pub dev_local: bool,
     pub cookie_secure: bool,
+    pub expected_origin: str,
     pub authorize_url: str,
     pub token_url: str,
     pub user_url: str,
@@ -305,6 +308,62 @@ priv fn redirect_from_public(public_url: str, dev_local: bool) -> Option<str> {
     if redirect_uri_ok(out, dev_local) { Option.Some { value: out } } else { Option.None }
 }
 
+/// Canonical origin (`scheme://host[:port]`) of an absolute HTTP(S) URL, used for same-origin
+/// checks on session-cookie mutating requests. Options are rejected by `parse_url_ok`.
+pub fn origin_from_url(value: str) -> Option<str> {
+    match parse_url_ok(value) {
+        Option.Some { value: u } => {
+            let scheme: str = if u.scheme is http.Scheme.Https { "https" } else { "http" }
+            let host: str = u.host.lower()
+            let default_port: u16 = http.default_port(u.scheme)
+            if u.port == default_port {
+                Option.Some { value: "${scheme}://${host}" }
+            } else {
+                Option.Some { value: "${scheme}://${host}:${u.port}" }
+            }
+        }
+        Option.None => Option.None,
+    }
+}
+
+/// Same-origin check for session-cookie mutating requests: a missing, empty or mismatched
+/// `Origin` fails closed. The expected origin comes from the configured OAuth redirect URI.
+pub fn origin_matches(expected_origin: str, origin: Option<str>) -> bool {
+    match origin {
+        Option.Some { value: value } => {
+            value.len() > 0u64 && std.text.eq_ignore_ascii_case(value, expected_origin)
+        }
+        Option.None => false,
+    }
+}
+
+/// JSON request Content-Type check for session-cookie mutating JSON POSTs: accepts
+/// `application/json` case-insensitively with optional parameters (`; charset=utf-8`), rejects
+/// missing/empty/other media types.
+pub fn content_type_is_json(header: Option<str>) -> bool {
+    match header {
+        Option.Some { value: raw } => {
+            let ct: str = raw.trim().clone()
+            if ct.len() == 0u64 { return false }
+            let end: u64 = ct.find(";") ?? ct.len()
+            let media: str = ct[..end].trim().clone()
+            std.text.eq_ignore_ascii_case(media, "application/json")
+        }
+        Option.None => false,
+    }
+}
+
+/// Cookie names: production/secure cookies use the `__Host-` prefix (Secure, Path=/, no Domain,
+/// HttpOnly, SameSite=Lax). Only explicit loopback dev mode over plaintext HTTP uses the
+/// non-prefixed local names because `__Host-` requires Secure.
+pub fn state_cookie_name(cfg: AuthConfig) -> str {
+    if cfg.cookie_secure { SECURE_STATE_COOKIE.clone() } else { STATE_COOKIE.clone() }
+}
+
+pub fn session_cookie_name(cfg: AuthConfig) -> str {
+    if cfg.cookie_secure { SECURE_SESSION_COOKIE.clone() } else { SESSION_COOKIE.clone() }
+}
+
 /// Parses auth configuration from explicit env values. Missing or invalid configuration fails
 /// closed for auth routes only; the HTTP service keeps serving non-auth routes.
 pub fn parse_auth_config(move env: AuthRawEnv) -> Result<AuthConfig, AuthConfigError> {
@@ -402,6 +461,10 @@ pub fn parse_auth_config(move env: AuthRawEnv) -> Result<AuthConfig, AuthConfigE
         Option.None => false,
     }
     let cookie_secure: bool = !(dev_local && uses_http)
+    let expected_origin: str = match origin_from_url(redirect_uri.clone()) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: AuthConfigError.InvalidRedirectUri },
+    }
     Result.Ok { value: AuthConfig {
         client_id: client_id,
         client_secret: client_secret,
@@ -411,6 +474,7 @@ pub fn parse_auth_config(move env: AuthRawEnv) -> Result<AuthConfig, AuthConfigE
         console_url: console_url,
         dev_local: dev_local,
         cookie_secure: cookie_secure,
+        expected_origin: expected_origin,
         authorize_url: authorize_url,
         token_url: token_url,
         user_url: user_url,
@@ -468,7 +532,7 @@ pub fn authorize_redirect(cfg: AuthConfig, state: str) -> str {
 }
 
 pub fn state_cookie(cfg: AuthConfig, value: str) -> Option<str> {
-    http.Cookie.format(STATE_COOKIE, value, http.CookieOptions {
+    http.Cookie.format(state_cookie_name(cfg.clone()), value, http.CookieOptions {
         http_only: true,
         secure: cfg.cookie_secure,
         same_site: http.SameSite.Lax,
@@ -478,7 +542,7 @@ pub fn state_cookie(cfg: AuthConfig, value: str) -> Option<str> {
 }
 
 pub fn session_cookie(cfg: AuthConfig, value: str) -> Option<str> {
-    http.Cookie.format(SESSION_COOKIE, value, http.CookieOptions {
+    http.Cookie.format(session_cookie_name(cfg.clone()), value, http.CookieOptions {
         http_only: true,
         secure: cfg.cookie_secure,
         same_site: http.SameSite.Lax,
