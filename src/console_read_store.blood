@@ -23,6 +23,8 @@ pub const SQL_OVERVIEW_SERVERS: str = "SELECT COUNT(*)::text, COALESCE(SUM(total
 pub const SQL_OVERVIEW_JOB_STATES: str = "SELECT state, COUNT(*)::text FROM job WHERE workspace_id = $1 GROUP BY state ORDER BY CASE state WHEN 'queued' THEN 0 WHEN 'leased' THEN 1 WHEN 'running' THEN 2 WHEN 'succeeded' THEN 3 WHEN 'failed' THEN 4 WHEN 'timed_out' THEN 5 WHEN 'cancelled' THEN 6 WHEN 'skipped' THEN 7 WHEN 'environment_failed' THEN 8 ELSE 9 END, state COLLATE \"C\" ASC"
 pub const SQL_OVERVIEW_USAGE_ALL_TIME: str = "SELECT COALESCE(SUM(input_tokens), 0)::text, COALESCE(SUM(cached_tokens), 0)::text, COALESCE(SUM(output_tokens), 0)::text, COALESCE(SUM(est_cost_micro_usd), 0)::text, COALESCE(BOOL_OR(estimated), false), COUNT(*)::text FROM job_usage WHERE workspace_id = $1"
 pub const SQL_OVERVIEW_USAGE_LAST_24H: str = "SELECT COALESCE(SUM(input_tokens), 0)::text, COALESCE(SUM(cached_tokens), 0)::text, COALESCE(SUM(output_tokens), 0)::text, COALESCE(SUM(est_cost_micro_usd), 0)::text, COALESCE(BOOL_OR(estimated), false), COUNT(*)::text FROM job_usage WHERE workspace_id = $1 AND recorded_at >= now() - interval '24 hours'"
+pub const SQL_LIST_RELEASES: str = "SELECT r.id, r.version, r.channel, r.manifest_sha256, r.opencode_image, r.worker_version, r.min_compatible_version, to_char(r.published_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(r.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') FROM release r WHERE EXISTS (SELECT 1 FROM workspace w WHERE w.id = $1) AND ($2::text IS NULL OR r.channel = $2) ORDER BY r.published_at DESC NULLS LAST, r.created_at DESC, r.id COLLATE \"C\" ASC LIMIT $3::integer"
+pub const SQL_LIST_SERVER_RELEASES: str = "SELECT sr.server_id, s.name, sr.release_id, r.version, sr.channel, sr.delivery_mode, sr.status, sr.current_version, sr.previous_version, to_char(sr.offered_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(sr.staged_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(sr.activated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(sr.failed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), sr.error_class, to_char(sr.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(sr.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') FROM server_release sr JOIN server s ON s.workspace_id = sr.workspace_id AND s.id = sr.server_id JOIN release r ON r.id = sr.release_id WHERE sr.workspace_id = $1 AND ($2::text IS NULL OR sr.channel = $2) ORDER BY sr.server_id COLLATE \"C\" ASC, sr.created_at DESC, sr.release_id COLLATE \"C\" ASC, sr.id ASC LIMIT $3::integer"
 
 priv fn text_cell(cell: Option<Vec<u8>>) -> Option<str> {
     match cell {
@@ -511,6 +513,98 @@ pub fn overview(mut conn: pg.Conn, workspace_id: str) -> Option<mill.console_rea
     }
     if !mill.console_read.overview_response_ok(response) {
         fail pg.Error.Protocol("overview response failed DTO validation")
+    }
+    Option.Some { value: response }
+}
+
+/// Workspace-member-scoped release metadata view: global product release rows (explicit allowlist
+/// without changelog/signature free text) gated by a workspace existence predicate, plus
+/// workspace-scoped `server_release` rollout rows joined only to that workspace's server and the
+/// referenced release version. Releases are shared product metadata with no tenant columns;
+/// rollout rows never cross workspace boundaries and are bounded to MAX_SERVER_RELEASES with a
+/// truncation flag. Optional channel filters both lists.
+pub fn releases(
+    mut conn: pg.Conn,
+    workspace_id: str,
+    channel: Option<str>,
+    limit: u64,
+) -> Option<mill.console_read.ReleasesResponse> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !mill.console_read.id_ok(workspace_id)
+        || limit < mill.console_read.MIN_RELEASES_LIMIT
+        || limit > mill.console_read.MAX_RELEASES_LIMIT {
+        return Option.None
+    }
+    match channel.clone() {
+        Option.Some { value: value } => if !mill.console_read.channel_ok(value) { return Option.None },
+        Option.None => (),
+    }
+    let res: pg.QueryResult = conn.query(SQL_LIST_RELEASES, [
+        pg.Param.text(workspace_id.clone()),
+        opt_text_param(channel.clone()),
+        pg.Param.text("${limit}"),
+    ], 0u64, pg.PrepareMode.None)?
+    let releases: Vec<mill.console_read.ReleaseView> = Vec.new()
+    for row in res.rows {
+        if row.len() < 9u64 { fail pg.Error.Protocol("release row is short") }
+        releases.push(mill.console_read.ReleaseView {
+            id: text_or_empty(row[0u64].clone()),
+            version: text_or_empty(row[1u64].clone()),
+            channel: text_or_empty(row[2u64].clone()),
+            manifest_sha256: text_or_empty(row[3u64].clone()),
+            opencode_image: text_or_empty(row[4u64].clone()),
+            worker_version: text_or_empty(row[5u64].clone()),
+            min_compatible_version: text_cell(row[6u64].clone()),
+            published_at: text_cell(row[7u64].clone()),
+            created_at: text_or_empty(row[8u64].clone()),
+        })
+    }
+    let server_limit: u64 = mill.console_read.MAX_SERVER_RELEASES + 1u64
+    let sr_res: pg.QueryResult = conn.query(SQL_LIST_SERVER_RELEASES, [
+        pg.Param.text(workspace_id.clone()),
+        opt_text_param(channel.clone()),
+        pg.Param.text("${server_limit}"),
+    ], 0u64, pg.PrepareMode.None)?
+    let server_releases: Vec<mill.console_read.ServerReleaseView> = Vec.new()
+    let truncated: bool = false
+    for i: u64 in 0u64..sr_res.rows.len() {
+        if i >= mill.console_read.MAX_SERVER_RELEASES {
+            truncated = true
+        } else {
+            let row = sr_res.rows[i]
+            if row.len() < 16u64 { fail pg.Error.Protocol("server release row is short") }
+            server_releases.push(mill.console_read.ServerReleaseView {
+                server_id: text_or_empty(row[0u64].clone()),
+                server_name: text_or_empty(row[1u64].clone()),
+                release_id: text_or_empty(row[2u64].clone()),
+                release_version: text_or_empty(row[3u64].clone()),
+                channel: text_or_empty(row[4u64].clone()),
+                delivery_mode: text_or_empty(row[5u64].clone()),
+                status: text_or_empty(row[6u64].clone()),
+                current_version: text_cell(row[7u64].clone()),
+                previous_version: text_cell(row[8u64].clone()),
+                offered_at: text_cell(row[9u64].clone()),
+                staged_at: text_cell(row[10u64].clone()),
+                activated_at: text_cell(row[11u64].clone()),
+                failed_at: text_cell(row[12u64].clone()),
+                error_class: text_cell(row[13u64].clone()),
+                created_at: text_or_empty(row[14u64].clone()),
+                updated_at: text_or_empty(row[15u64].clone()),
+            })
+        }
+    }
+    let response: mill.console_read.ReleasesResponse = mill.console_read.ReleasesResponse {
+        workspace_id: workspace_id.clone(),
+        channel: channel.clone(),
+        limit: limit,
+        releases: releases,
+        server_releases: server_releases,
+        server_releases_limit: mill.console_read.MAX_SERVER_RELEASES,
+        server_releases_truncated: truncated,
+    }
+    if !mill.console_read.releases_response_ok(response) {
+        fail pg.Error.Protocol("releases response failed DTO validation")
     }
     Option.Some { value: response }
 }

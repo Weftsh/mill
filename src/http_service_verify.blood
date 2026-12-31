@@ -9,14 +9,16 @@ test "http_service registers health, configurable hook path, jobs, Stripe webhoo
     let b: http.RouterBuilder = http.RouterBuilder.new()
     build_routes(mut b, "/api/job-hook")?
     let router: http.Router = b.compile()?
-    assert http.Router.len(router) == 39u64
+    assert http.Router.len(router) == 41u64
 
     let custom: http.RouterBuilder = http.RouterBuilder.new()
     build_routes(mut custom, "/hooks/github")?
     let custom_router: http.Router = custom.compile()?
-    assert http.Router.len(custom_router) == 39u64
+    assert http.Router.len(custom_router) == 41u64
     assert mill.console_read.BUDGETS_PATTERN == "/api/workspaces/{id}/budgets"
     assert mill.console_web.WORKSPACE_BUDGETS_PATTERN == "/w/{id}/budgets"
+    assert mill.console_read.RELEASES_PATTERN == "/api/workspaces/{id}/releases"
+    assert mill.console_web.WORKSPACE_RELEASES_PATTERN == "/w/{id}/releases"
 }
 
 test "http_service responses and logs are metadata-only" {
@@ -69,6 +71,7 @@ test "http_service responses and logs are metadata-only" {
     assert ROUTE_API_WORKSPACE_GITHUB_APP == 36u32
     assert ROUTE_API_WORKSPACE_GITHUB_APP_INSTALL == 37u32
     assert ROUTE_GITHUB_APP_INSTALL_CALLBACK == 38u32
+    assert ROUTE_API_WORKSPACE_RELEASES == 39u32 && ROUTE_WORKSPACE_RELEASES_PAGE == 40u32
     assert mill.http_api.API_WORKSPACE_GITHUB_APPS_PATTERN == "/api/workspaces/{id}/github/apps"
     assert mill.http_api.API_WORKSPACE_GITHUB_MANIFEST_PATTERN == "/api/workspaces/{id}/github/apps/manifest"
     assert mill.http_api.API_WORKSPACE_GITHUB_APP_PATTERN == "/api/workspaces/{id}/github/apps/{role}"

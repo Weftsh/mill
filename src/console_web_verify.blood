@@ -212,6 +212,61 @@ priv fn sample_usage_query() -> mill.console_read.UsageQuery {
     }
 }
 
+
+priv fn sample_release() -> mill.console_read.ReleaseView {
+    mill.console_read.ReleaseView {
+        id: "rel_stable_1",
+        version: "2026.12.1",
+        channel: "stable",
+        manifest_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        opencode_image: "ghcr.io/weft/opencode@sha256:deadbeef",
+        worker_version: "0.0.28",
+        min_compatible_version: Option.Some { value: "2026.11.0" },
+        published_at: Option.Some { value: "2026-12-20T10:00:00.000000Z" },
+        created_at: "2026-12-20T09:00:00.000000Z",
+    }
+}
+
+priv fn sample_server_release() -> mill.console_read.ServerReleaseView {
+    mill.console_read.ServerReleaseView {
+        server_id: "srv_a",
+        server_name: "worker-a",
+        release_id: "rel_stable_1",
+        release_version: "2026.12.1",
+        channel: "stable",
+        delivery_mode: "automatic",
+        status: "active",
+        current_version: Option.Some { value: "2026.12.1" },
+        previous_version: Option.Some { value: "2026.11.1" },
+        offered_at: Option.Some { value: "2026-12-20T10:00:00.000000Z" },
+        staged_at: Option.Some { value: "2026-12-20T10:05:00.000000Z" },
+        activated_at: Option.Some { value: "2026-12-20T10:10:00.000000Z" },
+        failed_at: Option.None,
+        error_class: Option.None,
+        created_at: "2026-12-20T10:00:00.000000Z",
+        updated_at: "2026-12-20T10:10:00.000000Z",
+    }
+}
+
+priv fn sample_releases() -> mill.console_read.ReleasesResponse {
+    mill.console_read.ReleasesResponse {
+        workspace_id: "ws_a",
+        channel: Option.None,
+        limit: mill.console_read.DEFAULT_RELEASES_LIMIT,
+        releases: [sample_release()].to_vec(),
+        server_releases: [sample_server_release()].to_vec(),
+        server_releases_limit: mill.console_read.MAX_SERVER_RELEASES,
+        server_releases_truncated: false,
+    }
+}
+
+priv fn sample_releases_query() -> mill.console_read.ReleasesQuery {
+    mill.console_read.ReleasesQuery {
+        channel: Option.None,
+        limit: mill.console_read.DEFAULT_RELEASES_LIMIT,
+    }
+}
+
 priv fn render_billing(role: str) -> str {
     let ws: mill.auth_store.WorkspaceRow = workspace_row("ws_a", "Workspace A", "hosted", role)
     billing_page(ws, sample_billing()).as_str().to_owned()
@@ -501,6 +556,139 @@ test "budgets page handles empty states and escaping of hostile metadata" {
     assert !page.contains("\u{061c}") && !page.contains("\u{2028}") && !page.contains("\u{2029}")
 }
 
+test "releases page renders metadata allowlist, filters, rollouts and nav link" {
+    let releases: mill.console_read.ReleasesResponse = sample_releases()
+    let canary: mill.console_read.ReleaseView = sample_release()
+    canary.id = "rel_canary_1"
+    canary.version = "2026.12.3-canary"
+    canary.channel = "canary"
+    canary.min_compatible_version = Option.None
+    canary.published_at = Option.None
+    canary.manifest_sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let failed: mill.console_read.ServerReleaseView = sample_server_release()
+    failed.status = "failed"
+    failed.failed_at = Option.Some { value: "2026-12-20T10:20:00.000000Z" }
+    failed.activated_at = Option.None
+    failed.error_class = Option.Some { value: "healthcheck_failed" }
+    let rollout_two: mill.console_read.ServerReleaseView = sample_server_release()
+    rollout_two.server_id = "srv_b"
+    rollout_two.server_name = "worker-b"
+    rollout_two.release_id = "rel_canary_1"
+    rollout_two.release_version = "2026.12.3-canary"
+    rollout_two.channel = "canary"
+    rollout_two.status = "pending"
+    rollout_two.current_version = Option.None
+    rollout_two.previous_version = Option.None
+    rollout_two.staged_at = Option.None
+    rollout_two.activated_at = Option.None
+    releases.releases = [sample_release(), canary].to_vec()
+    releases.server_releases = [sample_server_release(), failed, rollout_two].to_vec()
+    let page: str = releases_page(sample_workspace(), sample_releases_query(), releases).as_str().to_owned()
+    assert page.contains("<h1 class=\"page-heading\">Updates</h1>")
+    assert page.contains("href=\"/w/ws_a/releases\"")
+    assert page.contains("data-filter-form") && page.contains("name=\"channel\"") && page.contains("name=\"limit\"")
+    assert page.contains("action=\"/w/ws_a/releases\"")
+    assert page.contains("Reset filters") && page.contains("href=\"/w/ws_a/releases\"")
+    assert page.contains("Showing 2 releases (limit 50).")
+    assert page.contains("<code>2026.12.1</code>")
+    assert page.contains("<code>2026.12.3-canary</code>")
+    assert page.contains("<span class=\"badge\">stable</span>") && page.contains("<span class=\"badge\">canary</span>")
+    assert page.contains("<code>0.0.28</code>")
+    assert page.contains("<code>ghcr.io/weft/opencode@sha256:deadbeef</code>")
+    assert page.contains("2026-12-20T10:00:00.000000Z")
+    assert page.contains("<code>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</code>")
+    assert page.contains("<span class=\"state\">active</span>") && page.contains("<span class=\"state\">failed</span>")
+    assert page.contains("healthcheck_failed")
+    assert page.contains("current 2026.12.1")
+    assert page.contains("Workspace servers only, up to 200 rows.")
+    assert page.contains("Showing the first 200 server rollout rows") == false
+    let query = mill.console_read.ReleasesQuery {
+        channel: Option.Some { value: "stable" },
+        limit: 5u64,
+    }
+    let filtered_releases = sample_releases()
+    filtered_releases.channel = Option.Some { value: "stable" }
+    filtered_releases.limit = 5u64
+    let filtered: str = releases_page(sample_workspace(), query, filtered_releases).as_str().to_owned()
+    assert filtered.contains("value=\"stable\"")
+    assert filtered.contains("action=\"/w/ws_a/releases?channel=stable&amp;limit=5\"")
+    assert filtered.contains("Showing 1 releases (limit 5).")
+    let truncated = sample_releases()
+    truncated.server_releases_truncated = true
+    let truncated_page: str = releases_page(sample_workspace(), sample_releases_query(), truncated).as_str().to_owned()
+    assert truncated_page.contains("Showing the first 200 server rollout rows ordered by server id; additional workspace rollouts may be omitted.")
+}
+
+test "releases page handles empty states, escaping and forbids content fields" {
+    let empty: mill.console_read.ReleasesResponse = mill.console_read.ReleasesResponse {
+        workspace_id: "ws_a",
+        channel: Option.None,
+        limit: mill.console_read.DEFAULT_RELEASES_LIMIT,
+        releases: Vec.new<mill.console_read.ReleaseView>(),
+        server_releases: Vec.new<mill.console_read.ServerReleaseView>(),
+        server_releases_limit: mill.console_read.MAX_SERVER_RELEASES,
+        server_releases_truncated: false,
+    }
+    let empty_page: str = releases_page(sample_workspace(), sample_releases_query(), empty).as_str().to_owned()
+    assert empty_page.contains("No releases yet.") && empty_page.contains("No server rollouts yet.")
+    assert empty_page.contains("Showing 0 releases (limit 50).")
+    assert !empty_page.contains("<table")
+    let filtered_query = mill.console_read.ReleasesQuery {
+        channel: Option.Some { value: "canary" },
+        limit: mill.console_read.DEFAULT_RELEASES_LIMIT,
+    }
+    let filtered_empty: str = releases_page(sample_workspace(), filtered_query, mill.console_read.ReleasesResponse {
+        workspace_id: "ws_a",
+        channel: Option.Some { value: "canary" },
+        limit: mill.console_read.DEFAULT_RELEASES_LIMIT,
+        releases: Vec.new<mill.console_read.ReleaseView>(),
+        server_releases: Vec.new<mill.console_read.ServerReleaseView>(),
+        server_releases_limit: mill.console_read.MAX_SERVER_RELEASES,
+        server_releases_truncated: false,
+    }).as_str().to_owned()
+    assert filtered_empty.contains("No releases match this filter.")
+    assert filtered_empty.contains("No server rollouts match this channel.")
+
+    let hostile: str = "<script>alert('release')</script>&\"\'\u{0}\n\u{1b}[31m\u{202e}evil\u{200b}name\u{061c}\u{2028}\u{2029}"
+    let bad_release: mill.console_read.ReleaseView = sample_release()
+    bad_release.version = hostile.clone()
+    bad_release.opencode_image = hostile.clone()
+    bad_release.worker_version = hostile.clone()
+    let bad_rollout: mill.console_read.ServerReleaseView = sample_server_release()
+    bad_rollout.server_name = hostile.clone()
+    bad_rollout.error_class = Option.Some { value: hostile.clone() }
+    bad_rollout.release_version = hostile.clone()
+    let releases = sample_releases()
+    releases.releases = [bad_release].to_vec()
+    releases.server_releases = [bad_rollout].to_vec()
+    let page: str = releases_page(sample_workspace(), sample_releases_query(), releases).as_str().to_owned()
+    assert page.contains("&lt;script&gt;alert(&#39;release&#39;)&lt;/script&gt;&amp;&quot;&#39;")
+    assert !page.contains("<script>alert")
+    assert !page.contains("\u{0}") && !page.contains("\u{1b}") && !page.contains("\u{202e}") && !page.contains("\u{200b}")
+    assert !page.contains("\u{061c}") && !page.contains("\u{2028}") && !page.contains("\u{2029}")
+    let lower: str = page.lower()
+    assert !lower.contains("changelog") && !lower.contains("signature")
+}
+
+test "all workspace pages link Updates and workspaces cards expose the releases link" {
+    let overview: str = overview_page(sample_workspace(), sample_overview()).as_str().to_owned()
+    let projects: str = projects_page(sample_workspace(), sample_projects()).as_str().to_owned()
+    let jobs: str = jobs_page(sample_workspace(), sample_jobs_query(), sample_jobs()).as_str().to_owned()
+    let servers: str = servers_page(sample_workspace(), sample_servers()).as_str().to_owned()
+    let usage: str = usage_page(sample_workspace(), sample_usage_query(), sample_usage()).as_str().to_owned()
+    let budgets: str = budgets_page(sample_workspace(), sample_budgets_query(), sample_budgets()).as_str().to_owned()
+    let releases: str = releases_page(sample_workspace(), sample_releases_query(), sample_releases()).as_str().to_owned()
+    let billing: str = billing_page(sample_workspace(), sample_billing()).as_str().to_owned()
+    for page in [overview, projects, jobs, servers, usage, budgets, billing] {
+        assert page.contains("href=\"/w/ws_a/releases\"")
+        assert page.contains(">Updates</a>")
+    }
+    assert releases.contains("nav-link active") && releases.contains(">Updates</a>")
+    let workspaces: str = workspaces_page([sample_workspace()].to_vec()).as_str().to_owned()
+    assert workspaces.contains("href=\"/w/ws_a/releases\"")
+    assert workspaces.contains(">Updates</a>")
+}
+
 test "billing page owner sees checkout and portal buttons with metadata only" {
     let page: str = render_billing("owner")
     assert page.contains("<h1 class=\"page-heading\">Billing</h1>")
@@ -732,6 +920,11 @@ test "local URLs, path encoding and query omission are safe" {
     assert budgets_page_path("ws_a", Option.None) == "/w/ws_a/budgets"
     assert budgets_page_path("ws_a", Option.Some { value: "" }) == "/w/ws_a/budgets"
     assert budgets_page_path("ws_a", Option.Some { value: "a&b" }) == "/w/ws_a/budgets?project_id=a%26b"
+    assert releases_page_path("ws_a", Option.None, 50u64) == "/w/ws_a/releases"
+    assert releases_page_path("ws_a", Option.Some { value: "" }, 50u64) == "/w/ws_a/releases"
+    assert releases_page_path("ws_a", Option.Some { value: "canary" }, 50u64) == "/w/ws_a/releases?channel=canary"
+    assert releases_page_path("ws_a", Option.Some { value: "stable" }, 25u64) == "/w/ws_a/releases?channel=stable&limit=25"
+    assert releases_page_path("ws_a", Option.Some { value: "a&b" }, 50u64) == "/w/ws_a/releases?channel=a%26b"
     let hostile: str = workspace_path("ws_a", "billing")
     let page: str = billing_page(workspace_row("ws_a", "Workspace A", "hosted", "owner"), sample_billing()).as_str().to_owned()
     assert page.contains(hostile)
@@ -802,6 +995,7 @@ test "security header and content-type constants match the hosted console policy
     assert HOME_PATH == "/" && WORKSPACES_PATH == "/workspaces"
     assert WORKSPACE_OVERVIEW_PATTERN == "/w/{id}/overview"
     assert WORKSPACE_BUDGETS_PATTERN == "/w/{id}/budgets"
+    assert WORKSPACE_RELEASES_PATTERN == "/w/{id}/releases"
     assert WORKSPACE_BILLING_PATTERN == "/w/{id}/billing"
     assert BILLING_SUCCESS_PATH == "/billing/success"
     assert CONSOLE_CSS_PATH == "/assets/console.css"
@@ -818,6 +1012,7 @@ test "rendered pages never contain source, card, transcript or secret content" {
         servers_page(sample_workspace(), sample_servers()).as_str().to_owned(),
         usage_page(sample_workspace(), sample_usage_query(), sample_usage()).as_str().to_owned(),
         budgets_page(sample_workspace(), sample_budgets_query(), sample_budgets()).as_str().to_owned(),
+        releases_page(sample_workspace(), sample_releases_query(), sample_releases()).as_str().to_owned(),
         billing_page(sample_workspace(), sample_billing()).as_str().to_owned(),
         billing_landing_page().as_str().to_owned(),
         billing_success_page().as_str().to_owned(),
