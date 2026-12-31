@@ -61,6 +61,12 @@ priv fn fake_github_pat() -> str {
     out
 }
 
+priv fn fake_asia_key() -> str {
+    let out: str = "ASIA"
+    out.push(repeat_text("9", 16u64))
+    out
+}
+
 priv fn base_manifest() -> ManifestConfig {
     ManifestConfig {
         role: ROLE_BUILD.clone(),
@@ -289,6 +295,9 @@ test "manifest URL policy requires HTTPS and permits loopback HTTP only with exp
         "https://nakia.dev",
         "https://my-app.example.com",
         "https://[::1]:8787/cb",
+        "https://asia-northeast1-docker.pkg.dev",
+        "https://mill.example.com/asia-pacific-rollout",
+        "https://127.0.0.1:8443/cb",
     ] {
         let good: ManifestConfig = base_manifest()
         good.redirect_url = okay.clone()
@@ -336,6 +345,8 @@ test "manifest URL policy requires HTTPS and permits loopback HTTP only with exp
         "https://.example.com",
         "https://example..com",
         "https://exa_mple.com",
+        "https://999.999.999.999/cb",
+        "https://1.2.3/cb",
         "https://mill.example.com/cb",
     ] {
         if bad_url == "https://mill.example.com/cb" { continue }
@@ -372,11 +383,12 @@ test "manifest rejects secret-like inputs and error labels carry no payload" {
     assert secret_like(fake_token()) && secret_like(fake_live_key())
     assert secret_like(fake_anthropic_key()) && secret_like(fake_webhook_secret())
     assert secret_like(fake_aws_key()) && secret_like(fake_github_pat())
+    assert secret_like(fake_asia_key())
     assert secret_like("-----END something")
     assert !secret_like("Weft Factory build role app.")
     for secret in [
         fake_pem(), fake_jwt(), fake_token(), fake_live_key(),
-        fake_anthropic_key(), fake_webhook_secret(), fake_aws_key(), fake_github_pat(),
+        fake_anthropic_key(), fake_webhook_secret(), fake_aws_key(), fake_asia_key(), fake_github_pat(),
     ] {
         let bad_name: ManifestConfig = base_manifest()
         bad_name.app_name = secret.clone()
@@ -403,6 +415,8 @@ test "secret references accept only strict bounded KMS/secret-ref names" {
         "secret-ref://workspace/review",
         "kms://a/b-c_d.e",
         "secret-ref://team/appKey_v2",
+        "kms://weft/asia-pacific-signing-key",
+        "kms://weft/akia-kurosawa-archive",
     ] {
         assert secret_ref_ok(good.clone())
     }
@@ -428,6 +442,10 @@ test "secret references accept only strict bounded KMS/secret-ref names" {
         "kms://whsec_abc123",
         "kms://sk-ant-abc123",
         "secret-ref://weft/${fake_anthropic_key()}",
+        "kms://whsec_abc",
+        "kms://sk-ant-abc",
+        "secret-ref://weft/sk-ant-abc",
+        "secret-ref://weft/whsec_abc",
     ] {
         assert !secret_ref_ok(bad.clone())
     }
@@ -727,8 +745,18 @@ test "secret filter accepts innocent names and rejects realistic token patterns 
         "acme/slovakia",
         "acme/keyjs-lib",
         "acme/highs_and_lows",
+        "acme/asia-pacific-gateway",
+        "acme/asia-southeast-region",
+        "acme/asia_region_deployments",
+        "acme/Asia_Pacific_Reports",
+        "acme/akia-kurosawa-archive",
+        "asia-pacific-marketing/site",
         "https://monkeyjump.example.com",
         "https://nakia.dev",
+        "https://asia-northeast1-docker.pkg.dev",
+        "https://mill.example.com/asia-pacific-rollout",
+        "kms://weft/asia-pacific-signing-key",
+        "kms://weft/akia-kurosawa-archive",
     ] {
         assert !secret_like(innocent.clone())
     }
@@ -738,6 +766,12 @@ test "secret filter accepts innocent names and rejects realistic token patterns 
         "acme/slovakia",
         "acme/keyjs-lib",
         "acme/highs_and_lows",
+        "acme/asia-pacific-gateway",
+        "acme/asia-southeast-region",
+        "acme/asia_region_deployments",
+        "acme/Asia_Pacific_Reports",
+        "acme/akia-kurosawa-archive",
+        "asia-pacific-marketing/site",
     ] {
         assert repo_ok(repo.clone())
         let record = match convert_provisioning(ManifestProvisioning {
@@ -769,13 +803,20 @@ test "secret filter accepts innocent names and rejects realistic token patterns 
         }
         assert record.repo.len() > 0u64
     }
-    for url in ["https://monkeyjump.example.com", "https://nakia.dev"] {
+    for url in [
+        "https://monkeyjump.example.com",
+        "https://nakia.dev",
+        "https://asia-northeast1-docker.pkg.dev",
+        "https://mill.example.com/asia-pacific-rollout",
+    ] {
         assert manifest_url_ok(url.clone(), false)
         assert homepage_url_ok(url.clone())
     }
+    assert secret_ref_ok("kms://weft/asia-pacific-signing-key")
+    assert secret_ref_ok("kms://weft/akia-kurosawa-archive")
     for secret in [
         fake_pem(), fake_jwt(), fake_token(), fake_live_key(),
-        fake_anthropic_key(), fake_webhook_secret(), fake_aws_key(), fake_github_pat(),
+        fake_anthropic_key(), fake_webhook_secret(), fake_aws_key(), fake_asia_key(), fake_github_pat(),
     ] {
         assert secret_like(secret.clone())
         assert !secret_ref_ok("kms://acme/${secret}")
@@ -783,6 +824,13 @@ test "secret filter accepts innocent names and rejects realistic token patterns 
     assert secret_like("prefix ghp_${repeat_text("a", 24u64)}")
     assert secret_like("https://example.com/v1/sk_live_${repeat_text("b", 24u64)}")
     assert secret_like("AKIA${repeat_text("Z", 16u64)}")
+    assert secret_like("ASIA${repeat_text("9", 16u64)}")
+    assert secret_like("AKIA${repeat_text("Z", 16u64)}/budget")
+    assert !secret_like("ASIA${repeat_text("Z", 15u64)}")
+    assert !secret_like("akia${repeat_text("Z", 16u64)}")
+    assert !secret_like("AKIA${repeat_text("z", 16u64)}")
+    assert !secret_like("AKIA${repeat_text("Z", 17u64)}")
+    assert !secret_like("xAKIA${repeat_text("Z", 16u64)}")
     assert secret_like("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature")
     assert !secret_like("eyJnotajwt")
     assert !secret_like("prefix_ghp_short")

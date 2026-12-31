@@ -133,6 +133,36 @@ priv fn sample_usage() -> mill.console_read.UsageResponse {
     }
 }
 
+priv fn sample_budget() -> mill.console_read.BudgetView {
+    mill.console_read.BudgetView {
+        workspace_id: "ws_a",
+        project_id: "proj_a",
+        window_kind: "daily",
+        period_start: "2026-12-20",
+        soft_cap_micro_usd: Option.Some { value: "1000000" },
+        hard_cap_micro_usd: Option.Some { value: "2000000" },
+        reserved_micro_usd: "50000",
+        spent_micro_usd: "100000",
+        overrun_micro_usd: "0",
+        has_estimated: true,
+        hard_stop: false,
+        gate: "clear",
+        updated_at: "2026-12-20 10:00:00+00",
+    }
+}
+
+priv fn sample_budgets() -> mill.console_read.BudgetsResponse {
+    mill.console_read.BudgetsResponse {
+        workspace_id: "ws_a",
+        project_id: Option.None,
+        budgets: [sample_budget()].to_vec(),
+    }
+}
+
+priv fn sample_budgets_query() -> mill.console_read.BudgetsQuery {
+    mill.console_read.BudgetsQuery { project_id: Option.None }
+}
+
 priv fn sample_overview() -> mill.console_read.OverviewResponse {
     mill.console_read.OverviewResponse {
         workspace_id: "ws_a",
@@ -214,6 +244,7 @@ test "workspaces page lists name plan role and links plus create form" {
     assert page.contains("href=\"/w/ws_a/jobs\"")
     assert page.contains("href=\"/w/ws_a/servers\"")
     assert page.contains("href=\"/w/ws_a/usage\"")
+    assert page.contains("href=\"/w/ws_a/budgets\"")
     assert page.contains("href=\"/w/ws_a/billing\"")
     assert page.contains("href=\"/w/ws_b/billing\"")
     assert page.contains("id=\"create-workspace-form\"")
@@ -247,6 +278,7 @@ test "overview page shows counts, slots, job states and estimated usage" {
     assert page.contains("data-micro-usd=\"10000\"")
     assert page.contains("data-tokens=\"1000\"")
     assert page.contains("href=\"/w/ws_a/jobs\"")
+    assert page.contains("href=\"/w/ws_a/budgets\"")
 }
 
 test "overview page handles empty jobs and zero usage" {
@@ -388,6 +420,85 @@ test "usage page shows truncation notice and empty breakdown state" {
     }
     let page3: str = usage_page(sample_workspace(), query, sample_usage()).as_str().to_owned()
     assert page3.contains("action=\"/w/ws_a/usage?project_id=proj_a&amp;from=2026-12-01&amp;to=2026-12-02\"")
+}
+
+test "budgets page renders caps, exact micro-USD values, estimates, labels and filters" {
+    let budgets: mill.console_read.BudgetsResponse = sample_budgets()
+    let monthly = sample_budget()
+    monthly.window_kind = "monthly"
+    monthly.period_start = "2026-12-01"
+    monthly.soft_cap_micro_usd = Option.None
+    monthly.hard_cap_micro_usd = Option.None
+    monthly.reserved_micro_usd = "0"
+    monthly.spent_micro_usd = "12345678901234567890123456789012345678"
+    monthly.overrun_micro_usd = "999999"
+    monthly.has_estimated = false
+    monthly.hard_stop = true
+    monthly.gate = "paused"
+    budgets.budgets = [sample_budget(), monthly].to_vec()
+    let page: str = budgets_page(sample_workspace(), sample_budgets_query(), budgets).as_str().to_owned()
+    assert page.contains("<h1 class=\"page-heading\">Budgets</h1>")
+    assert page.contains("data-filter-form") && page.contains("name=\"project_id\"")
+    assert page.contains("action=\"/w/ws_a/budgets\"")
+    assert page.contains("Reset filters") && page.contains("href=\"/w/ws_a/budgets\"")
+    assert page.contains("Showing 2 budgets.")
+    assert page.contains("<td><code>proj_a</code></td>")
+    assert page.contains("<td>daily</td>") && page.contains("<td>monthly</td>")
+    assert page.contains("<td>2026-12-20</td>") && page.contains("<td>2026-12-01</td>")
+    assert page.contains("data-cap-soft=\"1000000\">$1.000000</td>")
+    assert page.contains("data-cap-hard=\"2000000\">$2.000000</td>")
+    assert page.contains("data-micro-usd=\"50000\">$0.050000</td>")
+    assert page.contains("data-micro-usd=\"100000\">$0.100000 (est)</td>")
+    assert page.contains("data-micro-usd=\"0\">$0.000000</td>")
+    assert page.contains("data-micro-usd=\"999999\">$0.999999</td>")
+    assert page.contains("data-cap-soft=\"uncapped\">Uncapped</td>")
+    assert page.contains("data-cap-hard=\"uncapped\">Uncapped</td>")
+    assert page.contains("data-micro-usd=\"12345678901234567890123456789012345678\">$12,345,678,901,234,567,890,123,456,789,012.345678</td>")
+    assert page.contains("<span class=\"badge\">clear</span>")
+    assert page.contains("<span class=\"badge\">paused</span>")
+    assert page.contains("<td>no hard stop</td>") && page.contains("<td>hard stop</td>")
+    assert page.contains("<td>2026-12-20 10:00:00+00</td>")
+    let query = mill.console_read.BudgetsQuery { project_id: Option.Some { value: "proj_a" } }
+    let filtered: str = budgets_page(sample_workspace(), query, sample_budgets()).as_str().to_owned()
+    assert filtered.contains("value=\"proj_a\"")
+    assert filtered.contains("action=\"/w/ws_a/budgets?project_id=proj_a\"")
+    assert filtered.contains("Showing 1 budgets.")
+    assert filtered.contains("data-micro-usd=\"100000\">$0.100000 (est)</td>")
+}
+
+test "budgets page handles empty states and escaping of hostile metadata" {
+    let empty: str = budgets_page(sample_workspace(), sample_budgets_query(), mill.console_read.BudgetsResponse {
+        workspace_id: "ws_a",
+        project_id: Option.None,
+        budgets: Vec.new<mill.console_read.BudgetView>(),
+    }).as_str().to_owned()
+    assert empty.contains("No budgets yet.")
+    let filtered_query = mill.console_read.BudgetsQuery { project_id: Option.Some { value: "proj_missing" } }
+    let filtered_empty: str = budgets_page(sample_workspace(), filtered_query, mill.console_read.BudgetsResponse {
+        workspace_id: "ws_a",
+        project_id: Option.Some { value: "proj_missing" },
+        budgets: Vec.new<mill.console_read.BudgetView>(),
+    }).as_str().to_owned()
+    assert filtered_empty.contains("No budgets match this filter.")
+    assert filtered_empty.contains("Showing 0 budgets.")
+
+    let hostile: str = "<script>alert('budget')</script>&\"'\u{0}\n\u{1b}[31m\u{202e}evil\u{200b}name\u{061c}\u{2028}\u{2029}"
+    let row = sample_budget()
+    row.project_id = hostile.clone()
+    row.window_kind = hostile.clone()
+    row.period_start = hostile.clone()
+    row.gate = hostile.clone()
+    row.updated_at = hostile.clone()
+    let budgets: mill.console_read.BudgetsResponse = mill.console_read.BudgetsResponse {
+        workspace_id: "ws_a",
+        project_id: Option.None,
+        budgets: [row].to_vec(),
+    }
+    let page: str = budgets_page(sample_workspace(), sample_budgets_query(), budgets).as_str().to_owned()
+    assert page.contains("&lt;script&gt;alert(&#39;budget&#39;)&lt;/script&gt;&amp;&quot;&#39;")
+    assert !page.contains("<script>alert")
+    assert !page.contains("\u{0}") && !page.contains("\u{1b}") && !page.contains("\u{202e}") && !page.contains("\u{200b}")
+    assert !page.contains("\u{061c}") && !page.contains("\u{2028}") && !page.contains("\u{2029}")
 }
 
 test "billing page owner sees checkout and portal buttons with metadata only" {
@@ -618,6 +729,9 @@ test "local URLs, path encoding and query omission are safe" {
     assert usage_page_path("ws_a", Option.None, Option.None, Option.None) == "/w/ws_a/usage"
     assert usage_page_path("ws_a", Option.Some { value: "p" }, Option.Some { value: "2026-12-01" }, Option.None)
         == "/w/ws_a/usage?project_id=p&from=2026-12-01"
+    assert budgets_page_path("ws_a", Option.None) == "/w/ws_a/budgets"
+    assert budgets_page_path("ws_a", Option.Some { value: "" }) == "/w/ws_a/budgets"
+    assert budgets_page_path("ws_a", Option.Some { value: "a&b" }) == "/w/ws_a/budgets?project_id=a%26b"
     let hostile: str = workspace_path("ws_a", "billing")
     let page: str = billing_page(workspace_row("ws_a", "Workspace A", "hosted", "owner"), sample_billing()).as_str().to_owned()
     assert page.contains(hostile)
@@ -687,6 +801,7 @@ test "security header and content-type constants match the hosted console policy
     assert JS_CSP.contains("script-src 'self'")
     assert HOME_PATH == "/" && WORKSPACES_PATH == "/workspaces"
     assert WORKSPACE_OVERVIEW_PATTERN == "/w/{id}/overview"
+    assert WORKSPACE_BUDGETS_PATTERN == "/w/{id}/budgets"
     assert WORKSPACE_BILLING_PATTERN == "/w/{id}/billing"
     assert BILLING_SUCCESS_PATH == "/billing/success"
     assert CONSOLE_CSS_PATH == "/assets/console.css"
@@ -702,6 +817,7 @@ test "rendered pages never contain source, card, transcript or secret content" {
         jobs_page(sample_workspace(), sample_jobs_query(), sample_jobs()).as_str().to_owned(),
         servers_page(sample_workspace(), sample_servers()).as_str().to_owned(),
         usage_page(sample_workspace(), sample_usage_query(), sample_usage()).as_str().to_owned(),
+        budgets_page(sample_workspace(), sample_budgets_query(), sample_budgets()).as_str().to_owned(),
         billing_page(sample_workspace(), sample_billing()).as_str().to_owned(),
         billing_landing_page().as_str().to_owned(),
         billing_success_page().as_str().to_owned(),

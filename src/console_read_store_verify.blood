@@ -14,6 +14,7 @@ priv fn all_sql() -> Vec<str> {
         SQL_LIST_SERVERS,
         SQL_USAGE_TOTALS,
         SQL_USAGE_BREAKDOWN,
+        SQL_LIST_BUDGETS,
         SQL_OVERVIEW_PROJECT_COUNT,
         SQL_OVERVIEW_SERVERS,
         SQL_OVERVIEW_JOB_STATES,
@@ -75,4 +76,17 @@ test "console read SQL scopes project filters, bounds results and keeps exact in
     assert SQL_OVERVIEW_USAGE_LAST_24H.contains("recorded_at >= now() - interval '24 hours'")
     assert SQL_OVERVIEW_PROJECT_COUNT.contains("FROM project WHERE workspace_id = $1")
     assert SQL_OVERVIEW_SERVERS.contains("FROM server WHERE workspace_id = $1")
+}
+
+test "console budget SQL selects explicit metadata allowlist read-only with deterministic order" {
+    assert SQL_LIST_BUDGETS.starts_with("SELECT workspace_id, project_id, window_kind, period_start::text, soft_cap_micro_usd::text, hard_cap_micro_usd::text, reserved_micro_usd::text, spent_micro_usd::text, overrun_micro_usd::text, has_estimated, hard_stop, gate, updated_at::text FROM budget_period")
+    assert SQL_LIST_BUDGETS.contains("WHERE workspace_id = $1 AND ($2::text IS NULL OR project_id = $2)")
+    assert SQL_LIST_BUDGETS.contains("ORDER BY project_id COLLATE \"C\" ASC, window_kind COLLATE \"C\" ASC, period_start DESC")
+    assert !SQL_LIST_BUDGETS.contains("budget_reservation")
+    assert !SQL_LIST_BUDGETS.contains("*")
+    let lowered: str = SQL_LIST_BUDGETS.lower()
+    assert !lowered.contains("settings") && !lowered.contains("jsonb")
+    assert !lowered.contains("created_at")
+    assert !lowered.contains(" for update")
+    assert lowered.contains("from budget_period where")
 }

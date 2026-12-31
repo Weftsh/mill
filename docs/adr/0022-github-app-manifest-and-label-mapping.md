@@ -56,21 +56,33 @@ the two generators into one.
 - **Secret-shape filter.** `secret_like` is boundary- and length-aware: PEM `-----BEGIN`/
   `-----END` markers; case-sensitive JWT-shaped `eyJ...` values with three dot-separated
   base64url segments; token-boundary GitHub prefixes (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`,
-  `github_pat_`); Stripe/Anthropic webhook prefixes (`sk_live_`, `sk_test_`, `rk_live_`,
-  `rk_test_`, `sk-ant-`, `whsec_`); AWS `AKIA`/`ASIA` plus 16 token characters; and Slack
-  `xox[bapr]-`-style prefixes. Innocent substrings such as `acme/network_test_suite`,
-  `acme/task_test_runner`, `acme/slovakia`, `acme/keyjs-lib`, `acme/highs_and_lows`,
-  `https://monkeyjump.example.com` and `https://nakia.dev` are accepted. This shape filter is
-  defense in depth, not a proof that an arbitrary label or reference name contains no secret;
-  manifest fields have no secret values, and reference names never carry values.
+  `github_pat_`); Stripe API key prefixes (`sk_live_`, `sk_test_`, `rk_live_`, `rk_test_`),
+  Anthropic API key prefixes (`sk-ant-`) and Stripe webhook signing-secret prefix (`whsec_`);
+  case-sensitive AWS `AKIA`/`ASIA` followed by exactly 16 `[A-Z0-9]` and then a
+  non-alphanumeric boundary or end; and Slack `xoxb-`, `xoxp-`, `xoxa-`, `xoxr-`, `xoxs-`
+  prefixes. Innocent substrings such as `acme/network_test_suite`, `acme/task_test_runner`,
+  `acme/slovakia`, `acme/keyjs-lib`, `acme/highs_and_lows`,
+  `acme/asia-pacific-gateway`, `acme/asia_region_deployments`,
+  `acme/akia-kurosawa-archive`, `asia-pacific-marketing/site`,
+  `https://monkeyjump.example.com`, `https://nakia.dev`,
+  `https://asia-northeast1-docker.pkg.dev` and
+  `https://mill.example.com/asia-pacific-rollout` are accepted. This shape filter is defense in
+  depth, not a proof that an arbitrary label or reference name contains no secret; manifest
+  fields have no secret values, and reference names never carry values. Documented shape limits:
+  `sk-proj-*`, `xapp-*`, unprefixed secrets and prefixes glued to a preceding alphanumeric are
+  not detected.
 - **Post-manifest provisioning conversion.** `ManifestProvisioning` accepts only metadata
   (`role`, positive bounded `app_id`, strict lowercase `app_slug`, strict `owner/name` repo) and
   secret-reference names. `convert_provisioning` validates the strict `kms://...` /
   `secret-ref://...` grammar compatible with the pending credential boundary: bounded 256 bytes;
   body bytes in `[A-Za-z0-9._/-]`; no leading/trailing dot or slash, `//`, `..` or `/./`; no
-  whitespace/control/non-ASCII/secret-shape values (including `whsec_*`, `sk-ant-*`, live/test
-  keys, GitHub-style tokens, PEM and JWT shapes). The signing-key reference is required and the
-  webhook-secret reference is optional. Output is metadata-only `ProvisioningRecord` lineage
+  whitespace/control/non-ASCII/secret-shape values. Documented secret prefixes (`whsec_`,
+  `sk-ant-`, live/test Stripe keys, GitHub-style tokens and Slack tokens) are rejected at the
+  start of any ref body segment regardless of suffix length, so `kms://whsec_abc`,
+  `kms://sk-ant-abc`, `secret-ref://weft/whsec_abc` and `secret-ref://weft/sk-ant-abc` are
+  rejected while names such as `kms://weft/asia-pacific-signing-key` are accepted. The
+  signing-key reference is required and the webhook-secret reference is optional. Output is
+  metadata-only `ProvisioningRecord` lineage
   (`owner`, `repo`) plus `RoleAppConfigRow` matching `github_role_app` insert inputs
   (`source=self_host`, `installation_status=not_installed`, `installation_id=none`, refs only).
   Raw private keys, client secrets, webhook secret values, PEM/JWT strings and tokens are never
@@ -97,15 +109,19 @@ the two generators into one.
 
 ## Verification
 
-`BLOOD_NO_VERDICT_CACHE=1 ./scripts/gates.sh` passes with 341 Blood tests total (304
+`BLOOD_NO_VERDICT_CACHE=1 ./scripts/gates.sh` passes with 346 Blood tests total (309
 main-module including 14 new `mill.github_app_manifest` tests, 27 broker, 10 console), rule
 checker 83 self-tests and merge guard 56 tests. The 14 tests cover role permission/event matrices;
 deterministic manifest JSON and no secret fields; no-hook vs with-hook GitHub schema shapes;
 JSON escaping/bounds/controls/unicode; HTTPS/loopback-dev URL policy, strict host labels and
 callback/setup/hook failures; secret-like input rejection and fixed error labels; innocent
-name/URL false-positive acceptance and realistic token-shape rejection; strict secret-ref
-grammar accept/reject including `whsec_`/`sk-ant-`; metadata-only conversion column
-mapping/lineage and encoded DTO non-exposure; conversion field/secret rejection; distinct
+name/URL false-positive acceptance (including `asia-pacific-*`, `asia_region_*`,
+`akia-kurosawa-*` and `asia-northeast1-docker.pkg.dev`) and realistic token-shape rejection
+(case-sensitive AWS `AKIA`/`ASIA` + exactly 16 `[A-Z0-9]` boundary/end); strict secret-ref
+grammar accept/reject including short `whsec_`/`sk-ant-` prefixes; metadata-only conversion
+column mapping/lineage and encoded DTO non-exposure; conversion field/secret rejection; distinct
 non-human role bot identities; canonical/trigger label set validation; issue/PR numbers and
-trigger role-label consistency; and a hostile-string sweep. Local Postgres suites on merged `origin/main` pass: schema 23, store 46, http 34, console_read
-107 and worker 100 (no migration added by this slice). No migration, dependency or protected gate/workflow/checker change is included.
+trigger role-label consistency; and a hostile-string sweep. Local Postgres suites on merged
+`origin/main` (`75edcbf`, console budget-state API/page PR #40, 34 routes preserved) pass:
+schema 23, store 46, http 34, console_read 127 and worker 100 (no migration added by this
+slice). No migration, dependency or protected gate/workflow/checker change is included.

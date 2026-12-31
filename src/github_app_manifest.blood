@@ -270,11 +270,47 @@ priv fn jwt_like(value: str) -> bool {
     false
 }
 
+priv fn ascii_upper_alnum(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn aws_key_like(value: str) -> bool {
+    let n: u64 = value.len()
+    if n < 20u64 { return false }
+    let i: u64 = 0u64
+    while i + 20u64 <= n {
+        if token_boundary(value, i)
+            && ((value.byte(i) == 65u8 && value.byte(i + 1u64) == 75u8
+                && value.byte(i + 2u64) == 73u8 && value.byte(i + 3u64) == 65u8)
+                || (value.byte(i) == 65u8 && value.byte(i + 1u64) == 83u8
+                    && value.byte(i + 2u64) == 73u8 && value.byte(i + 3u64) == 65u8)) {
+            let ok: bool = true
+            let j: u64 = i + 4u64
+            while j < i + 20u64 {
+                if !ascii_upper_alnum(value.byte(j)) {
+                    ok = false
+                    break
+                }
+                j += 1u64
+            }
+            if ok {
+                let after: u64 = i + 20u64
+                if after == n || !ascii_alnum(value.byte(after)) { return true }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
 /// Detects realistic secret shapes only: PEM markers, JWT-shaped `eyJ...` dot-separated
 /// tokens, boundary-anchored GitHub/Stripe/Anthropic/Slack token prefixes with bounded suffix
-/// length/alphabet, and AWS `AKIA`/`ASIA` + 16 uppercase alphanumerics. Innocent substrings
-/// such as `network_test_suite`, `task_test_runner`, `slovakia`, `keyjs-lib`,
-/// `highs_and_lows`, `monkeyjump` and `nakia` are accepted.
+/// length/alphabet, and case-sensitive AWS `AKIA`/`ASIA` + exactly 16 `[A-Z0-9]` followed by a
+/// non-alphanumeric boundary or end. Innocent substrings such as `network_test_suite`,
+/// `task_test_runner`, `slovakia`, `keyjs-lib`, `highs_and_lows`, `monkeyjump`, `nakia`,
+/// `asia-pacific-*`, `asia_region_*` and `akia-kurosawa-*` are accepted. Shape-filter limits:
+/// `sk-proj-*`, `xapp-*`, unprefixed secrets and prefixes glued to a preceding alphanumeric
+/// are not detected (this is defense in depth, not a proof).
 pub fn secret_like(value: str) -> bool {
     let lowered: str = value.lower()
     if lowered.contains("-----begin") || lowered.contains("-----end") { return true }
@@ -295,10 +331,7 @@ pub fn secret_like(value: str) -> bool {
         || token_at_least(value.clone(), "whsec_", 4u64) {
         return true
     }
-    if token_at_least(value.clone(), "akia", 16u64)
-        || token_at_least(value.clone(), "asia", 16u64) {
-        return true
-    }
+    if aws_key_like(value.clone()) { return true }
     if token_at_least(value.clone(), "xoxb-", 10u64)
         || token_at_least(value.clone(), "xoxp-", 10u64)
         || token_at_least(value.clone(), "xoxa-", 10u64)
@@ -386,6 +419,49 @@ pub fn slug_ok(value: str) -> bool {
     true
 }
 
+priv fn ipv4_octet_ok(host: str, start: u64, end: u64) -> bool {
+    let len: u64 = end - start
+    if len == 0u64 || len > 3u64 { return false }
+    if len > 1u64 && host.byte(start) == 48u8 { return false }
+    let val: u64 = 0u64
+    let i: u64 = start
+    while i < end {
+        let b: u8 = host.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+        val = val * 10u64 + (b - 48u8).to_u64()
+        i += 1u64
+    }
+    val <= 255u64
+}
+
+priv fn ipv4_host_ok(host: str) -> bool {
+    let n: u64 = host.len()
+    let dots: u64 = 0u64
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || host.byte(i) == 46u8 {
+            if !ipv4_octet_ok(host, seg_start, i) { return false }
+            if i == n { break }
+            dots += 1u64
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    dots == 3u64
+}
+
+priv fn numeric_or_dot_host(host: str) -> bool {
+    let n: u64 = host.len()
+    if n == 0u64 { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = host.byte(i)
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if !(digit || b == 46u8) { return false }
+    }
+    true
+}
+
 priv fn host_ok(host: str) -> bool {
     let n: u64 = host.len()
     if n == 0u64 || n > 253u64 { return false }
@@ -406,6 +482,9 @@ priv fn host_ok(host: str) -> bool {
             if !(hex || b == 58u8 || b == 46u8) { return false }
         }
         return true
+    }
+    if numeric_or_dot_host(host.clone()) {
+        return ipv4_host_ok(host.clone())
     }
     if host.byte(0u64) == 46u8 || host.byte(n - 1u64) == 46u8 { return false }
     let label_start: u64 = 0u64
@@ -753,6 +832,33 @@ pub fn manifest_json(cfg: ManifestConfig) -> Result<str, ManifestError> {
     Result.Ok { value: out }
 }
 
+priv fn ref_secret_prefix_at(value: str, at: u64) -> bool {
+    let prefixes: Vec<str> = [
+        "whsec_", "sk-ant-", "sk_live_", "sk_test_", "rk_live_", "rk_test_",
+        "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+        "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
+    ].to_vec()
+    for prefix in prefixes {
+        if prefix_match_ci(value, at, prefix) { return true }
+    }
+    false
+}
+
+/// Reject documented secret prefixes at the start of any ref body segment regardless of suffix
+/// length (`kms://whsec_abc`, `kms://weft/sk-ant-abc`, etc.).
+priv fn ref_segment_secret_prefix(value: str, prefix_len: u64) -> bool {
+    let n: u64 = value.len()
+    let i: u64 = prefix_len
+    while i < n {
+        if (i == prefix_len || value.byte(i - 1u64) == 47u8)
+            && ref_secret_prefix_at(value, i) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 /// Strict secret-reference grammar compatible with the credential boundary: only
 /// `kms://...` or `secret-ref://...`, bounded to 256 bytes, strict `[A-Za-z0-9._/-]` body with
 /// no leading/trailing dot or slash, no `//`, `..` or `/./` segments, and explicit rejection of
@@ -769,6 +875,7 @@ pub fn secret_ref_ok(value: str) -> bool {
     }
     if n <= prefix { return false }
     if secret_like(value.clone()) { return false }
+    if ref_segment_secret_prefix(value.clone(), prefix) { return false }
     let body: str = value[prefix..n].clone()
     if body.starts_with("/") || body.ends_with("/") || body.starts_with(".") || body.ends_with(".") {
         return false

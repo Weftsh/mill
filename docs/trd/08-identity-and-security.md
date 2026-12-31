@@ -40,16 +40,24 @@ Hosted uses five Weft-published role apps; self-host operators register their ow
   `request_oauth_on_install:false` always apply. URLs are bounded HTTPS with strict host-label
   validation; loopback HTTP is allowed only for redirect/callback/setup/hook under an explicit
   dev flag (homepage always HTTPS). The secret-shape filter rejects realistic PEM/JWT-dot/
-  GitHub/Stripe/Anthropic/AWS/Slack token shapes with token boundaries and minimum lengths while
-  accepting innocent names such as `network_test_suite`, `task_test_runner`, `slovakia`,
-  `keyjs-lib`, `highs_and_lows`, `monkeyjump` and `nakia`.
+  GitHub/Stripe/Anthropic/Slack token shapes with token boundaries and minimum lengths plus
+  case-sensitive AWS `AKIA`/`ASIA` followed by exactly 16 `[A-Z0-9]` and a non-alphanumeric
+  boundary/end, while accepting innocent names such as `network_test_suite`,
+  `task_test_runner`, `slovakia`, `keyjs-lib`, `highs_and_lows`, `monkeyjump`, `nakia`,
+  `asia-pacific-gateway`, `asia_region_deployments`, `akia-kurosawa-archive`,
+  `https://asia-northeast1-docker.pkg.dev` and
+  `https://mill.example.com/asia-pacific-rollout`; `sk-proj-*`, `xapp-*`, unprefixed secrets and
+  glued prefixes are documented limits.
 - **Manifest conversion runs outside the control plane.** GitHub's manifest code exchange returns
   a private key and webhook secret that must go directly to KMS/worker secret storage, never to
   this helper or control plane. `convert_provisioning` accepts only metadata (role, app id, slug,
   owner/repo) and strict `kms://...` / `secret-ref://...` reference names (bounded 256 bytes,
   body `[A-Za-z0-9._/-]`, no leading/trailing `.`/`/`, `//`, `..`, `/./`, whitespace, controls,
   non-ASCII, PEM/JWT or token/secret-shaped prefixes including `whsec_`, `sk-ant-`, live/test
-  keys and `ghp_`), producing metadata-only role-app row inputs (`github_role_app`: `self_host`,
+  keys and `ghp_` rejected at the start of any ref segment regardless of suffix length, so
+  short `kms://whsec_abc`/`kms://sk-ant-abc` are rejected while
+  `kms://weft/asia-pacific-signing-key` is accepted), producing metadata-only role-app row
+  inputs (`github_role_app`: `self_host`,
   `not_installed`, refs only) and owner/repo lineage. It has no field for private keys, client
   secrets, webhook secret values or tokens. The shape/name check is defense in depth, not proof
   that an arbitrary name cannot contain a secret. Remote manifest code exchange, live GitHub API
