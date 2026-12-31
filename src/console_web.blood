@@ -20,6 +20,7 @@ pub const WORKSPACE_PROJECTS_PATTERN: str = "/w/{id}/projects"
 pub const WORKSPACE_JOBS_PATTERN: str = "/w/{id}/jobs"
 pub const WORKSPACE_SERVERS_PATTERN: str = "/w/{id}/servers"
 pub const WORKSPACE_USAGE_PATTERN: str = "/w/{id}/usage"
+pub const WORKSPACE_BUDGETS_PATTERN: str = "/w/{id}/budgets"
 pub const WORKSPACE_BILLING_PATTERN: str = "/w/{id}/billing"
 pub const BILLING_PATH: str = "/billing"
 pub const BILLING_SUCCESS_PATH: str = "/billing/success"
@@ -301,6 +302,12 @@ pub fn usage_page_path(
     out
 }
 
+pub fn budgets_page_path(workspace_id: str, project_id: Option<str>) -> str {
+    let out: str = workspace_path(workspace_id, "budgets")
+    push_query_option(mut out, "project_id", project_id)
+    out
+}
+
 priv fn anchor(label: str, path: str, class_name: str) -> html.Html {
     let clean: str = display_text(label)
     let url: html.Url = local_url(path)
@@ -363,6 +370,7 @@ fn workspace_header(workspace: mill.auth_store.WorkspaceRow, active: str) -> htm
     let jobs: html.Html = anchor("Jobs", workspace_path(workspace.id.clone(), "jobs"), if active == "jobs" { "nav-link active" } else { "nav-link" })
     let servers: html.Html = anchor("Servers", workspace_path(workspace.id.clone(), "servers"), if active == "servers" { "nav-link active" } else { "nav-link" })
     let usage: html.Html = anchor("Usage", workspace_path(workspace.id.clone(), "usage"), if active == "usage" { "nav-link active" } else { "nav-link" })
+    let budgets: html.Html = anchor("Budgets", workspace_path(workspace.id.clone(), "budgets"), if active == "budgets" { "nav-link active" } else { "nav-link" })
     let billing: html.Html = anchor("Billing", workspace_path(workspace.id.clone(), "billing"), if active == "billing" { "nav-link active" } else { "nav-link" })
     let all_link: html.Html = anchor("All workspaces", WORKSPACES_PATH, "nav-link")
     html.strict"""
@@ -371,7 +379,7 @@ fn workspace_header(workspace: mill.auth_store.WorkspaceRow, active: str) -> htm
 <p class="workspace-meta"><span class="workspace-name">$name</span> <span class="badge">Plan: $plan</span> <span class="badge">Role: $role</span></p>
 <button type="button" class="button ghost" data-action="logout">Sign out</button>
 </header>
-<nav class="workspace-nav" aria-label="Workspace">$overview $projects $jobs $servers $usage $billing $all_link</nav>
+<nav class="workspace-nav" aria-label="Workspace">$overview $projects $jobs $servers $usage $budgets $billing $all_link</nav>
 """ ?? html.Html.empty()
 }
 
@@ -434,12 +442,13 @@ pub fn workspaces_page(workspaces: Vec<mill.auth_store.WorkspaceRow>) -> html.Ht
         let jobs: html.Html = anchor("Jobs", workspace_path(id.clone(), "jobs"), "button ghost")
         let servers: html.Html = anchor("Servers", workspace_path(id.clone(), "servers"), "button ghost")
         let usage: html.Html = anchor("Usage", workspace_path(id.clone(), "usage"), "button ghost")
+        let budgets: html.Html = anchor("Budgets", workspace_path(id.clone(), "budgets"), "button ghost")
         let billing: html.Html = anchor("Billing", workspace_path(id.clone(), "billing"), "button ghost")
         let card: html.Html = (html.strict"""
 <li class="workspace-card">
 <h2>$name</h2>
 <p><span class="badge">Plan: $plan</span> <span class="badge">Role: $role</span></p>
-<p class="card-links">$overview $projects $jobs $servers $usage $billing</p>
+<p class="card-links">$overview $projects $jobs $servers $usage $budgets $billing</p>
 </li>
 """) ?? html.Html.empty()
         list_buf.html(card)
@@ -870,6 +879,102 @@ $breakdown_section
 </section>
 """) ?? html.Html.empty()
     workspace_shell(workspace, "usage", "Usage", content)
+}
+
+pub fn budgets_page(
+    workspace: mill.auth_store.WorkspaceRow,
+    query: mill.console_read.BudgetsQuery,
+    budgets: mill.console_read.BudgetsResponse,
+) -> html.Html {
+    let project_value: str = match query.project_id {
+        Option.Some { value } => value.clone(),
+        Option.None => "",
+    }
+    let project_input: html.Html = filter_input("project_id", "Project ID", "text", project_value)
+    let action_path: str = budgets_page_path(workspace.id.clone(), query.project_id.clone())
+    let action_url: html.Url = local_url(action_path)
+    let form_attrs: html.Attrs = html.Attrs.new().url("action", action_url).set("method", "get")
+    let reset: html.Html = anchor("Reset filters", workspace_path(workspace.id.clone(), "budgets"), "button ghost")
+    let form: html.Html = (html.strict"""
+<form class="filter-form" $form_attrs data-filter-form>
+$project_input
+<button type="submit" class="button">Filter</button>
+$reset
+</form>
+""") ?? html.Html.empty()
+    let rows_buf: html.Buffer = html.Buffer.new()
+    let count: u64 = budgets.budgets.len()
+    for i: u64 in 0u64..count {
+        let row = budgets.budgets[i]
+        let project_id: str = display_text(row.project_id.clone())
+        let window_kind: str = display_text(row.window_kind.clone())
+        let period_start: str = display_text(row.period_start.clone())
+        let soft_raw: str = match row.soft_cap_micro_usd.clone() {
+            Option.Some { value: text } => display_text(text),
+            Option.None => "uncapped",
+        }
+        let soft_cap: str = match row.soft_cap_micro_usd.clone() {
+            Option.Some { value: text } => format_micro_usd(text),
+            Option.None => "Uncapped",
+        }
+        let hard_raw: str = match row.hard_cap_micro_usd.clone() {
+            Option.Some { value: text } => display_text(text),
+            Option.None => "uncapped",
+        }
+        let hard_cap: str = match row.hard_cap_micro_usd.clone() {
+            Option.Some { value: text } => format_micro_usd(text),
+            Option.None => "Uncapped",
+        }
+        let reserved_raw: str = display_text(row.reserved_micro_usd.clone())
+        let reserved: str = format_micro_usd(row.reserved_micro_usd.clone())
+        let spent_raw: str = display_text(row.spent_micro_usd.clone())
+        let spent: str = format_micro_usd(row.spent_micro_usd.clone())
+        let overrun_raw: str = display_text(row.overrun_micro_usd.clone())
+        let overrun: str = format_micro_usd(row.overrun_micro_usd.clone())
+        let est: str = if row.has_estimated { " (est)" } else { "" }
+        let gate: str = display_text(row.gate.clone())
+        let hard_stop: str = bool_label(row.hard_stop, "hard stop", "no hard stop")
+        let updated: str = display_text(row.updated_at.clone())
+        let html_row: html.Html = (html.strict"""
+<tr>
+<td><code>$project_id</code></td>
+<td>$window_kind</td>
+<td>$period_start</td>
+<td data-cap-soft="$soft_raw">$soft_cap</td>
+<td data-cap-hard="$hard_raw">$hard_cap</td>
+<td data-micro-usd="$reserved_raw">$reserved</td>
+<td data-micro-usd="$spent_raw">$spent$est</td>
+<td data-micro-usd="$overrun_raw">$overrun</td>
+<td><span class="badge">$gate</span></td>
+<td>$hard_stop</td>
+<td>$updated</td>
+</tr>
+""") ?? html.Html.empty()
+        rows_buf.html(html_row)
+    }
+    let rows: html.Html = rows_buf.finish()
+    let table_section: html.Html = if count == 0u64 {
+        match query.project_id {
+            Option.Some { value: _ } => (html.strict"<p class=\"empty\">No budgets match this filter.</p>") ?? html.Html.empty(),
+            Option.None => (html.strict"<p class=\"empty\">No budgets yet.</p>") ?? html.Html.empty(),
+        }
+    } else {
+        (html.strict"""
+<table class="data-table budgets-table">
+<thead><tr><th>Project</th><th>Window</th><th>Period start</th><th>Soft cap</th><th>Hard cap</th><th>Reserved</th><th>Spent</th><th>Overrun</th><th>Gate</th><th>Hard stop</th><th>Updated</th></tr></thead>
+<tbody>$rows</tbody>
+</table>
+""") ?? html.Html.empty()
+    }
+    let summary: str = "Showing ${count} budgets."
+    let content: html.Html = (html.strict"""
+<section class="panel">
+$form
+</section>
+<p class="muted">$summary</p>
+$table_section
+""") ?? html.Html.empty()
+    workspace_shell(workspace, "budgets", "Budgets", content)
 }
 
 pub fn billing_page(

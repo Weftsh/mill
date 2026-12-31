@@ -124,6 +124,32 @@ priv fn sample_usage() -> UsageResponse {
     }
 }
 
+priv fn sample_budget() -> BudgetView {
+    BudgetView {
+        workspace_id: "ws_a",
+        project_id: "proj_a",
+        window_kind: "daily",
+        period_start: "2026-12-20",
+        soft_cap_micro_usd: Option.Some { value: "1000000" },
+        hard_cap_micro_usd: Option.Some { value: "2000000" },
+        reserved_micro_usd: "50000",
+        spent_micro_usd: "100000",
+        overrun_micro_usd: "0",
+        has_estimated: true,
+        hard_stop: false,
+        gate: "clear",
+        updated_at: "2026-12-20 10:00:00+00",
+    }
+}
+
+priv fn sample_budgets() -> BudgetsResponse {
+    BudgetsResponse {
+        workspace_id: "ws_a",
+        project_id: Option.None,
+        budgets: [sample_budget()].to_vec(),
+    }
+}
+
 priv fn sample_overview() -> OverviewResponse {
     OverviewResponse {
         workspace_id: "ws_a",
@@ -255,6 +281,44 @@ test "console query parser validates filters, limits and dates" {
     assert parse_usage_query("state=queued").is_err()
     assert usage_q("project_id=proj_b").project_id == Option.Some { value: "proj_b" }
     assert !date_ok("2026-1-2") && date_ok("2000-02-29") && !date_ok("1900-02-29")
+}
+
+test "console budgets query parser validates project filter strictly for API and HTML pages" {
+    let defaults: BudgetsQuery = match parse_budgets_query("") {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => { assert false; BudgetsQuery { project_id: Option.None } }
+    }
+    assert defaults.project_id == Option.None
+    let filtered: BudgetsQuery = match parse_budgets_query("project_id=proj_a") {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => { assert false; BudgetsQuery { project_id: Option.None } }
+    }
+    assert filtered.project_id == Option.Some { value: "proj_a" }
+    assert parse_budgets_query("project_id=").is_err()
+    assert parse_budgets_query("project_id=proj_a&project_id=proj_b") == Result.Err { error: QueryReject.DuplicateParam }
+    assert parse_budgets_query("limit=1") == Result.Err { error: QueryReject.UnknownParam }
+    assert parse_budgets_query("project_id=bad%0Aid").is_err()
+    assert parse_budgets_query("project_id=%ff").is_err()
+    assert parse_budgets_query("project_id=bad%C2%85id").is_err()
+    let long_query: str = "project_id="
+    for _i: u64 in 0u64..2050u64 { long_query.push("a") }
+    assert parse_budgets_query(long_query.clone()) == Result.Err { error: QueryReject.TooLong }
+
+    let page_default: BudgetsQuery = match parse_budgets_page_query("project_id=") {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => { assert false; BudgetsQuery { project_id: Option.None } }
+    }
+    assert page_default.project_id == Option.None
+    let page_filtered: BudgetsQuery = match parse_budgets_page_query("project_id=proj_a") {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => { assert false; BudgetsQuery { project_id: Option.None } }
+    }
+    assert page_filtered.project_id == Option.Some { value: "proj_a" }
+    assert parse_budgets_page_query("bogus=") == Result.Err { error: QueryReject.UnknownParam }
+    assert parse_budgets_page_query("limit=") == Result.Err { error: QueryReject.UnknownParam }
+    assert parse_budgets_page_query("project_id=&project_id=proj_a") == Result.Err { error: QueryReject.DuplicateParam }
+    assert parse_budgets_page_query("project_id=bad%0Aid").is_err()
+    assert parse_budgets_page_query(long_query) == Result.Err { error: QueryReject.TooLong }
 }
 
 test "console page query parsers treat empty HTML filter fields as absent while APIs stay strict" {
@@ -398,6 +462,84 @@ test "console DTO validators accept allowlisted metadata and reject malformed sh
     assert !overview_response_ok(bad_server)
 }
 
+test "console budget DTO validators enforce allowlisted metadata, decimal strings and order" {
+    assert budgets_response_ok(sample_budgets())
+    assert budget_view_ok(sample_budget())
+    let uncapped = sample_budget()
+    uncapped.soft_cap_micro_usd = Option.None
+    uncapped.hard_cap_micro_usd = Option.None
+    assert budget_view_ok(uncapped)
+    let bad_workspace = sample_budgets()
+    bad_workspace.workspace_id = ""
+    assert !budgets_response_ok(bad_workspace)
+    let mismatched_workspace = sample_budgets()
+    mismatched_workspace.budgets[0u64].workspace_id = "ws_b"
+    assert !budgets_response_ok(mismatched_workspace)
+    let filtered = sample_budgets()
+    filtered.project_id = Option.Some { value: "proj_other" }
+    assert !budgets_response_ok(filtered)
+    let bad_project = sample_budget()
+    bad_project.project_id = ""
+    assert !budget_view_ok(bad_project)
+    let bad_window = sample_budget()
+    bad_window.window_kind = "weekly"
+    assert !budget_view_ok(bad_window)
+    let bad_period = sample_budget()
+    bad_period.period_start = "2026-02-30"
+    assert !budget_view_ok(bad_period)
+    let bad_soft = sample_budget()
+    bad_soft.soft_cap_micro_usd = Option.Some { value: "1.5" }
+    assert !budget_view_ok(bad_soft)
+    let bad_hard = sample_budget()
+    bad_hard.hard_cap_micro_usd = Option.Some { value: "-1" }
+    assert !budget_view_ok(bad_hard)
+    let bad_reserved = sample_budget()
+    bad_reserved.reserved_micro_usd = "abc"
+    assert !budget_view_ok(bad_reserved)
+    let bad_spent = sample_budget()
+    bad_spent.spent_micro_usd = ""
+    assert !budget_view_ok(bad_spent)
+    let bad_overrun = sample_budget()
+    bad_overrun.overrun_micro_usd = "1e3"
+    assert !budget_view_ok(bad_overrun)
+    let bad_gate = sample_budget()
+    bad_gate.gate = "open"
+    assert !budget_view_ok(bad_gate)
+    let bad_updated = sample_budget()
+    bad_updated.updated_at = ""
+    assert !budget_view_ok(bad_updated)
+    assert window_kind_ok("daily") && window_kind_ok("monthly") && !window_kind_ok("yearly")
+    assert budget_gate_ok("clear") && budget_gate_ok("paused") && budget_gate_ok("acked")
+    assert !budget_gate_ok("blocked")
+    assert decimal_ok("9223372036854775807") && optional_decimal_ok(Option.None)
+    assert optional_decimal_ok(Option.Some { value: "0" })
+    assert !optional_decimal_ok(Option.Some { value: "x" })
+
+    let ordered = sample_budgets()
+    let daily = sample_budget()
+    let monthly = sample_budget()
+    monthly.window_kind = "monthly"
+    monthly.period_start = "2026-12-01"
+    let project_b = sample_budget()
+    project_b.project_id = "proj_b"
+    ordered.budgets = [daily.clone(), monthly.clone(), project_b.clone()].to_vec()
+    assert budgets_response_ok(ordered)
+    let unsorted_project = sample_budgets()
+    unsorted_project.budgets = [project_b.clone(), daily.clone()].to_vec()
+    assert !budgets_response_ok(unsorted_project)
+    let unsorted_window = sample_budgets()
+    unsorted_window.budgets = [monthly.clone(), daily.clone()].to_vec()
+    assert !budgets_response_ok(unsorted_window)
+    let duplicate_period = sample_budgets()
+    duplicate_period.budgets = [daily.clone(), daily.clone()].to_vec()
+    assert !budgets_response_ok(duplicate_period)
+    let earlier_first = sample_budget()
+    earlier_first.period_start = "2026-12-19"
+    let descending = sample_budgets()
+    descending.budgets = [daily, earlier_first].to_vec()
+    assert budgets_response_ok(descending)
+}
+
 test "console response JSON exposes only allowlisted metadata keys" {
     let projects_json: str = std.json.encode(sample_projects())
     assert projects_json.contains("\"workspace_id\"") && projects_json.contains("\"repos\"")
@@ -409,7 +551,12 @@ test "console response JSON exposes only allowlisted metadata keys" {
     assert usage_json.contains("\"cost_micro_usd\":\"10000\"")
     let overview_json: str = std.json.encode(sample_overview())
     assert overview_json.contains("\"jobs_by_state\"") && overview_json.contains("\"usage_last_24h\"")
-    for text in [projects_json, jobs_json, servers_json, usage_json, overview_json] {
+    let budgets_json: str = std.json.encode(sample_budgets())
+    assert budgets_json.contains("\"budgets\"") && budgets_json.contains("\"soft_cap_micro_usd\"")
+    assert budgets_json.contains("\"spent_micro_usd\":\"100000\"")
+    assert budgets_json.contains("\"hard_stop\":false") && budgets_json.contains("\"has_estimated\":true")
+    assert budgets_json.contains("\"gate\":\"clear\"")
+    for text in [projects_json, jobs_json, servers_json, usage_json, overview_json, budgets_json] {
         let lowered: str = text.lower()
         for forbidden in [
             "transcript", "diff", "log", "prompt", "session", "cookie", "secret",
