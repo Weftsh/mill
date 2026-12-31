@@ -19,7 +19,11 @@ priv fn sample_grant() -> mill.worker.LeaseGranted {
         max_tokens: 100_000u64, max_time_seconds: 600u64,
         environment_name: Option.Some { value: "node-22" },
         environment_profile_version: Option.Some { value: "v1" },
-        environment_profile_hash: Option.None,
+        environment_profile_hash: Option.Some { value: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" },
+        environment_profile_source: "default_branch",
+        environment_profile_trusted: true,
+        environment_approval_sha: Option.None,
+        environment_secret_refs: Vec.new<str>(),
         secret_refs: [ "worker:workspace/internal/vercel-ai-gateway" ].to_vec(),
         review_token_configured: false, qa_token_configured: true,
     }
@@ -38,7 +42,11 @@ priv fn sample_item() -> WorkItem {
         max_tokens: 100_000u64, max_time_seconds: 600u64,
         environment_name: Option.Some { value: "node-22" },
         environment_profile_version: Option.Some { value: "v1" },
-        environment_profile_hash: Option.None,
+        environment_profile_hash: Option.Some { value: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" },
+        environment_profile_source: "default_branch",
+        environment_profile_trusted: true,
+        environment_approval_sha: Option.None,
+        environment_secret_refs: Vec.new<str>(),
         secret_refs: [ "worker:workspace/internal/vercel-ai-gateway" ].to_vec(),
         review_token_configured: false, qa_token_configured: true,
     }
@@ -191,8 +199,11 @@ test "server messages parse strictly and metadata-only shim logs omit secrets" {
         }
         _ => assert false,
     }
-    // Strict server parser rejects v1 frames, unknown keys and invalid metadata payloads.
-    let v1_grant: str = grant_text.replace("\"v\":2", "\"v\":1")
+    // Strict server parser rejects old v1/v2 frames, unknown keys and invalid metadata payloads.
+    let v2_grant: str = grant_text.replace("\"v\":3", "\"v\":2")
+    assert v2_grant != grant_text
+    assert parse_server_message(v2_grant) is Option.None
+    let v1_grant: str = grant_text.replace("\"v\":3", "\"v\":1")
     assert parse_server_message(v1_grant) is Option.None
     let unknown_grant: str = grant_text.replace("\"job_id\":\"job_1\"", "\"job_id\":\"job_1\",\"transcript\":\"x\"")
     assert parse_server_message(unknown_grant) is Option.None
@@ -227,10 +238,12 @@ test "server messages parse strictly and metadata-only shim logs omit secrets" {
         Option.Some { value: ServerMessage.LeaseNone } => (),
         _ => assert false,
     }
-    assert parse_server_message("{\"v\":2,\"type\":\"lease_none\",\"reason\":\"bogus\"}") is Option.None
+    assert parse_server_message("{\"v\":3,\"type\":\"lease_none\",\"reason\":\"bogus\"}") is Option.None
+    assert parse_server_message("{\"v\":2,\"type\":\"lease_none\",\"reason\":\"budget_blocked\"}") is Option.None
     assert parse_server_message("{\"v\":1,\"type\":\"lease_none\",\"reason\":\"budget_blocked\"}") is Option.None
+    assert parse_server_message("{\"v\":3,\"type\":\"lease_none\",\"reason\":\"budget_blocked\"}") is Option.Some { .. }
     assert parse_server_message("not json") is Option.None
-    assert parse_server_message("{\"v\":2,\"type\":\"lease_acked\"}") is Option.None
+    assert parse_server_message("{\"v\":3,\"type\":\"lease_acked\"}") is Option.None
     assert parse_server_message("{\"v\":1,\"type\":\"unknown\"}") is Option.None
     let line: str = shim_log("connect", "ok")
     assert line == "weft-worker-shim event=connect result=ok"
@@ -333,4 +346,289 @@ test "pending completion survives store_unavailable reconnect and retries idempo
     assert client_on_completing(mut s2, "job_1", 1u64,
         Completion { outcome: "failed", error_class: "sandbox_failed" })
     assert client_completion_pending(s2.clone(), "job_1", 1u64) is Option.Some { .. }
+}
+
+test "work item env plan validates metadata and drives env runner ordering with one cleanup on failure" {
+    let item: WorkItem = sample_item()
+    // sample_item carries a coherent trusted default-branch profile and secret names only.
+    match work_item_env_plan(item.clone()) {
+        Result.Ok { value: plan } => {
+            assert plan.trusted
+            assert plan.profile_source == "default_branch"
+            assert plan.cache_key is Option.Some { .. }
+            // Model/token refs are validated on the grant but excluded from the profile's
+            // injection plan (only explicit environment profile refs may be injected).
+            assert plan.injection_plan.len() == 0u64
+            assert plan.masked_env.len() == 0u64
+        }
+        Result.Err { error: _ } => assert false,
+    }
+    // Untrusted PR-head profile derives no cache key; explicit empty profile still resolves.
+    let untrusted_item: WorkItem = item.clone()
+    untrusted_item.environment_profile_trusted = false
+    untrusted_item.environment_profile_source = "pr_head"
+    match work_item_env_plan(untrusted_item) {
+        Result.Ok { value: plan } => {
+            assert !plan.trusted
+            assert plan.cache_key is Option.None
+        }
+        Result.Err { error: _ } => assert false,
+    }
+    // Model/review/QA token refs are filtered out of the profile injection plan even when
+    // listed in environment_secret_refs; explicit safe environment refs remain.
+    let filtered_item: WorkItem = item.clone()
+    filtered_item.secret_refs = [
+        "worker:workspace/internal/vercel-ai-gateway",
+        "secret-ref://workspace/review",
+        "secret-ref://workspace/qa",
+    ].to_vec()
+    filtered_item.environment_secret_refs = [
+        "worker:workspace/internal/vercel-ai-gateway",
+        "secret-ref://workspace/review",
+        "secret-ref://workspace/qa",
+        "secret-ref://repo/safe-env",
+        "kms://weft/safe-env",
+    ].to_vec()
+    match work_item_env_plan(filtered_item) {
+        Result.Ok { value: plan } => {
+            assert plan.injection_plan == [
+                "kms://weft/safe-env",
+                "secret-ref://repo/safe-env",
+            ].to_vec()
+        }
+        Result.Err { error: _ } => assert false,
+    }
+    // Invalid/secret-shaped secret reference fails plan validation closed.
+    let bad_item: WorkItem = item.clone()
+    bad_item.secret_refs = [ "worker:ghp_placeholder-token-value" ].to_vec()
+    match work_item_env_plan(bad_item.clone()) {
+        Result.Ok { .. } => assert false,
+        Result.Err { error: _ } => (),
+    }
+    let bad_rt: SpyRuntime = spy_runtime_new(true)
+    match prepare_item_environment(mut bad_rt, bad_item) {
+        EnvPrepareOutcome.Failed { completion: done } => {
+            assert done.outcome == "environment_failed" && done.error_class == "environment_failed"
+        }
+        EnvPrepareOutcome.Ready { .. } => assert false,
+    }
+    assert bad_rt.env_cleanup_count == 1u64
+
+    let rt: SpyRuntime = spy_runtime_new(true)
+    match prepare_item_environment(mut rt, item.clone()) {
+        EnvPrepareOutcome.Ready { lifecycle } => {
+            assert lifecycle.phase == mill.env.Phase.Running && !lifecycle.cleaned
+        }
+        EnvPrepareOutcome.Failed { completion: _ } => assert false,
+    }
+    assert rt.env_cleanup_count == 0u64
+    let saw_workspace: bool = false
+    let saw_prepare: bool = false
+    let saw_start: bool = false
+    let saw_health: bool = false
+    for ev in rt.events.clone() {
+        if ev == "env_workspace" { saw_workspace = true }
+        if ev == "env_prepare" { saw_prepare = true }
+        if ev == "env_start" { saw_start = true }
+        if ev == "env_healthcheck" { saw_health = true }
+    }
+    assert saw_workspace && saw_prepare && saw_start && saw_health
+    assert rt.env_kill_count == 0u64 && rt.env_exec_count == 0u64
+
+    // Env prepare failure maps to environment_failed/environment_failed and cleans once.
+    let fail_rt: SpyRuntime = spy_runtime_new(true)
+    fail_rt.env_fail_at = "prepare"
+    match prepare_item_environment(mut fail_rt, item.clone()) {
+        EnvPrepareOutcome.Failed { completion: done } => {
+            assert done.outcome == "environment_failed" && done.error_class == "environment_failed"
+        }
+        EnvPrepareOutcome.Ready { .. } => assert false,
+    }
+    assert fail_rt.env_cleanup_count == 1u64
+    assert fail_rt.env_kill_count == 0u64
+    // Fail-on-call injection lets a second prepare (reconnect rebuild) fail while the first
+    // prepare succeeds; cover that path with the same env runner helper.
+    let rebuild_rt: SpyRuntime = spy_runtime_new(true)
+    rebuild_rt.env_fail_at = "prepare"
+    rebuild_rt.env_fail_call = 2u64
+    match prepare_item_environment(mut rebuild_rt, item.clone()) {
+        EnvPrepareOutcome.Ready { .. } => (),
+        EnvPrepareOutcome.Failed { .. } => assert false,
+    }
+    assert rebuild_rt.env_prepare_calls == 1u64 && rebuild_rt.env_cleanup_count == 0u64
+    match prepare_item_environment(mut rebuild_rt, item.clone()) {
+        EnvPrepareOutcome.Failed { completion: done } => {
+            assert done.outcome == "environment_failed" && done.error_class == "environment_failed"
+        }
+        EnvPrepareOutcome.Ready { .. } => assert false,
+    }
+    assert rebuild_rt.env_prepare_calls == 2u64 && rebuild_rt.env_cleanup_count == 1u64
+    let saw_env_start: bool = false
+    for ev in fail_rt.events.clone() {
+        if ev == "env_start" || ev == "env_healthcheck" { saw_env_start = true }
+    }
+    assert !saw_env_start
+
+    // Env timeout/cancel fail closed with one kill and one cleanup, never exec/model.
+    let timeout_rt: SpyRuntime = spy_runtime_new(true)
+    timeout_rt.env_timeout_at = "healthcheck"
+    match prepare_item_environment(mut timeout_rt, item.clone()) {
+        EnvPrepareOutcome.Failed { completion: done } => {
+            assert done.outcome == "environment_failed" && done.error_class == "environment_failed"
+        }
+        EnvPrepareOutcome.Ready { .. } => assert false,
+    }
+    assert timeout_rt.env_kill_count == 1u64 && timeout_rt.env_cleanup_count == 1u64
+    assert timeout_rt.env_exec_count == 0u64
+
+    let cancel_rt: SpyRuntime = spy_runtime_new(true)
+    cancel_rt.env_cancel_at = "start"
+    match prepare_item_environment(mut cancel_rt, item) {
+        EnvPrepareOutcome.Failed { completion: done } => {
+            assert done.outcome == "cancelled" && done.error_class == "cancelled"
+        }
+        EnvPrepareOutcome.Ready { .. } => assert false,
+    }
+    assert cancel_rt.env_kill_count == 1u64 && cancel_rt.env_cleanup_count == 1u64
+    assert cancel_rt.env_exec_count == 0u64
+}
+
+test "environment_failed completion is allowed from acked-before-start and stays pending across reconnect" {
+    let state: ClientState = client_new("worker-1")
+    assert client_grant(mut state, sample_grant(), 10u64)
+    // stuck in Granted (no ack) cannot complete yet
+    let env_done: Completion = Completion {
+        outcome: "environment_failed", error_class: "environment_failed" }
+    assert !client_on_completing(mut state, "job_1", 1u64, env_done.clone())
+    assert client_on_acked(mut state, "job_1", 1u64, 11u64) is Option.Some { .. }
+    // Acked but not started (no lease_start): env failure completion is allowed.
+    assert client_on_completing(mut state, "job_1", 1u64, env_done.clone())
+    assert !client_on_completing(mut state, "job_1", 1u64, env_done.clone())
+    // Identical to a queued profile: no separate environment_failed transition is needed.
+    let _ = client_suspend_all(mut state)
+    assert client_completion_pending(state.clone(), "job_1", 1u64) is Option.Some { .. }
+    let ack: mill.worker.HelloAck = mill.worker.HelloAck {
+        v: mill.worker.PROTOCOL_VERSION, r#type: "hello_ack", connection_epoch: 10u64, server_status: "ready",
+        resumed: [mill.worker.ResumedLease { job_id: "job_1", attempt: 1u64, acked: true, job_state: "leased" }].to_vec(),
+        lost: Vec.new<mill.worker.ActiveLeaseRef>(),
+    }
+    let res: ConnResumeResult = client_apply_hello_ack(mut state, ack, 30u64)
+    assert res.resumed.len() == 1u64 && res.lost.len() == 0u64
+    assert client_resume_running(state.clone(), "job_1", 1u64)
+    assert client_on_acked(mut state, "job_1", 1u64, 31u64) is Option.Some { .. }
+    // Pending completion is re-armed and resent without re-preparing or running env again.
+    assert client_rearm_completing(mut state, "job_1", 1u64)
+    match client_completion_pending(state.clone(), "job_1", 1u64) {
+        Option.Some { value: pending } => {
+            assert pending.outcome == "environment_failed"
+            assert pending.error_class == "environment_failed"
+        }
+        Option.None => assert false,
+    }
+    assert client_on_prepared(mut state, "job_1", 1u64) == false
+}
+
+
+test "secret ref union accepts 256-byte names and 64+64 lists and rejects overflow" {
+    let item: WorkItem = sample_item()
+    // 256-byte valid reference name (contract max) accepted in either list.
+    let long_ref: str = "worker:"
+    for _i: u64 in 0u64..249u64 { long_ref.push("a") }
+    assert long_ref.len() == 256u64
+    assert mill.worker_job.secret_ref_ok(long_ref.clone())
+    let long_item: WorkItem = item.clone()
+    long_item.secret_refs = [ "worker:workspace/internal/vercel-ai-gateway" ].to_vec()
+    long_item.environment_secret_refs = [ long_ref.clone() ].to_vec()
+    match work_item_env_plan(long_item) {
+        Result.Ok { value: plan } => {
+            assert plan.injection_plan.len() == 1u64
+            assert plan.injection_plan[0u64] == long_ref
+            // Model/token refs never enter the profile injection plan.
+            assert plan.injection_plan[0u64] != "worker:workspace/internal/vercel-ai-gateway"
+        }
+        Result.Err { error: _ } => assert false,
+    }
+    // 257 bytes is rejected by the canonical reference grammar.
+    let too_long: str = long_ref
+    too_long.push("a")
+    let too_long_item: WorkItem = item.clone()
+    too_long_item.secret_refs = [ too_long ].to_vec()
+    match work_item_env_plan(too_long_item) {
+        Result.Ok { .. } => assert false,
+        Result.Err { error: _ } => (),
+    }
+    // 64 + 64 distinct refs (128 union, 64 per list contracts) succeeds; 65 + 64 overflows.
+    let left: Vec<str> = Vec.new<str>()
+    let right: Vec<str> = Vec.new<str>()
+    for i: u64 in 0u64..64u64 {
+        left.push("worker:ref-left-${i}")
+        right.push("kms://weft/ref-right-${i}")
+    }
+    let both_item: WorkItem = item.clone()
+    both_item.secret_refs = left.clone()
+    both_item.environment_secret_refs = right.clone()
+    match work_item_env_plan(both_item) {
+        Result.Ok { value: plan } => {
+            assert plan.injection_plan.len() == 64u64
+            for r in plan.injection_plan.clone() {
+                assert r.starts_with("kms://weft/ref-right-")
+                assert !r.starts_with("worker:ref-left-")
+            }
+        }
+        Result.Err { error: _ } => assert false,
+    }
+    let one_more: Vec<str> = Vec.new<str>()
+    for i: u64 in 0u64..65u64 { one_more.push("worker:ref-over-${i}") }
+    let over_item: WorkItem = item
+    over_item.secret_refs = one_more
+    over_item.environment_secret_refs = right
+    match work_item_env_plan(over_item) {
+        Result.Ok { .. } => assert false,
+        Result.Err { error: _ } => (),
+    }
+}
+
+test "ready environment cleanup tracked per lease runs exactly once after ready only" {
+    let state: ClientState = client_new("worker-1")
+    assert client_grant(mut state, sample_grant(), 10u64)
+    assert client_on_acked(mut state, "job_1", 1u64, 11u64) is Option.Some { .. }
+    // No lifecycle tracked before environment Ready (healthcheck) => no cleanup yet.
+    let rt: SpyRuntime = spy_runtime_new(true)
+    assert !cleanup_lease_env(mut rt, mut state, "job_1", 1u64)
+    assert rt.env_cleanup_count == 0u64
+    assert client_on_prepared(mut state, "job_1", 1u64)
+    let running: mill.env.Lifecycle = mill.env.Lifecycle { phase: mill.env.Phase.Running, cleaned: false }
+    assert client_set_env_lifecycle(mut state, "job_1", 1u64, running)
+    assert client_env_lifecycle(state.clone(), "job_1", 1u64) is Option.Some { .. }
+    assert cleanup_lease_env(mut rt, mut state, "job_1", 1u64)
+    assert rt.env_cleanup_count == 1u64
+    assert client_env_lifecycle(state.clone(), "job_1", 1u64) is Option.None
+    let saw_cleanup: bool = false
+    for ev in rt.events.clone() { if ev == "env_cleanup" { saw_cleanup = true } }
+    assert saw_cleanup
+    // Exactly once even when called again; lost/expired/disconnect paths take the same entry.
+    assert !cleanup_lease_env(mut rt, mut state, "job_1", 1u64)
+    assert rt.env_cleanup_count == 1u64
+    // Set a fresh ready lifecycle then simulate disconnect suspend taking it.
+    assert client_set_env_lifecycle(mut state, "job_1", 1u64, running)
+    let aborted: Vec<WorkItem> = client_suspend_all(mut state)
+    assert aborted.len() == 1u64
+    assert cleanup_lease_env(mut rt, mut state, "job_1", 1u64)
+    assert rt.env_cleanup_count == 2u64
+    // Lost lease removal removes the lease but preserves cleanup tracking until taken once.
+    assert client_set_env_lifecycle(mut state, "job_1", 1u64, running)
+    let _ = client_on_lost(mut state, "job_1", 1u64)
+    assert cleanup_lease_env(mut rt, mut state, "job_1", 1u64)
+    assert rt.env_cleanup_count == 3u64
+    assert !cleanup_lease_env(mut rt, mut state, "job_1", 1u64)
+    // Expired deadline removes from leases; cleanup map still releases the env.
+    let s2: ClientState = client_new("worker-1")
+    assert client_grant(mut s2, sample_grant(), 1u64)
+    assert client_on_acked(mut s2, "job_1", 1u64, 2u64) is Option.Some { .. }
+    assert client_on_prepared(mut s2, "job_1", 1u64)
+    assert client_set_env_lifecycle(mut s2, "job_1", 1u64, running)
+    assert client_expired(mut s2, 100u64).len() == 1u64
+    let rt2: SpyRuntime = spy_runtime_new(true)
+    assert cleanup_lease_env(mut rt2, mut s2, "job_1", 1u64)
+    assert rt2.env_cleanup_count == 1u64
 }

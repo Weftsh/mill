@@ -35,7 +35,7 @@ decision uses the next free number, ADR-0020.
   U+061C, U+180E, covered bidi/format scalars (U+200B–U+200F, U+202A–U+202E, U+2060–U+206F, U+FEFF, U+FFF9–U+FFFB, U+E0000–U+E007F; not every Unicode `Cf` scalar) and invalid UTF-8
   tails with an ellipsis bound) and then HTML escaping in strict data/attribute contexts. No inline scripts, handlers or styles are emitted;
   assets are served from `/assets/console.css` and `/assets/console.js`.
-- **Routes and authorization.** `src/http_service.blood` adds `GET /w/{id}/budgets`, `GET /api/workspaces/{id}/budgets`, `GET /w/{id}/releases`, `GET /api/workspaces/{id}/releases` and the other hosted UI routes (41 total on this branch; budgets API/page use ids 32-33 and releases API/page use ids 39-40 to keep existing ids stable):
+- **Routes and authorization.** `src/http_service.blood` adds `GET /w/{id}/budgets`, `GET /api/workspaces/{id}/budgets`, `GET /w/{id}/releases`, `GET /api/workspaces/{id}/releases` and the other hosted UI routes (42 total on this branch including server registration id 41; budgets API/page use ids 32-33 and releases API/page use ids 39-40 to keep existing ids stable):
   - `GET /`: signed-out GitHub sign-in page with a plain `<a href="/auth/github/login">Sign in with
     GitHub</a>` (no consumer Claude/ChatGPT OAuth); a live session redirects `303` to `/workspaces`.
   - `GET /workspaces`: sign-in required (`401` HTML page), lists only member workspaces
@@ -170,9 +170,9 @@ decision uses the next free number, ADR-0020.
   route or gate/workflow/checker file is changed by the visual-polish slice, and
   `scripts/testing/postgres_console_read.py` is unchanged here (154 checks) and remains a
   protected `scripts/testing/**` path for any future edit requiring human owner approval on the
-  exact current head (`R-14`, `INV-GATE-1`). 386 Blood tests total (349 main-module including
-  server_register 4, server_register_store 2, worker 5, worker_job 4, worker_store 2,
-  worker_gateway 3, worker_shim 6, worker_it 1, console_read 11, console_read_store 4 and
+  exact current head (`R-14`, `INV-GATE-1`). 411 Blood tests total (374 main-module including
+  env_runner 19, server_register 4, server_register_store 2, worker 6, worker_job 5, worker_store 2,
+  worker_gateway 3, worker_shim 10, worker_it 1, console_read 11, console_read_store 4 and
   console_web 35, plus `github_app_manifest` 14 and GitHub App onboarding/credential 20; plus 27
   broker and 10 console); checker 85 self-tests and merge guard 116 tests pass.
 - Pending: invite/member management UI, checkout/portal multi-step polish and rate limiting,

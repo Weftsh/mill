@@ -940,6 +940,8 @@ fn dispatch_message(cfg: mill.worker.GatewayConfig, orig: ConnCtx, mut sock: htt
                             job.budget_reservation_id, job.budget_amount_micro_usd,
                             job.max_tokens, job.max_time_seconds, job.environment_name.clone(),
                             job.environment_profile_version.clone(), job.environment_profile_hash.clone(),
+                            job.environment_profile_source.clone(), job.environment_profile_trusted,
+                            job.environment_approval_sha.clone(), job.environment_secret_refs.clone(),
                             job.secret_refs.clone(), job.review_token_configured,
                             job.qa_token_configured))
                         (ctx, Option.None)

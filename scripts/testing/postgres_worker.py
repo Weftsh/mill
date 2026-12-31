@@ -332,7 +332,7 @@ def hello_payload(
     disk_gb: int = 40,
 ) -> dict[str, Any]:
     return {
-        "v": 2,
+        "v": 3,
         "type": "hello",
         "worker_id": worker_id,
         "worker_version": "0.1.0",
@@ -633,6 +633,8 @@ def main() -> int:
         environment_name: str | None = None,
         chain: list[tuple[str, str]] | None = None,
         insert_chain: bool = True,
+        from_fork: bool | None = None,
+        from_fork_head_sha: str | None = None,
     ) -> None:
         provider_sql = "NULL" if provider is None else f"'{provider}'"
         model_sql = "NULL" if model is None else f"'{model}'"
@@ -643,14 +645,17 @@ def main() -> int:
         max_time_sql = "NULL" if max_time_seconds is None else f"{max_time_seconds}"
         budget_sql = "NULL" if budget_reserve_micro_usd is None else f"{budget_reserve_micro_usd}"
         env_sql = "NULL" if environment_name is None else f"'{environment_name}'"
+        fork_sql = "NULL" if from_fork is None else ("true" if from_fork else "false")
+        fork_head_sql = "NULL" if from_fork is None else f"'{from_fork_head_sha or head_sha}'"
         run_sql(
             "INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage, "
             "state, priority, hold, provider, model, slot_weight, queued_at, head_sha, release_version, "
-            "max_tokens, max_time_seconds, budget_reserve_micro_usd, environment_name) VALUES "
+            "max_tokens, max_time_seconds, budget_reserve_micro_usd, environment_name, "
+            "pr_from_fork, pr_from_fork_head_sha) VALUES "
             f"('{job_id}', '{workspace}', '{project}', '{repo}', 'key:{job_id}', '{kind}', {number_sql}, '{stage}', "
             f"'{state}', '{priority}', {'true' if hold else 'false'}, {provider_sql}, {model_sql}, "
             f"{weight}, now() - make_interval(secs => {queued_offset}), {head_sql}, {release_sql}, "
-            f"{max_tokens_sql}, {max_time_sql}, {budget_sql}, {env_sql})"
+            f"{max_tokens_sql}, {max_time_sql}, {budget_sql}, {env_sql}, {fork_sql}, {fork_head_sql})"
         )
         if insert_chain:
             entries = chain
@@ -1041,7 +1046,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             )
             # Unsupported runtime leases nothing.
             seed_job("job_unsupported")
-            ws_a1.send_json({"v": 2, "type": "lease_claim", "worker_id": "worker-a1", "connection_epoch": 1, "lease_seconds": 90})
+            ws_a1.send_json({"v": 3, "type": "lease_claim", "worker_id": "worker-a1", "connection_epoch": 1, "lease_seconds": 90})
             claim_resp = ws_a1.recv_json()
             record(
                 claim_resp is not None and claim_resp.get("type") == "lease_none"
@@ -1065,7 +1070,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 f"epoch={ack1b.get('connection_epoch')} caps={caps_a1b}",
             )
             # Old epoch is fenced.
-            ws_a1b.send_json({"v": 2, "type": "heartbeat", "worker_id": "worker-a1", "connection_epoch": 1,
+            ws_a1b.send_json({"v": 3, "type": "heartbeat", "worker_id": "worker-a1", "connection_epoch": 1,
                               "runtime_supported": False, "cores": 4, "mem_gb": 8, "disk_gb": 40, "capabilities": None})
             stale_resp = ws_a1b.recv_json()
             stale_close = ws_a1b.recv_until_close()
@@ -1080,7 +1085,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             ws_a3neg, ack3neg = hello_session(port, "srv_a3", CRED_A3, "worker-a3", runtime_supported=True)
             before_hb = scalar("SELECT last_heartbeat_at::text FROM server WHERE id = 'srv_a3';")
             time.sleep(0.05)
-            ws_a3neg.send_json({"v": 2, "type": "heartbeat", "worker_id": "worker-a3", "connection_epoch": ack3neg["connection_epoch"],
+            ws_a3neg.send_json({"v": 3, "type": "heartbeat", "worker_id": "worker-a3", "connection_epoch": ack3neg["connection_epoch"],
                                 "runtime_supported": True, "cores": 8, "mem_gb": 16, "disk_gb": 40, "capabilities": None})
             hb_resp = ws_a3neg.recv_json()
             after_hb = scalar("SELECT last_heartbeat_at::text FROM server WHERE id = 'srv_a3';")
@@ -1090,7 +1095,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 "heartbeat accepted updates last_heartbeat_at without touching leased_slots",
             )
             run_sql("UPDATE server SET connect_revoked_at = now() WHERE id = 'srv_a3';")
-            ws_a3neg.send_json({"v": 2, "type": "heartbeat", "worker_id": "worker-a3", "connection_epoch": ack3neg["connection_epoch"],
+            ws_a3neg.send_json({"v": 3, "type": "heartbeat", "worker_id": "worker-a3", "connection_epoch": ack3neg["connection_epoch"],
                                 "runtime_supported": True, "cores": 8, "mem_gb": 16, "disk_gb": 40, "capabilities": None})
             rev_resp = ws_a3neg.recv_json()
             rev_close = ws_a3neg.recv_until_close()
@@ -1117,7 +1122,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             seed_job("job_urgent", queued_offset=5, priority="urgent", provider="stub-provider", model="stub-model")
 
             def claim(ws: RawWS, worker: str, epoch: int) -> dict[str, Any] | None:
-                ws.send_json({"v": 2, "type": "lease_claim", "worker_id": worker, "connection_epoch": epoch, "lease_seconds": 90})
+                ws.send_json({"v": 3, "type": "lease_claim", "worker_id": worker, "connection_epoch": epoch, "lease_seconds": 90})
                 return ws.recv_json()
 
             r1 = claim(ws_a2, "worker-a2", epoch_a2)
@@ -1160,7 +1165,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             )
 
             # --- Ack/start/renew/complete flow, fencing and idempotence --------
-            ws_a2.send_json({"v": 2, "type": "lease_start", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 3, "type": "lease_start", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_urgent", "attempt": 1})
             start_before_ack = ws_a2.recv_json()
             record(
@@ -1170,7 +1175,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 and scalar("SELECT count(*) FROM lease WHERE job_id = 'job_urgent' AND acked_at IS NULL;") == "1",
                 "start before ack refused without mutating lease/job",
             )
-            ws_a2.send_json({"v": 2, "type": "lease_ack", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 3, "type": "lease_ack", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_urgent", "attempt": 1})
             ack_resp = ws_a2.recv_json()
             record(
@@ -1179,7 +1184,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 "ack sets acked_at and returns lease_acked",
             )
             # Wrong attempt/owner cannot mutate another lease.
-            ws_a2.send_json({"v": 2, "type": "lease_ack", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 3, "type": "lease_ack", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_norm1", "attempt": 99})
             wrong_ack = ws_a2.recv_json()
             record(
@@ -1187,7 +1192,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 and scalar("SELECT count(*) FROM lease WHERE job_id = 'job_norm1' AND acked_at IS NULL;") == "1",
                 "wrong attempt cannot ack another lease",
             )
-            ws_a2.send_json({"v": 2, "type": "lease_start", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 3, "type": "lease_start", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_urgent", "attempt": 1})
             start_resp = ws_a2.recv_json()
             record(
@@ -1199,11 +1204,11 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             )
             # Idempotent duplicate ack/start for the same active owner/attempt return ok
             # without extra mutation/outbox/slot changes.
-            ws_a2.send_json({"v": 2, "type": "lease_ack", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 3, "type": "lease_ack", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_urgent", "attempt": 1})
             ack_dup_resp = ws_a2.recv_json()
             slots_before_dup = scalar("SELECT leased_slots FROM server WHERE id = 'srv_a2';")
-            ws_a2.send_json({"v": 2, "type": "lease_start", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 3, "type": "lease_start", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_urgent", "attempt": 1})
             start_dup_resp = ws_a2.recv_json()
             record(
@@ -1217,7 +1222,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             )
             expires_before = scalar("SELECT extract(epoch FROM expires_at)::text FROM lease WHERE job_id = 'job_urgent' AND state = 'active';")
             time.sleep(0.05)
-            ws_a2.send_json({"v": 2, "type": "lease_renew", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 3, "type": "lease_renew", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "leases": [{"job_id": "job_urgent", "attempt": 1}], "lease_seconds": 90})
             renew_resp = ws_a2.recv_json()
             expires_after = scalar("SELECT extract(epoch FROM expires_at)::text FROM lease WHERE job_id = 'job_urgent' AND state = 'active';")
@@ -1231,7 +1236,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             # Elapsed lease renew is reported lost, not renewed.
             run_sql("UPDATE lease SET acquired_at = now() - interval '10 seconds', expires_at = now() - interval '1 second' "
                     "WHERE job_id = 'job_norm1' AND state = 'active';")
-            ws_a2.send_json({"v": 2, "type": "lease_renew", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 3, "type": "lease_renew", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "leases": [{"job_id": "job_norm1", "attempt": 1}], "lease_seconds": 90})
             renew_lost_resp = ws_a2.recv_json()
             lost_frame = ws_a2.recv_json()
@@ -1244,7 +1249,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 "renew of elapsed lease returns lost + lease_lost frame without marking released",
             )
             # Complete of an elapsed (unswept) lease is refused as lost too, without mutation.
-            ws_a2.send_json({"v": 2, "type": "lease_complete", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 3, "type": "lease_complete", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_norm1", "attempt": 1, "outcome": "failed", "error_class": ""})
             expired_complete_resp = ws_a2.recv_json()
             record(
@@ -1256,10 +1261,10 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 f"resp={expired_complete_resp}",
             )
             # Ack job_weight2 then attempt succeeded while only leased (refused), start, complete failed.
-            ws_a2.send_json({"v": 2, "type": "lease_ack", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 3, "type": "lease_ack", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_weight2", "attempt": 1})
             _ack_w2 = ws_a2.recv_json()
-            ws_a2.send_json({"v": 2, "type": "lease_complete", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 3, "type": "lease_complete", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_weight2", "attempt": 1, "outcome": "succeeded", "error_class": ""})
             comp_premature = ws_a2.recv_json()
             record(
@@ -1268,10 +1273,10 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 and scalar("SELECT state FROM job WHERE id = 'job_weight2';") == "leased",
                 "complete succeeded before start refused",
             )
-            ws_a2.send_json({"v": 2, "type": "lease_start", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 3, "type": "lease_start", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_weight2", "attempt": 1})
             _start_w2 = ws_a2.recv_json()
-            ws_a2.send_json({"v": 2, "type": "lease_complete", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 3, "type": "lease_complete", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_weight2", "attempt": 1, "outcome": "failed", "error_class": "sandbox_failed"})
             comp_resp = ws_a2.recv_json()
             record(
@@ -1283,7 +1288,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 and scalar("SELECT leased_slots FROM server WHERE id = 'srv_a2';") == "2",
                 "complete failed maps outcome/error_class and releases weight exactly once",
             )
-            ws_a2.send_json({"v": 2, "type": "lease_complete", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 3, "type": "lease_complete", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_weight2", "attempt": 1, "outcome": "failed", "error_class": "sandbox_failed"})
             comp_again = ws_a2.recv_json()
             record(
@@ -1292,7 +1297,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 and scalar("SELECT leased_slots FROM server WHERE id = 'srv_a2';") == "2",
                 "repeat complete is idempotent and does not decrement slots again",
             )
-            ws_a2.send_json({"v": 2, "type": "lease_start", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 3, "type": "lease_start", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_weight2", "attempt": 1})
             closed_start_resp = ws_a2.recv_json()
             record(
@@ -1303,7 +1308,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 f"resp={closed_start_resp}",
             )
             # Complete urgent succeeded (requires running; error class cleared).
-            ws_a2.send_json({"v": 2, "type": "lease_complete", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 3, "type": "lease_complete", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_urgent", "attempt": 1, "outcome": "succeeded", "error_class": ""})
             comp_ok = ws_a2.recv_json()
             record(
@@ -1370,7 +1375,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             record(applied4 == 0 and scalar("SELECT leased_slots FROM server WHERE id = 'srv_a2';") == "0",
                    "repeat timed_out sweep does not double-decrement slots")
             # An expired lease attempt whose job state matches the outcome is not idempotent.
-            ws_a2.send_json({"v": 2, "type": "lease_complete", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 3, "type": "lease_complete", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_norm1", "attempt": 2, "outcome": "timed_out", "error_class": "timeout"})
             expired_idem = ws_a2.recv_json()
             record(
@@ -1392,10 +1397,10 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 r_edge is not None and r_edge.get("type") == "lease_granted" and r_edge.get("job_id") == "job_reconn1",
                 "edge worker claims reconnect fixture job",
             )
-            ws_edge.send_json({"v": 2, "type": "lease_ack", "worker_id": "worker-edge", "connection_epoch": epoch_edge,
+            ws_edge.send_json({"v": 3, "type": "lease_ack", "worker_id": "worker-edge", "connection_epoch": epoch_edge,
                                "job_id": "job_reconn1", "attempt": 1})
             _ = ws_edge.recv_json()
-            ws_edge.send_json({"v": 2, "type": "lease_start", "worker_id": "worker-edge", "connection_epoch": epoch_edge,
+            ws_edge.send_json({"v": 3, "type": "lease_start", "worker_id": "worker-edge", "connection_epoch": epoch_edge,
                                "job_id": "job_reconn1", "attempt": 1})
             _ = ws_edge.recv_json()
             # New connection with same worker/server resuming active lease.
@@ -1443,7 +1448,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 r_edge2 is not None and r_edge2.get("type") == "lease_granted" and r_edge2.get("job_id") == "job_reconn2",
                 "edge worker claims second job for wrong-owner fencing test",
             )
-            ws_a2.send_json({"v": 2, "type": "lease_ack", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 3, "type": "lease_ack", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_reconn2", "attempt": 1})
             wrong_srv_ack = ws_a2.recv_json()
             record(
@@ -1451,7 +1456,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 and scalar("SELECT count(*) FROM lease WHERE job_id = 'job_reconn2' AND acked_at IS NULL;") == "1",
                 "wrong server cannot ack another server's lease",
             )
-            ws_edge3.send_json({"v": 2, "type": "lease_ack", "worker_id": "worker-other",
+            ws_edge3.send_json({"v": 3, "type": "lease_ack", "worker_id": "worker-other",
                                 "connection_epoch": epoch_edge3, "job_id": "job_reconn2", "attempt": 1})
             wrong_worker_resp = ws_edge3.recv_json()
             wrong_worker_close = ws_edge3.recv_until_close()
@@ -1537,7 +1542,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 ws.close()
             # Policy close 1008 for stale epoch after hello.
             ws_mal, ack_mal = hello_session(port, "srv_mal", CRED_MAL, "worker-mal", runtime_supported=True)
-            ws_mal.send_json({"v": 2, "type": "heartbeat", "worker_id": "worker-mal", "connection_epoch": 999,
+            ws_mal.send_json({"v": 3, "type": "heartbeat", "worker_id": "worker-mal", "connection_epoch": 999,
                               "runtime_supported": True, "cores": 8, "mem_gb": 16, "disk_gb": 40, "capabilities": None})
             err_mal = ws_mal.recv_json()
             code_mal = ws_mal.recv_until_close()
@@ -1790,11 +1795,23 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 "shim e2e (credential file): hello/claim/ack/start/complete succeeds",
                 f"state={shim_job_state} lease={shim_lease_state} log={(shim_out2 or '') + (shim_err2 or '')}",
             )
+            shim_run_log = (shim_out2 or "") + (shim_err2 or "")
             record(
-                any(marker in (shim_out2 or "") + (shim_err2 or "") for marker in ("weft-worker-shim",))
-                and "Bearer" not in (shim_out2 or "") + (shim_err2 or "")
-                and "Authorization" not in (shim_out2 or "") + (shim_err2 or ""),
+                any(marker in shim_run_log for marker in ("weft-worker-shim",))
+                and "Bearer" not in shim_run_log
+                and "Authorization" not in shim_run_log,
                 "shim logs are metadata-only without credential/headers/frame bodies",
+            )
+            idx_prep = shim_run_log.find("event=runtime_prepare job=job_shim_run result=ok")
+            idx_env = shim_run_log.find("event=env_prepare job=job_shim_run result=ok")
+            idx_start = shim_run_log.find("event=runtime_start job=job_shim_run result=ok")
+            idx_cleanup = shim_run_log.find("event=env_cleanup job=job_shim_run result=ok")
+            record(
+                idx_prep >= 0 and idx_env > idx_prep and idx_start > idx_env and idx_cleanup > idx_start
+                and shim_run_log.count("event=env_cleanup job=job_shim_run result=ok") == 1
+                and "secret-ref://" not in shim_run_log and "worker:workspace/" not in shim_run_log,
+                "shim orders workspace prepare before env runner before lease_start/runtime start and cleans ready env once",
+                f"prepare={idx_prep} env={idx_env} start={idx_start} cleanup={idx_cleanup}",
             )
 
             # --- Live shim reconnect/resume: TCP drop mid-lease, reconnect, complete, claim next
@@ -1886,11 +1903,25 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 )
                 prep_count = resume_log.count("event=runtime_prepare job=job_shim_resume result=ok")
                 start_count = resume_log.count("event=runtime_start job=job_shim_resume result=ok")
+                env_prep_count = resume_log.count("event=env_prepare job=job_shim_resume result=ok")
+                env_cleanup_count = resume_log.count("event=env_cleanup job=job_shim_resume result=ok")
+                idx_drop = resume_log.find("event=disconnect")
+                idx_prep2 = resume_log.find("event=runtime_prepare job=job_shim_resume result=ok", idx_drop + 1)
+                idx_env2 = resume_log.find("event=env_prepare job=job_shim_resume result=ok", idx_prep2 + 1)
+                idx_start2 = resume_log.find("event=runtime_start job=job_shim_resume result=ok", idx_env2 + 1)
+                idx_cleanup_first = resume_log.find("event=env_cleanup job=job_shim_resume result=ok")
                 record(
-                    prep_count == 2 and start_count == 2
+                    prep_count == 2 and start_count == 2 and env_prep_count == 2
+                    and env_cleanup_count == 2
                     and "event=disconnect" in resume_log and "event=connect result=ok" in resume_log,
-                    "shim resume prepares/starts runtime once per attempt (no duplicate preparation)",
-                    f"prepare={prep_count} start={start_count}",
+                    "shim resumed running lease rebuilds workspace/env and restarts runtime once",
+                    f"prepare={prep_count} env={env_prep_count} start={start_count} cleanup={env_cleanup_count}",
+                )
+                record(
+                    idx_drop > 0 and idx_cleanup_first >= 0 and idx_cleanup_first < idx_drop
+                    and idx_prep2 > idx_drop and idx_env2 > idx_prep2 and idx_start2 > idx_env2,
+                    "reconnect order is disconnect cleanup -> workspace prepare -> env prepare/healthcheck -> runtime start",
+                    f"drop={idx_drop} prep2={idx_prep2} env2={idx_env2} start2={idx_start2}",
                 )
             except Exception as exc:  # noqa: BLE001
                 record(False, "shim live reconnect resumes running lease after TCP drop", str(exc))
@@ -1903,6 +1934,111 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                     except Exception:  # noqa: BLE001
                         pass
                 resume_proxy.close()
+
+            # Failure on reconnect rebuild: initial env prepare succeeds and server starts the
+            # job, TCP drop cleans up and reconnects, second prepare fails -> environment_failed
+            # completion with no runtime_start after reconnect and slot/reservation cleanup.
+            rebuild_proxy = TcpDropProxy(port)
+            rebuild_proc: subprocess.Popen[str] | None = None
+            try:
+                proxy_port = rebuild_proxy.start()
+                seed_job("job_shim_envrebuild", queued_offset=15, provider="stub-provider", model="stub-model",
+                         budget_reserve_micro_usd=175)
+                rebuild_env = os.environ.copy()
+                for key in list(rebuild_env):
+                    if key.startswith("WEFT_"):
+                        rebuild_env.pop(key, None)
+                rebuild_env.update({
+                    "WEFT_WORKER_URL": f"ws://{HOST}:{proxy_port}/worker/ws",
+                    "WEFT_WORKER_SERVER_ID": "srv_resume",
+                    "WEFT_WORKER_CREDENTIAL": CRED_RESUME,
+                    "WEFT_WORKER_ID": "worker-env-rebuild",
+                    "WEFT_WORKER_VERSION": "0.1.0",
+                    "WEFT_WORKER_OPENCODE_IMAGE": "ghcr.io/example/opencode@sha256:abc",
+                    "WEFT_WORKER_RUNTIME_SUPPORTED": "1",
+                    "WEFT_DEV_LOCAL": "1",
+                    "WEFT_WORKER_HEARTBEAT_SECS": "1",
+                    "WEFT_WORKER_RENEW_SECS": "1",
+                    "WEFT_WORKER_STUB_COMPLETE_AFTER_SECS": "6",
+                    "WEFT_WORKER_STUB_ENV_FAIL": "prepare",
+                    "WEFT_WORKER_STUB_ENV_FAIL_PREPARE_CALL": "2",
+                })
+                rebuild_proc = subprocess.Popen([str(shim_bin)], cwd=str(ROOT), env=rebuild_env, text=True,
+                                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                rebuild_running = False
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    if (scalar("SELECT state FROM job WHERE id = 'job_shim_envrebuild';") == "running"
+                            and scalar("SELECT count(*) FROM lease WHERE job_id = 'job_shim_envrebuild' AND state = 'active';") == "1"
+                            and scalar("SELECT leased_slots FROM server WHERE id = 'srv_resume';") == "1"):
+                        rebuild_running = True
+                        break
+                    if rebuild_proc.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                if rebuild_running:
+                    rebuild_proxy.drop_all()
+                failed_seen = False
+                deadline = time.monotonic() + 12.0
+                while time.monotonic() < deadline:
+                    if scalar("SELECT state FROM job WHERE id = 'job_shim_envrebuild';") == "environment_failed":
+                        failed_seen = True
+                        break
+                    if rebuild_proc.poll() is not None:
+                        break
+                    time.sleep(0.1)
+                time.sleep(0.2)
+                if rebuild_proc.poll() is None:
+                    rebuild_proc.kill()
+                rebuild_out, rebuild_err = rebuild_proc.communicate(timeout=5)
+                rebuild_log = (rebuild_out or "") + (rebuild_err or "")
+                child_logs.append("[shim-env-rebuild]\n" + rebuild_log)
+                rebuild_proc = None
+                rb_state = scalar(
+                    "SELECT state || ':' || coalesce(error_class, '') FROM job WHERE id = 'job_shim_envrebuild';"
+                )
+                rb_attempt = scalar(
+                    "SELECT state || ':' || coalesce(error_class, '') FROM job_attempt "
+                    "WHERE job_id = 'job_shim_envrebuild' AND attempt = 1;"
+                )
+                rb_res = scalar(
+                    "SELECT state || ':' || remaining_micro_usd FROM budget_reservation "
+                    "WHERE workspace_id = 'ws_a' AND job_id = 'job_shim_envrebuild' ORDER BY id DESC LIMIT 1;"
+                )
+                record(
+                    rebuild_running and failed_seen
+                    and rb_state == "environment_failed:environment_failed"
+                    and rb_attempt == "environment_failed:environment_failed"
+                    and scalar("SELECT state FROM lease WHERE job_id = 'job_shim_envrebuild' AND attempt = 1;") == "released"
+                    and scalar("SELECT leased_slots FROM server WHERE id = 'srv_resume';") == "0"
+                    and rb_res == "closed:0",
+                    "environment failure on reconnect rebuild completes environment_failed and cleans slot/reservation",
+                    f"running={rebuild_running} failed={failed_seen} state={rb_state} attempt={rb_attempt} res={rb_res}",
+                )
+                rb_drop = rebuild_log.find("event=disconnect")
+                rb_prep2 = rebuild_log.find("event=runtime_prepare job=job_shim_envrebuild result=ok", rb_drop + 1)
+                rb_env_fail = rebuild_log.find("event=env_prepare job=job_shim_envrebuild result=failed", rb_prep2 + 1)
+                rb_start1 = rebuild_log.find("event=runtime_start job=job_shim_envrebuild result=ok")
+                rb_start2 = rebuild_log.find("event=runtime_start job=job_shim_envrebuild result=ok", rb_start1 + 1)
+                record(
+                    rb_drop > 0 and rb_start1 >= 0 and rb_start1 < rb_drop
+                    and rb_prep2 > rb_drop and rb_env_fail > rb_prep2
+                    and rb_start2 < 0
+                    and rebuild_log.count("event=runtime_start job=job_shim_envrebuild result=ok") == 1
+                    and rebuild_log.count("event=env_prepare job=job_shim_envrebuild result=failed") == 1,
+                    "failed rebuild prepares workspace then fails env before runtime start after disconnect",
+                    f"drop={rb_drop} prep2={rb_prep2} env_fail={rb_env_fail} start1={rb_start1} start2={rb_start2}",
+                )
+            except Exception as exc:  # noqa: BLE001
+                record(False, "environment failure on reconnect rebuild completes environment_failed", str(exc))
+            finally:
+                if rebuild_proc is not None and rebuild_proc.poll() is None:
+                    rebuild_proc.kill()
+                    try:
+                        rebuild_proc.communicate(timeout=3)
+                    except Exception:  # noqa: BLE001
+                        pass
+                rebuild_proxy.close()
 
             # Window A: server applied lease_start (job running) but lease_started reply is
             # swallowed and the link drops; resume must locally start without resending start.
@@ -1967,10 +2103,10 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 dl_grant = claim(dl_ws, "worker-dl", epoch_dl)
                 if not (dl_grant and dl_grant.get("type") == "lease_granted" and dl_grant.get("job_id") == "job_dl"):
                     raise CheckFailure(f"deadlock fixture claim failed: {dl_grant}")
-                dl_ws.send_json({"v": 2, "type": "lease_ack", "worker_id": "worker-dl",
+                dl_ws.send_json({"v": 3, "type": "lease_ack", "worker_id": "worker-dl",
                                  "connection_epoch": epoch_dl, "job_id": "job_dl", "attempt": 1})
                 _ = dl_ws.recv_json()
-                dl_ws.send_json({"v": 2, "type": "lease_start", "worker_id": "worker-dl",
+                dl_ws.send_json({"v": 3, "type": "lease_start", "worker_id": "worker-dl",
                                  "connection_epoch": epoch_dl, "job_id": "job_dl", "attempt": 1})
                 _ = dl_ws.recv_json()
                 run_sql("UPDATE lease SET acquired_at = now() - interval '10 seconds', "
@@ -2005,7 +2141,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 sweep_proc = subprocess.Popen([str(driver_bin)], cwd=str(ROOT), env=sweep_env, text=True,
                                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 time.sleep(0.5)
-                dl_ws.send_json({"v": 2, "type": "lease_complete", "worker_id": "worker-dl",
+                dl_ws.send_json({"v": 3, "type": "lease_complete", "worker_id": "worker-dl",
                                  "connection_epoch": epoch_dl, "job_id": "job_dl", "attempt": 1,
                                  "outcome": "succeeded", "error_class": ""})
                 time.sleep(0.3)
@@ -2046,7 +2182,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                         except Exception:  # noqa: BLE001
                             pass
 
-            # --- Lease-bound job payload + atomic budget admission (v2) --------
+            # --- Lease-bound job payload + atomic budget admission (v3) --------
             bgt_caps = default_caps() + [
                 {"kind": "provider", "name": "alt-provider", "status": "ready"},
                 {"kind": "model", "name": "alt-model", "status": "ready"},
@@ -2075,12 +2211,12 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 return "ws_b", proj, repo
 
             def send_op(ws: RawWS, worker: str, epoch: int, kind: str, job_id: str, attempt: int,
-                        outcome: str = "succeeded") -> dict[str, Any] | None:
-                frame: dict[str, Any] = {"v": 2, "type": kind, "worker_id": worker,
+                        outcome: str = "succeeded", error_class: str = "") -> dict[str, Any] | None:
+                frame: dict[str, Any] = {"v": 3, "type": kind, "worker_id": worker,
                                          "connection_epoch": epoch, "job_id": job_id, "attempt": attempt}
                 if kind == "lease_complete":
                     frame["outcome"] = outcome
-                    frame["error_class"] = ""
+                    frame["error_class"] = error_class
                 ws.send_json(frame)
                 return ws.recv_json()
 
@@ -2134,12 +2270,17 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 refs="'{\"gateway\":\"worker:workspace/internal/vercel-ai-gateway\",\"secondary\":\"secret-ref://project/secondary\",\"kms\":\"kms://weft/vercel-key\"}'::jsonb",
             )
             run_sql(
-                "INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_version, profile_hash) "
-                f"VALUES ('ws_b', '{proj_payload}', '{repo_payload}', 'v7', '{payload_hash}');"
+                "INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_id, profile_version, profile_hash, "
+                "profile_source, source_commit, trusted, approval_sha, cache_key) "
+                f"VALUES ('ws_b', '{proj_payload}', '{repo_payload}', 'node-ts', 'v7', '{payload_hash}', "
+                f"'default_branch', '{payload_sha}', true, NULL, '{payload_hash}'); "
+                "INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name) VALUES "
+                f"('ws_b', '{proj_payload}', '{repo_payload}', 0, 'kms://weft/env-db'), "
+                f"('ws_b', '{proj_payload}', '{repo_payload}', 1, 'secret-ref://repo/build');"
             )
             seed_job(
                 "job_payload", workspace="ws_b", project=proj_payload, repo=repo_payload,
-                kind="pr", number=7, head_sha=payload_sha, stage="reviewer",
+                kind="pr", number=7, head_sha=payload_sha, stage="reviewer", from_fork=False,
                 release_version="2027.1.0", max_tokens=12345, max_time_seconds=900,
                 budget_reserve_micro_usd=777, environment_name="node-22",
                 provider="stub-provider", model="stub-model",
@@ -2151,7 +2292,9 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 "repo_id", "kind", "number", "model", "provider", "head_sha", "release_version",
                 "repo_full_name", "default_branch", "model_chain", "budget_reservation_id",
                 "budget_amount_micro_usd", "max_tokens", "max_time_seconds", "environment_name",
-                "environment_profile_version", "environment_profile_hash", "secret_refs",
+                "environment_profile_version", "environment_profile_hash",
+                "environment_profile_source", "environment_profile_trusted",
+                "environment_approval_sha", "environment_secret_refs", "secret_refs",
                 "review_token_configured", "qa_token_configured",
             }
             expected_refs = [
@@ -2163,7 +2306,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             ]
             payload_ok = (
                 isinstance(payload_resp, dict) and set(payload_resp.keys()) == expected_keys
-                and payload_resp.get("type") == "lease_granted" and payload_resp.get("v") == 2
+                and payload_resp.get("type") == "lease_granted" and payload_resp.get("v") == 3
                 and payload_resp.get("job_id") == "job_payload" and payload_resp.get("attempt") == 1
                 and payload_resp.get("slot_weight") == 1 and payload_resp.get("lease_seconds") == 90
                 and payload_resp.get("stage") == "reviewer" and payload_resp.get("repo_id") == repo_payload
@@ -2185,11 +2328,17 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 and payload_resp.get("environment_name") == "node-22"
                 and payload_resp.get("environment_profile_version") == "v7"
                 and payload_resp.get("environment_profile_hash") == payload_hash
+                and payload_resp.get("environment_profile_source") == "default_branch"
+                and payload_resp.get("environment_profile_trusted") is True
+                and payload_resp.get("environment_approval_sha") is None
+                and payload_resp.get("environment_secret_refs") == [
+                    "kms://weft/env-db", "secret-ref://repo/build",
+                ]
                 and payload_resp.get("secret_refs") == expected_refs
                 and payload_resp.get("review_token_configured") is True
                 and payload_resp.get("qa_token_configured") is True
             )
-            record(payload_ok, "lease_granted v2 carries exact metadata-only job payload",
+            record(payload_ok, "lease_granted v3 carries exact metadata-only job payload",
                    f"resp={payload_resp}")
             payload_res_id = payload_resp.get("budget_reservation_id") if isinstance(payload_resp, dict) else 0
             res_row = scalar(
@@ -2236,22 +2385,23 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 (head_err.stderr or "").strip()[:120],
             )
 
-            # 4. Protocol v1 is rejected as unsupported_version (close 1002) before SQL.
-            epoch_mal_before = scalar("SELECT connection_epoch FROM server WHERE id = 'srv_mal';")
-            st_v1, _h_v1, _b_v1, ws_v1, _k_v1 = attempt_handshake(port, "srv_mal", CRED_MAL)
-            v1_code = None
-            v1_err = None
-            if st_v1 == 101 and ws_v1 is not None:
-                ws_v1.send_json({**hello_payload("worker-v1"), "v": 1})
-                v1_err = ws_v1.recv_json(2.0)
-                v1_code = ws_v1.recv_until_close(2.0)
-                ws_v1.close()
-            record(
-                st_v1 == 101 and v1_code == 1002 and v1_err is None
-                and scalar("SELECT connection_epoch FROM server WHERE id = 'srv_mal';") == epoch_mal_before,
-                "protocol v1 hello rejected with unsupported_version close 1002 without mutation",
-                f"status={st_v1} code={v1_code} err={v1_err} epoch={epoch_mal_before}",
-            )
+            # 4. Old protocol v2 and v1 are rejected as unsupported_version (close 1002) before SQL.
+            for old_v in (2, 1):
+                epoch_mal_before = scalar("SELECT connection_epoch FROM server WHERE id = 'srv_mal';")
+                st_old, _h_old, _b_old, ws_old, _k_old = attempt_handshake(port, "srv_mal", CRED_MAL)
+                old_code = None
+                old_err = None
+                if st_old == 101 and ws_old is not None:
+                    ws_old.send_json({**hello_payload(f"worker-v{old_v}"), "v": old_v})
+                    old_err = ws_old.recv_json(2.0)
+                    old_code = ws_old.recv_until_close(2.0)
+                    ws_old.close()
+                record(
+                    st_old == 101 and old_code == 1002 and old_err is None
+                    and scalar("SELECT connection_epoch FROM server WHERE id = 'srv_mal';") == epoch_mal_before,
+                    f"old protocol v{old_v} hello rejected with unsupported_version close 1002 without mutation",
+                    f"status={st_old} code={old_code} err={old_err} epoch={epoch_mal_before}",
+                )
 
             # 5. lease_none carries bounded reason empty when no job is queued.
             empty_resp = claim(ws_b1, "worker-bgt1", epoch_b1)
@@ -2406,8 +2556,9 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             w_env, proj_env, repo_env = create_fixture("env", daily_hard=100000, monthly_hard=1000000)
             env_hash = "1111111111111111111111111111111111111111111111111111111111111111"
             run_sql(
-                "INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_version, profile_hash) "
-                f"VALUES ('ws_b', '{proj_env}', '{repo_env}', 'env-v2', '{env_hash}');"
+                "INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_id, profile_version, profile_hash, "
+                "profile_source, trusted) "
+                f"VALUES ('ws_b', '{proj_env}', '{repo_env}', 'node-env', 'env-v2', '{env_hash}', 'default_branch', true);"
             )
             seed_job("job_env", workspace=w_env, project=proj_env, repo=repo_env,
                      provider="stub-provider", model="stub-model", environment_name="env-node")
@@ -2447,7 +2598,11 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 and env_grant.get("job_id") == "job_env"
                 and env_grant.get("environment_name") == "env-node"
                 and env_grant.get("environment_profile_version") == "env-v2"
-                and env_grant.get("environment_profile_hash") == env_hash,
+                and env_grant.get("environment_profile_hash") == env_hash
+                and env_grant.get("environment_profile_source") == "default_branch"
+                and env_grant.get("environment_profile_trusted") is True
+                and env_grant.get("environment_approval_sha") is None
+                and env_grant.get("environment_secret_refs") == [],
                 "environment capability ready grants env name/profile metadata",
                 f"resp={env_grant}",
             )
@@ -2727,6 +2882,638 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 f"resp={cr_resp}",
             )
             ws_cr.close()
+
+            # --- Environment profile metadata v3 + worker env runner (ADR-0026) ---
+            # Metadata-only claim fields: trusted default-branch profile, ordered/sorted secret
+            # names, PR-head approval binding/fallback, untrusted/absent/incoherent fail-closed,
+            # invalid profile hash/ref fail-closed, environment_failed completion from an acked
+            # not-started lease, and live shim env failure.
+            run_sql("UPDATE job SET hold = true WHERE workspace_id = 'ws_b';")
+            ws_ev, ack_ev = hello_session(port, "srv_bgt2", CRED_BGT2, "worker-bgt2",
+                                          runtime_supported=True, caps=bgt_caps)
+            epoch_ev = int(ack_ev["connection_epoch"])
+            env_v3_hash = "2222222222222222222222222222222222222222222222222222222222222222"
+            env_v3_hash2 = "3333333333333333333333333333333333333333333333333333333333333333"
+
+            # A. Trusted default-branch profile with stored secret refs emitted sorted/deduped.
+            w_ev, proj_ev, repo_ev = create_fixture("envv3", daily_hard=1000000, monthly_hard=10000000,
+                                                    refs="'{}'::jsonb")
+            env_sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            run_sql(
+                "INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_id, "
+                "profile_version, profile_hash, profile_source, source_commit, trusted, approval_sha, cache_key) "
+                f"VALUES ('ws_b', '{proj_ev}', '{repo_ev}', 'node-v3', 'v3', '{env_v3_hash}', "
+                f"'default_branch', '{env_sha_a}', true, NULL, '{env_v3_hash}'); "
+                "INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name) VALUES "
+                f"('ws_b', '{proj_ev}', '{repo_ev}', 0, 'worker:z/last'), "
+                f"('ws_b', '{proj_ev}', '{repo_ev}', 1, 'secret-ref://repo/build'), "
+                f"('ws_b', '{proj_ev}', '{repo_ev}', 2, 'kms://weft/env-db');"
+            )
+            seed_job("job_envv3_default", workspace=w_ev, project=proj_ev, repo=repo_ev,
+                     environment_name="node-22", provider="stub-provider", model="stub-model",
+                     budget_reserve_micro_usd=120)
+            g_ev = claim(ws_ev, "worker-bgt2", epoch_ev)
+            record(
+                isinstance(g_ev, dict) and g_ev.get("type") == "lease_granted" and g_ev.get("v") == 3
+                and g_ev.get("environment_name") == "node-22"
+                and g_ev.get("environment_profile_version") == "v3"
+                and g_ev.get("environment_profile_hash") == env_v3_hash
+                and g_ev.get("environment_profile_source") == "default_branch"
+                and g_ev.get("environment_profile_trusted") is True
+                and g_ev.get("environment_approval_sha") is None
+                and g_ev.get("environment_secret_refs") == [
+                    "kms://weft/env-db", "secret-ref://repo/build", "worker:z/last"],
+                "claim emits trusted default-branch profile metadata and sorted environment secret names",
+                f"resp={g_ev}",
+            )
+            complete_granted(ws_ev, "worker-bgt2", epoch_ev, "job_envv3_default")
+
+            # A2. Fork status is per job and bound to the head: same-repo, fork, unclassified and
+            # stale-classification PRs are all queued in ONE repo before the first claim, and no
+            # shared row changes between claims. Only the same-repo PR may get profile secrets.
+            long_ref = "worker:" + ("b" * 249)
+            assert len(long_ref) == 256
+            run_sql(
+                "INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name) "
+                f"VALUES ('ws_b', '{proj_ev}', '{repo_ev}', 3, '{long_ref}');"
+            )
+            head_pr = "abababababababababababababababababababab"
+            head_old = "1212121212121212121212121212121212121212"
+            all_refs = ["kms://weft/env-db", "secret-ref://repo/build", long_ref, "worker:z/last"]
+            pr_cases = [
+                ("same", 15, {"from_fork": False},
+                 "same-repo PR gets trusted default-branch profile secrets including 256-byte ref name"),
+                ("fork", 16, {"from_fork": True},
+                 "fork PR in the same repo gets no profile secret names or trust"),
+                ("unknown", 17, {},
+                 "unclassified PR in the same repo fails closed to no profile secret names or trust"),
+                ("stale", 19, {"from_fork": False, "from_fork_head_sha": head_old},
+                 "same-repo classification of an older head does not apply to the new head"),
+            ]
+            for tag, number, fork_kwargs, _label in pr_cases:
+                seed_job(f"job_envv3_pr_{tag}", workspace=w_ev, project=proj_ev, repo=repo_ev,
+                         kind="pr", number=number, head_sha=head_pr, environment_name="node-22",
+                         provider="stub-provider", model="stub-model", budget_reserve_micro_usd=120,
+                         **fork_kwargs)
+            for tag, _number, _fork_kwargs, label in pr_cases:
+                granted = claim(ws_ev, "worker-bgt2", epoch_ev)
+                trusted = tag == "same"
+                record(
+                    isinstance(granted, dict) and granted.get("type") == "lease_granted"
+                    and granted.get("job_id") == f"job_envv3_pr_{tag}"
+                    and granted.get("environment_profile_source") == "default_branch"
+                    and granted.get("environment_profile_trusted") is trusted
+                    and granted.get("environment_secret_refs") == (all_refs if trusted else [])
+                    and (trusted or not any(ref in json.dumps(granted) for ref in all_refs)),
+                    label,
+                    f"resp={granted}",
+                )
+                complete_granted(ws_ev, "worker-bgt2", epoch_ev, f"job_envv3_pr_{tag}")
+
+            # B. Trusted PR-head profile bound to the current head: approval sha present, but
+            # PR-head profile secret names are empty (no PR-head repo profile secrets).
+            w_eh, proj_eh, repo_eh = create_fixture("envhead", daily_hard=1000000, monthly_hard=10000000,
+                                                    refs="'{}'::jsonb")
+            head_eh = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            run_sql(
+                "INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_id, "
+                "profile_version, profile_hash, profile_source, source_commit, trusted, approval_sha, cache_key) "
+                f"VALUES ('ws_b', '{proj_eh}', '{repo_eh}', 'node-pr', 'vhead', '{env_v3_hash2}', "
+                f"'pr_head', '{head_eh}', true, '{head_eh}', '{env_v3_hash2}'); "
+                "INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name) VALUES "
+                f"('ws_b', '{proj_eh}', '{repo_eh}', 0, 'kms://weft/pr-secret');"
+            )
+            head_eh_old = "3434343434343434343434343434343434343434"
+            eh_cases = [
+                ("same", "pr", 12, {"from_fork": False}, None),
+                ("fork", "pr", 18, {"from_fork": True},
+                 "fork PR with stored PR-head approval falls back to empty untrusted profile"),
+                ("unknown", "pr", 20, {},
+                 "unclassified PR with stored PR-head approval falls back to empty untrusted profile"),
+                ("stale", "pr", 21, {"from_fork": False, "from_fork_head_sha": head_eh_old},
+                 "stale same-repo classification cannot unlock a stored PR-head approval"),
+                ("issue", "issue", 22, {},
+                 "non-PR job never takes a PR-head profile even at the approved SHA"),
+            ]
+            for tag, kind, number, fork_kwargs, _label in eh_cases:
+                seed_job(f"job_envv3_prhead_{tag}", workspace=w_eh, project=proj_eh, repo=repo_eh,
+                         kind=kind, number=number, head_sha=head_eh, environment_name="node-22",
+                         provider="stub-provider", model="stub-model", budget_reserve_micro_usd=120,
+                         **fork_kwargs)
+            for tag, _kind, _number, _fork_kwargs, label in eh_cases:
+                g_eh = claim(ws_ev, "worker-bgt2", epoch_ev)
+                granted = (isinstance(g_eh, dict) and g_eh.get("type") == "lease_granted"
+                           and g_eh.get("job_id") == f"job_envv3_prhead_{tag}"
+                           and g_eh.get("environment_secret_refs") == []
+                           and "kms://weft/pr-secret" not in json.dumps(g_eh))
+                if tag == "same":
+                    record(
+                        granted and g_eh.get("environment_profile_version") == "vhead"
+                        and g_eh.get("environment_profile_hash") == env_v3_hash2
+                        and g_eh.get("environment_profile_source") == "pr_head"
+                        and g_eh.get("environment_profile_trusted") is True
+                        and g_eh.get("environment_approval_sha") == head_eh,
+                        "approved PR-head profile is trusted and gets empty profile secret names",
+                        f"resp={g_eh}",
+                    )
+                else:
+                    record(
+                        granted and g_eh.get("environment_profile_version") is None
+                        and g_eh.get("environment_profile_hash") is None
+                        and g_eh.get("environment_profile_source") == ""
+                        and g_eh.get("environment_profile_trusted") is False
+                        and g_eh.get("environment_approval_sha") is None,
+                        label,
+                        f"resp={g_eh}",
+                    )
+                complete_granted(ws_ev, "worker-bgt2", epoch_ev, f"job_envv3_prhead_{tag}")
+
+            # C. Untrusted PR-head profile falls back to empty profile/no profile secrets.
+            w_eu, proj_eu, repo_eu = create_fixture("envuntrusted", daily_hard=1000000, monthly_hard=10000000,
+                                                    refs="'{}'::jsonb")
+            head_eu = "cccccccccccccccccccccccccccccccccccccccc"
+            run_sql(
+                "INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_id, "
+                "profile_version, profile_hash, profile_source, source_commit, trusted, approval_sha, cache_key) "
+                f"VALUES ('ws_b', '{proj_eu}', '{repo_eu}', 'node-untrusted', 'vbad', '{env_v3_hash}', "
+                f"'pr_head', '{head_eu}', false, NULL, '{env_v3_hash}'); "
+                "INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name) VALUES "
+                f"('ws_b', '{proj_eu}', '{repo_eu}', 0, 'kms://weft/untrusted-secret');"
+            )
+            seed_job("job_envv3_untrusted", workspace=w_eu, project=proj_eu, repo=repo_eu,
+                     kind="pr", number=13, head_sha=head_eu, environment_name="node-22", from_fork=False,
+                     provider="stub-provider", model="stub-model", budget_reserve_micro_usd=120)
+            g_eu = claim(ws_ev, "worker-bgt2", epoch_ev)
+            record(
+                isinstance(g_eu, dict) and g_eu.get("type") == "lease_granted"
+                and g_eu.get("environment_profile_version") is None
+                and g_eu.get("environment_profile_hash") is None
+                and g_eu.get("environment_profile_source") == ""
+                and g_eu.get("environment_profile_trusted") is False
+                and g_eu.get("environment_approval_sha") is None
+                and g_eu.get("environment_secret_refs") == []
+                and "kms://weft/untrusted-secret" not in json.dumps(g_eu),
+                "untrusted PR-head profile falls back to empty profile and no profile secrets",
+                f"resp={g_eu}",
+            )
+            complete_granted(ws_ev, "worker-bgt2", epoch_ev, "job_envv3_untrusted")
+
+            # D. Stale/mismatched PR-head approval falls back to empty (no secret leakage).
+            w_em, proj_em, repo_em = create_fixture("envmismatch", daily_hard=1000000, monthly_hard=10000000,
+                                                    refs="'{}'::jsonb")
+            head_em = "dddddddddddddddddddddddddddddddddddddddd"
+            approval_em = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            run_sql(
+                "INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_id, "
+                "profile_version, profile_hash, profile_source, source_commit, trusted, approval_sha, cache_key) "
+                f"VALUES ('ws_b', '{proj_em}', '{repo_em}', 'node-stale', 'vstale', '{env_v3_hash}', "
+                f"'pr_head', '{head_em}', true, '{approval_em}', '{env_v3_hash}'); "
+                "INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name) VALUES "
+                f"('ws_b', '{proj_em}', '{repo_em}', 0, 'kms://weft/stale-secret');"
+            )
+            seed_job("job_envv3_mismatch", workspace=w_em, project=proj_em, repo=repo_em,
+                     kind="pr", number=14, head_sha=head_em, environment_name="node-22", from_fork=False,
+                     provider="stub-provider", model="stub-model", budget_reserve_micro_usd=120)
+            g_em = claim(ws_ev, "worker-bgt2", epoch_ev)
+            record(
+                isinstance(g_em, dict) and g_em.get("type") == "lease_granted"
+                and g_em.get("environment_profile_version") is None
+                and g_em.get("environment_profile_source") == ""
+                and g_em.get("environment_profile_trusted") is False
+                and g_em.get("environment_secret_refs") == []
+                and "kms://weft/stale-secret" not in json.dumps(g_em),
+                "PR-head approval sha mismatch fails closed to empty profile and no profile secrets",
+                f"resp={g_em}",
+            )
+            complete_granted(ws_ev, "worker-bgt2", epoch_ev, "job_envv3_mismatch")
+
+            # E. Untrusted default-branch metadata and absent metadata both yield empty profile.
+            w_ed, proj_ed, repo_ed = create_fixture("envdbuntrusted", daily_hard=1000000, monthly_hard=10000000,
+                                                    refs="'{}'::jsonb")
+            run_sql(
+                "INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_id, "
+                "profile_version, profile_hash, profile_source, trusted) "
+                f"VALUES ('ws_b', '{proj_ed}', '{repo_ed}', 'node-db', 'vdb', '{env_v3_hash}', "
+                "'default_branch', false); "
+                "INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name) VALUES "
+                f"('ws_b', '{proj_ed}', '{repo_ed}', 0, 'kms://weft/db-untrusted');"
+            )
+            seed_job("job_envv3_dbfalse", workspace=w_ed, project=proj_ed, repo=repo_ed,
+                     environment_name="node-22", provider="stub-provider", model="stub-model",
+                     budget_reserve_micro_usd=120)
+            g_ed = claim(ws_ev, "worker-bgt2", epoch_ev)
+            record(
+                isinstance(g_ed, dict) and g_ed.get("type") == "lease_granted"
+                and g_ed.get("environment_profile_version") is None
+                and g_ed.get("environment_profile_source") == ""
+                and g_ed.get("environment_profile_trusted") is False
+                and g_ed.get("environment_secret_refs") == []
+                and "kms://weft/db-untrusted" not in json.dumps(g_ed),
+                "untrusted default-branch metadata fails closed to empty profile and no profile secrets",
+                f"resp={g_ed}",
+            )
+            complete_granted(ws_ev, "worker-bgt2", epoch_ev, "job_envv3_dbfalse")
+            seed_job("job_envv3_absent", workspace=w_ed, project=proj_ed, repo=repo_ed,
+                     environment_name="node-22", provider="stub-provider", model="stub-model",
+                     budget_reserve_micro_usd=120)
+            g_ea = claim(ws_ev, "worker-bgt2", epoch_ev)
+            record(
+                isinstance(g_ea, dict) and g_ea.get("type") == "lease_granted"
+                and g_ea.get("environment_profile_version") is None
+                and g_ea.get("environment_profile_hash") is None
+                and g_ea.get("environment_profile_source") == ""
+                and g_ea.get("environment_profile_trusted") is False
+                and g_ea.get("environment_approval_sha") is None
+                and g_ea.get("environment_secret_refs") == [],
+                "absent environment metadata emits empty profile metadata fields",
+                f"resp={g_ea}",
+            )
+            complete_granted(ws_ev, "worker-bgt2", epoch_ev, "job_envv3_absent")
+
+            # F. Invalid stored profile hash fails closed to empty metadata (dropped column check
+            # temporarily to simulate corrupt legacy metadata) with no secret names leaked.
+            w_ei, proj_ei, repo_ei = create_fixture("envinvalidhash", daily_hard=1000000, monthly_hard=10000000,
+                                                    refs="'{}'::jsonb")
+            hash_con = scalar(
+                "SELECT conname FROM pg_constraint WHERE conrelid = 'repo_environment_meta'::regclass "
+                "AND contype = 'c' AND conname LIKE '%profile_hash_check%' ORDER BY conname LIMIT 1;"
+            )
+            hash_def = scalar(
+                "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'repo_environment_meta'::regclass "
+                f"AND conname = '{hash_con}';"
+            )
+            run_sql(f"ALTER TABLE repo_environment_meta DROP CONSTRAINT {hash_con};")
+            try:
+                run_sql(
+                    "INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_id, "
+                    "profile_version, profile_hash, profile_source, trusted) "
+                    f"VALUES ('ws_b', '{proj_ei}', '{repo_ei}', 'node-badhash', 'vbadhash', 'not-a-hex-hash', "
+                    "'default_branch', true); "
+                    "INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name) VALUES "
+                    f"('ws_b', '{proj_ei}', '{repo_ei}', 0, 'kms://weft/badhash-secret');"
+                )
+                seed_job("job_envv3_badhash", workspace=w_ei, project=proj_ei, repo=repo_ei,
+                         environment_name="node-22", provider="stub-provider", model="stub-model",
+                         budget_reserve_micro_usd=120)
+                g_ei = claim(ws_ev, "worker-bgt2", epoch_ev)
+                record(
+                    isinstance(g_ei, dict) and g_ei.get("type") == "lease_granted"
+                    and g_ei.get("environment_profile_version") is None
+                    and g_ei.get("environment_profile_hash") is None
+                    and g_ei.get("environment_profile_source") == ""
+                    and g_ei.get("environment_profile_trusted") is False
+                    and g_ei.get("environment_secret_refs") == []
+                    and "kms://weft/badhash-secret" not in json.dumps(g_ei),
+                    "invalid stored profile hash fails closed to empty profile without secret leak",
+                    f"resp={g_ei}",
+                )
+                complete_granted(ws_ev, "worker-bgt2", epoch_ev, "job_envv3_badhash")
+            finally:
+                run_sql(
+                    "DELETE FROM repo_environment_secret_ref WHERE workspace_id = 'ws_b' "
+                    f"AND project_id = '{proj_ei}' AND repo_id = '{repo_ei}'; "
+                    f"DELETE FROM repo_environment_meta WHERE workspace_id = 'ws_b' AND repo_id = '{repo_ei}';"
+                )
+                if hash_con and hash_def:
+                    run_sql(f"ALTER TABLE repo_environment_meta ADD CONSTRAINT {hash_con} {hash_def};")
+
+            # F2. Overlong stored profile version fails closed to empty profile/no secrets.
+            w_evv, proj_evv, repo_evv = create_fixture("envbadver", daily_hard=1000000, monthly_hard=10000000,
+                                                       refs="'{}'::jsonb")
+            run_sql(
+                "INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_id, "
+                "profile_version, profile_hash, profile_source, trusted) "
+                f"VALUES ('ws_b', '{proj_evv}', '{repo_evv}', 'node-badver', repeat('v', 129), '{env_v3_hash}', "
+                "'default_branch', true); "
+                "INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name) VALUES "
+                f"('ws_b', '{proj_evv}', '{repo_evv}', 0, 'kms://weft/badver-secret');"
+            )
+            seed_job("job_envv3_badver", workspace=w_evv, project=proj_evv, repo=repo_evv,
+                     environment_name="node-22", provider="stub-provider", model="stub-model",
+                     budget_reserve_micro_usd=120)
+            g_evv = claim(ws_ev, "worker-bgt2", epoch_ev)
+            record(
+                isinstance(g_evv, dict) and g_evv.get("type") == "lease_granted"
+                and g_evv.get("environment_profile_version") is None
+                and g_evv.get("environment_profile_hash") is None
+                and g_evv.get("environment_profile_source") == ""
+                and g_evv.get("environment_profile_trusted") is False
+                and g_evv.get("environment_secret_refs") == []
+                and "kms://weft/badver-secret" not in json.dumps(g_evv),
+                "overlong stored profile version fails closed to empty profile without secret leak",
+                f"resp={g_evv}",
+            )
+            complete_granted(ws_ev, "worker-bgt2", epoch_ev, "job_envv3_badver")
+
+            # G. Invalid profile secret reference fails closed before any lease/slot/budget write.
+            w_er, proj_er, repo_er = create_fixture("envinvalidref", daily_hard=1000000, monthly_hard=10000000,
+                                                    refs="'{}'::jsonb")
+            run_sql(
+                "INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_id, "
+                "profile_version, profile_hash, profile_source, trusted) "
+                f"VALUES ('ws_b', '{proj_er}', '{repo_er}', 'node-badref', 'vbadref', '{env_v3_hash}', "
+                "'default_branch', true);"
+            )
+            ref_con = scalar(
+                "SELECT conname FROM pg_constraint WHERE conrelid = 'repo_environment_secret_ref'::regclass "
+                "AND contype = 'c' AND pg_get_constraintdef(oid) LIKE '%ref_name%' ORDER BY conname LIMIT 1;"
+            )
+            ref_def = scalar(
+                "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                f"WHERE conrelid = 'repo_environment_secret_ref'::regclass AND conname = '{ref_con}';"
+            )
+            run_sql(f"ALTER TABLE repo_environment_secret_ref DROP CONSTRAINT {ref_con};")
+            try:
+                run_sql(
+                    "INSERT INTO repo_environment_secret_ref (workspace_id, project_id, repo_id, position, ref_name) "
+                    f"VALUES ('ws_b', '{proj_er}', '{repo_er}', 0, '{RAW_REF_SENTINEL}');"
+                )
+                seed_job("job_envv3_badref", workspace=w_er, project=proj_er, repo=repo_er,
+                         environment_name="node-22", provider="stub-provider", model="stub-model",
+                         budget_reserve_micro_usd=120)
+                before_slots_er = scalar("SELECT leased_slots FROM server WHERE id = 'srv_bgt2';")
+                g_er = claim(ws_ev, "worker-bgt2", epoch_ev)
+                record(
+                    g_er is not None and g_er.get("type") == "lease_none"
+                    and g_er.get("reason") == "empty"
+                    and RAW_REF_SENTINEL not in json.dumps(g_er)
+                    and scalar("SELECT state FROM job WHERE id = 'job_envv3_badref';") == "queued"
+                    and scalar("SELECT count(*) FROM lease WHERE job_id = 'job_envv3_badref';") == "0"
+                    and scalar("SELECT count(*) FROM budget_reservation WHERE workspace_id = 'ws_b' "
+                               f"AND project_id = '{proj_er}';") == "0"
+                    and scalar("SELECT leased_slots FROM server WHERE id = 'srv_bgt2';") == before_slots_er,
+                    "invalid stored profile secret ref fails closed with zero lease/slot/budget mutation and no wire leak",
+                    f"resp={g_er}",
+                )
+            finally:
+                run_sql(
+                    f"UPDATE job SET hold = true WHERE id = 'job_envv3_badref'; "
+                    "DELETE FROM repo_environment_secret_ref WHERE workspace_id = 'ws_b' "
+                    f"AND project_id = '{proj_er}' AND repo_id = '{repo_er}'; "
+                    f"DELETE FROM repo_environment_meta WHERE workspace_id = 'ws_b' AND repo_id = '{repo_er}';"
+                )
+                if ref_con and ref_def:
+                    run_sql(f"ALTER TABLE repo_environment_secret_ref ADD CONSTRAINT {ref_con} {ref_def};")
+
+            # H. Terminal environment_failed completion from an acked but not-started lease:
+            # releases slot and budget reservation once, sets attempt state/error_class with no
+            # started_at, writes no job.running outbox and is idempotent on repeat.
+            w_ef, proj_ef, repo_ef = create_fixture("envfail", daily_hard=1000000, monthly_hard=10000000,
+                                                    refs="'{}'::jsonb")
+            seed_job("job_env_failed", workspace=w_ef, project=proj_ef, repo=repo_ef,
+                     environment_name="node-22", provider="stub-provider", model="stub-model",
+                     budget_reserve_micro_usd=350)
+            ef_grant = claim(ws_ev, "worker-bgt2", epoch_ev)
+            ef_res = ef_grant.get("budget_reservation_id") if isinstance(ef_grant, dict) else 0
+            ack_ef = send_op(ws_ev, "worker-bgt2", epoch_ev, "lease_ack", "job_env_failed", 1)
+            ef_resp = send_op(ws_ev, "worker-bgt2", epoch_ev, "lease_complete", "job_env_failed", 1,
+                              "environment_failed", "environment_failed")
+            ef_row = scalar(
+                "SELECT state || ':' || coalesce(error_class, '') FROM job WHERE id = 'job_env_failed';"
+            )
+            ef_attempt = scalar(
+                "SELECT state || ':' || coalesce(error_class, '') || ':' || (started_at IS NOT NULL) || ':' || "
+                "(finished_at IS NOT NULL) FROM job_attempt WHERE job_id = 'job_env_failed' AND attempt = 1;"
+            )
+            ef_res_row = scalar(
+                "SELECT amount_micro_usd || ':' || remaining_micro_usd || ':' || recorded_micro_usd || ':' || state "
+                f"FROM budget_reservation WHERE id = {int(ef_res or 0)};"
+            )
+            ef_periods = scalar(
+                "SELECT string_agg(window_kind || ':' || reserved_micro_usd || ':' || spent_micro_usd, ',' ORDER BY window_kind) "
+                f"FROM budget_period WHERE workspace_id = 'ws_b' AND project_id = '{proj_ef}';"
+            )
+            record(
+                isinstance(ef_grant, dict) and ef_grant.get("type") == "lease_granted"
+                and ack_ef is not None and ack_ef.get("type") == "lease_acked"
+                and ef_resp is not None and ef_resp.get("type") == "lease_completed"
+                and ef_resp.get("outcome") == "environment_failed"
+                and ef_resp.get("idempotent") is False
+                and ef_row == "environment_failed:environment_failed"
+                and ef_attempt == "environment_failed:environment_failed:false:true"
+                and scalar("SELECT state FROM lease WHERE job_id = 'job_env_failed' AND attempt = 1;") == "released"
+                and scalar("SELECT leased_slots FROM server WHERE id = 'srv_bgt2';") == "0"
+                and ef_res_row == "350:0:0:closed"
+                and ef_periods == "daily:0:0,monthly:0:0"
+                and scalar("SELECT count(*) FROM outbox WHERE aggregate_id = 'job_env_failed' "
+                           "AND event_type = 'job.running';") == "0"
+                and scalar("SELECT count(*) FROM outbox WHERE aggregate_id = 'job_env_failed' "
+                           "AND event_type = 'job.environment_failed';") == "1",
+                "environment_failed completion from acked-not-started lease releases slot/reservation and sets no started_at",
+                f"resp={ef_resp} job={ef_row} attempt={ef_attempt} res={ef_res_row} periods={ef_periods}",
+            )
+            ef_closed_at = scalar(
+                f"SELECT closed_at::text FROM budget_reservation WHERE id = {int(ef_res or 0)};"
+            )
+            ef_repeat = send_op(ws_ev, "worker-bgt2", epoch_ev, "lease_complete", "job_env_failed", 1,
+                                "environment_failed", "environment_failed")
+            record(
+                ef_repeat is not None and ef_repeat.get("type") == "lease_completed"
+                and ef_repeat.get("idempotent") is True
+                and scalar(
+                    "SELECT amount_micro_usd || ':' || remaining_micro_usd || ':' || state || ':' || closed_at::text "
+                    f"FROM budget_reservation WHERE id = {int(ef_res or 0)};"
+                ) == f"350:0:closed:{ef_closed_at}"
+                and scalar("SELECT leased_slots FROM server WHERE id = 'srv_bgt2';") == "0"
+                and scalar("SELECT count(*) FROM outbox WHERE aggregate_id = 'job_env_failed' "
+                           "AND event_type = 'job.environment_failed';") == "1",
+                "idempotent environment_failed completion replay does not release slot/reservation twice",
+                f"resp={ef_repeat}",
+            )
+
+            # I. Live shim env failure: env prepare fails before lease_start; shim sends
+            # environment_failed/environment_failed, cleans up, no started_at/job.running.
+            shim_env_fail_log = ""
+            shim_env_fail_proc: subprocess.Popen[str] | None = None
+            try:
+                seed_job("job_shim_envfail", provider="stub-provider", model="stub-model",
+                         queued_offset=50, budget_reserve_micro_usd=150)
+                envfail_env = os.environ.copy()
+                for key in list(envfail_env):
+                    if key.startswith("WEFT_"):
+                        envfail_env.pop(key, None)
+                envfail_env.update({
+                    "WEFT_WORKER_URL": f"ws://{HOST}:{port}/worker/ws",
+                    "WEFT_WORKER_SERVER_ID": "srv_shim",
+                    "WEFT_WORKER_CREDENTIAL": CRED_SHIM,
+                    "WEFT_WORKER_ID": "worker-env-fail",
+                    "WEFT_WORKER_VERSION": "0.1.0",
+                    "WEFT_WORKER_OPENCODE_IMAGE": "ghcr.io/example/opencode@sha256:abc",
+                    "WEFT_WORKER_RUNTIME_SUPPORTED": "1",
+                    "WEFT_DEV_LOCAL": "1",
+                    "WEFT_WORKER_HEARTBEAT_SECS": "1",
+                    "WEFT_WORKER_RENEW_SECS": "5",
+                    "WEFT_WORKER_STUB_ENV_FAIL": "prepare",
+                })
+                shim_env_fail_proc = subprocess.Popen([str(shim_bin)], cwd=str(ROOT), env=envfail_env, text=True,
+                                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                deadline = time.monotonic() + 8
+                ef_done = False
+                while time.monotonic() < deadline:
+                    if scalar("SELECT state FROM job WHERE id = 'job_shim_envfail';") == "environment_failed":
+                        ef_done = True
+                        break
+                    if shim_env_fail_proc.poll() is not None:
+                        break
+                    time.sleep(0.1)
+                time.sleep(0.2)
+                if shim_env_fail_proc.poll() is None:
+                    shim_env_fail_proc.kill()
+                ef_out, ef_err = shim_env_fail_proc.communicate(timeout=5)
+                shim_env_fail_log = (ef_out or "") + (ef_err or "")
+                child_logs.append("[shim-env-fail]\n" + shim_env_fail_log)
+                shim_env_fail_proc = None
+                ef_res_id = scalar(
+                    "SELECT coalesce(max(id), 0) FROM budget_reservation WHERE workspace_id = 'ws_a' "
+                    "AND job_id = 'job_shim_envfail';"
+                )
+                ef_job_state = scalar(
+                    "SELECT state || ':' || coalesce(error_class, '') FROM job WHERE id = 'job_shim_envfail';"
+                )
+                ef_attempt_state = scalar(
+                    "SELECT state || ':' || coalesce(error_class, '') || ':' || (started_at IS NOT NULL) "
+                    "FROM job_attempt WHERE job_id = 'job_shim_envfail' AND attempt = 1;"
+                )
+                record(
+                    ef_done
+                    and ef_job_state == "environment_failed:environment_failed"
+                    and scalar("SELECT state FROM lease WHERE job_id = 'job_shim_envfail' AND attempt = 1;") == "released"
+                    and scalar("SELECT leased_slots FROM server WHERE id = 'srv_shim';") == "0"
+                    and ef_attempt_state == "environment_failed:environment_failed:false"
+                    and scalar("SELECT count(*) FROM outbox WHERE aggregate_id = 'job_shim_envfail' "
+                               "AND event_type = 'job.running';") == "0"
+                    and scalar("SELECT state || ':' || remaining_micro_usd FROM budget_reservation "
+                               f"WHERE id = {int(ef_res_id)};") == "closed:0"
+                    and "event=env_prepare job=job_shim_envfail result=failed" in shim_env_fail_log
+                    and "event=runtime_start job=job_shim_envfail" not in shim_env_fail_log,
+                    "shim env failure completes environment_failed before lease_start and cleans slot/reservation",
+                    f"state={ef_job_state} attempt={ef_attempt_state} log={shim_env_fail_log[-300:]}",
+                )
+                record(
+                    "event=runtime_prepare job=job_shim_envfail result=ok" in shim_env_fail_log
+                    and shim_env_fail_log.find("event=runtime_prepare job=job_shim_envfail result=ok")
+                        < shim_env_fail_log.find("event=env_prepare job=job_shim_envfail result=failed")
+                    and "secret-ref://" not in shim_env_fail_log
+                    and "kms://" not in shim_env_fail_log
+                    and "worker:workspace/" not in shim_env_fail_log,
+                    "shim env failure logs workspace prepare before env prepare and leak no secret refs/names",
+                    f"log={shim_env_fail_log[-240:]}",
+                )
+            except Exception as exc:  # noqa: BLE001
+                record(False, "shim env failure completes environment_failed before lease_start", str(exc))
+            finally:
+                if shim_env_fail_proc is not None and shim_env_fail_proc.poll() is None:
+                    shim_env_fail_proc.kill()
+                    try:
+                        shim_env_fail_proc.communicate(timeout=3)
+                    except Exception:  # noqa: BLE001
+                        pass
+            # J. Metadata-only schema contract for the environment profile/secret-ref tables.
+            meta_cols = scalar(
+                "SELECT string_agg(column_name, ',' ORDER BY column_name) FROM information_schema.columns "
+                "WHERE table_schema = current_schema() AND table_name = 'repo_environment_meta';"
+            )
+            ref_cols = scalar(
+                "SELECT string_agg(column_name, ',' ORDER BY column_name) FROM information_schema.columns "
+                "WHERE table_schema = current_schema() AND table_name = 'repo_environment_secret_ref';"
+            )
+            env_meta_expected = (
+                "approval_sha,cache_key,error_class,last_test_at,last_test_status,metadata,"
+                "profile_hash,profile_id,profile_source,profile_version,project_id,repo_id,"
+                "source_commit,trusted,updated_at,workspace_id"
+            )
+            record(
+                meta_cols == env_meta_expected
+                and ref_cols == "position,project_id,ref_name,repo_id,workspace_id"
+                and scalar("SELECT count(*) FROM repo_environment_secret_ref WHERE ref_name NOT LIKE 'kms://%' "
+                           "AND ref_name NOT LIKE 'secret-ref://%' AND ref_name NOT LIKE 'worker:%';") == "0"
+                and scalar("SELECT count(*) FROM repo_environment_meta WHERE jsonb_typeof(metadata) <> 'object';") == "0",
+                "environment profile tables are metadata-only with script/log/secret-value-free columns",
+                f"meta={meta_cols} refs={ref_cols}",
+            )
+
+            # K/L. Live shim env timeout/cancel: environment_failed/cancelled, cleanup, no started_at.
+            for case_tag, env_var, env_value, job_state_want, error_want, log_result in [
+                ("timeout", "WEFT_WORKER_STUB_ENV_TIMEOUT", "prepare",
+                 "environment_failed", "environment_failed", "failed"),
+                ("cancel", "WEFT_WORKER_STUB_ENV_CANCEL", "start",
+                 "cancelled", "cancelled", "cancelled"),
+            ]:
+                case_job = f"job_shim_env{case_tag}"
+                case_log = ""
+                case_proc: subprocess.Popen[str] | None = None
+                try:
+                    run_sql("UPDATE job SET hold = true WHERE workspace_id = 'ws_a' AND state IN ('queued', 'leased');")
+                    seed_job(case_job, provider="stub-provider", model="stub-model",
+                             queued_offset=60, budget_reserve_micro_usd=140)
+                    case_env = os.environ.copy()
+                    for key in list(case_env):
+                        if key.startswith("WEFT_"):
+                            case_env.pop(key, None)
+                    case_env.update({
+                        "WEFT_WORKER_URL": f"ws://{HOST}:{port}/worker/ws",
+                        "WEFT_WORKER_SERVER_ID": "srv_shim",
+                        "WEFT_WORKER_CREDENTIAL": CRED_SHIM,
+                        "WEFT_WORKER_ID": f"worker-env-{case_tag}",
+                        "WEFT_WORKER_VERSION": "0.1.0",
+                        "WEFT_WORKER_OPENCODE_IMAGE": "ghcr.io/example/opencode@sha256:abc",
+                        "WEFT_WORKER_RUNTIME_SUPPORTED": "1",
+                        "WEFT_DEV_LOCAL": "1",
+                        "WEFT_WORKER_HEARTBEAT_SECS": "1",
+                        "WEFT_WORKER_RENEW_SECS": "5",
+                        env_var: env_value,
+                    })
+                    case_proc = subprocess.Popen([str(shim_bin)], cwd=str(ROOT), env=case_env, text=True,
+                                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    deadline = time.monotonic() + 8
+                    case_done = False
+                    while time.monotonic() < deadline:
+                        if scalar(f"SELECT state FROM job WHERE id = '{case_job}';") == job_state_want:
+                            case_done = True
+                            break
+                        if case_proc.poll() is not None:
+                            break
+                        time.sleep(0.1)
+                    time.sleep(0.2)
+                    if case_proc.poll() is None:
+                        case_proc.kill()
+                    case_out, case_err = case_proc.communicate(timeout=5)
+                    case_log = (case_out or "") + (case_err or "")
+                    child_logs.append(f"[shim-env-{case_tag}]\n" + case_log)
+                    case_proc = None
+                    case_res_id = scalar(
+                        "SELECT coalesce(max(id), 0) FROM budget_reservation WHERE workspace_id = 'ws_a' "
+                        f"AND job_id = '{case_job}';"
+                    )
+                    record(
+                        case_done
+                        and scalar("SELECT state || ':' || coalesce(error_class, '') FROM job WHERE id = "
+                                   f"'{case_job}';") == f"{job_state_want}:{error_want}"
+                        and scalar("SELECT state FROM lease WHERE job_id = "
+                                   f"'{case_job}' AND attempt = 1;") == "released"
+                        and scalar("SELECT leased_slots FROM server WHERE id = 'srv_shim';") == "0"
+                        and scalar("SELECT state || ':' || coalesce(error_class, '') || ':' || "
+                                   "(started_at IS NOT NULL) FROM job_attempt WHERE job_id = "
+                                   f"'{case_job}' AND attempt = 1;") == f"{job_state_want}:{error_want}:false"
+                        and scalar("SELECT count(*) FROM outbox WHERE aggregate_id = "
+                                   f"'{case_job}' AND event_type = 'job.running';") == "0"
+                        and scalar("SELECT state || ':' || remaining_micro_usd FROM budget_reservation "
+                                   f"WHERE id = {int(case_res_id)};") == "closed:0"
+                        and (f"event=env_prepare job={case_job} result={log_result}" in case_log),
+                        f"shim env {case_tag} completes {job_state_want} before lease_start and cleans slot/reservation",
+                        f"log={case_log[-260:]}",
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    record(False, f"shim env {case_tag} completes {job_state_want} before lease_start", str(exc))
+                finally:
+                    if case_proc is not None and case_proc.poll() is None:
+                        case_proc.kill()
+                        try:
+                            case_proc.communicate(timeout=3)
+                        except Exception:  # noqa: BLE001
+                            pass
+
+            ws_ev.close()
 
             # --- Config fail-closed checks ------------------------------------
             env_missing = os.environ.copy()

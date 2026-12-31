@@ -294,12 +294,14 @@ pub fn lease_granted_json_strict(text: str) -> bool {
     }
     let root = doc.root()
     if !root.is_object() { return false }
-    let allowed: [str; 27] = [
+    let allowed: [str; 31] = [
         "v", "type", "job_id", "attempt", "slot_weight", "lease_seconds", "stage",
         "repo_id", "kind", "number", "model", "provider", "head_sha", "release_version",
         "repo_full_name", "default_branch", "model_chain", "budget_reservation_id",
         "budget_amount_micro_usd", "max_tokens", "max_time_seconds", "environment_name",
-        "environment_profile_version", "environment_profile_hash", "secret_refs",
+        "environment_profile_version", "environment_profile_hash",
+        "environment_profile_source", "environment_profile_trusted",
+        "environment_approval_sha", "environment_secret_refs", "secret_refs",
         "review_token_configured", "qa_token_configured",
     ]
     let seen: Vec<str> = Vec.new<str>()
@@ -366,7 +368,11 @@ pub fn lease_none_reason_ok(reason: str) -> bool {
     reason == "empty" || reason == "budget_blocked"
 }
 
-/// Validates one complete `lease_granted` payload (protocol v2). Strictly metadata-only.
+pub fn environment_profile_source_ok(value: str) -> bool {
+    value == "default_branch" || value == "pr_head"
+}
+
+/// Validates one complete `lease_granted` payload (protocol v3). Strictly metadata-only.
 pub fn lease_granted_ok(g: mill.worker.LeaseGranted) -> bool {
     if g.v != mill.worker.PROTOCOL_VERSION || g.r#type != "lease_granted" { return false }
     if !mill.worker.id_ok(g.job_id.clone()) || g.attempt < 1u64 { return false }
@@ -408,5 +414,39 @@ pub fn lease_granted_ok(g: mill.worker.LeaseGranted) -> bool {
     if !environment_version_ok(g.environment_profile_version.clone()) { return false }
     if !environment_hash_ok(g.environment_profile_hash.clone()) { return false }
     if !secret_refs_ok(g.secret_refs.clone()) { return false }
+    // Environment profile metadata coherence: presence is determined by version/hash/source/
+    // trust/approval/environment secret refs; a present profile requires version + 64-hex hash
+    // + valid source. Environment profile secrets are names only and are empty for untrusted
+    // or PR-head profiles (only a trusted default-branch profile may inject profile secrets).
+    let has_profile_field: bool =
+        (g.environment_profile_version is Option.Some { value: _ })
+        || (g.environment_profile_hash is Option.Some { value: _ })
+        || !g.environment_profile_source.is_empty()
+        || g.environment_profile_trusted
+        || (g.environment_approval_sha is Option.Some { value: _ })
+        || g.environment_secret_refs.len() > 0u64
+    if has_profile_field {
+        let .Some { value: version } = g.environment_profile_version.clone() else { return false }
+        if !bounded_visible(version, MAX_ENV_VERSION_BYTES) { return false }
+        let .Some { value: hash } = g.environment_profile_hash.clone() else { return false }
+        if !hex64_ok(hash) { return false }
+        if !environment_profile_source_ok(g.environment_profile_source.clone()) { return false }
+        if !g.environment_profile_trusted {
+            if g.environment_approval_sha is Option.Some { value: _ } { return false }
+            if g.environment_secret_refs.len() > 0u64 { return false }
+        } else if g.environment_profile_source == "pr_head" {
+            let .Some { value: approval } = g.environment_approval_sha.clone() else { return false }
+            if !hex40_ok(approval) { return false }
+        } else {
+            if g.environment_approval_sha is Option.Some { value: _ } { return false }
+        }
+        if g.environment_profile_source == "pr_head" && g.environment_secret_refs.len() > 0u64 {
+            return false
+        }
+        if !secret_refs_ok(g.environment_secret_refs.clone()) { return false }
+    } else {
+        if g.environment_profile_trusted { return false }
+        if g.environment_profile_source.len() != 0u64 { return false }
+    }
     true
 }
