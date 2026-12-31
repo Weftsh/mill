@@ -115,7 +115,8 @@ of the request/response/log path. No migration is needed: `server`,
   `scripts/testing/postgres_server_register.py`. All are protected under `R-14`/`INV-GATE-1`,
   so merging requires human owner approval on the exact current head (`ADR-0008`), enforced by
   `scripts/agents/merge_pr.py`.
-- **Pending:** hosted console UI form for server registration/enrollment (no console form added
-  here; existing `/servers` page lists registered rows), worker enrollment/connect credential
+- **Console form (follow-up):** `/w/{id}/servers` now has an owner/admin registration form over
+  this route (`ADR-0020`); members see a read-only note.
+- **Pending:** worker enrollment/connect credential
   issuance/rotation for registered servers, rate limiting/abuse controls, trial/Team pricing,
   and full billing reconciliation/out-of-order handling remain pending.

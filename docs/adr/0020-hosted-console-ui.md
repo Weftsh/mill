@@ -158,6 +158,14 @@ decision uses the next free number, ADR-0020.
     (`PATCH`/`DELETE`, confirm before removal); others see a read-only note.
   - Invites and adding members are not implemented.
 
+- **Server registration form.** `GET /w/{id}/servers` shows owners/admins a name form and members a
+  fixed read-only note (no new route or migration; `ADR-0025` route 41 stays the authority).
+  The fixed script posts `{name}` (untrimmed) as JSON with same-origin credentials, checks the
+  endpoint shape, shows fixed text for `400`, `401`, `403`, `404`, `409 server_limit`,
+  `409 server_name_taken` and `503`, and reloads on success. The input's `maxlength` is 400 UTF-16
+  units so a 200-scalar name is never truncated. A new server is listed offline; the page says
+  connecting a worker is not available yet.
+
 ## Consequences
 
 - The hosted console is a small Blood/HTML/vanilla-JS slice with no new native or Node dependency
@@ -200,6 +208,10 @@ decision uses the next free number, ADR-0020.
   including a held-lock check and races across two service processes. Blood total is now 431
   tests (394 main-module, 27 broker, 10 console); 46 routes. The counts above describe the
   earlier slice. These are tests, not proofs.
+- Server form verification: 3 more renderer/script tests (`console_web_verify` 41) and 13 more
+  `postgres_console_read.py` checks (202 in total: 83 read-API, 71 hosted UI, 35 members, 13
+  server form). Blood total is 434 tests (397 main-module, 27 broker, 10 console). Tests, not
+  proofs. The script is checked by text assertions; no browser runs in CI.
 - Pending: member invites, checkout/portal multi-step polish and rate limiting,
   logout UX polish, budget reservation detail/PostHog/needs-a-person/
   environment-profile views once backed by APIs, release approval/rollback actions and live

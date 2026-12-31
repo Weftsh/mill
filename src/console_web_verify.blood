@@ -443,6 +443,46 @@ test "servers page renders slots and metadata but no credentials" {
     assert page2.contains("No servers registered.")
 }
 
+test "servers page offers registration to owner and admin and a read-only note to members" {
+    for role in ["owner", "admin"] {
+        let page: str = servers_page(workspace_row("ws_a", "Workspace A", "hosted", role), sample_servers()).as_str().to_owned()
+        assert page.contains("data-register-server")
+        assert page.contains("data-endpoint=\"/api/workspaces/ws_a/servers\"")
+        assert page.contains("<label for=\"server-name\">Server name</label>")
+        assert page.contains("maxlength=\"400\"") && page.contains("id=\"server-message\"")
+        assert page.contains(MSG_SERVER_OFFLINE_NOTE) && !page.contains(MSG_SERVERS_READ_ONLY)
+        assert !page.contains("onsubmit") && !page.contains("style=")
+    }
+    for role in ["member", "unknown"] {
+        let page: str = servers_page(workspace_row("ws_a", "Workspace A", "hosted", role), sample_servers()).as_str().to_owned()
+        assert page.contains(MSG_SERVERS_READ_ONLY) && page.contains("worker-a")
+        assert !page.contains("data-register-server") && !page.contains("<form") && !page.contains("<input")
+    }
+}
+
+test "server registration form stays on the empty page and escapes the workspace id" {
+    let empty = mill.console_read.ServersResponse { workspace_id: "ws_a", servers: Vec.new<mill.console_read.ServerView>() }
+    let row: mill.auth_store.WorkspaceRow = workspace_row("a\"><script>x</script>", "Workspace A", "hosted", "owner")
+    let page: str = servers_page(row, empty).as_str().to_owned()
+    assert page.contains("data-register-server") && page.contains("No servers registered.")
+    assert page.contains("data-endpoint=\"/api/workspaces/a%22%3E%3Cscript%3Ex%3C%2Fscript%3E/servers\"")
+    assert !page.contains("<script>x")
+}
+
+test "console JS server registration posts the untrimmed name with fixed messages" {
+    let js: str = console_js_asset()
+    assert js.contains("form.hasAttribute('data-register-server')") && js.contains("registerServer(form);")
+    assert js.contains("!/^\\/api\\/workspaces\\/[^\\/?#]+\\/servers$/.test(endpoint)")
+    assert js.contains("const name = input ? input.value : '';")
+    assert js.contains("postJson(endpoint, JSON.stringify({ name: name }))")
+    assert js.contains("code === 'server_limit') { return 'This workspace has reached its server limit.'; }")
+    assert js.contains("code === 'server_name_taken') { return 'A server with that name already exists in this workspace.'; }")
+    assert js.contains("if (status === 403) { return 'Only a workspace owner or admin can register servers.'; }")
+    assert js.contains("Enter a name of 1 to 200 characters")
+    assert js.contains("setMessage('server-message', serverErrorMessage(result.status, result.data.error));")
+    assert js.contains("window.location.reload();")
+}
+
 test "usage page renders exact decimals, estimates, breakdown and filters" {
     let page: str = usage_page(sample_workspace(), sample_usage_query(), sample_usage()).as_str().to_owned()
     assert page.contains("<h1 class=\"page-heading\">Usage</h1>")
@@ -1090,6 +1130,7 @@ test "console CSS asset is a trusted static stylesheet with no external fetches"
     let wrap_end: u64 = css.find(".data-table {") ?? 0u64
     assert wrap_start > 0u64 && wrap_end > wrap_start
     assert css[wrap_start..wrap_end].contains("position: relative;")
+    assert css.contains("#register-server-form .field { flex-basis: 100%; max-width: none; }")
     assert css.contains("@media (max-width: 900px)")
     assert css.contains("@media (max-width: 560px)")
     assert css.contains("@media (prefers-reduced-motion: no-preference)")
