@@ -370,67 +370,6 @@ pub trait Runtime {
     fn kill(mut r: Self, req: KillRequest) -> ();
 }
 
-priv fn bytes_match_at(haystack: str, start: u64, needle: str) -> bool {
-    if needle.len() == 0u64 || start + needle.len() > haystack.len() { return false }
-    for j: u64 in 0u64..needle.len() {
-        if haystack.byte(start + j) != needle.byte(j) { return false }
-    }
-    true
-}
-
-/// Redacts every occurrence of every non-empty secret value in one line. A forward byte scan
-/// finds matching spans (longest end at each start) and merges overlapping or adjacent spans
-/// into one continuous redaction interval, so arbitrary partial overlaps (e.g.
-/// `abc123XYZ789` + `XYZ789tail` in `abc123XYZ789tail`) leave no suffix and the scan does not
-/// allocate a per-occurrence interval list.
-priv fn redact_overlaps(line: str, values: Vec<mill.env.SecretValue>) -> str {
-    if line.len() == 0u64 || values.len() == 0u64 { return line.clone() }
-    let out: str = ""
-    let emitted_to: u64 = 0u64
-    let active: bool = false
-    let active_start: u64 = 0u64
-    let active_end: u64 = 0u64
-    let i: u64 = 0u64
-    while i < line.len() {
-        let matched: bool = false
-        let match_end: u64 = 0u64
-        for j: u64 in 0u64..values.len() {
-            if bytes_match_at(line, i, values[j].value) {
-                let end: u64 = i + values[j].value.len()
-                if !matched || end > match_end {
-                    match_end = end
-                    matched = true
-                }
-            }
-        }
-        if matched {
-            if active {
-                if i <= active_end {
-                    if match_end > active_end { active_end = match_end }
-                } else {
-                    if active_start > emitted_to { out.push(line[emitted_to..active_start].clone()) }
-                    out.push("***")
-                    emitted_to = active_end
-                    active_start = i
-                    active_end = match_end
-                }
-            } else {
-                active = true
-                active_start = i
-                active_end = match_end
-            }
-        }
-        i += 1u64
-    }
-    if active {
-        if active_start > emitted_to { out.push(line[emitted_to..active_start].clone()) }
-        out.push("***")
-        emitted_to = active_end
-    }
-    if emitted_to < line.len() { out.push(line[emitted_to..line.len()].clone()) }
-    out
-}
-
 /// Truncates to at most `max_bytes` bytes without splitting a UTF-8 code point: walks back
 /// from the cut over continuation bytes (10xxxxxx) to the code point's leading byte and cuts
 /// before that code point. Never traps on valid UTF-8 input.
@@ -445,27 +384,25 @@ pub fn truncate_utf8_bytes(text: str, max_bytes: u64) -> str {
     text[0u64..cut].clone()
 }
 
+/// Scrubs the lines as one stream (see `mill.log_scrub`), then bounds the result. Redaction
+/// runs before truncation and the line cap, so a cut never exposes part of a secret.
 pub fn scrub_log_lines(logs: Vec<str>, values: Vec<mill.env.SecretValue>) -> Vec<str> {
+    let secrets: Vec<str> = Vec.new<str>()
+    for i: u64 in 0u64..values.len() { secrets.push(values[i].value.clone()) }
+    let cleaned: Vec<str> = mill.log_scrub.redact_chunks(logs, secrets)
     let out: Vec<str> = Vec.new<str>()
-    for line in logs {
-        let cleaned: str = redact_overlaps(line, values)
-        // Scrub the full line before truncating so a secret crossing the cut is replaced
-        // completely; truncate only afterwards at a UTF-8 character boundary.
-        let bounded: str = truncate_utf8_bytes(cleaned, MAX_LOG_BYTES)
-        if out.len() < MAX_LOG_LINES { out.push(move bounded) }
+    for line in cleaned {
+        if out.len() >= MAX_LOG_LINES { break }
+        out.push(truncate_utf8_bytes(line, MAX_LOG_BYTES))
     }
     out
 }
+
+// Raw log lines are collected across steps and scrubbed once, so a secret split between two
+// steps' output is still found.
 priv fn append_logs(acc: Vec<str>, more: Vec<str>) -> Vec<str> {
-    let out: Vec<str> = Vec.new<str>()
-    for line in acc {
-        if out.len() >= MAX_LOG_LINES { break }
-        out.push(line.clone())
-    }
-    for line in more {
-        if out.len() >= MAX_LOG_LINES { break }
-        out.push(line.clone())
-    }
+    let out: Vec<str> = acc.clone()
+    for line in more { out.push(line.clone()) }
     out
 }
 
@@ -537,10 +474,36 @@ priv fn timed_out<R: Runtime>(mut runtime: R, plan: EnvPlan, life: mill.env.Life
     failed(mut runtime, plan, life, action, failing, logs)
 }
 
+priv fn scrubbed(outcome: RunOutcome, values: Vec<mill.env.SecretValue>) -> RunOutcome {
+    match outcome {
+        RunOutcome.Ready { info } => RunOutcome.Ready { info: ReadyInfo {
+            job_id: info.job_id.clone(), attempt: info.attempt,
+            masked_env: info.masked_env.clone(),
+            logs: scrub_log_lines(info.logs.clone(), values),
+            cache_key: info.cache_key.clone(), cache_seeded: info.cache_seeded,
+            lifecycle: info.lifecycle,
+        } },
+        RunOutcome.EnvironmentFailed { failing_step_class, logs, lifecycle } =>
+            RunOutcome.EnvironmentFailed {
+                failing_step_class: failing_step_class.clone(),
+                logs: scrub_log_lines(logs.clone(), values), lifecycle: lifecycle,
+            },
+        RunOutcome.Cancelled { logs, lifecycle } => RunOutcome.Cancelled {
+            logs: scrub_log_lines(logs.clone(), values), lifecycle: lifecycle,
+        },
+    }
+}
+
 /// Drives one environment lifecycle. Failure or cancellation cleans up exactly once; success
 /// returns `Ready` with the workspace left alive for the stage (`cleanup_after_ready` tears it
 /// down exactly once). Cache seeding happens only after a trusted profile becomes fully ready.
 pub fn run_environment<R: Runtime>(mut runtime: R, plan: EnvPlan,
+    values: Vec<mill.env.SecretValue>) -> RunOutcome {
+    scrubbed(run_steps(mut runtime, plan, values.clone()), values)
+}
+
+/// `run_environment` with unscrubbed logs; every caller must pass the outcome to `scrubbed`.
+priv fn run_steps<R: Runtime>(mut runtime: R, plan: EnvPlan,
     values: Vec<mill.env.SecretValue>) -> RunOutcome {
     let life: mill.env.Lifecycle = mill.env.new_lifecycle()
     let logs: Vec<str> = Vec.new<str>()
@@ -568,7 +531,7 @@ pub fn run_environment<R: Runtime>(mut runtime: R, plan: EnvPlan,
         profile_source: plan.profile_source.clone(), trusted: plan.trusted,
         env: injected.clone(),
     })
-    logs = append_logs(logs, scrub_log_lines(ws.logs.clone(), values.clone()))
+    logs = append_logs(logs, ws.logs.clone())
     match ws.outcome {
         StepOutcome.Ok => (),
         StepOutcome.Failed => {
@@ -584,7 +547,7 @@ pub fn run_environment<R: Runtime>(mut runtime: R, plan: EnvPlan,
         job_id: plan.job_id.clone(), attempt: plan.attempt,
         steps: plan.profile.prepare.clone(), env: injected.clone(),
     })
-    logs = append_logs(logs, scrub_log_lines(prep.logs.clone(), values.clone()))
+    logs = append_logs(logs, prep.logs.clone())
     match prep.outcome {
         StepOutcome.Ok => {
             match mill.env.advance(life, mill.env.LifecycleAction.PrepareOk) {
@@ -606,7 +569,7 @@ pub fn run_environment<R: Runtime>(mut runtime: R, plan: EnvPlan,
         services: plan.profile.services.clone(), commands: plan.profile.start.clone(),
         env: injected.clone(),
     })
-    logs = append_logs(logs, scrub_log_lines(started.logs.clone(), values.clone()))
+    logs = append_logs(logs, started.logs.clone())
     match started.outcome {
         StepOutcome.Ok => {
             match mill.env.advance(life, mill.env.LifecycleAction.StartOk) {
@@ -637,7 +600,7 @@ pub fn run_environment<R: Runtime>(mut runtime: R, plan: EnvPlan,
         job_id: plan.job_id.clone(), attempt: plan.attempt,
         healthcheck: plan.profile.healthcheck.clone(), env: injected.clone(),
     })
-    logs = append_logs(logs, scrub_log_lines(health.logs.clone(), values.clone()))
+    logs = append_logs(logs, health.logs.clone())
     match health.outcome {
         StepOutcome.Ok => {
             match mill.env.advance(life, mill.env.LifecycleAction.HealthcheckOk) {
@@ -689,31 +652,31 @@ pub fn cleanup_after_ready<R: Runtime>(mut runtime: R, job_id: str, attempt: u64
 /// exec before cleaning up exactly once. Used to verify no model/stage call happens on failure.
 pub fn run_with_stage<R: Runtime>(mut runtime: R, plan: EnvPlan,
     values: Vec<mill.env.SecretValue>) -> RunOutcome {
-    let outcome: RunOutcome = run_environment(mut runtime, plan.clone(), values.clone())
-    match outcome {
+    let outcome: RunOutcome = run_steps(mut runtime, plan.clone(), values.clone())
+    let finished: RunOutcome = match outcome {
         RunOutcome.Ready { info } => {
             if !mill.env.model_call_allowed(info.lifecycle) {
-                return RunOutcome.EnvironmentFailed {
+                return scrubbed(RunOutcome.EnvironmentFailed {
                     failing_step_class: "lifecycle",
                     logs: info.logs.clone(),
                     lifecycle: info.lifecycle,
-                }
+                }, values)
             }
             let injected_opt: Option<Vec<mill.env.ResolvedEntry>> =
                 mill.env.inject_resolved(plan.resolved.clone(), values.clone())
             let .Some { value: injected } = injected_opt else {
                 let cleaned: mill.env.Lifecycle = cleanup_after(
                     mut runtime, plan.job_id.clone(), plan.attempt, info.lifecycle, "secret_injection")
-                return RunOutcome.EnvironmentFailed {
+                return scrubbed(RunOutcome.EnvironmentFailed {
                     failing_step_class: "secret_injection",
                     logs: info.logs.clone(), lifecycle: cleaned,
-                }
+                }, values)
             }
             let exec_res: StepResult = runtime.exec(ExecRequest {
                 job_id: plan.job_id.clone(), attempt: plan.attempt,
                 command: "stage", env: injected,
             })
-            let logs: Vec<str> = append_logs(info.logs.clone(), scrub_log_lines(exec_res.logs.clone(), values.clone()))
+            let logs: Vec<str> = append_logs(info.logs.clone(), exec_res.logs.clone())
             let cleaned: mill.env.Lifecycle = match cleanup_after_ready(
                 mut runtime, plan.job_id.clone(), plan.attempt, info.lifecycle) {
                 Option.Some { value: v } => v,
@@ -734,6 +697,7 @@ pub fn run_with_stage<R: Runtime>(mut runtime: R, plan: EnvPlan,
         }
         other => other,
     }
+    scrubbed(finished, values)
 }
 
 // ---------------------------------------------------------------------------

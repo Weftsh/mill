@@ -116,10 +116,10 @@ contract while removing the duplicate permission/JSON implementation.
 
 ## Verification
 
-`BLOOD_NO_VERDICT_CACHE=1 ./scripts/gates.sh` passes with 431 Blood tests total (384
+`BLOOD_NO_VERDICT_CACHE=1 ./scripts/gates.sh` passes with 439 Blood tests total (402
 main-module including 14 `mill.github_app_manifest` tests, 20 onboarding registry/credential
 tests and 5 `mill.worker_job` tests, 27 broker, 10 console), rule checker 85 self-tests and merge guard 116 tests.
-Manifest consolidation adds no new test blocks (431 total on branch after env-runner slice; consolidation itself added no new test blocks), keeps the exact
+Manifest consolidation adds no new test blocks (439 total on branch after env-runner slice; consolidation itself added no new test blocks), keeps the exact
 onboarding route output covered by `src/github_apps_verify.blood` and
 `scripts/testing/postgres_github_apps.py` (71 checks), and required no migration,
 dependency, route or protected gate/script change. The 14 tests cover role permission/event matrices;

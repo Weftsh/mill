@@ -753,3 +753,35 @@ test "log scrubber truncates safely at UTF-8 character boundaries and never leak
     assert out_ascii[0u64] == ascii512 && out_ascii[0u64].len() == 512u64
     assert out_ascii[1u64] == ascii512 && out_ascii[1u64].len() == 512u64
 }
+
+test "a secret split between two steps' output, or between healthcheck and stage, is redacted" {
+    let value: mill.env.SecretValue = mill.env.SecretValue {
+        name: "secret-ref://workspace/split",
+        value: "fakeAA\nfakeBB\n",
+    }
+    let rt: FakeRuntime = fake_runtime_new()
+    rt.direct_logs = ["fakeBB", "fakeAA"].to_vec()
+    match run_with_stage(mut rt, literal_plan(true, "default_branch"), [value].to_vec()) {
+        RunOutcome.Ready { info } => {
+            // Five steps (workspace, prepare, start, healthcheck, exec), two lines each.
+            assert info.logs.len() == 10u64
+            assert info.logs[0u64] == "fakeBB" && info.logs[9u64] == "fakeAA"
+            for i: u64 in 1u64..9u64 { assert info.logs[i] == "***" }
+        }
+        _ => assert false,
+    }
+}
+
+test "scrubbed logs are bounded after redaction and withheld when too large to scan" {
+    let value: mill.env.SecretValue = mill.env.SecretValue {
+        name: "secret-ref://workspace/cap",
+        value: "fake-line-cap-part-one\nfake-line-cap-part-two",
+    }
+    let logs: Vec<str> = Vec.filled<str>(MAX_LOG_LINES - 1u64, "ok")
+    logs.push("fake-line-cap-part-one")
+    logs.push("fake-line-cap-part-two")
+    let out: Vec<str> = scrub_log_lines(logs, [value.clone()].to_vec())
+    assert out.len() == MAX_LOG_LINES && out[MAX_LOG_LINES - 1u64] == "***"
+    let huge: Vec<str> = Vec.filled<str>(mill.log_scrub.MAX_CHUNKS + 1u64, "ok")
+    assert scrub_log_lines(huge, [value].to_vec()) == [mill.log_scrub.WITHHELD].to_vec()
+}
