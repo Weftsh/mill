@@ -66,6 +66,7 @@ MARKER_CHECKOUT_SESSION = "cs_ui_success_marker_never_render"
 UI_WS_NAME = "UI <script>alert(\"ws\")</script> & \"quoted\""
 UI_CONTROL_CHARS = ("\u061c", "\u2028", "\u2029", "\u202e", "\u200b", "\u2066", "\u2069", "\u00ad")
 UI_PROJECT_NAME = "<script>alert('proj')</script>" + "".join(UI_CONTROL_CHARS) + "end"
+UI_BUDGET_PROJECT_ID = "<script>alert('budget')</script>" + "".join(UI_CONTROL_CHARS) + "end"
 UI_SERVER_NAME = "<img src=x onerror=alert(1)>"
 UI_JOB_STAGE = "<script>alert('stage')</script>"
 UI_JOB_KEY = "Weftsh/webui:issue:42:<script>alert('key')</script>:web"
@@ -328,7 +329,7 @@ def main() -> int:
         CLIENT_SECRET, SESSION_SECRET, HOOK_TOKEN,
         MARKER_SETTINGS, MARKER_PROJECT_CREDS, MARKER_REPO_META, MARKER_SERVER_META,
         MARKER_STRIPE_CUSTOMER, MARKER_STRIPE_SUBSCRIPTION, MARKER_CHECKOUT_SESSION,
-        UI_WS_NAME, UI_PROJECT_NAME, UI_SERVER_NAME, UI_JOB_STAGE, UI_JOB_KEY,
+        UI_WS_NAME, UI_PROJECT_NAME, UI_BUDGET_PROJECT_ID, UI_SERVER_NAME, UI_JOB_STAGE, UI_JOB_KEY,
     ])
 
     now_utc = datetime.now(timezone.utc)
@@ -634,6 +635,37 @@ INSERT INTO workspace_billing (workspace_id, stripe_customer_id, stripe_subscrip
      'active', '2027-01-30 00:00:00+00', false, 1);
 """
         psql.run(ui_seed_sql)
+        budget_seed_sql = f"""
+INSERT INTO project (id, workspace_id, name, timezone, model_credential_refs, created_at, updated_at) VALUES
+    ({sql_literal(UI_BUDGET_PROJECT_ID)}, 'ws_console_web', 'Budget Hostile Project', 'UTC',
+     '{{"fixture":"{MARKER_PROJECT_CREDS}"}}'::jsonb,
+     '2026-12-01 00:00:00+00', '2026-12-01 00:00:00+00');
+INSERT INTO budget_period (workspace_id, project_id, window_kind, period_start,
+    soft_cap_micro_usd, hard_cap_micro_usd, reserved_micro_usd, spent_micro_usd,
+    overrun_micro_usd, has_estimated, hard_stop, gate, created_at, updated_at) VALUES
+    ('ws_console_a', 'proj_a1', 'daily', '2026-12-21'::date, 1000000, 2000000, 50000,
+     100000, 0, true, false, 'clear', '2026-12-21 09:00:00+00'::timestamptz,
+     '2026-12-21 10:00:00+00'::timestamptz),
+    ('ws_console_a', 'proj_a1', 'monthly', '2026-12-01'::date, NULL, NULL,
+     9007199254740993, 9223372036854775807, 1, false, true, 'paused',
+     '2026-12-01 00:00:00+00'::timestamptz, '2026-12-21 10:05:00+00'::timestamptz),
+    ('ws_console_a', 'proj_a2', 'daily', '2026-12-20'::date, NULL, NULL, 10, 42, 2,
+     false, false, 'acked', '2026-12-20 00:00:00+00'::timestamptz,
+     '2026-12-20 11:00:00+00'::timestamptz),
+    ('ws_console_a', 'proj_a2', 'monthly', '2026-12-01'::date, 3000000, NULL, 0, 3000000, 5,
+     true, false, 'clear', '2026-12-01 00:00:00+00'::timestamptz,
+     '2026-12-21 08:00:00+00'::timestamptz),
+    ('ws_console_b', 'proj_b1', 'daily', '2026-12-21'::date, 2000000, 4000000, 1000, 2000, 0,
+     false, false, 'clear', '2026-12-21 00:00:00+00'::timestamptz,
+     '2026-12-21 09:30:00+00'::timestamptz),
+    ('ws_console_web', 'proj_web', 'monthly', '2026-12-01'::date, 1000000000, 2000000000,
+     250000, 750000, 50000, true, true, 'paused', '2026-12-01 00:00:00+00'::timestamptz,
+     '2026-12-21 12:00:00+00'::timestamptz),
+    ('ws_console_web', {sql_literal(UI_BUDGET_PROJECT_ID)}, 'daily', '2026-12-21'::date,
+     NULL, NULL, 0, 0, 0, false, false, 'clear', '2026-12-21 00:00:00+00'::timestamptz,
+     '2026-12-21 12:30:00+00'::timestamptz);
+"""
+        psql.run(budget_seed_sql)
 
         def record(ok: bool, name: str) -> None:
             nonlocal passed, failed
@@ -668,6 +700,7 @@ INSERT INTO workspace_billing (workspace_id, stripe_customer_id, stripe_subscrip
             f"/api/workspaces/{ws_a}/servers",
             f"/api/workspaces/{ws_a}/usage",
             f"/api/workspaces/{ws_a}/overview",
+            f"/api/workspaces/{ws_a}/budgets",
         ]
 
         def get_json(path: str, token: str | None, expected: int = 200) -> tuple[int, dict[str, str], Any, bytes]:
@@ -714,11 +747,11 @@ INSERT INTO workspace_billing (workspace_id, stripe_customer_id, stripe_subscrip
             if status != 200 or headers.get("cache-control") != "no-store" \
                     or headers.get("x-content-type-options") != "nosniff":
                 all_member_ok = False
-        record(all_member_ok, "workspace member can read projects/jobs/servers/usage/overview with no-store/nosniff")
+        record(all_member_ok, "workspace member can read projects/jobs/servers/usage/overview/budgets with no-store/nosniff")
 
         # Non-member/unknown workspace -> non-enumerating 404.
         nonmember_ok = True
-        for suffix in ("projects", "jobs", "servers", "usage", "overview"):
+        for suffix in ("projects", "jobs", "servers", "usage", "overview", "budgets"):
             status, headers, body, raw = get_json(f"/api/workspaces/{ws_a}/{suffix}", token_b)
             if status != 404 or body != {"error": "not_found"} \
                     or headers.get("cache-control") != "no-store" \
@@ -762,6 +795,11 @@ INSERT INTO workspace_billing (workspace_id, stripe_customer_id, stripe_subscrip
             f"/api/workspaces/{ws_a}/usage?from=2026-12-20&from=2026-12-20",
             f"/api/workspaces/{ws_a}/usage?state=queued",
             f"/api/workspaces/{ws_a}/usage?project_id=proj_a1&unknown=1",
+            f"/api/workspaces/{ws_a}/budgets?project_id=",
+            f"/api/workspaces/{ws_a}/budgets?project_id=proj_a1&project_id=proj_a2",
+            f"/api/workspaces/{ws_a}/budgets?unknown=1",
+            f"/api/workspaces/{ws_a}/budgets?limit=1",
+            f"/api/workspaces/{ws_a}/budgets?project_id=bad%0Aid",
         ]
         bad_ok = True
         for path in bad_queries:
@@ -778,7 +816,7 @@ INSERT INTO workspace_billing (workspace_id, stripe_customer_id, stripe_subscrip
         )
 
         # Cross-tenant project filters fail closed 404 with no leak.
-        for suffix in ("jobs", "usage"):
+        for suffix in ("jobs", "usage", "budgets"):
             status, headers, body, raw = get_json(
                 f"/api/workspaces/{ws_a}/{suffix}?project_id=proj_b1", token_owner,
             )
@@ -1236,6 +1274,125 @@ INSERT INTO workspace_billing (workspace_id, stripe_customer_id, stripe_subscrip
             "overview for workspace B contains only B counts/usage",
         )
 
+        # Budget-state metadata read API: explicit allowlist, exact integer decimal strings,
+        # deterministic order, caps/uncapped, gate/hard_stop/estimated flags and tenant scope.
+        budget_keys = {
+            "workspace_id", "project_id", "window_kind", "period_start",
+            "soft_cap_micro_usd", "hard_cap_micro_usd", "reserved_micro_usd",
+            "spent_micro_usd", "overrun_micro_usd", "has_estimated", "hard_stop",
+            "gate", "updated_at",
+        }
+        budget_money_keys = (
+            "soft_cap_micro_usd", "hard_cap_micro_usd", "reserved_micro_usd",
+            "spent_micro_usd", "overrun_micro_usd",
+        )
+        expected_a_budgets = [
+            {
+                "workspace_id": ws_a, "project_id": "proj_a1", "window_kind": "daily",
+                "period_start": "2026-12-21", "soft_cap_micro_usd": "1000000",
+                "hard_cap_micro_usd": "2000000", "reserved_micro_usd": "50000",
+                "spent_micro_usd": "100000", "overrun_micro_usd": "0",
+                "has_estimated": True, "hard_stop": False, "gate": "clear",
+                "updated_at": "2026-12-21 10:00:00+00",
+            },
+            {
+                "workspace_id": ws_a, "project_id": "proj_a1", "window_kind": "monthly",
+                "period_start": "2026-12-01", "soft_cap_micro_usd": None,
+                "hard_cap_micro_usd": None, "reserved_micro_usd": "9007199254740993",
+                "spent_micro_usd": "9223372036854775807", "overrun_micro_usd": "1",
+                "has_estimated": False, "hard_stop": True, "gate": "paused",
+                "updated_at": "2026-12-21 10:05:00+00",
+            },
+            {
+                "workspace_id": ws_a, "project_id": "proj_a2", "window_kind": "daily",
+                "period_start": "2026-12-20", "soft_cap_micro_usd": None,
+                "hard_cap_micro_usd": None, "reserved_micro_usd": "10",
+                "spent_micro_usd": "42", "overrun_micro_usd": "2",
+                "has_estimated": False, "hard_stop": False, "gate": "acked",
+                "updated_at": "2026-12-20 11:00:00+00",
+            },
+            {
+                "workspace_id": ws_a, "project_id": "proj_a2", "window_kind": "monthly",
+                "period_start": "2026-12-01", "soft_cap_micro_usd": "3000000",
+                "hard_cap_micro_usd": None, "reserved_micro_usd": "0",
+                "spent_micro_usd": "3000000", "overrun_micro_usd": "5",
+                "has_estimated": True, "hard_stop": False, "gate": "clear",
+                "updated_at": "2026-12-21 08:00:00+00",
+            },
+        ]
+        status, headers, body, raw = get_json(f"/api/workspaces/{ws_a}/budgets", token_owner)
+        record(
+            status == 200 and headers.get("cache-control") == "no-store"
+            and headers.get("x-content-type-options") == "nosniff"
+            and isinstance(body, dict)
+            and set(body.keys()) == {"workspace_id", "project_id", "budgets"}
+            and body["workspace_id"] == ws_a and body["project_id"] is None
+            and body["budgets"] == expected_a_budgets
+            and all(set(row.keys()) == budget_keys for row in body["budgets"])
+            and all(
+                row[key] is None or (isinstance(row[key], str) and row[key].isdigit())
+                for row in body["budgets"] for key in budget_money_keys
+            )
+            and assert_forbidden_keys(body)
+            and b"\"spent_micro_usd\":\"9223372036854775807\"" in raw
+            and b"\"reserved_micro_usd\":\"9007199254740993\"" in raw
+            and b"created_at" not in raw and b"budget_reservation" not in raw
+            and all(marker.encode() not in raw for marker in (
+                MARKER_SETTINGS, MARKER_PROJECT_CREDS, MARKER_REPO_META, MARKER_SERVER_META,
+            )),
+            "budgets response is ordered metadata-only allowlist with exact strings, caps and flags",
+        )
+        budget_bad_queries = [
+            f"/api/workspaces/{ws_a}/budgets?project_id=",
+            f"/api/workspaces/{ws_a}/budgets?project_id=proj_a1&project_id=proj_a2",
+            f"/api/workspaces/{ws_a}/budgets?unknown=1",
+            f"/api/workspaces/{ws_a}/budgets?limit=1",
+            f"/api/workspaces/{ws_a}/budgets?project_id=bad%0Aid",
+            f"/api/workspaces/{ws_a}/budgets?project_id=%ff",
+        ]
+        budget_strict_ok = True
+        for path in budget_bad_queries:
+            status, headers, body, raw = get_json(path, token_owner)
+            if (
+                status != 400 or body != {"error": "bad_request"}
+                or headers.get("cache-control") != "no-store"
+                or headers.get("x-content-type-options") != "nosniff"
+                or b"proj_" in raw or b"9223372036854775807" in raw
+            ):
+                budget_strict_ok = False
+        record(budget_strict_ok, "budgets API rejects unknown/duplicate/empty/malformed query parameters with strict 400")
+        status, headers, body, raw = get_json(
+            f"/api/workspaces/{ws_a}/budgets?project_id=proj_a1", token_owner,
+        )
+        record(
+            status == 200 and headers.get("cache-control") == "no-store"
+            and headers.get("x-content-type-options") == "nosniff"
+            and isinstance(body, dict) and body.get("project_id") == "proj_a1"
+            and body.get("budgets") == expected_a_budgets[:2]
+            and all(row["project_id"] == "proj_a1" for row in body.get("budgets", []))
+            and b"proj_a2" not in raw and b"9223372036854775807" in raw
+            and assert_forbidden_keys(body),
+            "budgets project_id filter scopes rows to that workspace project",
+        )
+        expected_b_budgets = [{
+            "workspace_id": ws_b, "project_id": "proj_b1", "window_kind": "daily",
+            "period_start": "2026-12-21", "soft_cap_micro_usd": "2000000",
+            "hard_cap_micro_usd": "4000000", "reserved_micro_usd": "1000",
+            "spent_micro_usd": "2000", "overrun_micro_usd": "0",
+            "has_estimated": False, "hard_stop": False, "gate": "clear",
+            "updated_at": "2026-12-21 09:30:00+00",
+        }]
+        status, headers, body, raw = get_json(f"/api/workspaces/{ws_b}/budgets", token_b)
+        record(
+            status == 200 and headers.get("cache-control") == "no-store"
+            and headers.get("x-content-type-options") == "nosniff"
+            and isinstance(body, dict) and body.get("workspace_id") == ws_b
+            and body.get("project_id") is None and body.get("budgets") == expected_b_budgets
+            and b"ws_console_a" not in raw and b"proj_a1" not in raw
+            and b"9223372036854775807" not in raw and assert_forbidden_keys(body),
+            "budgets for workspace B contain only B rows with exact strings",
+        )
+
         # Hosted multi-tenant HTML console UI checks (ADR-0020): session/redirects,
         # workspace picker/list/create form, metadata pages, owner-only billing controls,
         # fixed landing/error pages, trusted assets/headers, escaping and metadata-only output.
@@ -1314,6 +1471,7 @@ INSERT INTO workspace_billing (workspace_id, stripe_customer_id, stripe_subscrip
             and 'href="/w/ws_console_a/jobs"' in ws_a_html
             and 'href="/w/ws_console_a/servers"' in ws_a_html
             and 'href="/w/ws_console_a/usage"' in ws_a_html
+            and 'href="/w/ws_console_a/budgets"' in ws_a_html
             and 'href="/w/ws_console_a/billing"' in ws_a_html
             and 'id="create-workspace-form"' in ws_a_html
             and 'data-create-workspace' in ws_a_html
@@ -1622,6 +1780,143 @@ INSERT INTO workspace_billing (workspace_id, stripe_customer_id, stripe_subscrip
             "usage page formats large exact micro-USD/token decimals and escapes hostile stage/model",
         )
 
+        # Budgets page: caps/uncapped, exact decimals, labels, filters, escaping, empty state.
+        status, headers, budgets_html, budgets_raw = get_html("/w/ws_console_a/budgets", token=token_member)
+        record(
+            status == 200 and html_headers_ok(headers)
+            and '<h1 class="page-heading">Budgets</h1>' in budgets_html
+            and "data-filter-form" in budgets_html and 'name="project_id"' in budgets_html
+            and 'action="/w/ws_console_a/budgets"' in budgets_html
+            and 'href="/w/ws_console_a/budgets"' in budgets_html
+            and 'data-cap-soft="1000000">$1.000000</td>' in budgets_html
+            and 'data-cap-hard="2000000">$2.000000</td>' in budgets_html
+            and 'data-micro-usd="50000">$0.050000</td>' in budgets_html
+            and 'data-micro-usd="100000">$0.100000 (est)</td>' in budgets_html
+            and 'data-micro-usd="0">$0.000000</td>' in budgets_html
+            and 'data-cap-soft="uncapped">Uncapped</td>' in budgets_html
+            and 'data-cap-hard="uncapped">Uncapped</td>' in budgets_html
+            and 'data-micro-usd="9223372036854775807">$9,223,372,036,854.775807</td>' in budgets_html
+            and 'data-micro-usd="9007199254740993">$9,007,199,254.740993</td>' in budgets_html
+            and '<span class="badge">clear</span>' in budgets_html
+            and '<span class="badge">paused</span>' in budgets_html
+            and '<span class="badge">acked</span>' in budgets_html
+            and '<td>no hard stop</td>' in budgets_html and '<td>hard stop</td>' in budgets_html
+            and "Showing 4 budgets." in budgets_html
+            and all(marker.encode() not in budgets_raw for marker in (
+                MARKER_SETTINGS, MARKER_PROJECT_CREDS, MARKER_REPO_META, MARKER_SERVER_META,
+            ))
+            and b"transcript" not in budgets_raw and b"session_id" not in budgets_raw
+            and b"created_at" not in budgets_raw,
+            "GET /w/{id}/budgets renders caps/uncapped, exact micro-USD, estimates and gate/hard_stop labels",
+        )
+        budget_roles_ok = True
+        for token in (token_owner, token_admin, token_member):
+            st, hd, ht, _ = get_html("/w/ws_console_a/budgets", token=token)
+            if st != 200 or not html_headers_ok(hd) or '<h1 class="page-heading">Budgets</h1>' not in ht:
+                budget_roles_ok = False
+        record(budget_roles_ok, "budgets page is readable by owner, admin and member roles")
+        status, headers, nonmember_budgets, nonmember_budgets_raw = get_html(
+            "/w/ws_console_a/budgets", token=token_b,
+        )
+        status2, _, unknown_budgets, unknown_budgets_raw = get_html(
+            "/w/ws_missing/budgets", token=token_owner,
+        )
+        record(
+            status == 404 and status2 == 404 and html_headers_ok(headers)
+            and nonmember_budgets == unknown_budgets
+            and "<h1>Workspace not found</h1>" in nonmember_budgets
+            and b"proj_a1" not in nonmember_budgets_raw
+            and b"9223372036854775807" not in nonmember_budgets_raw
+            and b"9223372036854775807" not in unknown_budgets_raw,
+            "budgets page non-member and unknown workspace return identical non-enumerating 404 HTML",
+        )
+        status, headers, unauth_budgets, _ = get_html("/w/ws_console_a/budgets")
+        record(
+            status == 401 and html_headers_ok(headers)
+            and "<h1>Sign in required</h1>" in unauth_budgets
+            and "Please sign in to continue." in unauth_budgets
+            and "9223372036854775807" not in unauth_budgets,
+            "budgets page requires a live session (401 HTML)",
+        )
+        status, headers, filtered_budgets, _ = get_html(
+            "/w/ws_console_a/budgets?project_id=proj_a1", token=token_owner,
+        )
+        record(
+            status == 200 and html_headers_ok(headers)
+            and 'value="proj_a1"' in filtered_budgets
+            and 'action="/w/ws_console_a/budgets?project_id=proj_a1"' in filtered_budgets
+            and 'data-micro-usd="100000">$0.100000 (est)</td>' in filtered_budgets
+            and 'data-micro-usd="9223372036854775807">$9,223,372,036,854.775807</td>' in filtered_budgets
+            and "proj_a2" not in filtered_budgets
+            and "Showing 2 budgets." in filtered_budgets,
+            "budgets page reflects project_id filter in form, action and scoped rows",
+        )
+        status, headers, nojs_budgets, _ = get_html(
+            "/w/ws_console_a/budgets?project_id=", token=token_member,
+        )
+        record(
+            status == 200 and html_headers_ok(headers)
+            and nojs_budgets == budgets_html
+            and "<h1>Invalid request</h1>" not in nojs_budgets,
+            "budgets HTML page treats empty no-JS project_id filter as absent",
+        )
+        status_u, _, unknown_budgets_q, _ = get_html(
+            "/w/ws_console_a/budgets?bogus=", token=token_owner,
+        )
+        status_d, _, dup_budgets_q, _ = get_html(
+            "/w/ws_console_a/budgets?project_id=&project_id=proj_a1", token=token_owner,
+        )
+        status_l, _, unsupported_budgets_q, _ = get_html(
+            "/w/ws_console_a/budgets?limit=", token=token_owner,
+        )
+        status_m, _, malformed_budgets_q, _ = get_html(
+            "/w/ws_console_a/budgets?project_id=%ZZ", token=token_owner,
+        )
+        record(
+            status_u == 400 and status_d == 400 and status_l == 400 and status_m == 400
+            and "<h1>Invalid request</h1>" in unknown_budgets_q
+            and "<h1>Invalid request</h1>" in dup_budgets_q
+            and "<h1>Invalid request</h1>" in unsupported_budgets_q
+            and "proj_a1" not in unknown_budgets_q and "proj_a1" not in dup_budgets_q
+            and "proj_a1" not in unsupported_budgets_q and "proj_a1" not in malformed_budgets_q,
+            "budgets HTML page rejects unknown, duplicate, unsupported and malformed filter keys with 400",
+        )
+        status, _, cross_budgets, cross_budgets_raw = get_html(
+            "/w/ws_console_a/budgets?project_id=proj_b1", token=token_owner,
+        )
+        record(
+            status == 404 and "<h1>Workspace not found</h1>" in cross_budgets
+            and "proj_b1" not in cross_budgets
+            and b"proj_b1" not in cross_budgets_raw and b"2000" not in cross_budgets_raw,
+            "budgets page cross-tenant project filter returns 404 without leak",
+        )
+        status, headers, web_budgets_html, web_budgets_raw = get_html(
+            "/w/ws_console_web/budgets", token=token_web,
+        )
+        record(
+            status == 200 and html_headers_ok(headers)
+            and "&lt;script&gt;alert(&quot;ws&quot;)&lt;/script&gt;" in web_budgets_html
+            and "&lt;script&gt;alert(&#39;budget&#39;)&lt;/script&gt;  end" in web_budgets_html
+            and "<script>alert" not in web_budgets_html
+            and UI_BUDGET_PROJECT_ID not in web_budgets_html
+            and not any(ch in web_budgets_html for ch in UI_CONTROL_CHARS)
+            and 'data-cap-soft="1000000000">$1,000.000000</td>' in web_budgets_html
+            and 'data-cap-hard="2000000000">$2,000.000000</td>' in web_budgets_html
+            and 'data-micro-usd="750000">$0.750000 (est)</td>' in web_budgets_html
+            and MARKER_PROJECT_CREDS.encode() not in web_budgets_raw,
+            "budgets page escapes hostile workspace/project metadata and strips bidi/format controls",
+        )
+        status, headers, empty_budgets_html, _ = get_html(
+            "/w/ws_console_locale/budgets", token=token_locale,
+        )
+        record(
+            status == 200 and html_headers_ok(headers)
+            and "No budgets yet." in empty_budgets_html
+            and "Showing 0 budgets." in empty_budgets_html
+            and "<table" not in empty_budgets_html,
+            "budgets page renders empty state when workspace has no budget rows",
+        )
+
         # Billing page: owner buttons vs admin/member, metadata only, missing row.
         status, headers, billing_html, billing_raw = get_html("/w/ws_console_a/billing", token=token_owner)
         record(
@@ -1762,7 +2057,8 @@ INSERT INTO workspace_billing (workspace_id, stripe_customer_id, stripe_subscrip
             all(marker not in js_text and marker not in css_text_s for marker in (
                 MARKER_SETTINGS, MARKER_PROJECT_CREDS, MARKER_REPO_META, MARKER_SERVER_META,
                 MARKER_STRIPE_CUSTOMER, MARKER_STRIPE_SUBSCRIPTION, UI_WS_NAME, UI_PROJECT_NAME,
-                UI_SERVER_NAME, UI_JOB_STAGE, UI_JOB_KEY, token_owner, token_web, SESSION_SECRET,
+                UI_BUDGET_PROJECT_ID, UI_SERVER_NAME, UI_JOB_STAGE, UI_JOB_KEY, token_owner,
+                token_web, SESSION_SECRET,
             )),
             "trusted assets never contain metadata, fixtures, tokens or secrets",
         )
@@ -1773,6 +2069,7 @@ INSERT INTO workspace_billing (workspace_id, stripe_customer_id, stripe_subscrip
             for marker in (
                 MARKER_SETTINGS, MARKER_PROJECT_CREDS, MARKER_REPO_META, MARKER_SERVER_META,
                 MARKER_STRIPE_CUSTOMER, MARKER_STRIPE_SUBSCRIPTION, MARKER_CHECKOUT_SESSION,
+                UI_BUDGET_PROJECT_ID,
                 token_owner, token_admin, token_member, token_b, token_web, SESSION_SECRET,
             ):
                 if marker in page:
@@ -1834,6 +2131,14 @@ INSERT INTO workspace_billing (workspace_id, stripe_customer_id, stripe_subscrip
             and "weft-http route=29 status=200" in log_text
             and "weft-http route=30 status=200" in log_text
             and "weft-http route=31 status=200" in log_text
+            and "weft-http route=32 status=200" in log_text
+            and "weft-http route=32 status=401" in log_text
+            and "weft-http route=32 status=404" in log_text
+            and "weft-http route=32 status=400" in log_text
+            and "weft-http route=33 status=200" in log_text
+            and "weft-http route=33 status=401" in log_text
+            and "weft-http route=33 status=404" in log_text
+            and "weft-http route=33 status=400" in log_text
             and "postgres://" not in log_text
             and "Cookie" not in log_text and "Set-Cookie" not in log_text
             and "Authorization" not in log_text and "Bearer" not in log_text
@@ -1847,7 +2152,8 @@ INSERT INTO workspace_billing (workspace_id, stripe_customer_id, stripe_subscrip
             and all(marker not in log_text for marker in (
                 MARKER_SETTINGS, MARKER_PROJECT_CREDS, MARKER_REPO_META, MARKER_SERVER_META,
                 MARKER_STRIPE_CUSTOMER, MARKER_STRIPE_SUBSCRIPTION, MARKER_CHECKOUT_SESSION,
-                UI_WS_NAME, UI_PROJECT_NAME, UI_SERVER_NAME, UI_JOB_STAGE, UI_JOB_KEY,
+                UI_WS_NAME, UI_PROJECT_NAME, UI_BUDGET_PROJECT_ID, UI_SERVER_NAME, UI_JOB_STAGE,
+                UI_JOB_KEY,
                 "session_id", "?project_id", "?state=", "?limit=", "?from=", "?to=",
             ))
             and all(tok not in log_text for tok in (token_web,))
