@@ -233,6 +233,30 @@ test "manifest generation is deterministic metadata-only JSON for all five roles
         Option.None,
         false,
     ) == Result.Err { error: ManifestError.InvalidRole }
+    for role in roles() {
+        let route_manifest: str = match self_host_manifest_json(
+            role,
+            "https://mill.example.com/github/apps/install/callback",
+            false,
+        ) {
+            Result.Ok { value } => value,
+            Result.Err { error: _ } => {
+                assert false
+                ""
+            }
+        }
+        assert route_manifest.starts_with("{\"name\":\"weft-factory-${role}\",\"url\":\"https://mill.example.com\"")
+        assert route_manifest.contains("\"redirect_url\":\"https://mill.example.com/github/apps/install/callback\"")
+        assert route_manifest.contains("\"setup_url\":\"https://mill.example.com/api/github/apps/install/callback\"")
+        assert route_manifest.contains("\"public\":false,\"default_permissions\":{")
+        assert !route_manifest.contains("\"hook_attributes\"") && !route_manifest.contains("\"default_events\"")
+        assert !route_manifest.lower().contains("secret") && !route_manifest.lower().contains("webhook")
+    }
+    assert self_host_manifest_json("bogus", "https://mill.example.com/cb", false) == Result.Err { error: ManifestError.InvalidRole }
+    assert self_host_manifest_json("build", "http://127.0.0.1:8787/cb", false) == Result.Err { error: ManifestError.InvalidRedirectUrl }
+    assert self_host_manifest_json("build", "http://127.0.0.1:8787/cb", true).is_ok()
+    assert self_host_manifest_json("build", "https://mill.example.com/cb?x=1", false) == Result.Err { error: ManifestError.InvalidRedirectUrl }
+    assert self_host_manifest_json("build", "https://mill.example.com/ghp_placeholder_long", false) == Result.Err { error: ManifestError.SecretLikeInput }
 }
 
 test "manifest JSON escapes quotes/backslashes and rejects control, unicode and length bounds" {

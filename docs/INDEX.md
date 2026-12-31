@@ -79,7 +79,7 @@ Read [`AGENTS.md`](../AGENTS.md) first. Then load only the context packet and ca
 | [`adr/0019-github-app-onboarding-registry.md`](adr/0019-github-app-onboarding-registry.md) | Metadata-only GitHub App onboarding registry, self-host manifests and install state |
 | [`adr/0020-hosted-console-ui.md`](adr/0020-hosted-console-ui.md) | Hosted console UI: Blood server-rendered HTML, metadata pages including budget and updates/releases views (global release metadata + workspace rollout rows), minimal JS action glue, CSP and no Node build chain |
 | [`adr/0021-github-app-credential-boundary.md`](adr/0021-github-app-credential-boundary.md) | Pure GitHub App credential boundary contract, strict KMS/secret-ref grammar, TTL caps, lease/replay binding and signer capability gate |
-| [`adr/0022-github-app-manifest-and-label-mapping.md`](adr/0022-github-app-manifest-and-label-mapping.md) | Pure offline GitHub App manifest/provisioning-conversion and role bot label/trigger helpers (first ADR number not reserved by open branches) |
+| [`adr/0022-github-app-manifest-and-label-mapping.md`](adr/0022-github-app-manifest-and-label-mapping.md) | Pure offline GitHub App manifest/provisioning-conversion and role bot label/trigger helpers; canonical strict self-host manifest generator for the onboarding route (consolidated with `ADR-0019`) |
 | [`adr/0024-worker-job-payload-and-budget-admission.md`](adr/0024-worker-job-payload-and-budget-admission.md) | Worker protocol v2 lease-bound metadata payload and atomic claim budget admission |
 
 ## Invariants and context packets

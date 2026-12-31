@@ -777,6 +777,52 @@ pub fn default_manifest_config(
     })
 }
 
+/// Canonical self-host GitHub App manifest JSON for the onboarding route. Uses the strict
+/// metadata-only manifest validation, role naming, least-privilege permission matrix and JSON
+/// escaping above, and preserves the route's exact shape: `name`, `url` (redirect origin),
+/// `redirect_url`, `setup_url` (`<origin>/api/github/apps/install/callback`), `public:false` and
+/// `default_permissions`. No hook, webhook, secret or private-key field is ever emitted.
+pub fn self_host_manifest_json(role: str, redirect_url: str, dev_local: bool) -> Result<str, ManifestError> {
+    if secret_like(role.clone()) || secret_like(redirect_url.clone()) {
+        return Result.Err { error: ManifestError.SecretLikeInput }
+    }
+    if !role_ok(role.clone()) {
+        return Result.Err { error: ManifestError.InvalidRole }
+    }
+    if !manifest_url_ok(redirect_url.clone(), dev_local) {
+        return Result.Err { error: ManifestError.InvalidRedirectUrl }
+    }
+    let origin: str = match mill.auth.origin_from_url(redirect_url.clone()) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: ManifestError.InvalidRedirectUrl },
+    }
+    let setup_url: str = "${origin}/api/github/apps/install/callback"
+    if !manifest_url_ok(setup_url.clone(), dev_local) {
+        return Result.Err { error: ManifestError.InvalidSetupUrl }
+    }
+    let name: str = match default_role_name(role.clone()) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: ManifestError.InvalidRole },
+    }
+    let perms: str = match role_permissions_json(role) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: ManifestError.InvalidRole },
+    }
+    let out: str = "{"
+    out.push("\"name\":")
+    out.push(json_escape(name))
+    out.push(",\"url\":")
+    out.push(json_escape(origin))
+    out.push(",\"redirect_url\":")
+    out.push(json_escape(redirect_url))
+    out.push(",\"setup_url\":")
+    out.push(json_escape(setup_url))
+    out.push(",\"public\":false,\"default_permissions\":")
+    out.push(perms)
+    out.push("}")
+    Result.Ok { value: out }
+}
+
 /// Deterministic metadata-only GitHub App Manifest JSON per role. Hook attributes are always
 /// inactive (`active:false`) and carry only an optional URL; no webhook secret field exists.
 pub fn manifest_json(cfg: ManifestConfig) -> Result<str, ManifestError> {
