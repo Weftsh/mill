@@ -131,12 +131,12 @@ stored, returned or logged in the control plane.
 
 ## Verification
 
-Offline Blood tests (`./scripts/gates.sh`, 370 tests total): `src/github_apps_verify.blood` 4
+Offline Blood tests (`./scripts/gates.sh`, 377 tests total): `src/github_apps_verify.blood` 4
 tests (hosted env config/IDs/slugs/refs/URL rules, install state digest/cookie/URL/callback
 strict query parsing, deterministic per-role manifests with no secret fields, strict
 registration body allowlist and metadata views) and `src/github_apps_store_verify.blood` 2 tests
 (parameterized workspace-scoped metadata-only SQL and transactional lock/consume/conflict
-ordering). `src/http_service_verify.blood` route table updated to 39 routes. Schema harness
+ordering). `src/http_service_verify.blood` route table updated to 41 routes. Schema harness
 `scripts/testing/postgres_schema.py` applies `0001`-`0008` and passes 25 checks (32 tables,
 370 required columns, pending/active semantics, strict ref backstop, unique workspace/app id,
 unique active installation and cascades). `scripts/testing/postgres_github_apps.py` creates a

@@ -156,18 +156,18 @@ adapter, credential broker or environment profile runner.
 
 ## Verification
 
-Offline Blood tests (`./scripts/gates.sh`, 370 tests total including console/budget, GitHub App manifest/onboarding/credential and worker job payload tests): `src/worker_verify.blood` 5,
-`src/worker_job_verify.blood` 4 (v2 payload/ref/chain/disposition in `ADR-0024`),
+Offline Blood tests (`./scripts/gates.sh`, 397 tests total including console/budget, GitHub App manifest/onboarding/credential and worker job payload tests): `src/worker_verify.blood` 6,
+`src/worker_job_verify.blood` 5 (v2 payload/ref/chain/disposition in `ADR-0024`),
 `src/worker_store_verify.blood` 2, `src/worker_gateway_verify.blood` 3,
-`src/worker_shim_verify.blood` 6, `src/worker_it_verify.blood` 1 cover strict protocol parsing,
+`src/worker_shim_verify.blood` 8, `src/worker_it_verify.blood` 1 cover strict protocol parsing,
 digest/domain separation, config fail-closed/loopback rules, session lease phases/claim
 eligibility/deadline/reconnect, pending completion preservation and idempotent retry across
 `store_unavailable` reconnect, bounded WebSocket codec (masking, fragmentation, UTF-8,
 oversize/close codes), SpyRuntime prepare/start ordering and SQL scoping/locking. No new
 `.Proved` model is claimed (contract tests only). Live Postgres + WebSocket integration:
-`scripts/testing/postgres_worker.py` creates a temp schema applying all sorted migrations (`0001`-`0008`, including `0007_github_apps.sql` and `0008_worker_job_payload.sql`), builds and
+`scripts/testing/postgres_worker.py` creates a temp schema applying all sorted migrations (`0001`-`0009`, including `0007_github_apps.sql`, `0008_worker_job_payload.sql` and `0009_environment_profile_metadata.sql`), builds and
 runs the gateway/shim/sweep driver on loopback with placeholder test-only HMAC digests, and
-passes 133 checks (v1 100 plus the ADR-0024 v2 payload/budget checks) covering handshake/auth missing/malformed/wrong/revoked/unknown generic/no
+passes 150 checks (v1 100 plus the ADR-0024 v2 payload/budget checks) covering handshake/auth missing/malformed/wrong/revoked/unknown generic/no
 leak, 101 accept-key, hello epoch/capacity/status/capabilities replacement/unsupported
 runtime/duplicate capability rejection, heartbeat freshness/revocation, claim
 priority/hold/weight/free-slot/provider+model capability filters, two-worker
@@ -177,8 +177,7 @@ worker/superseded-connection fencing, exact slot accounting, due expiry
 requeue-once/timed_out/slot release/no double decrement, reconnect resume/lost/old-epoch
 fence, hello/idle timeout closing silent connections and same-server supersede freeing cap,
 live shim TCP-drop resume/restart/complete + next-job claim with one prepare/start per
-connection segment (lost `lease_started` prepare/start=2/1, second drop before `lease_acked`
-prepare/start=2/2; at most one server `lease_start` per attempt), injected one-shot Postgres
+connection segment (resumed running skips re-prepare; lost `lease_started` prepare/start=1/1, second drop before `lease_acked` prepare/start=1/2; at most one server `lease_start` per attempt; environment prepare/services/healthcheck runs before `lease_start` and env failure/timeout/cancel completes without start), injected one-shot Postgres
 faults returning `store_unavailable` on `lease_ack`/`lease_start`/`lease_complete`/`lease_renew`
 with real shim reconnect/reconcile (pending completion resent without re-prepare/re-run, no
 slot leak, next job claimed), aborted pre-101 handshake slot reaping, expiry-vs-complete lock-order concurrency with separate processes, shim e2e with credential
