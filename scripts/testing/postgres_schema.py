@@ -63,9 +63,14 @@ REQUIRED_TABLES = {
     "workspace_member",
     "github_role_app",
     "github_app_install_state",
+    "github_app_grant_issue",
 }
 
 REQUIRED_COLUMNS = {
+    "github_app_grant_issue": {
+        "workspace_id", "project_id", "job_id", "lease_id", "attempt", "server_id", "worker_id",
+        "role", "app_id", "installation_id", "repo_full_name", "permissions", "issued_at", "expires_at",
+    },
     "workspace": {
         "id", "name", "slug", "plan", "review_token_configured", "review_token_ref",
         "qa_token_configured", "qa_token_ref", "build_token_configured", "build_token_ref",
@@ -1593,6 +1598,32 @@ INSERT INTO lease (
         return "one active lease per job; expiry check enforced"
 
     checks.record("lease uniqueness and validity constraints", lease_constraints)
+
+    def grant_issue_constraints() -> str:
+        def insert(job: str, lease: str, lifetime: str, role: str = "build") -> str:
+            return (
+                "INSERT INTO github_app_grant_issue (workspace_id, project_id, job_id, lease_id, attempt, "
+                "server_id, worker_id, role, app_id, installation_id, repo_full_name, permissions, issued_at, "
+                f"expires_at) VALUES ('ws_test', 'proj_test', '{job}', {lease}, 2, 'srv_test', 'worker-2', "
+                f"'{role}', 1, 2, 'Weftsh/mill', 'metadata:read', now(), now() + interval '{lifetime}')"
+            )
+
+        lease_id = psql.scalar("SELECT id FROM lease WHERE job_id = 'job_2' AND state = 'active';")
+        for statement, violation, message in (
+            (insert("job_2", lease_id, "61 minutes"), "check_violation", "ceiling above one hour was accepted"),
+            (insert("job_2", lease_id, "0 seconds"), "check_violation", "empty grant lifetime was accepted"),
+            (insert("job_2", lease_id, "5 minutes", "admin"), "check_violation", "unknown role was accepted"),
+            (insert("job_3", lease_id, "5 minutes"), "foreign_key_violation", "lease of another job was accepted"),
+        ):
+            psql.run(expect_failure_block(statement, violation, message))
+        psql.run(insert("job_2", lease_id, "1 hour") + ";")
+        psql.run(expect_failure_block(
+            insert("job_2", lease_id, "5 minutes"), "unique_violation", "second issue for one lease was accepted"
+        ))
+        psql.run("DELETE FROM github_app_grant_issue WHERE workspace_id = 'ws_test';")
+        return "one issue per lease; role, one-hour ceiling and lease/job binding enforced"
+
+    checks.record("lease grant ledger constraints", grant_issue_constraints)
 
     def worker_runtime_constraints() -> str:
         psql.run(

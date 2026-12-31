@@ -116,10 +116,10 @@ contract while removing the duplicate permission/JSON implementation.
 
 ## Verification
 
-`BLOOD_NO_VERDICT_CACHE=1 ./scripts/gates.sh` passes with 421 Blood tests total (384
+`BLOOD_NO_VERDICT_CACHE=1 ./scripts/gates.sh` passes with 439 Blood tests total (402
 main-module including 14 `mill.github_app_manifest` tests, 20 onboarding registry/credential
 tests and 5 `mill.worker_job` tests, 27 broker, 10 console), rule checker 85 self-tests and merge guard 116 tests.
-Manifest consolidation adds no new test blocks (421 total on branch after env-runner slice; consolidation itself added no new test blocks), keeps the exact
+Manifest consolidation adds no new test blocks (439 total on branch after env-runner slice; consolidation itself added no new test blocks), keeps the exact
 onboarding route output covered by `src/github_apps_verify.blood` and
 `scripts/testing/postgres_github_apps.py` (71 checks), and required no migration,
 dependency, route or protected gate/script change. The 14 tests cover role permission/event matrices;
@@ -134,8 +134,8 @@ column mapping/lineage and encoded DTO non-exposure; conversion field/secret rej
 non-human role bot identities; canonical/trigger label set validation; issue/PR numbers and
 trigger role-label consistency; and a hostile-string sweep. Local Postgres suites on the merged
 branch (`origin/main` `0fd0369`, including this helper, console budget-state API/page PR #40,
-owner-approval merge guard PR #38, GitHub App onboarding PR #41 and console releases view PR #43) pass: schema 26, store 46, http 34, budget/usage 23, Stripe 34,
-auth 68, checkout 59, billing portal 63, console_read 189, worker 162 and github_apps 71;
+owner-approval merge guard PR #38, GitHub App onboarding PR #41 and console releases view PR #43) pass: schema 27, store 46, http 34, budget/usage 23, Stripe 34,
+auth 68, checkout 59, billing portal 63, console_read 189, worker 183 and github_apps 71;
 46 routes (41 main + 5 onboarding). This slice itself adds no migration, dependency or protected
 gate/workflow/checker change; the merged onboarding slice includes its own migration and gate
 updates.

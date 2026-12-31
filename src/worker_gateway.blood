@@ -2,7 +2,8 @@
 namespace mill.worker_gateway
 
 // Worker gateway executable (`mill.worker_gateway.main`): loopback HTTP + RFC 6455 WebSocket
-// endpoint for the worker runtime protocol v1 (ADR-0018, TRD-04).
+// endpoint for the worker runtime protocol v1 (ADR-0018, TRD-04), plus the metadata-only
+// `POST /worker/lease-grant` (ADR-0027).
 //
 // It uses `pkg/http` `Exchange` + `serve_exchange_on` for the HTTP listener, `check_head` auth
 // before the upgrade, `Outcome.Upgrade` + `DetachedConn` for the 101 hand-off, and a bounded
@@ -22,6 +23,7 @@ namespace mill.worker_gateway
 
 pub const ROUTE_HEALTH: u32 = 0u32
 pub const ROUTE_WS: u32 = 1u32
+pub const ROUTE_LEASE_GRANT: u32 = 2u32
 pub const MAX_FRAME_BYTES: u64 = 65536u64
 pub const MAX_MESSAGE_BYTES: u64 = 65536u64
 pub const READ_TIMEOUT_MS: u64 = 200u64
@@ -562,11 +564,27 @@ layer GatewayExchange(cfg: mill.worker.GatewayConfig, pool: ConnPool): http.Exch
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/healthz", ROUTE_HEALTH)?
         b.add(http.Method.Get, "/worker/ws", ROUTE_WS, http.RoutePolicy { route_kind: http.RouteKind.Upgrade })?
+        b.add(http.Method.Post, mill.worker_grant.PATH, ROUTE_LEASE_GRANT, http.RoutePolicy {
+            max_body: Option.Some { value: mill.worker_grant.MAX_REQUEST_BYTES },
+        })?
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         if req.route_id() == ROUTE_HEALTH {
             return http.ExchangeHeadVerdict.ProceedNoContinue
+        }
+        if req.route_id() == ROUTE_LEASE_GRANT {
+            // Reject unauthenticated callers before their body is read.
+            let decision: AuthDecision = authenticate_worker(cfg.clone(),
+                req.header("X-Weft-Server-Id"), req.header("Authorization"))
+            match decision {
+                AuthDecision.Authorized { .. } => return http.ExchangeHeadVerdict.Proceed,
+                AuthDecision.MissingAuth | AuthDecision.Forbidden | AuthDecision.StoreUnavailable => {
+                    let response: http.Response = auth_error_response(decision)
+                    std.sys.Stdio.eprintln(mill.worker.gateway_request_log(ROUTE_LEASE_GRANT, response.status))
+                    return http.ExchangeHeadVerdict.Reply(response)
+                }
+            }
         }
         if !websocket_handshake_ok(req) {
             std.sys.Stdio.eprintln(mill.worker.gateway_request_log(req.route_id(), 400u16))
@@ -595,6 +613,12 @@ layer GatewayExchange(cfg: mill.worker.GatewayConfig, pool: ConnPool): http.Exch
         if req.route_id() == ROUTE_HEALTH {
             let response: http.Response = json_response(200u16, health_body())
             std.sys.Stdio.eprintln(mill.worker.gateway_request_log(ROUTE_HEALTH, response.status))
+            return http.Outcome.Reply(response)
+        }
+        if req.route_id() == ROUTE_LEASE_GRANT {
+            let response: http.Response = handle_lease_grant(cfg.clone(), req.header("X-Weft-Server-Id"),
+                req.header("Authorization"), req.body_bytes())
+            std.sys.Stdio.eprintln(mill.worker.gateway_request_log(ROUTE_LEASE_GRANT, response.status))
             return http.Outcome.Reply(response)
         }
         let .Some { value: auth } = conn_pool_take_auth(pool, meta.request_id) else {
@@ -637,6 +661,52 @@ layer GatewayExchange(cfg: mill.worker.GatewayConfig, pool: ConnPool): http.Exch
         }
         conn_pool_push(pool, move job)
         Option.None
+    }
+}
+
+pub fn lease_grant_response(outcome: mill.worker_grant.GrantOutcome) -> http.Response {
+    let status: u16 = mill.worker_grant.outcome_status(outcome.clone())
+    match outcome.clone() {
+        mill.worker_grant.GrantOutcome.Granted { grant } => json_response(status, grant),
+        mill.worker_grant.GrantOutcome.LeaseUnavailable | mill.worker_grant.GrantOutcome.Denied
+        | mill.worker_grant.GrantOutcome.Lapsed =>
+            error_response(status, mill.worker_grant.outcome_error(outcome)),
+    }
+}
+
+/// `POST /worker/lease-grant`: same HMAC auth as the WebSocket handshake (re-checked here to
+/// obtain the tenant), then a metadata-only lease-bound answer. Never returns a credential.
+fn handle_lease_grant(cfg: mill.worker.GatewayConfig, server_header: Option<str>,
+    authorization: Option<str>, body: [u8]) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let decision: AuthDecision = authenticate_worker(cfg.clone(), server_header.clone(), authorization)
+    let workspace_id: str = match decision.clone() {
+        AuthDecision.Authorized { workspace_id } => workspace_id,
+        AuthDecision.MissingAuth | AuthDecision.Forbidden | AuthDecision.StoreUnavailable =>
+            return auth_error_response(decision),
+    }
+    let server_id: str = mill.worker.server_id_header(server_header) ?? ""
+    let .Some { value: req } = mill.worker_grant.parse_request(body) else {
+        return error_response(400u16, "bad_request")
+    }
+    let outcome: Option<mill.worker_grant.GrantOutcome> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url.clone())?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        Option.Some { value: mill.worker_grant_store.lease_grant(mut conn, workspace_id, server_id, req)? }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    match outcome {
+        Option.Some { value } => lease_grant_response(value),
+        Option.None => error_response(503u16, "store_unavailable"),
     }
 }
 

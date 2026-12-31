@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.worker_grant_store
+
+// Transactional facts and replay ledger for lease grant metadata (ADR-0027, migration
+// 0010_worker_grant_issue.sql). Every SQL string is a compile-time constant with positional
+// parameters, scoped by the authenticated workspace_id. Lock order matches the other lease
+// operations: server -> job -> lease; the role-app row is then share-locked. The signing
+// reference is read only to apply the `mill.github_app_credentials` contract and is never
+// stored in the ledger, returned or logged.
+
+pub const SQL_LOCK_GRANT_LEASE: str = "SELECT id::text, floor(extract(epoch FROM expires_at))::bigint::text, (expires_at > clock_timestamp()), (acked_at IS NOT NULL), floor(extract(epoch FROM clock_timestamp()))::bigint::text FROM lease WHERE workspace_id = $1 AND project_id = $2 AND job_id = $3 AND attempt = $4::int AND state = 'active' AND server_id = $5 AND worker_id = $6 FOR UPDATE"
+pub const SQL_GRANT_JOB_FACTS: str = "SELECT j.kind, j.stage, j.head_sha, CASE WHEN j.kind = 'pr' AND j.pr_from_fork_head_sha = j.head_sha THEN j.pr_from_fork END, r.full_name, rem.profile_source, rem.source_commit, rem.trusted, rem.approval_sha FROM job j JOIN repository r ON r.workspace_id = j.workspace_id AND r.id = j.repo_id LEFT JOIN repo_environment_meta rem ON rem.workspace_id = j.workspace_id AND rem.repo_id = j.repo_id WHERE j.workspace_id = $1 AND j.project_id = $2 AND j.id = $3"
+pub const SQL_GRANT_ROLE_APP: str = "SELECT source, app_id::text, installation_id::text, installation_status, signing_key_ref FROM github_role_app WHERE workspace_id = $1 AND role = $2 FOR SHARE"
+pub const SQL_GRANT_LEDGER_SELECT: str = "SELECT role, app_id::text, installation_id::text, repo_full_name, permissions, floor(extract(epoch FROM expires_at))::bigint::text FROM github_app_grant_issue WHERE workspace_id = $1 AND lease_id = $2::bigint"
+pub const SQL_GRANT_LEDGER_INSERT: str = "INSERT INTO github_app_grant_issue (workspace_id, project_id, job_id, lease_id, attempt, server_id, worker_id, role, app_id, installation_id, repo_full_name, permissions, issued_at, expires_at) VALUES ($1, $2, $3, $4::bigint, $5::int, $6, $7, $8, $9::bigint, $10::bigint, $11, $12, to_timestamp($13::bigint), to_timestamp($14::bigint))"
+
+priv fn text_cell(cell: Option<Vec<u8>>) -> Option<str> {
+    match cell {
+        Option.Some { value } => {
+            try {
+                Option.Some { value: std.bytes.to_str(value.view_of())? }
+            } catch {
+                std.Malformed { .. } => Option.None,
+            }
+        }
+        Option.None => Option.None,
+    }
+}
+
+priv fn text_or_empty(cell: Option<Vec<u8>>) -> str {
+    text_cell(cell) ?? ""
+}
+
+priv fn u64_cell(cell: Option<Vec<u8>>) -> Option<u64> {
+    let text: str = text_or_empty(cell)
+    if text.is_empty() { return Option.None }
+    try {
+        Option.Some { value: std.num.parse_u64(text)? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+}
+
+priv fn bool_cell(cell: Option<Vec<u8>>) -> bool {
+    let text: str = text_or_empty(cell)
+    text == "t" || text == "true"
+}
+
+/// Evaluates one request for the authenticated (workspace, server) and records the first issue
+/// for a lease. Every request re-evaluates lease, trust and installation; a replay returns the
+/// stored ceiling unchanged. Refusals write nothing.
+pub fn lease_grant(mut conn: pg.Conn, workspace_id: str, server_id: str,
+    req: mill.worker_grant.GrantRequest) -> mill.worker_grant.GrantOutcome needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !mill.worker.id_ok(workspace_id.clone()) || !mill.worker.id_ok(server_id.clone()) {
+        return mill.worker_grant.GrantOutcome.LeaseUnavailable
+    }
+    let result: Option<mill.worker_grant.GrantOutcome> = conn.tx<Option<mill.worker_grant.GrantOutcome>>(
+        |mut c: pg.Conn| -> Option<mill.worker_grant.GrantOutcome> {
+        let unavailable: Option<mill.worker_grant.GrantOutcome> =
+            Option.Some { value: mill.worker_grant.GrantOutcome.LeaseUnavailable }
+        let server: pg.QueryResult = c.query(mill.worker_store.SQL_LOCK_SERVER, [
+            pg.Param.text(workspace_id.clone()),
+            pg.Param.text(server_id.clone()),
+            pg.Param.text("90"),
+        ], 0u64, pg.PrepareMode.None)?
+        if server.rows.len() == 0u64 { return unavailable }
+        let server_current: bool = !bool_cell(server.rows[0u64][2u64].clone())
+            && u64_cell(server.rows[0u64][4u64].clone()) == Option.Some { value: req.connection_epoch }
+        if !server_current { return unavailable }
+
+        let owned: pg.QueryResult = c.query(mill.worker_store.SQL_LOOKUP_LEASE_PROJECT, [
+            pg.Param.text(workspace_id.clone()),
+            pg.Param.text(server_id.clone()),
+            pg.Param.text(req.worker_id.clone()),
+            pg.Param.text(req.job_id.clone()),
+            pg.Param.text("${req.attempt}"),
+        ], 0u64, pg.PrepareMode.None)?
+        if owned.rows.len() == 0u64 { return unavailable }
+        let project_id: str = text_or_empty(owned.rows[0u64][0u64].clone())
+
+        let job: pg.QueryResult = c.query(mill.store.SQL_SELECT_JOB_STATE, [
+            pg.Param.text(workspace_id.clone()),
+            pg.Param.text(project_id.clone()),
+            pg.Param.text(req.job_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if job.rows.len() == 0u64 { return unavailable }
+        let job_state: str = text_or_empty(job.rows[0u64][0u64].clone())
+
+        let lease: pg.QueryResult = c.query(SQL_LOCK_GRANT_LEASE, [
+            pg.Param.text(workspace_id.clone()),
+            pg.Param.text(project_id.clone()),
+            pg.Param.text(req.job_id.clone()),
+            pg.Param.text("${req.attempt}"),
+            pg.Param.text(server_id.clone()),
+            pg.Param.text(req.worker_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if lease.rows.len() == 0u64 { return unavailable }
+        let .Some { value: lease_id } = u64_cell(lease.rows[0u64][0u64].clone()) else { return unavailable }
+        let .Some { value: lease_expires_at } = u64_cell(lease.rows[0u64][1u64].clone()) else { return unavailable }
+        let .Some { value: now } = u64_cell(lease.rows[0u64][4u64].clone()) else { return unavailable }
+
+        let facts: pg.QueryResult = c.query(SQL_GRANT_JOB_FACTS, [
+            pg.Param.text(workspace_id.clone()),
+            pg.Param.text(project_id.clone()),
+            pg.Param.text(req.job_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if facts.rows.len() == 0u64 { return unavailable }
+        let frow = facts.rows[0u64]
+        let stage: str = text_or_empty(frow[1u64].clone())
+        let repo: str = text_or_empty(frow[4u64].clone())
+        let from_fork: Option<bool> = match text_cell(frow[3u64].clone()) {
+            Option.Some { value: text } => Option.Some { value: text != "f" },
+            Option.None => Option.None,
+        }
+        let trusted: bool = mill.worker_grant.job_trusted(mill.worker_grant.TrustFacts {
+            kind: text_or_empty(frow[0u64].clone()),
+            head_sha: text_cell(frow[2u64].clone()),
+            from_fork: from_fork,
+            profile_source: text_cell(frow[5u64].clone()),
+            profile_source_commit: text_cell(frow[6u64].clone()),
+            profile_trusted: bool_cell(frow[7u64].clone()),
+            approval_sha: text_cell(frow[8u64].clone()),
+        })
+
+        let role_opt: Option<str> = mill.worker_grant.role_for_stage_name(stage)
+        let stage_known: bool = role_opt is Option.Some { value: _ }
+        let role: str = role_opt ?? ""
+        let plan: Option<mill.worker_grant.GrantPlan> = Option.None
+        let perms: Vec<mill.worker_grant.GrantPermission> = Vec.new<mill.worker_grant.GrantPermission>()
+        if stage_known {
+            let app: pg.QueryResult = c.query(SQL_GRANT_ROLE_APP, [
+                pg.Param.text(workspace_id.clone()),
+                pg.Param.text(role.clone()),
+            ], 0u64, pg.PrepareMode.None)?
+            if app.rows.len() == 1u64 {
+                let arow = app.rows[0u64]
+                match u64_cell(arow[1u64].clone()) {
+                    Option.Some { value: app_id } => {
+                        match mill.github_app_credentials.derive_grant(
+                            req.job_id.clone(), "${lease_id}", workspace_id.clone(), repo.clone(),
+                            role.clone(), text_or_empty(arow[0u64].clone()), app_id,
+                            u64_cell(arow[2u64].clone()), text_or_empty(arow[3u64].clone()),
+                            text_cell(arow[4u64].clone()),
+                            mill.github_app_credentials.INSTALLATION_TOKEN_MAX_TTL_SECS,
+                            now, lease_expires_at) {
+                            Result.Ok { value: grant } => {
+                                match mill.worker_grant.permissions_for_role(role.clone()) {
+                                    Option.Some { value: found } => {
+                                        perms = found
+                                        plan = Option.Some { value: mill.worker_grant.GrantPlan {
+                                            role: role.clone(),
+                                            app_id: grant.app_id,
+                                            installation_id: grant.installation_id,
+                                            repo: repo.clone(),
+                                            permissions: mill.worker_grant.permissions_text(perms.clone()),
+                                            expires_at: grant.expires_at,
+                                        } }
+                                    }
+                                    Option.None => (),
+                                }
+                            }
+                            Result.Err { error: _ } => (),
+                        }
+                    }
+                    Option.None => (),
+                }
+            }
+        }
+
+        let stored: Option<mill.worker_grant.StoredIssue> = Option.None
+        let ledger: pg.QueryResult = c.query(SQL_GRANT_LEDGER_SELECT, [
+            pg.Param.text(workspace_id.clone()),
+            pg.Param.text("${lease_id}"),
+        ], 0u64, pg.PrepareMode.None)?
+        if ledger.rows.len() > 0u64 {
+            let lrow = ledger.rows[0u64]
+            stored = Option.Some { value: mill.worker_grant.StoredIssue {
+                role: text_or_empty(lrow[0u64].clone()),
+                app_id: u64_cell(lrow[1u64].clone()) ?? 0u64,
+                installation_id: u64_cell(lrow[2u64].clone()) ?? 0u64,
+                repo: text_or_empty(lrow[3u64].clone()),
+                permissions: text_or_empty(lrow[4u64].clone()),
+                expires_at: u64_cell(lrow[5u64].clone()) ?? 0u64,
+            } }
+        }
+        let state: mill.worker_grant.LedgerState = match plan.clone() {
+            Option.Some { value: p } => mill.worker_grant.ledger_state(stored.clone(), p, lease_expires_at, now),
+            Option.None => mill.worker_grant.LedgerState.Empty,
+        }
+        let verdict: mill.worker_grant.Verdict = mill.worker_grant.decide(mill.worker_grant.GateInput {
+            server_current: server_current,
+            lease_held: true,
+            lease_unexpired: bool_cell(lease.rows[0u64][2u64].clone()) && lease_expires_at > now,
+            lease_acked: bool_cell(lease.rows[0u64][3u64].clone()),
+            job_live: job_state == "leased" || job_state == "running",
+            repo_matches: repo == req.repo,
+            job_trusted: trusted,
+            stage_known: stage_known,
+            app_installed: plan is Option.Some { value: _ },
+            ledger: state,
+        })
+        let expires_at: u64 = match verdict {
+            mill.worker_grant.Verdict.LeaseUnavailable => return unavailable,
+            mill.worker_grant.Verdict.Denied =>
+                return Option.Some { value: mill.worker_grant.GrantOutcome.Denied },
+            mill.worker_grant.Verdict.Lapsed =>
+                return Option.Some { value: mill.worker_grant.GrantOutcome.Lapsed },
+            mill.worker_grant.Verdict.Replay => {
+                let .Some { value: row } = stored.clone() else { return unavailable }
+                row.expires_at
+            }
+            mill.worker_grant.Verdict.Issue => {
+                let .Some { value: p } = plan.clone() else { return unavailable }
+                let _ = c.exec(SQL_GRANT_LEDGER_INSERT, [
+                    pg.Param.text(workspace_id.clone()),
+                    pg.Param.text(project_id.clone()),
+                    pg.Param.text(req.job_id.clone()),
+                    pg.Param.text("${lease_id}"),
+                    pg.Param.text("${req.attempt}"),
+                    pg.Param.text(server_id.clone()),
+                    pg.Param.text(req.worker_id.clone()),
+                    pg.Param.text(p.role.clone()),
+                    pg.Param.text("${p.app_id}"),
+                    pg.Param.text("${p.installation_id}"),
+                    pg.Param.text(p.repo.clone()),
+                    pg.Param.text(p.permissions.clone()),
+                    pg.Param.text("${now}"),
+                    pg.Param.text("${p.expires_at}"),
+                ], 0u64, pg.PrepareMode.None)?
+                p.expires_at
+            }
+        }
+        Option.Some { value: mill.worker_grant.GrantOutcome.Granted { grant: mill.worker_grant.GrantMetadata {
+            job_id: req.job_id.clone(),
+            attempt: req.attempt,
+            repo: repo,
+            role: role,
+            permissions: perms,
+            expires_at: expires_at,
+            token_issued: false,
+        } } }
+    })?
+    result ?? mill.worker_grant.GrantOutcome.LeaseUnavailable
+}

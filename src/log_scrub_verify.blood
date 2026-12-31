@@ -71,6 +71,12 @@ test "partial leading and trailing lines, prefixes and truncation do not leak" {
     assert scrub_one(token, ["x=fake-to"].to_vec()) == ["x=fake-to"].to_vec()
 }
 
+test "the last line of a multi-line secret without a trailing newline is redacted on its own" {
+    let secret: str = "${BODY_A}\n${TAIL_LINE}"
+    // Text on both sides, so neither the start nor the end matching can account for it.
+    assert scrub_one(secret, ["[12:00] ${TAIL_LINE} ok"].to_vec()) == ["[12:00] *** ok"].to_vec()
+}
+
 test "overlapping multi-line secrets redact their union and keep UTF-8 whole" {
     let first: str = "fake-é-alpha-line-0001\nfake-😀-shared-line-0002\n"
     let second: str = "fake-😀-shared-line-0002\nfake-ß-omega-line-0003\n"

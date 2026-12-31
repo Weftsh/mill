@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.worker_grant_store
+
+// Offline checks of the lease-grant SQL shape. Live behavior is exercised by
+// scripts/testing/postgres_worker.py.
+
+test "grant SQL is tenant scoped, owner bound, locked and append only" {
+    for sql in [SQL_LOCK_GRANT_LEASE, SQL_GRANT_JOB_FACTS, SQL_GRANT_ROLE_APP, SQL_GRANT_LEDGER_SELECT] {
+        assert sql.starts_with("SELECT ") && sql.contains("workspace_id = $1")
+    }
+    assert SQL_LOCK_GRANT_LEASE.contains("state = 'active'")
+    assert SQL_LOCK_GRANT_LEASE.contains("server_id = $5 AND worker_id = $6 FOR UPDATE")
+    assert SQL_GRANT_ROLE_APP.ends_with("FOR SHARE")
+    assert SQL_GRANT_LEDGER_INSERT.starts_with("INSERT INTO github_app_grant_issue ")
+    assert !SQL_GRANT_LEDGER_INSERT.contains("ON CONFLICT") && !SQL_GRANT_LEDGER_INSERT.contains("_ref")
+}
