@@ -32,7 +32,7 @@ Required properties:
 - Only secrets named in the resolved injection plan for this job are present in the sandbox process environment, and only as short-lived scoped credentials where the provider allows. No repo-wide secret is exposed to a PR-head profile without human approval (`ADR-0011`).
 - Local CLI credentials are supplied by the broker or as a per-job short-lived copy; the user's `~/.claude`, `~/.codex` and OpenCode credential store are never mounted into the sandbox. If a CLI cannot authenticate through the broker or a scoped copy, that CLI is unsupported until an adapter exists.
 - `opencode serve` listens on localhost inside the sandbox with a random per-worker password stored in a restricted file, rotated on update, never logged. No fixed shared password.
-- Logs and events are scrubbed for known secret values before leaving the worker; scrubbing is defense in depth, not a guarantee for arbitrary user scripts.
+- Logs and events are scrubbed for known secret values before leaving the worker, including values that span lines or chunks (limits in `ADR-0026`); scrubbing is defense in depth, not a guarantee for arbitrary user scripts.
 
 ## Credential broker
 
