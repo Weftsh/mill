@@ -24,6 +24,34 @@ Hosted uses five Weft-published role apps; self-host operators register their ow
 - The factory check counts verdicts from the QA and Review apps — or from the configured `QA_TOKEN` / `REVIEW_TOKEN` account identities when those optional tokens are set — instead of one shared account.
 - Branch rules on `main` require CI and the factory check; setup guides the owner through enabling them.
 
+### Self-host manifest, provisioning conversion and label-mapping helpers
+
+- **Pure offline helpers (`ADR-0022`).** `src/github_app_manifest.blood` (12 offline tests in
+  `src/github_app_manifest_verify.blood`) is independent of the control plane, HTTP, Postgres,
+  environment and network. It generates deterministic metadata-only GitHub App manifest JSON for
+  the five roles (`weft-factory-build`, `weft-factory-qa`, `weft-factory-review`,
+  `weft-factory-merge`, `weft-factory-ops`) using the exact ADR-0019 least-privilege permission
+  matrix; `hook_attributes.active` is always `false`, optional hook URL only (never a webhook
+  secret), `public:false`, `request_oauth_on_install:false`; URLs are bounded HTTPS with loopback
+  HTTP only for redirect/callback/setup/hook under an explicit dev flag (homepage always HTTPS).
+  Conservative minimal `default_events` are an explicit pending-live-wiring assumption. Inputs
+  containing PEM/JWT/token/live-key shapes are rejected with fixed error labels.
+- **Manifest conversion runs outside the control plane.** GitHub's manifest code exchange returns
+  a private key and webhook secret that must go directly to KMS/worker secret storage, never to
+  this helper or control plane. `convert_provisioning` accepts only metadata (role, app id, slug,
+  owner/repo) and strict `kms://...` / `secret-ref://...` reference names (grammar compatible with
+  the credential boundary), producing metadata-only role-app row inputs (`github_role_app`:
+  `self_host`, `not_installed`, refs only) and owner/repo lineage. It rejects raw secret shapes and
+  has no field for private keys, client secrets, webhook secret values or tokens. Remote manifest
+  code exchange, live GitHub API validation and control-plane routes remain pending.
+- **Role bot identity and label/trigger metadata.** `RoleBotIdentity` requires non-human
+  `<slug>[bot]` logins with five distinct roles, slugs, logins and account IDs. Canonical labels
+  and stage-start trigger labels come from PRD-05/06/09; `role_trigger_labels`/`validate_trigger`
+  enforce the `mill.broker` stage→role ownership (Build, QA, Review, Merge, Ops), bounded
+  issue/PR numbers and canonical trigger labels. This is validation metadata only; the pinned
+  `opencode-github-triggers` plugin remains the only poller, label-rule engine and webhook-wake
+  listener (`ADR-0013`, R-15). No `.Proved` model is claimed for this slice.
+
 ## Hosted console GitHub OAuth login
 
 - **Login boundary:** hosted console users authenticate only through a GitHub OAuth App (`read:user` scope, never email scope) at `GET /auth/github/login` -> `GET /auth/github/callback`; no consumer OAuth flow (Claude/ChatGPT) is exposed and no consumer subscription token is accepted, stored, relayed or refreshed (`PRD-18`, `PRD-38`, `INV-SEC-4`, `ADR-0015`). The `/user` response is reduced to numeric `id` and validated `login`; email, avatar and other profile fields are discarded.

@@ -1,0 +1,705 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.github_app_manifest
+
+// Offline contract/unit tests for pure manifest generation, secret-reference conversion,
+// role bot identity and label/trigger validation. No network, Postgres, control-plane HTTP,
+// environment reads or real secret values are used. No `.Proved` model is claimed.
+
+priv fn repeat_text(chunk: str, times: u64) -> str {
+    let out: str = ""
+    for _i: u64 in 0u64..times { out.push(chunk) }
+    out
+}
+
+priv fn fake_pem() -> str {
+    let out: str = "-----BEGIN "
+    out.push("PRIVATE")
+    out.push(" KEY-----")
+    out
+}
+
+priv fn fake_jwt() -> str {
+    let out: str = "eyJ"
+    out.push("hbGciOiJSUzI1NiJ9")
+    out.push(".placeholder.signature")
+    out
+}
+
+priv fn fake_token() -> str {
+    let out: str = "ghp_"
+    out.push("placeholder")
+    out
+}
+
+priv fn fake_live_key() -> str {
+    let out: str = "sk_live_"
+    out.push("placeholder")
+    out
+}
+
+priv fn base_manifest() -> ManifestConfig {
+    ManifestConfig {
+        role: ROLE_BUILD.clone(),
+        app_name: "weft-factory-build",
+        description: "Weft Factory build role app.",
+        homepage_url: "https://mill.example.com",
+        redirect_url: "https://mill.example.com/github/apps/install/callback",
+        callback_urls: ["https://mill.example.com/auth/github/callback"].to_vec(),
+        setup_url: Option.None,
+        hook_url: Option.None,
+        dev_local: false,
+    }
+}
+
+priv fn expect_manifest(cfg: ManifestConfig) -> str {
+    match manifest_json(cfg) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn valid_identity(role: str, slug: str, account_id: u64) -> RoleBotIdentity {
+    let login: str = match bot_login_for_slug(slug.clone()) {
+        Option.Some { value } => value,
+        Option.None => "invalid",
+    }
+    RoleBotIdentity {
+        role: role.clone(),
+        app_slug: slug.clone(),
+        bot_login: login,
+        account_id: account_id,
+    }
+}
+
+priv fn five_identities() -> Vec<RoleBotIdentity> {
+    [
+        valid_identity("build", "weft-factory-build", 101u64),
+        valid_identity("qa", "weft-factory-qa", 102u64),
+        valid_identity("review", "weft-factory-review", 103u64),
+        valid_identity("merge", "weft-factory-merge", 104u64),
+        valid_identity("ops", "weft-factory-ops", 105u64),
+    ].to_vec()
+}
+
+priv fn valid_trigger() -> TriggerMetadata {
+    TriggerMetadata {
+        repo: "Weftsh/mill",
+        kind: "issue",
+        number: 7u64,
+        label: "needs-check",
+        role: ROLE_BUILD.clone(),
+    }
+}
+
+test "roles and permission/event matrices match the documented five-role least privilege" {
+    assert roles() == ["build", "qa", "review", "merge", "ops"].to_vec()
+    assert role_ok("build") && role_ok("ops") && !role_ok("gardener") && !role_ok("Review")
+    assert default_role_name("build") == Option.Some { value: "weft-factory-build" }
+    assert default_role_name("review") == Option.Some { value: "weft-factory-review" }
+    assert default_role_name("bogus").is_none()
+    assert default_role_description("ops") is Option.Some
+
+    let build: str = match role_permissions_json("build") {
+        Option.Some { value } => value,
+        Option.None => "",
+    }
+    assert build == "{\"metadata\":\"read\",\"contents\":\"write\",\"pull_requests\":\"write\",\"issues\":\"write\"}"
+    let qa: str = match role_permissions_json("qa") {
+        Option.Some { value } => value,
+        Option.None => "",
+    }
+    assert qa == "{\"metadata\":\"read\",\"contents\":\"read\",\"pull_requests\":\"read\",\"issues\":\"write\"}"
+    let review: str = match role_permissions_json("review") {
+        Option.Some { value } => value,
+        Option.None => "",
+    }
+    assert review == "{\"metadata\":\"read\",\"contents\":\"read\",\"pull_requests\":\"write\",\"issues\":\"write\"}"
+    let merge: str = match role_permissions_json("merge") {
+        Option.Some { value } => value,
+        Option.None => "",
+    }
+    assert merge == "{\"metadata\":\"read\",\"contents\":\"write\",\"pull_requests\":\"write\",\"issues\":\"write\"}"
+    let ops: str = match role_permissions_json("ops") {
+        Option.Some { value } => value,
+        Option.None => "",
+    }
+    assert ops.contains("\"contents\":\"write\"")
+    assert ops.contains("\"pull_requests\":\"read\"")
+    assert ops.contains("\"issues\":\"write\"")
+    assert ops.contains("\"deployments\":\"write\"")
+    assert !ops.contains("admin") && !ops.contains("organization") && !ops.contains("secrets")
+    assert role_permissions_json("bogus").is_none()
+
+    assert role_events("build") == Option.Some { value: ["issue_comment", "issues", "pull_request"].to_vec() }
+    assert role_events("qa") == Option.Some { value: ["issue_comment", "pull_request"].to_vec() }
+    assert role_events("review") == Option.Some { value: ["issue_comment", "pull_request"].to_vec() }
+    assert role_events("merge") == Option.Some { value: ["issue_comment", "pull_request"].to_vec() }
+    assert role_events("ops") == Option.Some { value: ["issues", "push"].to_vec() }
+    assert role_events("bogus").is_none()
+    for role in roles() {
+        let events: str = match role_events_json(role) {
+            Option.Some { value } => value,
+            Option.None => "",
+        }
+        assert events.starts_with("[") && events.ends_with("]")
+        assert !events.lower().contains("secret") && !events.lower().contains("wildcard")
+    }
+}
+
+test "manifest generation is deterministic metadata-only JSON for all five roles" {
+    for role in roles() {
+        let callback: str = "https://mill.example.com/auth/github/callback"
+        let cfg: ManifestConfig = match default_manifest_config(
+            role,
+            "https://mill.example.com",
+            "https://mill.example.com/github/apps/install/callback",
+            [callback].to_vec(),
+            Option.None,
+            Option.None,
+            false,
+        ) {
+            Result.Ok { value } => value,
+            Result.Err { error: _ } => {
+                assert false
+                base_manifest()
+            }
+        }
+        let first: str = expect_manifest(cfg.clone())
+        let second: str = expect_manifest(cfg)
+        assert first == second
+        assert first.starts_with("{\"name\":\"weft-factory-${role}\",\"description\":")
+        assert first.contains("\"url\":\"https://mill.example.com\"")
+        assert first.contains("\"redirect_url\":\"https://mill.example.com/github/apps/install/callback\"")
+        assert first.contains("\"callback_urls\":[\"https://mill.example.com/auth/github/callback\"]")
+        assert first.contains("\"hook_attributes\":{\"active\":false}")
+        assert first.contains("\"public\":false")
+        assert first.contains("\"request_oauth_on_install\":false")
+        assert first.contains("\"default_permissions\":{")
+        assert first.contains("\"default_events\":[")
+        let lowered: str = first.lower()
+        for forbidden in [
+            "webhook_secret",
+            "private_key",
+            "client_secret",
+            "secret",
+            "pem",
+            "token",
+            "password",
+        ] {
+            assert !lowered.contains(forbidden)
+        }
+        assert !lowered.contains("-----begin") && !lowered.contains("eyj")
+    }
+    let bad_callbacks: Vec<str> = ["https://mill.example.com/auth/github/callback"].to_vec()
+    assert default_manifest_config(
+        "bogus",
+        "https://mill.example.com",
+        "https://mill.example.com/github/apps/install/callback",
+        bad_callbacks,
+        Option.None,
+        Option.None,
+        false,
+    ) == Result.Err { error: ManifestError.InvalidRole }
+}
+
+test "manifest JSON escapes quotes/backslashes and rejects control, unicode and length bounds" {
+    assert json_escape("a\"b\\c") == "\"a\\\"b\\\\c\""
+    let cfg: ManifestConfig = base_manifest()
+    cfg.description = "Role \"build\" at C:\\temp"
+    let manifest: str = expect_manifest(cfg)
+    assert manifest.contains("\"description\":\"Role \\\"build\\\" at C:\\\\temp\"")
+
+    let long_name: ManifestConfig = base_manifest()
+    long_name.app_name = repeat_text("a", 64u64)
+    assert manifest_json(long_name).is_ok()
+    let too_long_name: ManifestConfig = base_manifest()
+    too_long_name.app_name = repeat_text("a", 65u64)
+    assert manifest_json(too_long_name) == Result.Err { error: ManifestError.InvalidAppName }
+
+    let long_desc: ManifestConfig = base_manifest()
+    long_desc.description = repeat_text("d", 256u64)
+    assert manifest_json(long_desc).is_ok()
+    let too_long_desc: ManifestConfig = base_manifest()
+    too_long_desc.description = repeat_text("d", 257u64)
+    assert manifest_json(too_long_desc) == Result.Err { error: ManifestError.InvalidDescription }
+
+    for bad_name in [
+        "",
+        " leading",
+        "trailing ",
+        "-leading",
+        "trailing-",
+        "has/slash",
+        "has:colon",
+        "has\nnewline",
+        "has\ttab",
+        "caf\u{e9}",
+    ] {
+        let bad: ManifestConfig = base_manifest()
+        bad.app_name = bad_name.clone()
+        assert manifest_json(bad) == Result.Err { error: ManifestError.InvalidAppName }
+    }
+    for bad_desc in ["", "line\nbreak", "tab\there", "control\u{1}", "caf\u{e9}"] {
+        let bad: ManifestConfig = base_manifest()
+        bad.description = bad_desc.clone()
+        assert manifest_json(bad) == Result.Err { error: ManifestError.InvalidDescription }
+    }
+}
+
+test "manifest URL policy requires HTTPS and permits loopback HTTP only with explicit dev flag" {
+    let redirect: str = "https://mill.example.com/cb"
+    let cfg: ManifestConfig = base_manifest()
+    cfg.setup_url = Option.Some { value: "https://mill.example.com/setup" }
+    cfg.hook_url = Option.Some { value: "https://mill.example.com/hook" }
+    let manifest: str = expect_manifest(cfg)
+    assert manifest.contains("\"setup_url\":\"https://mill.example.com/setup\"")
+    assert manifest.contains("\"hook_attributes\":{\"url\":\"https://mill.example.com/hook\",\"active\":false}")
+    assert !manifest.lower().contains("webhook_secret")
+
+    let plain_http: ManifestConfig = base_manifest()
+    plain_http.redirect_url = "http://mill.example.com/cb"
+    assert manifest_json(plain_http) == Result.Err { error: ManifestError.InvalidRedirectUrl }
+    let plain_http_dev: ManifestConfig = base_manifest()
+    plain_http_dev.redirect_url = "http://mill.example.com/cb"
+    plain_http_dev.dev_local = true
+    assert manifest_json(plain_http_dev) == Result.Err { error: ManifestError.InvalidRedirectUrl }
+
+    let loopback: ManifestConfig = base_manifest()
+    loopback.redirect_url = "http://127.0.0.1:8787/github/apps/install/callback"
+    assert manifest_json(loopback.clone()) == Result.Err { error: ManifestError.InvalidRedirectUrl }
+    loopback.dev_local = true
+    assert manifest_json(loopback).is_ok()
+
+    let loopback_localhost: ManifestConfig = base_manifest()
+    loopback_localhost.redirect_url = "http://localhost:8787/cb"
+    loopback_localhost.dev_local = true
+    assert manifest_json(loopback_localhost).is_ok()
+
+    let loopback_homepage: ManifestConfig = base_manifest()
+    loopback_homepage.homepage_url = "http://127.0.0.1:8787"
+    loopback_homepage.dev_local = true
+    assert manifest_json(loopback_homepage) == Result.Err { error: ManifestError.InvalidHomepageUrl }
+
+    for bad_url in [
+        "",
+        "mill.example.com/cb",
+        "ftp://mill.example.com/cb",
+        "https://mill.example.com/cb?token=x",
+        "https://mill.example.com/cb#frag",
+        "https://user@mill.example.com/cb",
+        "https://mill.example.com\\cb",
+        "https://mill.example.com/c b",
+        "https://mill.example.com/cb\n",
+        "https://caf\u{e9}.example.com/cb",
+        "https://mill.example.com/cb",
+    ] {
+        if bad_url == "https://mill.example.com/cb" { continue }
+        let bad: ManifestConfig = base_manifest()
+        bad.redirect_url = bad_url.clone()
+        assert manifest_json(bad).is_err()
+    }
+
+    let no_callbacks: ManifestConfig = base_manifest()
+    no_callbacks.callback_urls = Vec.new()
+    assert manifest_json(no_callbacks) == Result.Err { error: ManifestError.InvalidCallbackUrls }
+    let dup_callbacks: ManifestConfig = base_manifest()
+    dup_callbacks.callback_urls = [redirect.clone(), redirect.clone()].to_vec()
+    assert manifest_json(dup_callbacks) == Result.Err { error: ManifestError.InvalidCallbackUrls }
+    let many_callbacks: ManifestConfig = base_manifest()
+    many_callbacks.callback_urls = [
+        "https://mill.example.com/c1",
+        "https://mill.example.com/c2",
+        "https://mill.example.com/c3",
+        "https://mill.example.com/c4",
+        "https://mill.example.com/c5",
+    ].to_vec()
+    assert manifest_json(many_callbacks) == Result.Err { error: ManifestError.InvalidCallbackUrls }
+    let bad_setup: ManifestConfig = base_manifest()
+    bad_setup.setup_url = Option.Some { value: "http://127.0.0.1:8787/setup" }
+    assert manifest_json(bad_setup) == Result.Err { error: ManifestError.InvalidSetupUrl }
+    let bad_hook: ManifestConfig = base_manifest()
+    bad_hook.hook_url = Option.Some { value: "http://192.0.2.1/hook" }
+    assert manifest_json(bad_hook) == Result.Err { error: ManifestError.InvalidHookUrl }
+}
+
+test "manifest rejects secret-like inputs and error labels carry no payload" {
+    assert secret_like(fake_pem()) && secret_like(fake_jwt())
+    assert secret_like(fake_token()) && secret_like(fake_live_key())
+    assert secret_like("-----END something")
+    assert !secret_like("Weft Factory build role app.")
+    for secret in [fake_pem(), fake_jwt(), fake_token(), fake_live_key()] {
+        let bad_name: ManifestConfig = base_manifest()
+        bad_name.app_name = secret.clone()
+        assert manifest_json(bad_name) == Result.Err { error: ManifestError.SecretLikeInput }
+        let bad_desc: ManifestConfig = base_manifest()
+        bad_desc.description = secret.clone()
+        assert manifest_json(bad_desc) == Result.Err { error: ManifestError.SecretLikeInput }
+        let bad_hook: ManifestConfig = base_manifest()
+        bad_hook.hook_url = Option.Some { value: "https://mill.example.com/${secret}" }
+        assert manifest_json(bad_hook) == Result.Err { error: ManifestError.SecretLikeInput }
+        let bad_cb: ManifestConfig = base_manifest()
+        bad_cb.callback_urls = ["https://mill.example.com/cb/${secret}"].to_vec()
+        assert manifest_json(bad_cb) == Result.Err { error: ManifestError.SecretLikeInput }
+    }
+    assert manifest_error_label(ManifestError.SecretLikeInput) == "secret_like_input"
+    assert manifest_error_label(ManifestError.InvalidRole) == "invalid_role"
+    assert provisioning_error_label(ProvisioningError.InvalidRepo) == "invalid_repo"
+    assert trigger_error_label(TriggerError.LabelRoleMismatch) == "label_role_mismatch"
+}
+
+test "secret references accept only strict bounded KMS/secret-ref names" {
+    for good in [
+        "kms://weft/build",
+        "secret-ref://workspace/review",
+        "kms://a/b-c_d.e",
+        "secret-ref://team/appKey_v2",
+    ] {
+        assert secret_ref_ok(good.clone())
+    }
+    for bad in [
+        "",
+        "kms://",
+        "secret-ref://",
+        "https://mill.example.com/key",
+        "kms://weft/build/",
+        "kms:///weft/build",
+        "secret-ref://weft//build",
+        "secret-ref://weft/../build",
+        "secret-ref://weft/./build",
+        "kms://.hidden/key",
+        "kms://weft/build key",
+        "kms://weft/build\n",
+        "kms://weft/build\t",
+        "kms://caf\u{e9}/key",
+        "kms://weft/-----BEGIN",
+        "kms://weft/eyJhbGciOiJSUzI1NiJ9",
+        "kms://weft/ghp_placeholder",
+        "secret-ref://weft/sk_live_placeholder",
+    ] {
+        assert !secret_ref_ok(bad.clone())
+    }
+    let oversized: str = "kms://"
+    oversized.push(repeat_text("a", 251u64))
+    assert !secret_ref_ok(oversized)
+    let boundary: str = "kms://${repeat_text("a", 250u64)}"
+    assert secret_ref_ok(boundary)
+}
+
+test "post-manifest conversion produces metadata-only role row and repo lineage" {
+    let input: ManifestProvisioning = ManifestProvisioning {
+        role: ROLE_MERGE.clone(),
+        app_id: 12345u64,
+        app_slug: "weft-factory-merge",
+        repo: "Weftsh/mill",
+        signing_key_ref: "kms://weft/merge-signing",
+        webhook_secret_ref: Option.Some { value: "secret-ref://weft/merge-webhook" },
+    }
+    let record: ProvisioningRecord = match convert_provisioning(input) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => {
+            assert false
+            ProvisioningRecord {
+                owner: "",
+                repo: "",
+                row: RoleAppConfigRow {
+                    role: "",
+                    source: "",
+                    app_id: 0u64,
+                    app_slug: "",
+                    installation_id: Option.None,
+                    installation_status: "",
+                    signing_key_ref: "",
+                    webhook_secret_ref: Option.None,
+                },
+            }
+        }
+    }
+    assert record.owner == "Weftsh" && record.repo == "mill"
+    assert record.row.role == "merge" && record.row.source == "self_host"
+    assert record.row.app_id == 12345u64 && record.row.app_slug == "weft-factory-merge"
+    assert record.row.installation_id.is_none()
+    assert record.row.installation_status == "not_installed"
+    assert record.row.signing_key_ref == "kms://weft/merge-signing"
+    assert record.row.webhook_secret_ref == Option.Some { value: "secret-ref://weft/merge-webhook" }
+
+    let encoded: str = std.json.encode(record)
+    assert encoded.contains("\"source\":\"self_host\"")
+    assert encoded.contains("\"installation_status\":\"not_installed\"")
+    assert encoded.contains("kms://weft/merge-signing")
+    assert encoded.contains("secret-ref://weft/merge-webhook")
+    assert !encoded.lower().contains("-----begin")
+    assert !encoded.lower().contains("eyj")
+    assert !encoded.contains("private_key")
+    assert !encoded.contains("client_secret")
+
+    let no_webhook: ProvisioningRecord = match convert_provisioning(ManifestProvisioning {
+        role: ROLE_QA.clone(),
+        app_id: 101u64,
+        app_slug: "weft-factory-qa",
+        repo: "acme/widgets",
+        signing_key_ref: "kms://acme/qa-signing",
+        webhook_secret_ref: Option.None,
+    }) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => {
+            assert false
+            record.clone()
+        }
+    }
+    assert no_webhook.owner == "acme" && no_webhook.repo == "widgets"
+    assert no_webhook.row.webhook_secret_ref.is_none()
+    let again: ProvisioningRecord = match convert_provisioning(ManifestProvisioning {
+        role: ROLE_QA.clone(),
+        app_id: 101u64,
+        app_slug: "weft-factory-qa",
+        repo: "acme/widgets",
+        signing_key_ref: "kms://acme/qa-signing",
+        webhook_secret_ref: Option.None,
+    }) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => record.clone(),
+    }
+    assert again == no_webhook
+}
+
+test "post-manifest conversion rejects invalid fields and secret-shaped values" {
+    let base: ManifestProvisioning = ManifestProvisioning {
+        role: ROLE_BUILD.clone(),
+        app_id: 42u64,
+        app_slug: "weft-factory-build",
+        repo: "Weftsh/mill",
+        signing_key_ref: "kms://weft/build-signing",
+        webhook_secret_ref: Option.Some { value: "kms://weft/build-webhook" },
+    }
+    let bad_role: ManifestProvisioning = ManifestProvisioning { role: "gardener", ..base.clone() }
+    assert convert_provisioning(bad_role) == Result.Err { error: ProvisioningError.InvalidRole }
+    let zero_id: ManifestProvisioning = ManifestProvisioning { app_id: 0u64, ..base.clone() }
+    assert convert_provisioning(zero_id) == Result.Err { error: ProvisioningError.InvalidAppId }
+    let huge_id: ManifestProvisioning = ManifestProvisioning { app_id: MAX_APP_ID + 1u64, ..base.clone() }
+    assert convert_provisioning(huge_id) == Result.Err { error: ProvisioningError.InvalidAppId }
+    for bad_slug in ["", "Bad-Slug", "-bad", "bad-", "bad_slug", "bad slug"] {
+        let bad: ManifestProvisioning = ManifestProvisioning { app_slug: bad_slug.clone(), ..base.clone() }
+        assert convert_provisioning(bad) == Result.Err { error: ProvisioningError.InvalidSlug }
+    }
+    for bad_repo in [
+        "",
+        "mill",
+        "Weftsh/mill/extra",
+        "Weft sh/mill",
+        "-Weftsh/mill",
+        "Weftsh-/mill",
+        "Weftsh/-mill",
+        "Weftsh/mill-",
+        "Weftsh/..",
+        "Weftsh/.",
+        "Weftsh/mill\n",
+        "Weftsh/caf\u{e9}",
+    ] {
+        let bad: ManifestProvisioning = ManifestProvisioning { repo: bad_repo.clone(), ..base.clone() }
+        assert convert_provisioning(bad) == Result.Err { error: ProvisioningError.InvalidRepo }
+    }
+    let bad_signing: ManifestProvisioning = ManifestProvisioning { signing_key_ref: "plain-name", ..base.clone() }
+    assert convert_provisioning(bad_signing) == Result.Err { error: ProvisioningError.InvalidSigningKeyRef }
+    let bad_webhook: ManifestProvisioning = ManifestProvisioning {
+        webhook_secret_ref: Option.Some { value: "https://mill.example.com/hook" },
+        ..base.clone()
+    }
+    assert convert_provisioning(bad_webhook) == Result.Err { error: ProvisioningError.InvalidWebhookSecretRef }
+    for secret in [fake_pem(), fake_jwt(), fake_token(), fake_live_key()] {
+        let bad_ref: ManifestProvisioning = ManifestProvisioning { signing_key_ref: secret.clone(), ..base.clone() }
+        assert convert_provisioning(bad_ref) == Result.Err { error: ProvisioningError.SecretLikeInput }
+        let bad_webhook_ref: ManifestProvisioning = ManifestProvisioning {
+            webhook_secret_ref: Option.Some { value: secret.clone() },
+            ..base.clone()
+        }
+        assert convert_provisioning(bad_webhook_ref) == Result.Err { error: ProvisioningError.SecretLikeInput }
+        let bad_repo: ManifestProvisioning = ManifestProvisioning { repo: "Weftsh/${secret}", ..base.clone() }
+        assert convert_provisioning(bad_repo) == Result.Err { error: ProvisioningError.SecretLikeInput }
+    }
+}
+
+test "role bot identities require distinct non-human slug-derived logins" {
+    assert bot_login_for_slug("weft-factory-build") == Option.Some { value: "weft-factory-build[bot]" }
+    assert bot_login_for_slug("Bad").is_none()
+    let good: RoleBotIdentity = valid_identity("review", "weft-factory-review", 77u64)
+    assert role_bot_identity_ok(good.clone())
+    assert !role_bot_identity_ok(RoleBotIdentity { bot_login: "octocat", ..good.clone() })
+    assert !role_bot_identity_ok(RoleBotIdentity { bot_login: "weft-factory-merge[bot]", ..good.clone() })
+    assert !role_bot_identity_ok(RoleBotIdentity { account_id: 0u64, ..good.clone() })
+    assert !role_bot_identity_ok(RoleBotIdentity { app_slug: "other-app", ..good.clone() })
+    assert !role_bot_identity_ok(RoleBotIdentity { role: "bogus", ..good.clone() })
+
+    let five: Vec<RoleBotIdentity> = five_identities()
+    assert role_bot_identities_valid(five.clone())
+    let duplicate_account: Vec<RoleBotIdentity> = five.clone()
+    let index: u64 = 1u64
+    duplicate_account[index] = RoleBotIdentity { account_id: 101u64, ..five[index].clone() }
+    assert !role_bot_identities_valid(duplicate_account)
+    let duplicate_login: Vec<RoleBotIdentity> = five.clone()
+    duplicate_login[1u64] = RoleBotIdentity { bot_login: five[0u64].bot_login.clone(), ..five[1u64].clone() }
+    assert !role_bot_identities_valid(duplicate_login)
+    let duplicate_role: Vec<RoleBotIdentity> = five.clone()
+    duplicate_role[1u64] = RoleBotIdentity { role: ROLE_BUILD.clone(), bot_login: "weft-factory-build[bot]", ..five[1u64].clone() }
+    assert !role_bot_identities_valid(duplicate_role)
+    assert !role_bot_identities_valid([
+        five[0u64].clone(), five[1u64].clone(), five[2u64].clone(), five[3u64].clone(),
+    ].to_vec())
+    let secret_login: Vec<RoleBotIdentity> = five.clone()
+    secret_login[0u64] = RoleBotIdentity { bot_login: fake_token(), ..five[0u64].clone() }
+    assert !role_bot_identities_valid(secret_login)
+}
+
+test "canonical labels and trigger mappings are bounded and role scoped" {
+    assert canonical_labels().len() == 16u64
+    assert trigger_labels().len() == 11u64
+    assert canonical_label_ok("building") && canonical_label_ok("stop-all")
+    assert !canonical_label_ok("unknown-label") && !canonical_label_ok("needs_review")
+    assert trigger_label_ok("needs-review") && !trigger_label_ok("stop-all")
+    assert !trigger_label_ok("urgent") && !trigger_label_ok("hold")
+    assert label_name_ok("needs-review") && !label_name_ok("") && !label_name_ok(" needs-review")
+    assert !label_name_ok("needs-review ")
+    assert !label_name_ok("needs\nreview") && !label_name_ok(repeat_text("a", 51u64))
+
+    assert label_set_ok(["building"].to_vec())
+    assert label_set_ok(["needs-check", "urgent", "building"].to_vec())
+    assert !label_set_ok(Vec.new())
+    assert !label_set_ok(["building", "building"].to_vec())
+    assert !label_set_ok(["building", "not-canonical"].to_vec())
+    let too_many: Vec<str> = Vec.new()
+    for _i: u64 in 0u64..33u64 { too_many.push("building") }
+    assert !label_set_ok(too_many)
+
+    assert role_trigger_labels("build") == Option.Some { value: [
+        "building", "needs-check", "needs-design", "needs-fix", "needs-plan", "plan-approved", "prd",
+    ].to_vec() }
+    assert role_trigger_labels("qa") == Option.Some { value: ["needs-qa"].to_vec() }
+    assert role_trigger_labels("review") == Option.Some { value: ["needs-qa", "needs-review"].to_vec() }
+    assert role_trigger_labels("merge") == Option.Some { value: ["review-pass"].to_vec() }
+    assert role_trigger_labels("ops") == Option.Some { value: ["needs-human"].to_vec() }
+    assert role_trigger_labels("bogus").is_none()
+    assert role_label_allowed("build", "needs-fix")
+    assert role_label_allowed("qa", "needs-qa")
+    assert role_label_allowed("review", "needs-review")
+    assert role_label_allowed("merge", "review-pass")
+    assert role_label_allowed("ops", "needs-human")
+    assert !role_label_allowed("qa", "review-pass")
+    assert !role_label_allowed("merge", "needs-qa")
+    assert !role_label_allowed("build", "stop-all")
+    assert !role_label_allowed("bogus", "building")
+}
+
+test "issue and PR numbers and trigger metadata validate kind, label and role consistency" {
+    assert issue_number_ok(1u64) && issue_number_ok(MAX_ITEM_NUMBER)
+    assert !issue_number_ok(0u64) && !issue_number_ok(MAX_ITEM_NUMBER + 1u64)
+    assert pull_request_number_ok(1u64) && pull_request_number_ok(MAX_ITEM_NUMBER)
+    assert !pull_request_number_ok(0u64) && !pull_request_number_ok(MAX_ITEM_NUMBER + 1u64)
+
+    let valid: TriggerMetadata = match validate_trigger(valid_trigger()) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => {
+            assert false
+            valid_trigger()
+        }
+    }
+    assert valid.repo == "Weftsh/mill" && valid.number == 7u64
+    assert validate_trigger(TriggerMetadata {
+        kind: "pull_request",
+        label: "review-pass",
+        role: ROLE_MERGE.clone(),
+        number: 12u64,
+        ..valid_trigger()
+    }).is_ok()
+    assert validate_trigger(TriggerMetadata {
+        role: "bogus",
+        ..valid_trigger()
+    }) == Result.Err { error: TriggerError.InvalidRole }
+    assert validate_trigger(TriggerMetadata {
+        repo: "not-a-repo",
+        ..valid_trigger()
+    }) == Result.Err { error: TriggerError.InvalidRepo }
+    assert validate_trigger(TriggerMetadata {
+        kind: "discussion",
+        ..valid_trigger()
+    }) == Result.Err { error: TriggerError.InvalidKind }
+    assert validate_trigger(TriggerMetadata {
+        number: 0u64,
+        ..valid_trigger()
+    }) == Result.Err { error: TriggerError.InvalidNumber }
+    assert validate_trigger(TriggerMetadata {
+        label: "unknown",
+        ..valid_trigger()
+    }) == Result.Err { error: TriggerError.InvalidLabel }
+    assert validate_trigger(TriggerMetadata {
+        label: "stop-all",
+        ..valid_trigger()
+    }) == Result.Err { error: TriggerError.InvalidLabel }
+    assert validate_trigger(TriggerMetadata {
+        role: ROLE_QA.clone(),
+        label: "review-pass",
+        ..valid_trigger()
+    }) == Result.Err { error: TriggerError.LabelRoleMismatch }
+    assert validate_trigger(TriggerMetadata {
+        label: "needs-review\n",
+        ..valid_trigger()
+    }) == Result.Err { error: TriggerError.InvalidLabel }
+    assert validate_trigger(TriggerMetadata {
+        repo: "Weftsh/${fake_pem()}",
+        ..valid_trigger()
+    }) == Result.Err { error: TriggerError.SecretLikeInput }
+}
+
+test "hostile strings fail closed across manifest, conversion, labels and triggers" {
+    let oversized: str = repeat_text("a", 300u64)
+    for hostile in [
+        "",
+        " ",
+        "normal text",
+        "quote\"and\\slash",
+        "line\nbreak",
+        "tab\there",
+        "nul\u{0}byte",
+        "caf\u{e9}",
+        oversized.clone(),
+        fake_pem(),
+        fake_jwt(),
+        fake_token(),
+    ] {
+        let cfg: ManifestConfig = base_manifest()
+        cfg.app_name = hostile.clone()
+        let _ = manifest_json(cfg)
+        let cfg2: ManifestConfig = base_manifest()
+        cfg2.description = hostile.clone()
+        let _ = manifest_json(cfg2)
+        let cfg3: ManifestConfig = base_manifest()
+        cfg3.redirect_url = "https://mill.example.com/${hostile}"
+        let _ = manifest_json(cfg3)
+        let _ = secret_ref_ok(hostile.clone())
+        let _ = repo_ok(hostile.clone())
+        let _ = label_name_ok(hostile.clone())
+        let _ = canonical_label_ok(hostile.clone())
+        let _ = validate_trigger(TriggerMetadata {
+            repo: "Weftsh/mill",
+            kind: "issue",
+            number: 1u64,
+            label: hostile.clone(),
+            role: ROLE_BUILD.clone(),
+        })
+    }
+    let boundary_repo: str = "a"
+    boundary_repo.push("/")
+    boundary_repo.push(repeat_text("b", 100u64))
+    assert repo_ok(boundary_repo.clone())
+    let too_long_repo: str = "${boundary_repo}c"
+    assert !repo_ok(too_long_repo)
+    let too_long_owner: str = repeat_text("a", 40u64)
+    too_long_owner.push("/repo")
+    assert !repo_ok(too_long_owner)
+    let max_label: str = "a"
+    max_label.push(repeat_text("b", 49u64))
+    assert label_name_ok(max_label)
+    max_label.push("c")
+    assert !label_name_ok(max_label)
+}

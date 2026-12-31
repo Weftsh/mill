@@ -1,0 +1,936 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.github_app_manifest
+
+// Pure metadata-only GitHub App manifest, post-manifest provisioning conversion and
+// repository label/trigger helper policy (ADR-0022, PRD-1, PRD-4, PRD-12).
+//
+// This module is deliberately independent of the control plane, HTTP, Postgres, environment
+// and network. It performs no I/O and never accepts, returns or serializes a secret value:
+// - Generated manifests contain only app name, description, URL, redirect/callback/setup URLs,
+//   inactive hook attributes URL (no webhook secret), public=false, role permissions,
+//   default_events and request_oauth_on_install=false. There are no private key, PEM, JWT,
+//   client-secret, webhook-secret or token fields.
+// - Post-manifest conversion accepts only metadata (role, app id, slug, owner/repo) and
+//   KMS/secret-store reference names (`kms://...` / `secret-ref://...`). GitHub's manifest
+//   code exchange happens outside the control plane; the returned private key/webhook secret
+//   must be stored in KMS/worker secret storage and never passed to this helper or control
+//   plane. The conversion output maps to metadata-only `github_role_app` insert inputs.
+// - Role bot identity and label/trigger helpers validate the canonical labels documented in
+//   PRD-05/PRD-09 and require distinct non-human `<slug>[bot]` identities for the five roles.
+// Remote manifest code exchange, live GitHub API validation and control-plane HTTP routes are
+// not implemented in this slice.
+
+pub const ROLE_BUILD: str = "build"
+pub const ROLE_QA: str = "qa"
+pub const ROLE_REVIEW: str = "review"
+pub const ROLE_MERGE: str = "merge"
+pub const ROLE_OPS: str = "ops"
+
+pub const SOURCE_SELF_HOST: str = "self_host"
+pub const STATUS_NOT_INSTALLED: str = "not_installed"
+
+pub const DEFAULT_APP_PREFIX: str = "weft-factory-"
+pub const MAX_NAME_LEN: u64 = 64u64
+pub const MAX_DESCRIPTION_LEN: u64 = 256u64
+pub const MAX_URL_LEN: u64 = 1024u64
+pub const MAX_CALLBACK_URLS: u64 = 4u64
+pub const MAX_REF_LEN: u64 = 256u64
+pub const MAX_SLUG_LEN: u64 = 100u64
+pub const MAX_APP_ID: u64 = 9223372036854775807u64
+pub const MAX_OWNER_LEN: u64 = 39u64
+pub const MAX_REPO_NAME_LEN: u64 = 100u64
+pub const MAX_REPO_LEN: u64 = 140u64
+pub const MAX_LABEL_LEN: u64 = 50u64
+pub const MAX_LABELS: u64 = 32u64
+pub const MAX_ITEM_NUMBER: u64 = 2147483647u64
+
+/// Validated manifest input. Contains no secret value field by construction.
+@derive(Eq)
+pub struct ManifestConfig {
+    pub role: str,
+    pub app_name: str,
+    pub description: str,
+    pub homepage_url: str,
+    pub redirect_url: str,
+    pub callback_urls: Vec<str>,
+    pub setup_url: Option<str>,
+    pub hook_url: Option<str>,
+    pub dev_local: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ManifestError {
+    InvalidRole,
+    InvalidAppName,
+    InvalidDescription,
+    InvalidHomepageUrl,
+    InvalidRedirectUrl,
+    InvalidCallbackUrls,
+    InvalidSetupUrl,
+    InvalidHookUrl,
+    SecretLikeInput,
+}
+
+/// Metadata-only post-manifest provisioning metadata (never private keys or secret values).
+@derive(Eq)
+pub struct ManifestProvisioning {
+    pub role: str,
+    pub app_id: u64,
+    pub app_slug: str,
+    pub repo: str,
+    pub signing_key_ref: str,
+    pub webhook_secret_ref: Option<str>,
+}
+
+/// Metadata-only row matching `github_role_app` insert inputs (refs are names only).
+@derive(Eq, Show, std.Json)
+pub struct RoleAppConfigRow {
+    pub role: str,
+    pub source: str,
+    pub app_id: u64,
+    pub app_slug: str,
+    pub installation_id: Option<u64>,
+    pub installation_status: str,
+    pub signing_key_ref: str,
+    pub webhook_secret_ref: Option<str>,
+}
+
+/// Metadata-only lineage returned by post-manifest conversion.
+@derive(Eq, Show, std.Json)
+pub struct ProvisioningRecord {
+    pub owner: str,
+    pub repo: str,
+    pub row: RoleAppConfigRow,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProvisioningError {
+    InvalidRole,
+    InvalidAppId,
+    InvalidSlug,
+    InvalidRepo,
+    InvalidSigningKeyRef,
+    InvalidWebhookSecretRef,
+    SecretLikeInput,
+}
+
+/// A role's GitHub App bot identity metadata. The login must be `<app_slug>[bot]`.
+@derive(Eq, Show, std.Json)
+pub struct RoleBotIdentity {
+    pub role: str,
+    pub app_slug: str,
+    pub bot_login: str,
+    pub account_id: u64,
+}
+
+/// Validated label/issue/PR trigger metadata for a role bot.
+@derive(Eq, Show, std.Json)
+pub struct TriggerMetadata {
+    pub repo: str,
+    pub kind: str,
+    pub number: u64,
+    pub label: str,
+    pub role: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TriggerError {
+    InvalidRole,
+    InvalidRepo,
+    InvalidKind,
+    InvalidNumber,
+    InvalidLabel,
+    LabelRoleMismatch,
+    SecretLikeInput,
+}
+
+pub fn roles() -> Vec<str> {
+    [ROLE_BUILD, ROLE_QA, ROLE_REVIEW, ROLE_MERGE, ROLE_OPS].to_vec()
+}
+
+pub fn role_ok(value: str) -> bool {
+    value == ROLE_BUILD || value == ROLE_QA || value == ROLE_REVIEW
+        || value == ROLE_MERGE || value == ROLE_OPS
+}
+
+pub fn manifest_error_label(error: ManifestError) -> str {
+    match error {
+        ManifestError.InvalidRole => "invalid_role",
+        ManifestError.InvalidAppName => "invalid_app_name",
+        ManifestError.InvalidDescription => "invalid_description",
+        ManifestError.InvalidHomepageUrl => "invalid_homepage_url",
+        ManifestError.InvalidRedirectUrl => "invalid_redirect_url",
+        ManifestError.InvalidCallbackUrls => "invalid_callback_urls",
+        ManifestError.InvalidSetupUrl => "invalid_setup_url",
+        ManifestError.InvalidHookUrl => "invalid_hook_url",
+        ManifestError.SecretLikeInput => "secret_like_input",
+    }
+}
+
+pub fn provisioning_error_label(error: ProvisioningError) -> str {
+    match error {
+        ProvisioningError.InvalidRole => "invalid_role",
+        ProvisioningError.InvalidAppId => "invalid_app_id",
+        ProvisioningError.InvalidSlug => "invalid_slug",
+        ProvisioningError.InvalidRepo => "invalid_repo",
+        ProvisioningError.InvalidSigningKeyRef => "invalid_signing_key_ref",
+        ProvisioningError.InvalidWebhookSecretRef => "invalid_webhook_secret_ref",
+        ProvisioningError.SecretLikeInput => "secret_like_input",
+    }
+}
+
+pub fn trigger_error_label(error: TriggerError) -> str {
+    match error {
+        TriggerError.InvalidRole => "invalid_role",
+        TriggerError.InvalidRepo => "invalid_repo",
+        TriggerError.InvalidKind => "invalid_kind",
+        TriggerError.InvalidNumber => "invalid_number",
+        TriggerError.InvalidLabel => "invalid_label",
+        TriggerError.LabelRoleMismatch => "label_role_mismatch",
+        TriggerError.SecretLikeInput => "secret_like_input",
+    }
+}
+
+priv fn ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+/// Detects PEM markers, JWT-shaped values, GitHub token prefixes, live Stripe keys, AWS access
+/// keys and Slack tokens. Used to fail closed before any metadata crosses a boundary.
+pub fn secret_like(value: str) -> bool {
+    let lowered: str = value.lower()
+    if lowered.contains("-----begin") || lowered.contains("-----end") { return true }
+    if lowered.contains("eyj") { return true }
+    if lowered.contains("ghp_") || lowered.contains("gho_") || lowered.contains("ghu_")
+        || lowered.contains("ghs_") || lowered.contains("ghr_") || lowered.contains("github_pat_") {
+        return true
+    }
+    if lowered.contains("sk_live_") || lowered.contains("sk_test_")
+        || lowered.contains("rk_live_") || lowered.contains("rk_test_")
+        || lowered.contains("akia") || lowered.contains("xoxb-") || lowered.contains("xoxp-") {
+        return true
+    }
+    false
+}
+
+/// JSON string escaping for validated printable ASCII metadata. Quotes and backslashes are
+/// escaped; validation rejects control bytes and non-ASCII before serialization.
+pub fn json_escape(value: str) -> str {
+    let out: str = "\""
+    let n: u64 = value.len()
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b == 34u8 {
+            out.push("\\\"")
+        } else if b == 92u8 {
+            out.push("\\\\")
+        } else if b == 10u8 {
+            out.push("\\n")
+        } else if b == 13u8 {
+            out.push("\\r")
+        } else if b == 9u8 {
+            out.push("\\t")
+        } else {
+            out.push(value[i..i + 1u64])
+        }
+    }
+    out.push("\"")
+    out
+}
+
+pub fn app_name_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > MAX_NAME_LEN { return false }
+    if secret_like(value.clone()) { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        let allowed: bool = ascii_alnum(b) || b == 32u8 || b == 45u8 || b == 46u8 || b == 95u8
+        if !allowed { return false }
+        if i == 0u64 || i == n - 1u64 {
+            if !ascii_alnum(b) { return false }
+        }
+    }
+    true
+}
+
+pub fn description_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > MAX_DESCRIPTION_LEN { return false }
+    if secret_like(value.clone()) { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b < 0x20u8 || b >= 0x7fu8 { return false }
+    }
+    true
+}
+
+pub fn slug_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > MAX_SLUG_LEN { return false }
+    if secret_like(value.clone()) { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        let lower: bool = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+        if i == 0u64 || i == n - 1u64 {
+            if !lower { return false }
+        } else if !(lower || b == 45u8) {
+            return false
+        }
+    }
+    true
+}
+
+/// Absolute manifest URL: HTTPS always, or loopback HTTP only when the caller explicitly sets
+/// `dev_local`. Queries, fragments, userinfo, backslashes, quotes, whitespace, controls and
+/// non-ASCII bytes are rejected; the URL is bounded to `MAX_URL_LEN`.
+pub fn manifest_url_ok(value: str, dev_local: bool) -> bool {
+    if value.len() == 0u64 || value.len() > MAX_URL_LEN { return false }
+    if secret_like(value.clone()) { return false }
+    for i: u64 in 0u64..value.len() {
+        let b: u8 = value.byte(i)
+        if b <= 0x20u8 || b >= 0x7fu8 { return false }
+        if b == 34u8 || b == 39u8 || b == 60u8 || b == 62u8 || b == 92u8
+            || b == 63u8 || b == 35u8 || b == 64u8 {
+            return false
+        }
+    }
+    let parsed: Option<http.Url> = try {
+        Option.Some { value: http.parse_url(value)? }
+    } catch {
+        http.BadUrl { .. } => Option.None,
+    }
+    match parsed {
+        Option.Some { value: u } => {
+            if u.scheme is http.Scheme.Https { true }
+            else if u.scheme is http.Scheme.Http {
+                dev_local && mill.auth.loopback_host(u.host)
+            } else {
+                false
+            }
+        }
+        Option.None => false,
+    }
+}
+
+/// Homepage URL is metadata only and always requires HTTPS (loopback HTTP is not accepted even
+/// in dev mode).
+pub fn homepage_url_ok(value: str) -> bool {
+    if value.len() == 0u64 || value.len() > MAX_URL_LEN { return false }
+    if secret_like(value.clone()) { return false }
+    for i: u64 in 0u64..value.len() {
+        let b: u8 = value.byte(i)
+        if b <= 0x20u8 || b >= 0x7fu8 { return false }
+        if b == 34u8 || b == 39u8 || b == 60u8 || b == 62u8 || b == 92u8
+            || b == 63u8 || b == 35u8 || b == 64u8 {
+            return false
+        }
+    }
+    let parsed: Option<http.Url> = try {
+        Option.Some { value: http.parse_url(value)? }
+    } catch {
+        http.BadUrl { .. } => Option.None,
+    }
+    match parsed {
+        Option.Some { value: u } => u.scheme is http.Scheme.Https,
+        Option.None => false,
+    }
+}
+
+pub fn default_role_name(role: str) -> Option<str> {
+    match role {
+        "build" => Option.Some { value: "weft-factory-build" },
+        "qa" => Option.Some { value: "weft-factory-qa" },
+        "review" => Option.Some { value: "weft-factory-review" },
+        "merge" => Option.Some { value: "weft-factory-merge" },
+        "ops" => Option.Some { value: "weft-factory-ops" },
+        _ => Option.None,
+    }
+}
+
+pub fn default_role_description(role: str) -> Option<str> {
+    match role {
+        "build" => Option.Some { value: "Weft Factory build role app for builder, fixer, error fixer, planner and design stages." },
+        "qa" => Option.Some { value: "Weft Factory QA role app for QA tester reviews and comments." },
+        "review" => Option.Some { value: "Weft Factory review role app for reviewer and gardener stages." },
+        "merge" => Option.Some { value: "Weft Factory merge role app for merger and coordinator stages." },
+        "ops" => Option.Some { value: "Weft Factory ops role app for deploy, release, questions and scoreboard stages." },
+        _ => Option.None,
+    }
+}
+
+/// Least-privilege permission matrix documented in ADR-0019 (self-host manifests): no admin,
+/// organization, webhook, secrets, actions or migration permissions are ever included.
+pub fn role_permissions(role: str) -> Option<Vec<(str, str)>> {
+    match role {
+        "build" => Option.Some { value: [
+            ("metadata", "read"),
+            ("contents", "write"),
+            ("pull_requests", "write"),
+            ("issues", "write"),
+        ].to_vec() },
+        "qa" => Option.Some { value: [
+            ("metadata", "read"),
+            ("contents", "read"),
+            ("pull_requests", "read"),
+            ("issues", "write"),
+        ].to_vec() },
+        "review" => Option.Some { value: [
+            ("metadata", "read"),
+            ("contents", "read"),
+            ("pull_requests", "write"),
+            ("issues", "write"),
+        ].to_vec() },
+        "merge" => Option.Some { value: [
+            ("metadata", "read"),
+            ("contents", "write"),
+            ("pull_requests", "write"),
+            ("issues", "write"),
+        ].to_vec() },
+        "ops" => Option.Some { value: [
+            ("metadata", "read"),
+            ("contents", "write"),
+            ("pull_requests", "read"),
+            ("issues", "write"),
+            ("deployments", "write"),
+        ].to_vec() },
+        _ => Option.None,
+    }
+}
+
+pub fn role_permissions_json(role: str) -> Option<str> {
+    let perms: Vec<(str, str)> = match role_permissions(role) {
+        Option.Some { value } => value,
+        Option.None => return Option.None,
+    }
+    let out: str = "{"
+    let n: u64 = perms.len()
+    for i: u64 in 0u64..n {
+        let (key, value) = perms[i]
+        if i > 0u64 { out.push(",") }
+        out.push(json_escape(key))
+        out.push(":")
+        out.push(json_escape(value))
+    }
+    out.push("}")
+    Option.Some { value: out }
+}
+
+/// Conservative minimal default events for each role based on documented PRD triggers and the
+/// pinned plugin webhook-wake events (`issues`, `pull_request`), plus `push` for the ops deploy
+/// watcher. Sorted and duplicate-free. No secret or wildcard event is configured.
+pub fn role_events(role: str) -> Option<Vec<str>> {
+    match role {
+        "build" => Option.Some { value: ["issue_comment", "issues", "pull_request"].to_vec() },
+        "qa" => Option.Some { value: ["issue_comment", "pull_request"].to_vec() },
+        "review" => Option.Some { value: ["issue_comment", "pull_request"].to_vec() },
+        "merge" => Option.Some { value: ["issue_comment", "pull_request"].to_vec() },
+        "ops" => Option.Some { value: ["issues", "push"].to_vec() },
+        _ => Option.None,
+    }
+}
+
+pub fn role_events_json(role: str) -> Option<str> {
+    let events: Vec<str> = match role_events(role) {
+        Option.Some { value } => value,
+        Option.None => return Option.None,
+    }
+    let out: str = "["
+    let n: u64 = events.len()
+    for i: u64 in 0u64..n {
+        if i > 0u64 { out.push(",") }
+        out.push(json_escape(events[i].clone()))
+    }
+    out.push("]")
+    Option.Some { value: out }
+}
+
+priv fn callbacks_valid(callbacks: Vec<str>, dev_local: bool) -> bool {
+    let n: u64 = callbacks.len()
+    if n == 0u64 || n > MAX_CALLBACK_URLS { return false }
+    for i: u64 in 0u64..n {
+        if secret_like(callbacks[i].clone()) { return false }
+        if !manifest_url_ok(callbacks[i].clone(), dev_local) { return false }
+        for j: u64 in 0u64..i {
+            if callbacks[i] == callbacks[j] { return false }
+        }
+    }
+    true
+}
+
+priv fn config_secret_like(cfg: ManifestConfig) -> bool {
+    if secret_like(cfg.role.clone()) || secret_like(cfg.app_name.clone())
+        || secret_like(cfg.description.clone()) || secret_like(cfg.homepage_url.clone())
+        || secret_like(cfg.redirect_url.clone()) {
+        return true
+    }
+    for cb in cfg.callback_urls {
+        if secret_like(cb) { return true }
+    }
+    match cfg.setup_url {
+        Option.Some { value } => if secret_like(value) { return true },
+        Option.None => {},
+    }
+    match cfg.hook_url {
+        Option.Some { value } => if secret_like(value) { return true },
+        Option.None => {},
+    }
+    false
+}
+
+/// Validates manifest configuration in deterministic order; returns a defensive copy.
+pub fn validate_manifest_config(cfg: ManifestConfig) -> Result<ManifestConfig, ManifestError> {
+    if config_secret_like(cfg.clone()) {
+        return Result.Err { error: ManifestError.SecretLikeInput }
+    }
+    if !role_ok(cfg.role.clone()) {
+        return Result.Err { error: ManifestError.InvalidRole }
+    }
+    if !app_name_ok(cfg.app_name.clone()) {
+        return Result.Err { error: ManifestError.InvalidAppName }
+    }
+    if !description_ok(cfg.description.clone()) {
+        return Result.Err { error: ManifestError.InvalidDescription }
+    }
+    if !homepage_url_ok(cfg.homepage_url.clone()) {
+        return Result.Err { error: ManifestError.InvalidHomepageUrl }
+    }
+    if !manifest_url_ok(cfg.redirect_url.clone(), cfg.dev_local) {
+        return Result.Err { error: ManifestError.InvalidRedirectUrl }
+    }
+    if !callbacks_valid(cfg.callback_urls.clone(), cfg.dev_local) {
+        return Result.Err { error: ManifestError.InvalidCallbackUrls }
+    }
+    match cfg.setup_url {
+        Option.Some { value } => {
+            if !manifest_url_ok(value, cfg.dev_local) {
+                return Result.Err { error: ManifestError.InvalidSetupUrl }
+            }
+        }
+        Option.None => {},
+    }
+    match cfg.hook_url {
+        Option.Some { value } => {
+            if !manifest_url_ok(value, cfg.dev_local) {
+                return Result.Err { error: ManifestError.InvalidHookUrl }
+            }
+        }
+        Option.None => {},
+    }
+    Result.Ok { value: cfg.clone() }
+}
+
+/// Default role app manifest config template for the five roles. URLs must already use the
+/// deployment origin (for example `https://mill.example.com`); no domain or secret is embedded.
+pub fn default_manifest_config(
+    role: str,
+    homepage_url: str,
+    redirect_url: str,
+    callback_urls: Vec<str>,
+    setup_url: Option<str>,
+    hook_url: Option<str>,
+    dev_local: bool,
+) -> Result<ManifestConfig, ManifestError> {
+    let name: str = match default_role_name(role.clone()) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: ManifestError.InvalidRole },
+    }
+    let description: str = match default_role_description(role.clone()) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: ManifestError.InvalidRole },
+    }
+    validate_manifest_config(ManifestConfig {
+        role: role.clone(),
+        app_name: name,
+        description: description,
+        homepage_url: homepage_url.clone(),
+        redirect_url: redirect_url.clone(),
+        callback_urls: callback_urls.clone(),
+        setup_url: setup_url.clone(),
+        hook_url: hook_url.clone(),
+        dev_local: dev_local,
+    })
+}
+
+/// Deterministic metadata-only GitHub App Manifest JSON per role. Hook attributes are always
+/// inactive (`active:false`) and carry only an optional URL; no webhook secret field exists.
+pub fn manifest_json(cfg: ManifestConfig) -> Result<str, ManifestError> {
+    let valid: ManifestConfig = match validate_manifest_config(cfg) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: error },
+    }
+    let perms: str = match role_permissions_json(valid.role.clone()) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: ManifestError.InvalidRole },
+    }
+    let events: str = match role_events_json(valid.role.clone()) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: ManifestError.InvalidRole },
+    }
+    let out: str = "{"
+    out.push("\"name\":")
+    out.push(json_escape(valid.app_name.clone()))
+    out.push(",\"description\":")
+    out.push(json_escape(valid.description.clone()))
+    out.push(",\"url\":")
+    out.push(json_escape(valid.homepage_url.clone()))
+    out.push(",\"hook_attributes\":{")
+    match valid.hook_url {
+        Option.Some { value } => {
+            out.push("\"url\":")
+            out.push(json_escape(value))
+            out.push(",")
+        }
+        Option.None => {},
+    }
+    out.push("\"active\":false}")
+    out.push(",\"redirect_url\":")
+    out.push(json_escape(valid.redirect_url.clone()))
+    out.push(",\"callback_urls\":[")
+    let n: u64 = valid.callback_urls.len()
+    for i: u64 in 0u64..n {
+        if i > 0u64 { out.push(",") }
+        out.push(json_escape(valid.callback_urls[i].clone()))
+    }
+    out.push("]")
+    match valid.setup_url {
+        Option.Some { value } => {
+            out.push(",\"setup_url\":")
+            out.push(json_escape(value))
+        }
+        Option.None => {},
+    }
+    out.push(",\"public\":false")
+    out.push(",\"default_permissions\":")
+    out.push(perms)
+    out.push(",\"default_events\":")
+    out.push(events)
+    out.push(",\"request_oauth_on_install\":false}")
+    Result.Ok { value: out }
+}
+
+/// Strict secret-reference grammar compatible with the credential boundary: only
+/// `kms://...` or `secret-ref://...`, bounded to 256 bytes, strict `[A-Za-z0-9._/-]` body with
+/// no leading/trailing dot or slash, no `//`, `..` or `/./` segments, and explicit rejection of
+/// PEM, JWT, token and secret-shaped values. Names only; values never enter this module.
+pub fn secret_ref_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > MAX_REF_LEN { return false }
+    let prefix: u64 = if value.starts_with("kms://") {
+        6u64
+    } else if value.starts_with("secret-ref://") {
+        13u64
+    } else {
+        return false
+    }
+    if n <= prefix { return false }
+    if secret_like(value.clone()) { return false }
+    let body: str = value[prefix..n].clone()
+    if body.starts_with("/") || body.ends_with("/") || body.starts_with(".") || body.ends_with(".") {
+        return false
+    }
+    if body.contains("//") || body.contains("..") || body.contains("/./") { return false }
+    for i: u64 in prefix..n {
+        let b: u8 = value.byte(i)
+        if b <= 0x20u8 || b >= 0x7fu8 { return false }
+        let allowed: bool = ascii_alnum(b) || b == 46u8 || b == 95u8 || b == 45u8 || b == 47u8
+        if !allowed { return false }
+    }
+    true
+}
+
+/// Exactly one `owner/name` repository with GitHub-safe owner/name bounds and no
+/// whitespace/control/secret-like content.
+pub fn repo_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n < 3u64 || n > MAX_REPO_LEN { return false }
+    if secret_like(value.clone()) { return false }
+    let slashes: u64 = 0u64
+    let slash_at: u64 = 0u64
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b <= 0x20u8 || b >= 0x7fu8 { return false }
+        if b == 47u8 {
+            slashes += 1u64
+            slash_at = i
+        }
+    }
+    if slashes != 1u64 { return false }
+    let owner_len: u64 = slash_at
+    let name_len: u64 = n - slash_at - 1u64
+    if owner_len == 0u64 || owner_len > MAX_OWNER_LEN { return false }
+    if name_len == 0u64 || name_len > MAX_REPO_NAME_LEN { return false }
+    for i: u64 in 0u64..owner_len {
+        let b: u8 = value.byte(i)
+        if !(ascii_alnum(b) || b == 45u8) { return false }
+        if (i == 0u64 || i == owner_len - 1u64) && b == 45u8 { return false }
+    }
+    for i: u64 in (slash_at + 1u64)..n {
+        let b: u8 = value.byte(i)
+        if !(ascii_alnum(b) || b == 45u8 || b == 46u8 || b == 95u8) { return false }
+    }
+    let name: str = value[slash_at + 1u64..n].clone()
+    if name == "." || name == ".." { return false }
+    if value.byte(slash_at + 1u64) == 45u8 || value.byte(n - 1u64) == 45u8 { return false }
+    true
+}
+
+priv fn provisioning_secret_like(input: ManifestProvisioning) -> bool {
+    if secret_like(input.role.clone()) || secret_like(input.app_slug.clone())
+        || secret_like(input.repo.clone()) || secret_like(input.signing_key_ref.clone()) {
+        return true
+    }
+    match input.webhook_secret_ref {
+        Option.Some { value } => secret_like(value),
+        Option.None => false,
+    }
+}
+
+/// Converts post-manifest metadata + secret refs into metadata-only role-app config/lineage.
+/// Raw private keys, client secrets, webhook secret values and tokens are not fields on the
+/// input and any secret-shaped value in metadata or refs is rejected.
+pub fn convert_provisioning(input: ManifestProvisioning) -> Result<ProvisioningRecord, ProvisioningError> {
+    if provisioning_secret_like(input.clone()) {
+        return Result.Err { error: ProvisioningError.SecretLikeInput }
+    }
+    if !role_ok(input.role.clone()) {
+        return Result.Err { error: ProvisioningError.InvalidRole }
+    }
+    if input.app_id == 0u64 || input.app_id > MAX_APP_ID {
+        return Result.Err { error: ProvisioningError.InvalidAppId }
+    }
+    if !slug_ok(input.app_slug.clone()) {
+        return Result.Err { error: ProvisioningError.InvalidSlug }
+    }
+    if !repo_ok(input.repo.clone()) {
+        return Result.Err { error: ProvisioningError.InvalidRepo }
+    }
+    if !secret_ref_ok(input.signing_key_ref.clone()) {
+        return Result.Err { error: ProvisioningError.InvalidSigningKeyRef }
+    }
+    match input.webhook_secret_ref.clone() {
+        Option.Some { value } => {
+            if !secret_ref_ok(value) {
+                return Result.Err { error: ProvisioningError.InvalidWebhookSecretRef }
+            }
+        }
+        Option.None => {},
+    }
+    let slash: u64 = 0u64
+    for i: u64 in 0u64..input.repo.len() {
+        if input.repo.byte(i) == 47u8 { slash = i }
+    }
+    let owner: str = input.repo[0u64..slash].clone()
+    let repo: str = input.repo[slash + 1u64..input.repo.len()].clone()
+    Result.Ok { value: ProvisioningRecord {
+        owner: owner,
+        repo: repo,
+        row: RoleAppConfigRow {
+            role: input.role.clone(),
+            source: SOURCE_SELF_HOST.clone(),
+            app_id: input.app_id,
+            app_slug: input.app_slug.clone(),
+            installation_id: Option.None,
+            installation_status: STATUS_NOT_INSTALLED.clone(),
+            signing_key_ref: input.signing_key_ref.clone(),
+            webhook_secret_ref: input.webhook_secret_ref.clone(),
+        },
+    } }
+}
+
+/// Canonical Weft Factory label set documented in PRD-05/PRD-06/PRD-09.
+pub fn canonical_labels() -> Vec<str> {
+    [
+        "bug",
+        "building",
+        "error-fix",
+        "hold",
+        "needs-check",
+        "needs-design",
+        "needs-fix",
+        "needs-human",
+        "needs-plan",
+        "needs-qa",
+        "needs-review",
+        "plan-approved",
+        "prd",
+        "review-pass",
+        "stop-all",
+        "urgent",
+    ].to_vec()
+}
+
+/// Labels that start a stage from PRD-05's "Starts when" column.
+pub fn trigger_labels() -> Vec<str> {
+    [
+        "building",
+        "needs-check",
+        "needs-design",
+        "needs-fix",
+        "needs-human",
+        "needs-plan",
+        "needs-qa",
+        "needs-review",
+        "plan-approved",
+        "prd",
+        "review-pass",
+    ].to_vec()
+}
+
+pub fn label_name_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > MAX_LABEL_LEN { return false }
+    if secret_like(value.clone()) { return false }
+    if value.byte(0u64) == 32u8 || value.byte(n - 1u64) == 32u8 { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b < 0x20u8 || b >= 0x7fu8 { return false }
+    }
+    true
+}
+
+pub fn canonical_label_ok(value: str) -> bool {
+    if !label_name_ok(value.clone()) { return false }
+    for label in canonical_labels() {
+        if value == label { return true }
+    }
+    false
+}
+
+pub fn trigger_label_ok(value: str) -> bool {
+    if !label_name_ok(value.clone()) { return false }
+    for label in trigger_labels() {
+        if value == label { return true }
+    }
+    false
+}
+
+/// Bounded, duplicate-free, canonical label set (1..=32 labels).
+pub fn label_set_ok(labels: Vec<str>) -> bool {
+    let n: u64 = labels.len()
+    if n == 0u64 || n > MAX_LABELS { return false }
+    for i: u64 in 0u64..n {
+        if !canonical_label_ok(labels[i].clone()) { return false }
+        for j: u64 in 0u64..i {
+            if labels[i] == labels[j] { return false }
+        }
+    }
+    true
+}
+
+/// Trigger labels each role bot may act on, keeping broker stage→role ownership: Build covers
+/// builder/fixer/planner/design/issue-checker triggers, QA covers QA tester, Review covers
+/// reviewer/gardener triggers, Merge covers merger only, Ops covers questions only.
+pub fn role_trigger_labels(role: str) -> Option<Vec<str>> {
+    match role {
+        "build" => Option.Some { value: [
+            "building",
+            "needs-check",
+            "needs-design",
+            "needs-fix",
+            "needs-plan",
+            "plan-approved",
+            "prd",
+        ].to_vec() },
+        "qa" => Option.Some { value: ["needs-qa"].to_vec() },
+        "review" => Option.Some { value: ["needs-qa", "needs-review"].to_vec() },
+        "merge" => Option.Some { value: ["review-pass"].to_vec() },
+        "ops" => Option.Some { value: ["needs-human"].to_vec() },
+        _ => Option.None,
+    }
+}
+
+pub fn role_label_allowed(role: str, label: str) -> bool {
+    if !trigger_label_ok(label.clone()) { return false }
+    match role_trigger_labels(role) {
+        Option.Some { value: labels } => {
+            for candidate in labels {
+                if candidate == label { return true }
+            }
+            false
+        }
+        Option.None => false,
+    }
+}
+
+/// Role bot login is derived from the provisioned app slug (`<slug>[bot]`), matching GitHub's
+/// App bot account naming and keeping the five role identities distinct and non-human.
+pub fn bot_login_for_slug(slug: str) -> Option<str> {
+    if !slug_ok(slug.clone()) { return Option.None }
+    Option.Some { value: "${slug}[bot]" }
+}
+
+pub fn role_bot_identity_ok(identity: RoleBotIdentity) -> bool {
+    if secret_like(identity.role.clone()) || secret_like(identity.app_slug.clone())
+        || secret_like(identity.bot_login.clone()) {
+        return false
+    }
+    if !role_ok(identity.role.clone()) { return false }
+    if !slug_ok(identity.app_slug.clone()) { return false }
+    if identity.account_id == 0u64 || identity.account_id > MAX_APP_ID { return false }
+    match bot_login_for_slug(identity.app_slug) {
+        Option.Some { value: expected } => identity.bot_login == expected,
+        Option.None => false,
+    }
+}
+
+/// Validates a complete five-role bot identity set: every role present once, distinct slugs,
+/// distinct logins and distinct non-zero account IDs, all `<slug>[bot]` automation identities.
+pub fn role_bot_identities_valid(identities: Vec<RoleBotIdentity>) -> bool {
+    let n: u64 = identities.len()
+    if n != 5u64 { return false }
+    for i: u64 in 0u64..n {
+        let current: RoleBotIdentity = identities[i].clone()
+        if !role_bot_identity_ok(current.clone()) { return false }
+        for j: u64 in 0u64..i {
+            let prior: RoleBotIdentity = identities[j].clone()
+            if current.role == prior.role || current.app_slug == prior.app_slug
+                || current.bot_login == prior.bot_login
+                || current.account_id == prior.account_id {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn issue_number_ok(number: u64) -> bool {
+    number >= 1u64 && number <= MAX_ITEM_NUMBER
+}
+
+pub fn pull_request_number_ok(number: u64) -> bool {
+    number >= 1u64 && number <= MAX_ITEM_NUMBER
+}
+
+/// Validates bounded label/issue/PR trigger metadata, canonical trigger label and the role's
+/// allowed trigger mapping. Rejects secret-like, whitespace, control and non-ASCII values.
+pub fn validate_trigger(meta: TriggerMetadata) -> Result<TriggerMetadata, TriggerError> {
+    if secret_like(meta.repo.clone()) || secret_like(meta.kind.clone())
+        || secret_like(meta.label.clone()) || secret_like(meta.role.clone()) {
+        return Result.Err { error: TriggerError.SecretLikeInput }
+    }
+    if !role_ok(meta.role.clone()) {
+        return Result.Err { error: TriggerError.InvalidRole }
+    }
+    if !repo_ok(meta.repo.clone()) {
+        return Result.Err { error: TriggerError.InvalidRepo }
+    }
+    if meta.kind != "issue" && meta.kind != "pull_request" {
+        return Result.Err { error: TriggerError.InvalidKind }
+    }
+    if meta.kind == "issue" {
+        if !issue_number_ok(meta.number) {
+            return Result.Err { error: TriggerError.InvalidNumber }
+        }
+    } else {
+        if !pull_request_number_ok(meta.number) {
+            return Result.Err { error: TriggerError.InvalidNumber }
+        }
+    }
+    if !trigger_label_ok(meta.label.clone()) {
+        return Result.Err { error: TriggerError.InvalidLabel }
+    }
+    if !role_label_allowed(meta.role.clone(), meta.label.clone()) {
+        return Result.Err { error: TriggerError.LabelRoleMismatch }
+    }
+    Result.Ok { value: meta.clone() }
+}
