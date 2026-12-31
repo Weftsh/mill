@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.sandbox_it
+
+// Local driver for the Docker sandbox and OpenCode adapter, used by
+// scripts/testing/docker_sandbox.py against a real Docker daemon. Never started by `blood test`
+// or a production binary. It prints one `key=value` line per observation; the script decides
+// pass or fail from them and from its own `docker inspect`.
+
+priv const SECRET_REF: str = "worker:sandbox-it-secret"
+priv const PROFILE_HASH: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+struct Settings {
+    phase: str,
+    image: str,
+    broker: str,
+    job: str,
+    secret: str,
+    require_rootless: bool,
+}
+
+pub fn config(image: str, broker: str, require_rootless: bool) -> mill.docker_runtime.DockerConfig {
+    let base: mill.docker_runtime.DockerConfig = mill.docker_runtime.default_config(image)
+    let network: mill.docker_runtime.Network = if broker.is_empty() {
+        mill.docker_runtime.Network.Offline
+    } else {
+        mill.docker_runtime.Network.Broker { container: broker.clone() }
+    }
+    mill.docker_runtime.DockerConfig {
+        image: base.image.clone(), network: network,
+        memory_mb: 1024u64, cpus_milli: 1500u64, pids: 256u64,
+        workspace_mb: 256u64, home_mb: 256u64, tmp_mb: 256u64,
+        wall_secs: 600u64, step_timeout_secs: 30u64, health_attempts: 5u64,
+        require_rootless: require_rootless,
+    }
+}
+
+pub fn plan(job: str, prepare: str) -> Result<mill.env_runner.EnvPlan, mill.env_runner.PlanError> {
+    let profile: mill.env.Profile = mill.env.Profile {
+        prepare: [prepare.clone()].to_vec(),
+        start: ["sleep 300"].to_vec(),
+        healthcheck: "test -f /workspace/prepared",
+        env: [
+            mill.env.literal_entry("NODE_ENV", "test"),
+            mill.env.secret_entry("DATABASE_URL", SECRET_REF.clone()),
+        ].to_vec(),
+        services: Vec.new<str>(),
+        network: Vec.new<str>(),
+    }
+    mill.env_runner.build_plan(mill.env_runner.PlanRequest {
+        job_id: job.clone(), attempt: 1u64, explicit_profile: true, profile: profile,
+        layers: Vec.new<Vec<mill.env.EnvEntry>>(),
+        available_secrets: [SECRET_REF.clone()].to_vec(),
+        injection_plan: [SECRET_REF.clone()].to_vec(),
+        trusted: true, profile_source: "default_branch",
+        cache_inputs: mill.env.cache_inputs("Weftsh/mill", "ws_it", PROFILE_HASH, PROFILE_HASH,
+            PROFILE_HASH, "local", "docker"),
+    })
+}
+
+fn values(secret: str) -> Vec<mill.env.SecretValue> {
+    [mill.env.SecretValue { name: SECRET_REF.clone(), value: secret.clone() }].to_vec()
+}
+
+fn say(line: str) -> () needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}
+
+fn report(run: mill.docker_runtime.EnvRun) -> Option<mill.env.Lifecycle> needs { std.sys.Stdio } {
+    for inv in run.executed.clone() {
+        say("argv=${std.text.join(inv.args.clone(), " ").replace("\n", " ")}")
+    }
+    say("cleanup_failed=${run.cleanup_failed}")
+    match run.outcome.clone() {
+        mill.env_runner.RunOutcome.Ready { info } => {
+            for line in info.logs.clone() { say("log=${line}") }
+            say("outcome=ready")
+            say("lifecycle_healthy=${mill.env.model_call_allowed(info.lifecycle)}")
+            Option.Some { value: info.lifecycle }
+        }
+        mill.env_runner.RunOutcome.EnvironmentFailed { failing_step_class, logs, lifecycle } => {
+            for line in logs.clone() { say("log=${line}") }
+            say("outcome=failed:${failing_step_class}")
+            Option.None
+        }
+        mill.env_runner.RunOutcome.Cancelled { logs, lifecycle } => {
+            say("outcome=cancelled")
+            Option.None
+        }
+    }
+}
+
+fn route(secret: str) -> mill.opencode_adapter.BrokerRoute {
+    mill.opencode_adapter.BrokerRoute {
+        provider_id: "weft", model_id: "mock-model", port: 8080u64,
+        token: "job-token-${secret}",
+    }
+}
+
+fn meta() -> mill.opencode_adapter.SessionMeta {
+    mill.opencode_adapter.SessionMeta {
+        repo: "Weftsh/mill", kind: "issue", number: 1u64,
+        sha: "0123456789012345678901234567890123456789",
+    }
+}
+
+fn show_state(tag: str, s: mill.opencode_adapter.SessionState) -> () needs { std.sys.Stdio } {
+    say("${tag}_outcome=${s.outcome}")
+    say("${tag}_tokens=${s.usage.input},${s.usage.output},${s.usage.cost_micro_usd}")
+}
+
+fn agent_steps(job: str, secret: str) -> () needs { std.sys.Stdio, mill.docker_runtime.DockerCli }
+    fails { mill.opencode_adapter.AgentError } {
+    let p: mill.env_runner.EnvPlan = match plan(job.clone(), "true") {
+        Result.Ok { value } => value,
+        Result.Err { error } => fail mill.opencode_adapter.AgentError.InvalidRequest,
+    }
+    let env: Vec<mill.env.ResolvedEntry> =
+        mill.env.inject_resolved(p.resolved.clone(), values(secret.clone())) ?? Vec.new<mill.env.ResolvedEntry>()
+    mill.opencode_adapter.start_server(job.clone(), 1u64, env, route(secret.clone()))?
+    say("health=ok")
+
+    let tool: str = "tool: id -u > /workspace/agent-proof; printf '%s' \"$$DATABASE_URL\" | wc -c >> /workspace/agent-proof; (curl -s --max-time 4 http://1.1.1.1 >/dev/null && echo open || echo blocked) >> /workspace/agent-proof"
+    let first: str = mill.opencode_adapter.start(job.clone(), 1u64, route(secret.clone()), meta(), tool)?
+    mill.opencode_adapter.wait(job.clone(), 1u64, first.clone(), 90u64)?
+    show_state("tool", mill.opencode_adapter.state(job.clone(), 1u64, first)?)
+
+    let slow: str = mill.opencode_adapter.start(job.clone(), 1u64, route(secret.clone()), meta(), "slow 60")?
+    let stopped: bool = mill.opencode_adapter.cancel(job.clone(), 1u64, slow.clone())?
+    say("cancel_interrupted=${stopped}")
+    mill.opencode_adapter.wait(job.clone(), 1u64, slow.clone(), 30u64)?
+    show_state("cancelled", mill.opencode_adapter.state(job.clone(), 1u64, slow)?)
+
+    let streamed: str = mill.opencode_adapter.start(job.clone(), 1u64, route(secret.clone()), meta(), "slow 4")?
+    let seen: Vec<mill.opencode_adapter.EventMeta> = mill.opencode_adapter.events(job.clone(), 1u64, 10u64)?
+    for e in seen {
+        if e.session_id == streamed { say("event=${e.kind}") }
+    }
+    show_state("streamed", mill.opencode_adapter.state(job.clone(), 1u64, streamed)?)
+
+    let broken: str = mill.opencode_adapter.start(job.clone(), 1u64, route(secret.clone()), meta(), "fail")?
+    mill.opencode_adapter.wait(job.clone(), 1u64, broken.clone(), 120u64)?
+    show_state("failing", mill.opencode_adapter.state(job.clone(), 1u64, broken)?)
+
+    match mill.opencode_adapter.state(job.clone(), 1u64, "ses_doesnotexist") {
+        Result.Ok { .. } => say("missing_session=found"),
+        Result.Err { error } => say("missing_session=${error}"),
+    }
+    say("agent=done")
+}
+
+fn agent(job: str, secret: str) -> u8 needs { std.sys.Stdio, mill.docker_runtime.DockerCli } {
+    try {
+        agent_steps(job, secret)?
+        0u8
+    } catch {
+        e => {
+            say("agent_error=${e}")
+            1u8
+        }
+    }
+}
+
+fn drive(s: Settings) -> u8 needs { std.sys.Stdio, mill.docker_runtime.DockerCli } {
+    let cfg: mill.docker_runtime.DockerConfig =
+        config(s.image.clone(), s.broker.clone(), s.require_rootless)
+    if s.phase == "agent" { return agent(s.job.clone(), s.secret.clone()) }
+    if s.phase == "down" {
+        say("cleanup_first=${mill.docker_runtime.cleanup(cfg.clone(), s.job.clone(), 1u64)}")
+        say("cleanup_second=${mill.docker_runtime.cleanup(cfg, s.job.clone(), 1u64)}")
+        return 0u8
+    }
+    // "up" leaves the sandbox running; the others end inside this process.
+    let prepare: str = if s.phase == "fail" {
+        "echo boom $$DATABASE_URL; exit 3"
+    } else if s.phase == "timeout" {
+        "sleep 120"
+    } else {
+        "git init -q /workspace && touch /workspace/prepared && echo prepared with $$DATABASE_URL"
+    }
+    let cfg2: mill.docker_runtime.DockerConfig = if s.phase == "timeout" {
+        mill.docker_runtime.DockerConfig {
+            image: cfg.image.clone(), network: cfg.network.clone(),
+            memory_mb: cfg.memory_mb, cpus_milli: cfg.cpus_milli, pids: cfg.pids,
+            workspace_mb: cfg.workspace_mb, home_mb: cfg.home_mb, tmp_mb: cfg.tmp_mb,
+            wall_secs: cfg.wall_secs, step_timeout_secs: 3u64,
+            health_attempts: cfg.health_attempts, require_rootless: cfg.require_rootless,
+        }
+    } else {
+        cfg.clone()
+    }
+    match plan(s.job.clone(), prepare) {
+        Result.Ok { value: p } => {
+            let life: Option<mill.env.Lifecycle> =
+                report(mill.docker_runtime.run_environment(cfg2.clone(), p, values(s.secret.clone())))
+            if s.phase == "cycle" {
+                match life {
+                    Option.Some { value } => {
+                        let ran: mill.env_runner.StepResult = mill.docker_runtime.exec(cfg2.clone(),
+                            s.job.clone(), 1u64, "id -u; echo $$TOKEN", [mill.env.ResolvedEntry {
+                                key: "TOKEN", value: s.secret.clone(), secret: true,
+                            }].to_vec())
+                        say("exec_outcome=${ran.outcome}")
+                        for line in ran.logs.clone() { say("exec_log=${line}") }
+                        let done: Option<mill.env.Lifecycle> =
+                            mill.docker_runtime.cleanup_ready(cfg2, s.job.clone(), 1u64, value)
+                        say("cleanup_ready=${done is .Some(_)}")
+                    }
+                    Option.None => say("cleanup_ready=skipped"),
+                }
+            }
+            0u8
+        }
+        Result.Err { error } => {
+            say("plan_error=${error}")
+            1u8
+        }
+    }
+}
+
+fn setting(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? ""
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, mill.docker_runtime.DockerCli.Live } {
+        drive(Settings {
+            phase: setting("WEFT_SANDBOX_IT_PHASE"),
+            image: setting("WEFT_SANDBOX_IT_IMAGE"),
+            broker: setting("WEFT_SANDBOX_IT_BROKER"),
+            job: setting("WEFT_SANDBOX_IT_JOB"),
+            secret: setting("WEFT_SANDBOX_IT_SECRET"),
+            require_rootless: setting("WEFT_SANDBOX_IT_ROOTLESS") == "require",
+        })
+    }
+}

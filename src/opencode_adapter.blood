@@ -1,0 +1,444 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.opencode_adapter
+
+// OpenCode 2.7.0 (MIT, `anomalyco/opencode`) adapter for the per-job sandbox (ADR-0030,
+// TRD-02, TRD-04). `opencode serve` listens on loopback inside the sandbox and is reached with
+// `docker exec` plus the sandbox's own `curl`; no port is published. The server password is
+// generated inside the sandbox for each server start, kept in a 0600 file, and never leaves it:
+// it is not in any argv, host process or log. Callers get metadata (ids, outcome, token counts,
+// event types), never message content or response bodies in errors.
+
+pub const VERSION: str = "2.7.0"
+// SHA-256 of the v2.7.0 release archives the sandbox image installs.
+pub const LINUX_ARM64_SHA256: str = "15ed34ebf68256a86b808ccbd99d32e9ab654186487c06d8199acb662edb498a"
+pub const LINUX_X64_BASELINE_SHA256: str = "da3079ad0a80fa2c4c751ac5a14e1d6f7877f2529cbc417a039fe563e7171c60"
+pub const MAX_PROMPT_BYTES: u64 = 65536u64
+pub const MAX_RESPONSE_BYTES: u64 = 1048576u64
+pub const BROKER_TOKEN_ENV: str = "WEFT_BROKER_TOKEN"
+pub const BODY_ENV: str = "WEFT_BODY"
+
+pub const SERVE_SCRIPT: str = "set -eu; d=\"$$HOME/.weft\"; mkdir -p -m 700 \"$$d\"; pw=$$(od -An -N32 -tx1 /dev/urandom | tr -d ' \\n'); [ $${#pw} -eq 64 ]; (umask 077; printf 'user = \"opencode:%s\"\\n' \"$$pw\" >\"$$d/curlrc\"); OPENCODE_SERVER_PASSWORD=\"$$pw\" opencode serve --hostname 127.0.0.1 --port 4096 >\"$$d/serve.log\" 2>&1 </dev/null & p=$$!; i=0; while [ $$i -lt 150 ]; do kill -0 $$p 2>/dev/null || exit 1; curl -fsS -K \"$$d/curlrc\" -o /dev/null --max-time 2 http://127.0.0.1:4096/api/info 2>/dev/null && exit 0; i=$$((i+1)); sleep 0.2; done; exit 1"
+// $1 max seconds, $2 method, $3 path. The body comes from the environment, never argv.
+pub const API_SCRIPT: str = "printf '%s' \"$${WEFT_BODY:-}\" | curl -sS -N -K \"$$HOME/.weft/curlrc\" --max-time \"$$1\" -X \"$$2\" -H 'content-type: application/json' --data-binary @- -w '\\n%{http_code}' \"http://127.0.0.1:4096$$3\""
+
+@derive(Copy, Eq, Show)
+pub enum AgentError {
+    InvalidRequest,
+    Unauthorized,
+    NotFound,
+    Conflict,
+    ProviderUnavailable,
+    Timeout,
+    Unavailable,
+    VersionMismatch,
+    Protocol,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Running,
+    Succeeded,
+    Failed,
+    Interrupted,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Usage {
+    pub input: u64,
+    pub output: u64,
+    pub reasoning: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub cost_micro_usd: u64,
+}
+
+@derive(Eq, Show)
+pub struct SessionState {
+    pub id: str,
+    pub outcome: Outcome,
+    pub usage: Usage,
+}
+
+@derive(Eq, Show)
+pub struct EventMeta {
+    pub kind: str,
+    pub session_id: str,
+}
+
+/// The one model route a job may use: an OpenAI-compatible endpoint on the broker container.
+/// `token` is the per-job broker credential, never a provider key. Deliberately not `Show`.
+@derive(Eq)
+pub struct BrokerRoute {
+    pub provider_id: str,
+    pub model_id: str,
+    pub port: u64,
+    pub token: str,
+}
+
+/// Job trigger metadata attached to the session (ADR-0013).
+@derive(Eq, Show)
+pub struct SessionMeta {
+    pub repo: str,
+    pub kind: str,
+    pub number: u64,
+    pub sha: str,
+}
+
+@derive(Eq)
+pub struct ApiRequest {
+    pub method: str,
+    pub path: str,
+    pub body: str,
+    pub max_secs: u64,
+}
+
+priv fn alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+pub fn session_id_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if !value.starts_with("ses_") || n <= 4u64 || n > 68u64 { return false }
+    for i: u64 in 4u64..n {
+        if !alnum(value.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn model_name_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > 128u64 { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if !(alnum(b) || b == 45u8 || b == 46u8 || b == 47u8 || b == 58u8 || b == 95u8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn quoted(value: str) -> str {
+    mill.github_app_manifest.json_escape(value)
+}
+
+pub fn route_ok(route: BrokerRoute) -> bool {
+    model_name_ok(route.provider_id.clone()) && model_name_ok(route.model_id.clone())
+        && route.port >= 1u64 && route.port <= 65535u64
+        && mill.env_runner.bounded_visible(route.token.clone(), 4096u64)
+}
+
+/// Non-secret server configuration. Tools run without prompting (the sandbox is the boundary,
+/// ADR-0002) except `question`, which would block a headless run. The token is named, not embedded.
+pub fn config_json(route: BrokerRoute) -> str {
+    let provider: str = quoted(route.provider_id.clone())
+    let model: str = quoted(route.model_id.clone())
+    let full: str = quoted("${route.provider_id}/${route.model_id}")
+    let url: str = quoted("http://${mill.docker_runtime.BROKER_ALIAS}:${route.port}/v1")
+    let out: str = "{\"model\":${full},"
+    out.push("\"permissions\":[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"allow\"},{\"action\":\"question\",\"resource\":\"*\",\"effect\":\"deny\"}],")
+    out.push("\"providers\":{${provider}:{\"name\":\"Weft broker\",\"package\":\"@opencode/ai/providers/openai-compatible\",\"env\":[\"${BROKER_TOKEN_ENV}\"],")
+    out.push("\"settings\":{\"baseURL\":${url}},\"models\":{${model}:{\"name\":${model}}}}}}")
+    out
+}
+
+priv fn literal(key: str, value: str) -> mill.env.ResolvedEntry {
+    mill.env.ResolvedEntry { key: key.clone(), value: value.clone(), secret: false }
+}
+
+priv fn by_name(key: str, value: str) -> mill.env.ResolvedEntry {
+    mill.env.ResolvedEntry { key: key.clone(), value: value.clone(), secret: true }
+}
+
+/// Starts the server with the job's resolved environment plus the pinned OpenCode settings.
+/// Repository OpenCode config is ignored: it is untrusted and could add providers or plugins.
+pub fn serve_invocation(name: str, job_env: Vec<mill.env.ResolvedEntry>,
+    route: BrokerRoute) -> Option<mill.docker_runtime.Invocation> {
+    if !route_ok(route.clone()) || !mill.docker_runtime.job_env_ok(job_env.clone()) {
+        return Option.None
+    }
+    let env: Vec<mill.env.ResolvedEntry> = job_env.clone()
+    env.push(literal("OPENCODE_CONFIG_CONTENT", config_json(route.clone())))
+    env.push(literal("OPENCODE_DISABLE_AUTOUPDATE", "1"))
+    env.push(literal("OPENCODE_DISABLE_MODELS_FETCH", "1"))
+    env.push(literal("OPENCODE_DISABLE_PROJECT_CONFIG", "1"))
+    env.push(by_name(BROKER_TOKEN_ENV.clone(), route.token.clone()))
+    Option.Some { value: mill.docker_runtime.exec_invocation(name, env, SERVE_SCRIPT,
+        Vec.new<str>(), 60u64) }
+}
+
+pub fn api_invocation(name: str, req: ApiRequest) -> mill.docker_runtime.Invocation {
+    let env: Vec<mill.env.ResolvedEntry> = Vec.new<mill.env.ResolvedEntry>()
+    if !req.body.is_empty() { env.push(by_name(BODY_ENV.clone(), req.body.clone())) }
+    mill.docker_runtime.exec_invocation(name, env, API_SCRIPT,
+        ["${req.max_secs}", req.method.clone(), req.path.clone()].to_vec(),
+        req.max_secs + mill.docker_runtime.HOST_MARGIN_SECS)
+}
+
+priv fn request(method: str, path: str, body: str, max_secs: u64) -> ApiRequest {
+    ApiRequest { method: method.clone(), path: path.clone(), body: body.clone(), max_secs: max_secs }
+}
+
+pub fn info_request() -> ApiRequest {
+    request("GET", "/api/info", "", 10u64)
+}
+
+pub fn create_session_request(route: BrokerRoute, meta: SessionMeta) -> Option<ApiRequest> {
+    if !route_ok(route.clone()) { return Option.None }
+    if !mill.env_runner.bounded_visible(meta.repo.clone(), 256u64)
+        || !(meta.kind == "issue" || meta.kind == "pr" || meta.kind == "schedule")
+        || meta.sha.len() > 64u64 {
+        return Option.None
+    }
+    let body: str = "{\"model\":{\"providerID\":${quoted(route.provider_id.clone())},\"id\":${quoted(route.model_id.clone())}},"
+    body.push("\"location\":{\"directory\":${quoted(mill.docker_runtime.WORKSPACE_DIR.clone())}},")
+    body.push("\"metadata\":{\"source\":\"opencode-github-triggers\",\"repo\":${quoted(meta.repo.clone())},")
+    body.push("\"kind\":${quoted(meta.kind.clone())},\"number\":${meta.number},\"sha\":${quoted(meta.sha.clone())}}}")
+    Option.Some { value: request("POST", "/api/session", body, 30u64) }
+}
+
+pub fn prompt_request(session: str, text: str) -> Option<ApiRequest> {
+    if !session_id_ok(session.clone()) || text.is_empty() || text.len() > MAX_PROMPT_BYTES {
+        return Option.None
+    }
+    Option.Some { value: request("POST", "/api/session/${session}/prompt",
+        "{\"text\":${quoted(text.clone())}}", 30u64) }
+}
+
+pub fn wait_request(session: str, max_secs: u64) -> Option<ApiRequest> {
+    if !session_id_ok(session.clone()) || max_secs < 1u64 || max_secs > 86400u64 { return Option.None }
+    Option.Some { value: request("POST", "/api/experimental/session/${session}/wait", "", max_secs) }
+}
+
+pub fn session_request(session: str) -> Option<ApiRequest> {
+    if !session_id_ok(session.clone()) { return Option.None }
+    Option.Some { value: request("GET", "/api/session/${session}", "", 30u64) }
+}
+
+pub fn interrupt_request(session: str) -> Option<ApiRequest> {
+    if !session_id_ok(session.clone()) { return Option.None }
+    Option.Some { value: request("POST", "/api/session/${session}/interrupt", "", 30u64) }
+}
+
+/// A bounded window over the live event stream; events outside the window are missed.
+pub fn events_request(window_secs: u64) -> Option<ApiRequest> {
+    if window_secs < 1u64 || window_secs > 300u64 { return Option.None }
+    Option.Some { value: request("GET", "/api/event", "", window_secs) }
+}
+
+pub fn status_error(status: str) -> AgentError {
+    if status == "400" { return AgentError.InvalidRequest }
+    if status == "401" || status == "403" { return AgentError.Unauthorized }
+    if status == "404" { return AgentError.NotFound }
+    if status == "409" { return AgentError.Conflict }
+    if status == "502" || status == "503" { return AgentError.ProviderUnavailable }
+    AgentError.Protocol
+}
+
+/// Splits the `body\n<status>` output of `API_SCRIPT`. `streaming` accepts the deliberate
+/// curl deadline (exit 28) that ends an event window.
+pub fn response_body(result: mill.docker_runtime.CliResult,
+    streaming: bool) -> Result<str, AgentError> {
+    if result.timed_out { return Result.Err { error: AgentError.Timeout } }
+    if result.out.len() > MAX_RESPONSE_BYTES { return Result.Err { error: AgentError.Protocol } }
+    let window_end: bool = streaming && result.code == 28u64
+    if result.code == 28u64 && !window_end { return Result.Err { error: AgentError.Timeout } }
+    if result.code != 0u64 && !window_end { return Result.Err { error: AgentError.Unavailable } }
+    let out: str = result.out.clone()
+    let n: u64 = out.len()
+    if n < 4u64 || out.byte(n - 4u64) != 10u8 { return Result.Err { error: AgentError.Protocol } }
+    let status: str = out[(n - 3u64)..n].clone()
+    if status != "200" && status != "204" { return Result.Err { error: status_error(status) } }
+    Result.Ok { value: out[0u64..(n - 4u64)].clone() }
+}
+
+pub fn check_version(body: str) -> Result<(), AgentError> {
+    let bytes: Vec<u8> = std.bytes.of_str(body)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let found: str = try {
+        c.field("version")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => return Result.Err { error: AgentError.Protocol },
+    }
+    if found != VERSION { return Result.Err { error: AgentError.VersionMismatch } }
+    Result.Ok { value: () }
+}
+
+pub fn created_session_id(body: str) -> Result<str, AgentError> {
+    let bytes: Vec<u8> = std.bytes.of_str(body)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let id: str = try {
+        c.field("data")?.field("id")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => return Result.Err { error: AgentError.Protocol },
+    }
+    if !session_id_ok(id.clone()) { return Result.Err { error: AgentError.Protocol } }
+    Result.Ok { value: id }
+}
+
+/// USD as reported by OpenCode to micro-USD, rounded up.
+pub fn micro_usd(usd: f64) -> Option<u64> {
+    if !(usd >= 0.0 && usd <= 1000000.0) { return Option.None }
+    let scaled: f64 = usd * 1000000.0
+    let whole: u64 = scaled.to_u64()
+    let bumped: u64 = if scaled - whole.to_f64() > 0.000001 { whole + 1u64 } else { whole }
+    Option.Some { value: bumped }
+}
+
+priv fn session_state(c: std.json.Cursor) -> SessionState fails { std.json.Bad } {
+    let data: std.json.Cursor = c.field("data")?
+    let tokens: std.json.Cursor = data.field("tokens")?
+    let cache: std.json.Cursor = tokens.field("cache")?
+    let outcome: Outcome = match data.opt_str("outcome")? {
+        Option.None => Outcome.Running,
+        Option.Some { value } => if value == "succeeded" {
+            Outcome.Succeeded
+        } else if value == "interrupted" {
+            Outcome.Interrupted
+        } else {
+            Outcome.Failed
+        },
+    }
+    let cost: u64 = micro_usd(data.field("cost")?.as_f64()?) ?? 0u64
+    SessionState {
+        id: data.field("id")?.as_str()?,
+        outcome: outcome,
+        usage: Usage {
+            input: tokens.field("input")?.as_u64()?,
+            output: tokens.field("output")?.as_u64()?,
+            reasoning: tokens.field("reasoning")?.as_u64()?,
+            cache_read: cache.field("read")?.as_u64()?,
+            cache_write: cache.field("write")?.as_u64()?,
+            cost_micro_usd: cost,
+        },
+    }
+}
+
+pub fn parse_session(body: str) -> Result<SessionState, AgentError> {
+    let bytes: Vec<u8> = std.bytes.of_str(body)
+    try {
+        Result.Ok { value: session_state(std.json.Cursor.new(bytes.view_of()))? }
+    } catch {
+        std.json.Bad { .. } => Result.Err { error: AgentError.Protocol },
+    }
+}
+
+pub fn parse_interrupted(body: str) -> Result<bool, AgentError> {
+    let bytes: Vec<u8> = std.bytes.of_str(body)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    try {
+        Result.Ok { value: c.field("interrupted")?.as_bool()? }
+    } catch {
+        std.json.Bad { .. } => Result.Err { error: AgentError.Protocol },
+    }
+}
+
+priv fn event_meta(line: str) -> Option<EventMeta> {
+    let bytes: Vec<u8> = std.bytes.of_str(line)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    try {
+        let kind: str = c.field("type")?.as_str()?
+        let session: str = match c.opt_field("data")? {
+            Option.Some { value: data } => data.str_or("sessionID", "")?,
+            Option.None => "",
+        }
+        Option.Some { value: EventMeta { kind: kind, session_id: session } }
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+/// Event types and session ids from server-sent events; payloads are dropped here.
+pub fn parse_events(body: str) -> Vec<EventMeta> {
+    let out: Vec<EventMeta> = Vec.new<EventMeta>()
+    for line in body.lines() {
+        if !line.starts_with("data: ") { continue }
+        match event_meta(line[6u64..line.len()].clone()) {
+            Option.Some { value } => out.push(value),
+            Option.None => (),
+        }
+    }
+    out
+}
+
+priv fn send(name: str, req: ApiRequest, streaming: bool)
+    -> Result<str, AgentError> needs { mill.docker_runtime.DockerCli } {
+    let result: mill.docker_runtime.CliResult =
+        mill.docker_runtime.DockerCli.run(api_invocation(name, req))
+    response_body(result, streaming)
+}
+
+priv fn job_name(job_id: str, attempt: u64) -> Result<str, AgentError> {
+    match mill.docker_runtime.sandbox_name(job_id, attempt) {
+        Option.Some { value } => Result.Ok { value: value },
+        Option.None => Result.Err { error: AgentError.InvalidRequest },
+    }
+}
+
+priv fn required(move req: Option<ApiRequest>) -> Result<ApiRequest, AgentError> {
+    match move req {
+        Option.Some { value } => Result.Ok { value: value },
+        Option.None => Result.Err { error: AgentError.InvalidRequest },
+    }
+}
+
+/// Server is up and is the pinned version.
+pub fn health(job_id: str, attempt: u64) -> Result<(), AgentError> needs { mill.docker_runtime.DockerCli } {
+    let name: str = job_name(job_id, attempt)?
+    let body: str = send(name, info_request(), false)?
+    check_version(body)
+}
+
+pub fn start_server(job_id: str, attempt: u64, job_env: Vec<mill.env.ResolvedEntry>,
+    route: BrokerRoute) -> Result<(), AgentError> needs { mill.docker_runtime.DockerCli } {
+    let name: str = job_name(job_id.clone(), attempt)?
+    let .Some { value: inv } = serve_invocation(name, job_env, route) else {
+        return Result.Err { error: AgentError.InvalidRequest }
+    }
+    let result: mill.docker_runtime.CliResult = mill.docker_runtime.DockerCli.run(inv)
+    if result.timed_out { return Result.Err { error: AgentError.Timeout } }
+    if result.code != 0u64 { return Result.Err { error: AgentError.Unavailable } }
+    health(job_id, attempt)
+}
+
+/// Creates a session and submits the prompt; returns the session id.
+pub fn start(job_id: str, attempt: u64, route: BrokerRoute, meta: SessionMeta,
+    prompt: str) -> Result<str, AgentError> needs { mill.docker_runtime.DockerCli } {
+    let name: str = job_name(job_id, attempt)?
+    let create: ApiRequest = required(create_session_request(route, meta))?
+    let session: str = created_session_id(send(name.clone(), create, false)?)?
+    let ask: ApiRequest = required(prompt_request(session.clone(), prompt))?
+    let _ = send(name, ask, false)?
+    Result.Ok { value: session }
+}
+
+pub fn wait(job_id: str, attempt: u64, session: str,
+    max_secs: u64) -> Result<(), AgentError> needs { mill.docker_runtime.DockerCli } {
+    let name: str = job_name(job_id, attempt)?
+    let req: ApiRequest = required(wait_request(session, max_secs))?
+    let _ = send(name, req, false)?
+    Result.Ok { value: () }
+}
+
+/// Outcome and cumulative usage. Reported by the sandboxed process, so it is not authoritative
+/// for budgets; the broker meters model calls (INV-SEC-2).
+pub fn state(job_id: str, attempt: u64,
+    session: str) -> Result<SessionState, AgentError> needs { mill.docker_runtime.DockerCli } {
+    let name: str = job_name(job_id, attempt)?
+    let req: ApiRequest = required(session_request(session))?
+    parse_session(send(name, req, false)?)
+}
+
+pub fn cancel(job_id: str, attempt: u64,
+    session: str) -> Result<bool, AgentError> needs { mill.docker_runtime.DockerCli } {
+    let name: str = job_name(job_id, attempt)?
+    let req: ApiRequest = required(interrupt_request(session))?
+    parse_interrupted(send(name, req, false)?)
+}
+
+pub fn events(job_id: str, attempt: u64,
+    window_secs: u64) -> Result<Vec<EventMeta>, AgentError> needs { mill.docker_runtime.DockerCli } {
+    let name: str = job_name(job_id, attempt)?
+    let req: ApiRequest = required(events_request(window_secs))?
+    let body: str = send(name, req, true)?
+    Result.Ok { value: parse_events(body) }
+}

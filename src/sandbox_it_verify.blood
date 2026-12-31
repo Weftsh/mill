@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.sandbox_it
+
+// Offline test for the local Docker driver (R-08); live behavior is exercised by
+// scripts/testing/docker_sandbox.py.
+
+test "sandbox driver builds a valid limited config and an explicit plan" {
+    let image: str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert mill.docker_runtime.config_check(config(image.clone(), "broker-1", false)) is .None
+    assert mill.docker_runtime.config_check(config(image, "", true)) is .None
+    assert plan("job-1", "true") is .Ok(_)
+    assert plan("bad job", "true") is .Err(_)
+}

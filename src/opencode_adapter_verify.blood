@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.opencode_adapter
+
+// Offline contract tests for the OpenCode 2.7.0 adapter (ADR-0030). Response fixtures are
+// trimmed from the real server; live behavior is checked by scripts/testing/docker_sandbox.py.
+
+priv const TOKEN: str = "job-token-sentinel-0123456789"
+priv const SESSION: str = "ses_d31b1e08effeuUYP9Mp9yrO4vO"
+
+priv fn route() -> BrokerRoute {
+    BrokerRoute { provider_id: "weft", model_id: "mock-model", port: 8080u64, token: TOKEN.clone() }
+}
+
+priv fn result(code: u64, out: str) -> mill.docker_runtime.CliResult {
+    mill.docker_runtime.CliResult { code: code, out: out.clone(), err: "", timed_out: false }
+}
+
+priv layer mill.docker_runtime.DockerCli.Answer(move out: str): mill.docker_runtime.DockerCli {
+    fn run(inv: mill.docker_runtime.Invocation) -> mill.docker_runtime.CliResult {
+        mill.docker_runtime.CliResult { code: 0u64, out: out.clone(), err: "", timed_out: false }
+    }
+}
+
+priv fn argv(inv: mill.docker_runtime.Invocation) -> str {
+    std.text.join(inv.args.clone(), " ")
+}
+
+test "server config is valid json, names the token and embeds no credential" {
+    let text: str = config_json(route())
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    assert c.field("model")?.as_str()? == "weft/mock-model"
+    let provider: std.json.Cursor = c.field("providers")?.field("weft")?
+    assert provider.field("settings")?.field("baseURL")?.as_str()? == "http://weft-broker:8080/v1"
+    assert provider.field("env")?.index(0u64)?.as_str()? == BROKER_TOKEN_ENV
+    assert c.field("permissions")?.index(1u64)?.field("action")?.as_str()? == "question"
+    assert c.field("permissions")?.index(1u64)?.field("effect")?.as_str()? == "deny"
+    assert !text.contains(TOKEN)
+}
+
+test "server start passes the broker token by name and generates the password inside" {
+    let inv: mill.docker_runtime.Invocation =
+        serve_invocation("weft-job-x-a1", Vec.new<mill.env.ResolvedEntry>(), route()) ?? {
+            assert false
+            return
+        }
+    let line: str = argv(inv.clone())
+    assert line.contains("--env ${BROKER_TOKEN_ENV} ")
+    assert line.contains("OPENCODE_DISABLE_PROJECT_CONFIG=1")
+    assert !line.contains(TOKEN)
+    assert !line.contains("--publish")
+    assert SERVE_SCRIPT.contains("/dev/urandom")
+    assert SERVE_SCRIPT.contains("umask 077")
+    assert SERVE_SCRIPT.contains("--hostname 127.0.0.1")
+    assert !API_SCRIPT.contains("-u ")
+    let reserved: Vec<mill.env.ResolvedEntry> = [
+        mill.env.ResolvedEntry { key: "OPENCODE_SERVER_PASSWORD", value: "x", secret: false },
+    ].to_vec()
+    assert serve_invocation("weft-job-x-a1", reserved, route()) is .None
+    let bad: BrokerRoute = BrokerRoute {
+        provider_id: "we\"ft", model_id: "m", port: 8080u64, token: TOKEN.clone(),
+    }
+    assert serve_invocation("weft-job-x-a1", Vec.new<mill.env.ResolvedEntry>(), bad) is .None
+}
+
+test "requests reject foreign ids and keep bodies out of argv" {
+    assert session_id_ok(SESSION)
+    for bad: str in ["", "ses_", "ses_a/b", "ses_a?b", "msg_abc", "ses_a b", "../ses_a"] {
+        assert !session_id_ok(bad)
+        assert session_request(bad) is .None
+        assert interrupt_request(bad) is .None
+        assert prompt_request(bad, "hi") is .None
+        assert wait_request(bad, 10u64) is .None
+    }
+    assert prompt_request(SESSION, "") is .None
+    assert wait_request(SESSION, 0u64) is .None
+    assert events_request(0u64) is .None
+    let req: ApiRequest = prompt_request(SESSION, "say \"hi\" sentinel-prompt") ?? { assert false; return }
+    assert req.body == "{\"text\":\"say \\\"hi\\\" sentinel-prompt\"}"
+    let line: str = argv(api_invocation("weft-job-x-a1", req))
+    assert line.contains("--env ${BODY_ENV} ")
+    assert !line.contains("sentinel-prompt")
+}
+
+test "session metadata matches the ADR-0013 contract" {
+    let meta: SessionMeta = SessionMeta { repo: "Weftsh/mill", kind: "pr", number: 7u64, sha: "abc" }
+    let req: ApiRequest = create_session_request(route(), meta) ?? { assert false; return }
+    let bytes: Vec<u8> = std.bytes.of_str(req.body)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    assert c.field("metadata")?.field("source")?.as_str()? == "opencode-github-triggers"
+    assert c.field("metadata")?.field("number")?.as_u64()? == 7u64
+    assert c.field("location")?.field("directory")?.as_str()? == "/workspace"
+    assert !req.body.contains(TOKEN)
+    let wrong: SessionMeta = SessionMeta { repo: "Weftsh/mill", kind: "other", number: 7u64, sha: "abc" }
+    assert create_session_request(route(), wrong) is .None
+}
+
+test "responses normalize statuses, deadlines and transport failures" {
+    assert response_body(result(0u64, "{\"a\":1}\n200"), false) == Result.Ok { value: "{\"a\":1}" }
+    assert response_body(result(0u64, "\n204"), false) == Result.Ok { value: "" }
+    assert response_body(result(0u64, "x\n401"), false) == Result.Err { error: AgentError.Unauthorized }
+    assert response_body(result(0u64, "x\n404"), false) == Result.Err { error: AgentError.NotFound }
+    assert response_body(result(0u64, "x\n409"), false) == Result.Err { error: AgentError.Conflict }
+    assert response_body(result(0u64, "x\n502"), false) == Result.Err { error: AgentError.ProviderUnavailable }
+    assert response_body(result(0u64, "x\n500"), false) == Result.Err { error: AgentError.Protocol }
+    assert response_body(result(0u64, "garbage"), false) == Result.Err { error: AgentError.Protocol }
+    assert response_body(result(7u64, ""), false) == Result.Err { error: AgentError.Unavailable }
+    assert response_body(result(28u64, "d\n200"), false) == Result.Err { error: AgentError.Timeout }
+    assert response_body(result(28u64, "d\n200"), true) == Result.Ok { value: "d" }
+}
+
+test "health requires the pinned version" {
+    assert check_version("{\"version\":\"2.7.0\",\"pid\":1}") == Result.Ok { value: () }
+    assert check_version("{\"version\":\"2.7.1\"}") == Result.Err { error: AgentError.VersionMismatch }
+    assert check_version("<html>") == Result.Err { error: AgentError.Protocol }
+    provide { mill.docker_runtime.DockerCli.Answer("{\"version\":\"2.6.7\"}\n200") } {
+        assert health("job-1", 1u64) == Result.Err { error: AgentError.VersionMismatch }
+        assert health("bad id", 1u64) == Result.Err { error: AgentError.InvalidRequest }
+    }
+}
+
+test "session state carries outcome and usage" {
+    let body: str = "{\"data\":{\"id\":\"ses_abc\",\"cost\":0.0123,\"tokens\":{\"input\":33,\"output\":9,\"reasoning\":2,\"cache\":{\"read\":4,\"write\":5}},\"outcome\":\"succeeded\"}}"
+    let state: SessionState = match parse_session(body) {
+        Result.Ok { value } => value,
+        Result.Err { .. } => { assert false; return },
+    }
+    assert state.outcome == Outcome.Succeeded
+    assert state.usage == Usage {
+        input: 33u64, output: 9u64, reasoning: 2u64, cache_read: 4u64, cache_write: 5u64,
+        cost_micro_usd: 12300u64,
+    }
+    assert micro_usd(0.0000001) == Option.Some { value: 1u64 }
+    assert micro_usd(0.0) == Option.Some { value: 0u64 }
+    assert micro_usd(-1.0) is .None
+    assert parse_session("{\"data\":{}}") == Result.Err { error: AgentError.Protocol }
+    assert created_session_id("{\"data\":{\"id\":\"../x\"}}") == Result.Err { error: AgentError.Protocol }
+    assert parse_interrupted("{\"interrupted\":true}") == Result.Ok { value: true }
+}
+
+test "events keep types and ids and drop content" {
+    let seen: Vec<EventMeta> = parse_events("data: {\"type\":\"session.text.delta\",\"data\":{\"sessionID\":\"ses_a\",\"delta\":\"sentinel-content\"}}\n\n: heartbeat\n\ndata: not-json\n")
+    assert seen.len() == 1u64
+    assert seen[0u64] == EventMeta { kind: "session.text.delta", session_id: "ses_a" }
+}
