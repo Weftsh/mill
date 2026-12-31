@@ -18,6 +18,12 @@
 # Prerequisites: nginx with TLS; put this server block in an http {} context.
 # For certbot HTTP-01, issue certificates with `certbot certonly --webroot`
 # (or your ACME client) before enabling the 443 block.
+#
+# Logging is query-free by requirement: the app logs route/status only
+# (`weft-http route=N status=CODE`), so proxy access logs are disabled and
+# nginx error logs (which cannot be reformatted) are discarded for these
+# servers. OAuth callback `code`/`state` query values must never reach disk or
+# journal logs; never restore the default `access_log`/`$request` format here.
 
 server {
     listen 80;
@@ -25,12 +31,18 @@ server {
     server_name mill.example.com;
     server_tokens off;
 
+    # No access log and no request-bearing error log on the redirect server.
+    access_log off;
+    error_log /dev/null crit;
+
     # Keep ACME HTTP-01 reachable if using webroot renewal; otherwise redirect.
     location ^~ /.well-known/acme-challenge/ {
         root /var/www/certbot;
     }
     location / {
-        return 301 https://$host$request_uri;
+        # Drop the query string on redirect so `code`/`state` cannot leak via
+        # logs or upstream redirects.
+        return 301 https://$host$uri;
     }
 }
 
@@ -49,7 +61,16 @@ server {
     ssl_session_cache shared:SSL:10m;
     ssl_session_timeout 1d;
 
-    # Optional HSTS; enable only after confirming all of the site is HTTPS.
+    # Query-free logging: proxy access logs are not needed (the app logs
+    # route/status only) and nginx error_log cannot strip query strings, so
+    # discard error logs at this level and at the callback location below.
+    # `code`/`state` on /auth/github/callback must never be logged.
+    access_log off;
+    error_log /dev/null crit;
+
+    # HSTS is enabled by default (no includeSubDomains/preload). Keep it for an
+    # HTTPS-only origin; remove or shorten it only if every path/subdomain is
+    # not HTTPS-only yet.
     add_header Strict-Transport-Security "max-age=31536000" always;
 
     # Edge ceiling above the service's 256 KiB MAX_HTTP_BODY so the app's
@@ -86,8 +107,16 @@ server {
     proxy_send_timeout 60s;
     proxy_read_timeout 60s;
 
-    # Same-origin routes. One location is enough; all paths go to the app.
+    # Same-origin routes. All paths go to the app.
     location / {
+        proxy_pass http://127.0.0.1:8787;
+    }
+
+    # OAuth callback carries `code` and `state` in the query string. Restrict
+    # its error log to emerg only (no request line/URI/query is emitted at that
+    # level) in addition to the server-level discard above. Access log stays off.
+    location = /auth/github/callback {
+        error_log /dev/null emerg;
         proxy_pass http://127.0.0.1:8787;
     }
 

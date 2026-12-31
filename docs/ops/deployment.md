@@ -18,7 +18,8 @@ Operational guide for the current main control-plane HTTP service (`mill.http_se
 
 The examples are placeholders (`mill.example.com`, `ops@example.com`, certificate paths); replace
 them for your host. They contain no secrets. Validate with `caddy validate --config ...` or
-`nginx -t` before reloading; Caddy 2.10+ is needed for the example `request_body max_size`.
+`nginx -t` before reloading. The Caddy example requires Caddy 2.8+ (validated on 2.8.4 and
+2.11.9, where `request_body max_size` validates and enforces the 320 KiB cap).
 
 ## Topology and same-origin boundary
 
@@ -80,28 +81,30 @@ automatic migration runner: apply `db/migrations/0001_control_plane.sql` through
    allow inbound 443/80 on the edge only, keep Postgres and `127.0.0.1:8787` off public
    interfaces. Firewall/security group must block direct access to 8787.
 2. **Database:** provision Postgres/database and a least-privilege role, apply migrations, and put
-   the loopback URL in the host env file only.
+   the loopback URL in the host env file created in step 3 only.
 3. **Build/install:** build `mill-http` as above, install it mode `0755` root-owned, and install the
-   systemd unit. `systemctl enable --now weft-control-plane`; verify `curl -fsS
-   http://127.0.0.1:8787/healthz` and logs show only the listening line and
+   systemd unit (`deploy/weft-control-plane.service.example` to
+   `/etc/systemd/system/weft-control-plane.service`). Create the env file before starting:
+   `install -o root -g root -m 0600 deploy/control-plane.env.example /etc/weft/control-plane.env`,
+   then edit `/etc/weft/control-plane.env` on the host and fill the required values (secrets only on
+   the host, never in git). `EnvironmentFile=` is mandatory. Leave `WEFT_DEV_LOCAL` unset in
+   production. Then `systemctl daemon-reload && systemctl enable --now weft-control-plane.service`;
+   verify `curl -fsS http://127.0.0.1:8787/healthz` and logs show only the listening line and
    `weft-http route=N status=CODE`.
-4. **Env:** copy `deploy/control-plane.env.example` to `/etc/weft/control-plane.env`, set the real
-   values on the host (`chmod 0600`, root-owned), restart, and confirm `/healthz`. Leave
-   `WEFT_DEV_LOCAL` unset in production.
-5. **Edge:** install Caddy or nginx with the example; point DNS at the host; set the real domain
-   and ACME/cert paths; reload and verify HTTPS, HSTS (optional), `/healthz`,
-   `Cache-Control: no-store`, and `__Host-` cookies on login.
-6. **GitHub OAuth App:** set homepage `https://mill.example.com` and callback URL
+4. **Edge:** install Caddy or nginx with the example; point DNS at the host; set the real domain
+   and ACME/cert paths; reload and verify HTTPS, HSTS enabled by default (keep it for an
+   HTTPS-only origin), `/healthz`, `Cache-Control: no-store`, and `__Host-` cookies on login.
+5. **GitHub OAuth App:** set homepage `https://mill.example.com` and callback URL
    `https://mill.example.com/auth/github/callback` (scope `read:user`). Put client id/secret in
    env; `WEFT_OAUTH_REDIRECT_URI` (or `WEFT_PUBLIC_URL`) and `WEFT_CONSOLE_URL` must use the same
    public origin. No consumer Claude/ChatGPT OAuth exists or should be configured.
-7. **Stripe:** configure webhook endpoint `https://mill.example.com/webhooks/stripe` with events
+6. **Stripe:** configure webhook endpoint `https://mill.example.com/webhooks/stripe` with events
    `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`,
    `customer.subscription.deleted`, `invoice.paid`, `invoice.payment_failed`; put the signing
    secret in `STRIPE_WEBHOOK_SECRET`. Set hosted base/extra Price IDs and the Customer Portal in
    the Stripe dashboard. Checkout/portal return URLs are derived from `WEFT_CONSOLE_URL`
    (`/billing/success`, `/billing/cancel`, `/billing`); `/billing/success` ignores `session_id`.
-8. **Health checks:** probe `https://mill.example.com/healthz` (or loopback) from monitoring with a
+7. **Health checks:** probe `https://mill.example.com/healthz` (or loopback) from monitoring with a
    short timeout; alert on non-200 and on service restart. Do not probe with authenticated routes.
 
 ## Cookies, CSRF and auth/billing boundaries
@@ -129,8 +132,14 @@ automatic migration runner: apply `db/migrations/0001_control_plane.sql` through
   add those tokens to control-plane env.
 - **Logs are metadata-only:** the service logs the listening line and
   `weft-http route=N status=CODE`; never tokens, DB URLs, headers, cookies, bodies, query strings,
-  Stripe/session ids or secrets. Keep proxy access logs metadata-only (do not log bodies/cookies;
-  consider disabling query logging for `/api/*` and OAuth callback query `code`/`state`).
+  Stripe/session ids or secrets. **Proxy logging must be query-free (mandatory):** never log
+  request lines/query strings (`$request`, `$request_uri`, `$args`, `$http_referer`) and never log
+  bodies, headers or cookies. OAuth callback `code`/`state` and Stripe query values must never
+  reach disk or journald logs. The examples disable proxy access logging and discard request-
+  bearing error logs (nginx `access_log off` + `error_log /dev/null`, with the OAuth callback
+  location restricted further and the HTTP redirect dropping its query; Caddy `log { output
+  discard }` for access and `log default { output discard }` for runtime/error logs) because the
+  app already logs route/status only. Do not replace these with `$request`/default formats.
 - **Metadata-only storage (`ADR-0001`):** Postgres stores metadata only (no transcripts, diffs,
   logs, prompts-with-source, session content, card data, customer email/PII, raw webhook bodies or
   secret values). Raw webhook bodies are discarded after processing. Backups inherit this boundary:
@@ -147,7 +156,7 @@ values in the host env file only; the sample has classification comments.
 
 | Variable | Requirement | Secret? | Notes |
 |---|---|---|---|
-| `FACTORY_HOOK_TOKEN` | required for hook/jobs auth | secret | Bearer token; empty fails closed `401` |
+| `FACTORY_HOOK_TOKEN` | required for hook/jobs auth (`[REQUIRED-FOR-ROUTE]`) | secret | Bearer token; service starts without it; missing/empty returns `401` on hook/jobs routes |
 | `WEFT_HOOK_WORKSPACE_ID` | required (startup) | no | single configured context |
 | `WEFT_HOOK_PROJECT_ID` | required (startup) | no | single configured context |
 | `WEFT_HOOK_REPO_ID` | required (startup) | no | repository row id |

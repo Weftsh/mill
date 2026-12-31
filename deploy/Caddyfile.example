@@ -19,20 +19,37 @@
 #   caddy validate --config /etc/caddy/Caddyfile
 #   systemctl reload caddy
 #
-# `request_body { max_size ... }` requires Caddy 2.10+. If you run an older
-# Caddy, remove that block; the Blood service still enforces its own limits.
+# Requires Caddy 2.8+ (validated on 2.8.4 and 2.11.9); `request_body { max_size }`
+# is supported and enforced there. Do not remove the edge body cap.
+#
+# Logging is query-free by requirement: the app logs route/status only
+# (`weft-http route=N status=CODE`), so proxy access logs are disabled and the
+# Caddy default error log is discarded. Caddy's error logs include request URIs
+# with query strings (for example on upstream 502), which would leak OAuth
+# callback `code`/`state`; never send default Caddy logs to disk/journal here.
 
 {
     # Placeholder ACME contact; set ACME_EMAIL in the environment for production.
     email {$ACME_EMAIL:ops@example.com}
+
+    # Discard Caddy runtime/error logs (they can include request query strings).
+    log default {
+        output discard
+    }
 }
 
 {$WEFT_DOMAIN:mill.example.com} {
     # Automatic HTTPS is enabled because the site address is a hostname
     # (not http://...). Caddy redirects HTTP to HTTPS and manages certs.
     #
-    # Optional HSTS. Enable only after confirming every subdomain/path is
-    # HTTPS-only; start without includeSubDomains/preload.
+    # Disable proxy access logging explicitly; the app logs route/status only.
+    log {
+        output discard
+    }
+
+    # HSTS is enabled by default (no includeSubDomains/preload). Keep it for an
+    # HTTPS-only origin; remove or shorten it only if every path/subdomain is
+    # not HTTPS-only yet.
     header {
         Strict-Transport-Security "max-age=31536000"
         -Server

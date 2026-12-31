@@ -4,12 +4,15 @@
 # See docs/ops/deployment.md. No secrets are inline: all configuration and
 # secrets come from EnvironmentFile=/etc/weft/control-plane.env.
 #
-# Install (example; adjust paths for your host):
+# Install (example from the repository root; adjust paths for your host).
+# Create and fill the env file BEFORE enabling/starting the service because
+# EnvironmentFile= is mandatory (no leading `-`):
 #   useradd --system --home /opt/weft --shell /usr/sbin/nologin weft
 #   install -d -o root -g root -m 0755 /opt/weft/bin /etc/weft
 #   install -o root -g root -m 0755 mill-http /opt/weft/bin/mill-http
-#   install -o root -g root -m 0600 /etc/weft/control-plane.env
-#   install -o root -g root -m 0644 weft-control-plane.service /etc/systemd/system/
+#   install -o root -g root -m 0600 deploy/control-plane.env.example /etc/weft/control-plane.env
+#   $EDITOR /etc/weft/control-plane.env   # fill required values on the host only
+#   install -o root -g root -m 0644 deploy/weft-control-plane.service.example /etc/systemd/system/weft-control-plane.service
 #   systemctl daemon-reload
 #   systemctl enable --now weft-control-plane.service
 #
