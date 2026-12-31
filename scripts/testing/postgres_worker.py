@@ -14,7 +14,8 @@ fencing, expiry requeue-once/timed-out/slot release, reconnect resume/lost, malf
 close policy, connection cap, missing auth secret fail-closed, runtime-supported gating and a
 lease-bound v2 job payload + atomic budget admission (exact metadata payload/reservation/lease
 link, fail-closed blocks with zero mutation, completion/expiry exactly-once close/settle,
-concurrent budget serialization, rollback and secret-ref sentinel non-leak), and injected one-shot Postgres faults (store_unavailable during
+concurrent budget serialization, rollback and secret-ref sentinel non-leak), the
+`POST /worker/lease-grant` metadata gate and replay ledger (ADR-0027), and injected one-shot Postgres faults (store_unavailable during
 lease_ack/lease_start/lease_complete/lease_renew with real shim reconnect/reconcile), then drops
 only the temporary schema.
 
@@ -78,12 +79,15 @@ CRED_MAL = "local-worker-cred-mal-placeholder"
 CRED_OTHER = "local-worker-cred-other-placeholder"
 CRED_BGT1 = "local-worker-cred-bgt1-placeholder"
 CRED_BGT2 = "local-worker-cred-bgt2-placeholder"
+CRED_G1 = "local-worker-cred-grant1-placeholder"
+CRED_G2 = "local-worker-cred-grant2-placeholder"
+CRED_GX = "local-worker-cred-grant-other-tenant-placeholder"
 RAW_REF_SENTINEL = "worker:" + "ghp_" + "abcdefghijklmnopqrstuvwxyz0123456789"
 RAW_REF_SENTINEL_SECRETREF = "secret-ref://" + "ghp_" + "abcdefghijklmnopqrstuvwxyz0123456789"
 ALL_SECRETS = [
     AUTH_SECRET, CRED_A1, CRED_A2, CRED_A3, CRED_B, CRED_REV, CRED_EDGE,
     CRED_C1, CRED_C2, CRED_SHIM, CRED_RESUME, CRED_DL, CRED_MAL, CRED_OTHER,
-    CRED_BGT1, CRED_BGT2, RAW_REF_SENTINEL, RAW_REF_SENTINEL_SECRETREF,
+    CRED_BGT1, CRED_BGT2, CRED_G1, CRED_G2, CRED_GX, RAW_REF_SENTINEL, RAW_REF_SENTINEL_SECRETREF,
 ]
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -3514,6 +3518,246 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                             pass
 
             ws_ev.close()
+
+            # --- Lease-bound GitHub App grant metadata (ADR-0027) ----------------
+            try:
+                _grant_gw, gport, _grant_proc = gateways.start(max_conns=8)
+                run_sql(
+                    """
+INSERT INTO workspace (id, name) VALUES ('ws_g', 'Workspace G'), ('ws_gx', 'Workspace GX');
+INSERT INTO project (id, workspace_id, name, daily_soft_micro_usd, daily_hard_micro_usd,
+                     monthly_soft_micro_usd, monthly_hard_micro_usd, hard_cap_backstop_mode, hard_cap_backstop_ref)
+VALUES ('proj_g', 'ws_g', 'Project G', 100000000, 200000000, 500000000, 1000000000,
+        'provider_cap', 'placeholder-provider-cap-ref');
+INSERT INTO repository (id, workspace_id, full_name) VALUES ('repo_g', 'ws_g', 'Weftsh/grant');
+INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES ('ws_g', 'proj_g', 'repo_g');
+INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, installation_id,
+                             installation_status, signing_key_ref, installed_at)
+VALUES ('ws_g', 'build', 'hosted', 101, 'weft-build', 9101, 'installed', 'secret-ref://github/build-signing', now()),
+       ('ws_g', 'review', 'hosted', 103, 'weft-review', 9103, 'installed', 'secret-ref://github/review-signing', now());
+INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, pending_installation_id,
+                             installation_status, signing_key_ref, pending_claimed_at)
+VALUES ('ws_g', 'qa', 'hosted', 102, 'weft-qa', 9102, 'pending_verification', 'secret-ref://github/qa-signing', now());
+"""
+                    + "".join(
+                        "INSERT INTO server (id, workspace_id, name, status, connect_digest, connect_digest_issued_at, "
+                        f"runtime_supported) VALUES ('{sid}', '{ws}', '{sid}', 'offline', '{digest_for(sid, cred)}', now(), false);"
+                        for sid, ws, cred in (("srv_g1", "ws_g", CRED_G1), ("srv_g2", "ws_g", CRED_G2),
+                                              ("srv_gx", "ws_gx", CRED_GX))
+                    )
+                )
+
+                def grant_http(server_id: str | None, cred: str | None, body: str | bytes,
+                               method: str = "POST") -> tuple[int, str, str]:
+                    conn = http.client.HTTPConnection(HOST, gport, timeout=10)
+                    headers = {"Content-Type": "application/json"}
+                    if server_id is not None:
+                        headers["X-Weft-Server-Id"] = server_id
+                    if cred is not None:
+                        headers["Authorization"] = f"Bearer {cred}"
+                    try:
+                        conn.request(method, "/worker/lease-grant", body=body, headers=headers)
+                        resp = conn.getresponse()
+                        return resp.status, resp.read().decode(), resp.getheader("Cache-Control") or ""
+                    finally:
+                        conn.close()
+
+                g_ws, g_ack = hello_session(gport, "srv_g1", CRED_G1, "worker-g1")
+                g_epoch = int(g_ack["connection_epoch"])
+                g2_ws, g2_ack = hello_session(gport, "srv_g2", CRED_G2, "worker-g2")
+                gx_ws, gx_ack = hello_session(gport, "srv_gx", CRED_GX, "worker-gx")
+
+                def body_for(job_id: str, **over: Any) -> str:
+                    payload: dict[str, Any] = {
+                        "worker_id": "worker-g1", "connection_epoch": g_epoch, "job_id": job_id,
+                        "attempt": 1, "repo": "Weftsh/grant",
+                    }
+                    payload.update(over)
+                    return json.dumps(payload)
+
+                def ask(job_id: str, **over: Any) -> tuple[int, str]:
+                    status, text, _cache = grant_http("srv_g1", CRED_G1, body_for(job_id, **over))
+                    return status, text
+
+                def g_op(kind: str, job_id: str, **extra: Any) -> dict[str, Any]:
+                    g_ws.send_json({"v": 3, "type": kind, "worker_id": "worker-g1", "connection_epoch": g_epoch,
+                                    "job_id": job_id, "attempt": 1, **extra})
+                    return g_ws.recv_json(5.0) or {}
+
+                def g_claim(job_id: str, *, ack: bool = True, **seed: Any) -> None:
+                    seed_job(job_id, workspace="ws_g", project="proj_g", repo="repo_g", **seed)
+                    g_ws.send_json({"v": 3, "type": "lease_claim", "worker_id": "worker-g1",
+                                    "connection_epoch": g_epoch, "lease_seconds": 300})
+                    got = g_ws.recv_json(5.0) or {}
+                    if got.get("type") != "lease_granted" or got.get("job_id") != job_id:
+                        raise CheckFailure(f"grant setup claim failed for {job_id}: {got.get('type')}")
+                    if ack and g_op("lease_ack", job_id).get("type") != "lease_acked":
+                        raise CheckFailure(f"grant setup ack failed for {job_id}")
+
+                def g_finish(job_id: str) -> None:
+                    if g_op("lease_start", job_id).get("type") != "lease_started":
+                        raise CheckFailure(f"grant setup start failed for {job_id}")
+                    done = g_op("lease_complete", job_id, outcome="succeeded", error_class="")
+                    if done.get("type") != "lease_completed":
+                        raise CheckFailure(f"grant setup complete failed for {job_id}")
+
+                def rows_for(job_id: str) -> str:
+                    return scalar(f"SELECT count(*) FROM github_app_grant_issue WHERE job_id = '{job_id}';")
+
+                unavailable = (409, '{"error":"lease_unavailable"}')
+                denied = (403, '{"error":"grant_denied"}')
+
+                g_claim("g_issue", ack=False)
+                record(ask("g_issue") == unavailable and rows_for("g_issue") == "0",
+                       "lease grant refuses a claimed but unacknowledged lease")
+                g_op("lease_ack", "g_issue")
+                status, first, cache = grant_http("srv_g1", CRED_G1, body_for("g_issue"))
+                lease_exp = int(scalar("SELECT floor(extract(epoch FROM expires_at))::bigint FROM lease WHERE job_id = 'g_issue';"))
+                value = json.loads(first) if status == 200 else {}
+                record(
+                    value == {
+                        "job_id": "g_issue", "attempt": 1, "repo": "Weftsh/grant", "role": "build",
+                        "permissions": [
+                            {"name": "metadata", "access": "read"}, {"name": "contents", "access": "write"},
+                            {"name": "pull_requests", "access": "write"}, {"name": "issues", "access": "write"},
+                        ],
+                        "expires_at": lease_exp, "token_issued": False,
+                    } and "no-store" in cache,
+                    "lease grant returns exactly the metadata grant capped at lease expiry",
+                    f"status={status}",
+                )
+                ledger_row = scalar(
+                    "SELECT role || ':' || app_id || ':' || installation_id || ':' || repo_full_name || ':' || "
+                    "attempt || ':' || server_id || ':' || worker_id || ':' || "
+                    "floor(extract(epoch FROM expires_at))::bigint FROM github_app_grant_issue WHERE job_id = 'g_issue';"
+                )
+                record(
+                    ledger_row == f"build:101:9101:Weftsh/grant:1:srv_g1:worker-g1:{lease_exp}"
+                    and "secret-ref" not in scalar("SELECT row_to_json(t)::text FROM github_app_grant_issue t WHERE job_id = 'g_issue';"),
+                    "lease grant ledger stores one metadata-only issue row",
+                    ledger_row,
+                )
+                g_ws.send_json({"v": 3, "type": "lease_renew", "worker_id": "worker-g1", "connection_epoch": g_epoch,
+                                "lease_seconds": 600, "leases": [{"job_id": "g_issue", "attempt": 1}]})
+                renewed = g_ws.recv_json(5.0) or {}
+                replay = ask("g_issue")
+                record(renewed.get("type") == "lease_renewed" and replay == (200, first) and rows_for("g_issue") == "1",
+                       "lease grant replay is identical and never extends the ceiling after renewal")
+
+                wrong = [
+                    ask("g_issue", repo="Weftsh/other"), ask("g_issue", repo="weftsh/grant"),
+                    ask("g_issue", attempt=2), ask("g_issue", connection_epoch=g_epoch + 1),
+                    ask("g_issue", worker_id="worker-g2"), ask("g_missing"),
+                    grant_http("srv_g2", CRED_G2, body_for("g_issue", connection_epoch=int(g2_ack["connection_epoch"])))[:2],
+                    grant_http("srv_gx", CRED_GX, body_for("g_issue", connection_epoch=int(gx_ack["connection_epoch"])))[:2],
+                ]
+                record(all(item == unavailable for item in wrong) and rows_for("g_issue") == "1",
+                       "lease grant wrong repo/attempt/epoch/worker/job/server/tenant share one refusal",
+                       str(sorted({item[0] for item in wrong})))
+
+                auth = [
+                    grant_http(None, CRED_G1, body_for("g_issue"))[:2],
+                    grant_http("srv_g1", None, body_for("g_issue"))[:2],
+                    grant_http("srv_g1", CRED_G2, body_for("g_issue"))[:2],
+                    grant_http("srv_missing", CRED_G1, body_for("g_issue"))[:2],
+                    grant_http("srv_rev", CRED_REV, body_for("g_issue"))[:2],
+                ]
+                record(
+                    auth == [(401, '{"error":"unauthorized"}')] * 2 + [(403, '{"error":"forbidden"}')] * 3,
+                    "lease grant uses the worker HMAC auth with fixed 401/403 bodies",
+                    str([item[0] for item in auth]),
+                )
+                bad = [
+                    ask("g_issue", role="merge"), ask("g_issue", attempt="1"),
+                    grant_http("srv_g1", CRED_G1, "not json")[:2], grant_http("srv_g1", CRED_G1, "")[:2],
+                ]
+                oversize = grant_http("srv_g1", CRED_G1, b"{" + b" " * 8192 + b"}")[0]
+                wrong_method = grant_http("srv_g1", CRED_G1, "", method="GET")[:2]
+                record(all(item == (400, '{"error":"bad_request"}') for item in bad)
+                       and oversize == 413 and wrong_method == (400, '{"error":"bad_request"}'),
+                       "lease grant rejects malformed, extra-field, oversized and wrong-method requests",
+                       f"{[item[0] for item in bad]} {oversize} {wrong_method}")
+
+                run_sql("UPDATE github_role_app SET app_id = 201 WHERE workspace_id = 'ws_g' AND role = 'build';")
+                changed = ask("g_issue")
+                run_sql("UPDATE github_role_app SET app_id = 101 WHERE workspace_id = 'ws_g' AND role = 'build';")
+                record(changed == denied and ask("g_issue") == (200, first) and rows_for("g_issue") == "1",
+                       "lease grant refuses a replay whose role app changed and keeps the row")
+                run_sql("UPDATE github_app_grant_issue SET issued_at = now() - interval '10 minutes', "
+                        "expires_at = now() - interval '5 minutes' WHERE job_id = 'g_issue';")
+                record(ask("g_issue") == (409, '{"error":"grant_expired"}') and rows_for("g_issue") == "1",
+                       "lease grant never re-issues after the ceiling lapses")
+                g_finish("g_issue")
+                record(ask("g_issue") == unavailable, "lease grant refuses a completed lease")
+
+                g_claim("g_elapsed")
+                run_sql("UPDATE lease SET acquired_at = now() - interval '2 minutes', "
+                        "expires_at = now() - interval '1 second' WHERE job_id = 'g_elapsed';")
+                record(ask("g_elapsed") == unavailable and rows_for("g_elapsed") == "0",
+                       "lease grant refuses an elapsed unswept lease")
+                run_sql("UPDATE lease SET expires_at = now() + interval '5 minutes' WHERE job_id = 'g_elapsed';")
+                g_finish("g_elapsed")
+
+                head = "d" * 40
+                pr = {"kind": "pr", "stage": "reviewer", "head_sha": head}
+                for job_id, fork, fork_head, label in (
+                    ("g_pr_fork", True, head, "fork"),
+                    ("g_pr_unknown", None, None, "unclassified"),
+                    ("g_pr_stale", False, "e" * 40, "stale-classification"),
+                ):
+                    g_claim(job_id, from_fork=fork, from_fork_head_sha=fork_head, **pr)
+                    record(ask(job_id) == denied and rows_for(job_id) == "0",
+                           f"lease grant fails closed for a {label} PR job")
+                    g_finish(job_id)
+
+                g_claim("g_pr_same", from_fork=False, **pr)
+                status, text = ask("g_pr_same")
+                value = json.loads(text) if status == 200 else {}
+                record(value.get("role") == "review" and value.get("permissions") == [
+                    {"name": "metadata", "access": "read"}, {"name": "contents", "access": "read"},
+                    {"name": "pull_requests", "access": "write"}, {"name": "issues", "access": "write"},
+                ], "lease grant gives a same-repo PR job exactly its role permissions", f"status={status}")
+                run_sql("UPDATE job SET pr_from_fork = true WHERE id = 'g_pr_same';")
+                record(ask("g_pr_same") == denied, "lease grant replay is denied once the PR is classified as a fork")
+                run_sql("UPDATE job SET pr_from_fork = false WHERE id = 'g_pr_same';")
+                run_sql(
+                    "INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_version, profile_hash, "
+                    f"profile_source, source_commit, trusted) VALUES ('ws_g', 'proj_g', 'repo_g', 'v1', repeat('a', 64), 'pr_head', '{head}', false);"
+                )
+                unapproved = ask("g_pr_same")
+                run_sql(f"UPDATE repo_environment_meta SET trusted = true, approval_sha = '{head}' WHERE workspace_id = 'ws_g';")
+                record(unapproved == denied and ask("g_pr_same") == (200, text),
+                       "lease grant denies an unapproved PR-head environment change until approved at head")
+                run_sql("DELETE FROM repo_environment_meta WHERE workspace_id = 'ws_g';")
+                g_finish("g_pr_same")
+
+                for job_id, stage, label in (
+                    ("g_qa_pending", "qa_tester", "unverified installation"),
+                    ("g_no_app", "releaser", "unregistered role app"),
+                ):
+                    g_claim(job_id, stage=stage)
+                    record(ask(job_id) == denied and rows_for(job_id) == "0",
+                           f"lease grant denies an {label}")
+                    g_finish(job_id)
+
+                g_claim("g_race")
+                results: list[tuple[int, str]] = []
+                threads = [threading.Thread(target=lambda: results.append(ask("g_race"))) for _ in range(4)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(timeout=20)
+                record(len(results) == 4 and results[0][0] == 200 and len(set(results)) == 1 and rows_for("g_race") == "1",
+                       "concurrent lease grant requests issue exactly one ledger row",
+                       f"statuses={[item[0] for item in results]}")
+                run_sql("UPDATE server SET connect_revoked_at = now() WHERE id = 'srv_g1';")
+                record(ask("g_race") == (403, '{"error":"forbidden"}'),
+                       "lease grant refuses a revoked server immediately")
+                g_ws.close()
+                g2_ws.close()
+                gx_ws.close()
+            except Exception as exc:  # noqa: BLE001
+                record(False, "lease grant scenario", str(exc))
 
             # --- Config fail-closed checks ------------------------------------
             env_missing = os.environ.copy()

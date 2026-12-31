@@ -163,7 +163,7 @@ decision uses the next free number, ADR-0020.
 - The hosted console is a small Blood/HTML/vanilla-JS slice with no new native or Node dependency
   and no database migration. Metadata views inherit the existing API tenant, query and no-store
   guarantees.
-- Verification: pure renderer tests in `src/console_web_verify.blood` (35 tests: pages/links/
+- Verification: pure renderer tests in `src/console_web_verify.blood` (38 tests: pages/links/
   forms, owner vs admin/member billing controls, budget caps/uncapped/labels/filter/escaping,
   estimated labels, large decimal/date overflow-safe formatting, empty/error states, hostile
   metadata escaping, covered bidi/format/line-separator stripping (including U+061C,
@@ -197,8 +197,8 @@ decision uses the next free number, ADR-0020.
 - Member management verification: `src/members_verify.blood` (5 tests),
   `src/members_store_verify.blood` (2 tests), 3 more renderer/script tests and 35 more
   `postgres_console_read.py` checks (189 in total: 83 read-API, 71 hosted UI, 35 members),
-  including a held-lock check and races across two service processes. Blood total is now 421
-  tests (384 main-module, 27 broker, 10 console); 46 routes. The counts above describe the
+  including a held-lock check and races across two service processes. Blood total is now 431
+  tests (394 main-module, 27 broker, 10 console); 46 routes. The counts above describe the
   earlier slice. These are tests, not proofs.
 - Pending: member invites, checkout/portal multi-step polish and rate limiting,
   logout UX polish, budget reservation detail/PostHog/needs-a-person/
