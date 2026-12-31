@@ -229,6 +229,8 @@ test "self-host manifests are deterministic per role and contain no secret field
     assert build_manifest.contains("\"contents\":\"write\"")
     assert build_manifest.contains("\"pull_requests\":\"write\"")
     assert build_manifest.contains("\"issues\":\"write\"")
+    assert build_manifest == "{\"name\":\"weft-factory-build\",\"url\":\"https://console.example\",\"redirect_url\":\"https://console.example/github/apps/callback\",\"setup_url\":\"https://console.example/api/github/apps/install/callback\",\"public\":false,\"default_permissions\":{\"metadata\":\"read\",\"contents\":\"write\",\"pull_requests\":\"write\",\"issues\":\"write\"}}"
+    assert !build_manifest.contains("\"callback_urls\"") && !build_manifest.contains("\"description\"") && !build_manifest.contains("\"request_oauth_on_install\"")
     let qa_manifest: str = match manifest_json("qa", redirect.clone(), false) {
         Option.Some { value } => value,
         Option.None => ""

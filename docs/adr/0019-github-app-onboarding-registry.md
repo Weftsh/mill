@@ -69,6 +69,15 @@ stored, returned or logged in the control plane.
   pull_requests:write, issues:write`; ops `metadata:read, contents:write,
   pull_requests:read, issues:write, deployments:write` (releases write is the Releaser path;
   stage policy restricts other ops stages). Manifests contain no webhook/secret/PEM fields.
+  The route uses the single canonical strict manifest generator
+  `mill.github_app_manifest.self_host_manifest_json` (consolidated with `ADR-0022`; strict
+  role/URL/secret-shape validation, 1..34 char role name, JSON escaping and the shared
+  least-privilege permission matrix); `mill.github_apps.manifest_json` is a thin compatibility
+  wrapper delegating to it, and `manifest_redirect_ok` delegates to the canonical strict
+  `manifest_url_ok`. The route's exact metadata-only JSON shape (`name`, `url` = redirect
+  origin, `redirect_url`, `setup_url`, `public:false`, `default_permissions`) is unchanged;
+  no `hook_attributes`/`default_events` are emitted when no hook URL is configured, and no
+  hook, webhook, secret or private-key field is ever present.
   Registration bodies allowlist only `{app_id, app_slug, signing_key_ref,
   webhook_secret_ref?}`; unknown or secret-bearing keys and non-canonical/PEM/JWT/GitHub-token/
   live-key/traversal refs are rejected before any DB write. Converting a generated manifest
