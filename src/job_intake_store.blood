@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.job_intake_store
+
+// Writes the job payload for a newly inserted job inside the intake transaction (ADR-0028).
+// Inputs are the server-bound workspace/project/repo and the job's stage; configuration is read
+// only from `job_intake_config`/`job_intake_model`, never from the trigger payload.
+
+// One statement, so limits and models come from the same snapshot.
+pub const SQL_LOAD_CONFIG: str = "SELECT c.budget_reserve_micro_usd::text, c.max_tokens::text, c.max_time_seconds::text, c.environment_name, c.codex_first, m.tier, m.provider, m.model, m.image_input FROM job_intake_config c LEFT JOIN job_intake_model m ON m.workspace_id = c.workspace_id AND m.project_id = c.project_id AND m.repo_id = c.repo_id WHERE c.workspace_id = $1 AND c.project_id = $2 AND c.repo_id = $3 AND c.stage = $4 ORDER BY m.tier ASC, m.position ASC LIMIT 193"
+pub const SQL_SET_JOB_PAYLOAD: str = "UPDATE job SET budget_reserve_micro_usd = $4::bigint, max_tokens = $5::int, max_time_seconds = $6::int, environment_name = $7 WHERE workspace_id = $1 AND project_id = $2 AND id = $3 AND state = 'queued'"
+pub const SQL_INSERT_CHAIN: str = "INSERT INTO job_model_chain (workspace_id, project_id, job_id, position, provider, model) VALUES ($1, $2, $3, $4::smallint, $5, $6)"
+
+priv fn text_cell(cell: Option<Vec<u8>>) -> Option<str> {
+    match cell {
+        Option.Some { value } => {
+            let parsed: Option<str> = try {
+                Option.Some { value: std.bytes.to_str(value.view_of())? }
+            } catch {
+                std.Malformed { .. } => Option.None,
+            }
+            parsed
+        }
+        Option.None => Option.None,
+    }
+}
+
+priv fn number_cell(cell: Option<Vec<u8>>) -> u64 {
+    let .Some { value: text } = text_cell(cell) else { return 0u64 }
+    let parsed: u64 = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+    parsed
+}
+
+priv fn flag_cell(cell: Option<Vec<u8>>) -> bool {
+    text_cell(cell) == Option.Some { value: "t" }
+}
+
+/// Returns false without writing anything when the repo/stage has no complete, valid
+/// configuration; the job then stays unclaimable.
+@inline
+pub fn populate_in_tx(
+    mut conn: pg.Conn,
+    workspace_id: str,
+    project_id: str,
+    repo_id: str,
+    job_id: str,
+    stage: str,
+) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let res: pg.QueryResult = conn.query(SQL_LOAD_CONFIG, [
+        pg.Param.text(workspace_id.clone()),
+        pg.Param.text(project_id.clone()),
+        pg.Param.text(repo_id),
+        pg.Param.text(stage.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    if res.rows.len() == 0u64 { return false }
+    let first = res.rows[0u64]
+    let config = mill.job_intake.StageConfig {
+        budget_reserve_micro_usd: number_cell(first[0u64].clone()),
+        max_tokens: number_cell(first[1u64].clone()),
+        max_time_seconds: number_cell(first[2u64].clone()),
+        environment_name: text_cell(first[3u64].clone()),
+        codex_first: flag_cell(first[4u64].clone()),
+    }
+    let models: Vec<mill.job_intake.ModelRow> = []
+    for row in res.rows {
+        // The left join yields one all-null model row when the repo lists no models.
+        let .Some { value: tier } = text_cell(row[5u64].clone()) else { continue }
+        models.push(mill.job_intake.ModelRow {
+            tier: tier,
+            provider: text_cell(row[6u64].clone()) ?? "",
+            model: text_cell(row[7u64].clone()) ?? "",
+            image_input: flag_cell(row[8u64].clone()),
+        })
+    }
+    let .Some { value: plan } = mill.job_intake.plan(stage, config, models) else { return false }
+    let environment: pg.Param = match plan.environment_name {
+        Option.Some { value } => pg.Param.text(value.clone()),
+        Option.None => pg.Param.null(),
+    }
+    let updated: i64 = conn.exec(SQL_SET_JOB_PAYLOAD, [
+        pg.Param.text(workspace_id.clone()),
+        pg.Param.text(project_id.clone()),
+        pg.Param.text(job_id.clone()),
+        pg.Param.text("${plan.budget_reserve_micro_usd}"),
+        pg.Param.text("${plan.max_tokens}"),
+        pg.Param.text("${plan.max_time_seconds}"),
+        environment,
+    ], 0u64, pg.PrepareMode.None)?
+    if updated != 1i64 { fail pg.Error.Protocol("job payload update failed") }
+    for position: u64 in 0u64..plan.model_chain.len() {
+        let _ = conn.exec(SQL_INSERT_CHAIN, [
+            pg.Param.text(workspace_id.clone()),
+            pg.Param.text(project_id.clone()),
+            pg.Param.text(job_id.clone()),
+            pg.Param.text("${position}"),
+            pg.Param.text(plan.model_chain[position].provider.clone()),
+            pg.Param.text(plan.model_chain[position].model.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+    }
+    true
+}

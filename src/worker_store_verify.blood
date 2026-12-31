@@ -88,6 +88,8 @@ test "worker store lock order, fencing, claim eligibility and slot accounting ar
     assert SQL_SELECT_CLAIM_JOB.contains("hold = false")
     assert SQL_SELECT_CLAIM_JOB.contains("slot_weight <= $3::int")
     assert SQL_SELECT_CLAIM_JOB.contains("priority = 'urgent'")
+    // Jobs with no intake payload can never be granted, so they sort behind the rest.
+    assert SQL_SELECT_CLAIM_JOB.contains("ORDER BY (CASE WHEN j.budget_reserve_micro_usd IS NULL OR j.max_tokens IS NULL OR j.max_time_seconds IS NULL THEN 1 ELSE 0 END) ASC")
     assert SQL_SELECT_CLAIM_JOB.contains("queued_at ASC, j.id ASC")
     assert SQL_SELECT_CLAIM_JOB.contains("FOR UPDATE OF j SKIP LOCKED")
     assert SQL_SELECT_CLAIM_JOB.contains("kind = 'provider'")
