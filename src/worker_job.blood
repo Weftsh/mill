@@ -129,6 +129,17 @@ pub fn model_chain_ok(stage: str, chain: Vec<mill.worker.ModelRef>) -> bool {
     true
 }
 
+/// The entries the claiming server can use, in chain order. An entry without a flag is not
+/// ready.
+pub fn ready_chain(chain: Vec<mill.worker.ModelRef>, ready: Vec<bool>) -> Vec<mill.worker.ModelRef> {
+    let out: Vec<mill.worker.ModelRef> = Vec.new<mill.worker.ModelRef>()
+    let n: u64 = chain.len()
+    for i: u64 in 0u64..n {
+        if i < ready.len() && ready[i] { out.push(chain[i].clone()) }
+    }
+    out
+}
+
 pub fn repo_full_name_ok(value: str) -> bool {
     if !bounded_visible(value.clone(), MAX_REPO_FULL_NAME_BYTES) { return false }
     let n: u64 = value.len()

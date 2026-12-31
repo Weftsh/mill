@@ -356,3 +356,14 @@ test "lease_granted v3 environment profile source, trust, approval and secret re
     stray_approval.environment_approval_sha = Option.Some { value: "0123456789abcdef0123456789abcdef01234567" }
     assert !lease_granted_ok(stray_approval)
 }
+
+test "ready_chain keeps only the ready entries in chain order" {
+    let chain: Vec<mill.worker.ModelRef> = [ref("a", "one"), ref("b", "two"), ref("c", "three")].to_vec()
+    let picked: Vec<mill.worker.ModelRef> = ready_chain(chain.clone(), [false, true, true].to_vec())
+    assert picked.len() == 2u64
+    assert picked[0u64].provider == "b" && picked[0u64].model == "two"
+    assert picked[1u64].provider == "c" && picked[1u64].model == "three"
+    assert ready_chain(chain.clone(), [false, false, false].to_vec()).len() == 0u64
+    // A missing flag is not ready.
+    assert ready_chain(chain, [true].to_vec()).len() == 1u64
+}
