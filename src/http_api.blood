@@ -273,8 +273,11 @@ pub fn hook_path_ok(path: str) -> bool {
     if path == "/" || path == "/healthz" || path == "/api/jobs" || path == STRIPE_WEBHOOK_PATH
         || path.starts_with("/auth/") || path == AUTH_LOGOUT_PATH
         || path == API_ME_PATH || path == API_WORKSPACES_PATH || path.starts_with("/api/workspaces")
-        || path.starts_with("/api/github/")
-        || path == AUTH_LOGIN_PATH || path == AUTH_CALLBACK_PATH { return false }
+        || path == AUTH_LOGIN_PATH || path == AUTH_CALLBACK_PATH
+        || path == "/workspaces" || path.starts_with("/w/")
+        || path == "/billing" || path.starts_with("/billing/")
+        || path.starts_with("/assets/")
+        || path.starts_with("/api/github/") { return false }
     for i: u64 in 0u64..n {
         let b: u8 = path.byte(i)
         let ok: bool = (b >= 48u8 && b <= 57u8)

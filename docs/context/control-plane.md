@@ -27,7 +27,7 @@ depends_on: [TRD-03, INV-CONTROL-PLANE]
 ## Surface
 
 - Tables and migrations: `workspace`, `project`, `project_repo`, `repository`, `server`, `job`, `job_attempt`, `delivery`, `lease`, `outbox`, `job_usage`, `failover_event`, `provider_cooldown`, `posthog_*`, `release`, `server_release`, `repo_environment_meta`, `setup_run_meta`, `workspace_billing`, `stripe_webhook_event`, and auth metadata `console_user`, `console_login_nonce`, `console_login_session`, `workspace_member`.
-- Endpoints: webhooks (GitHub/PostHog/Slack), GitHub OAuth console auth (`/auth/github/*`, `/auth/logout`) and metadata-only console API (`/api/me`, `/api/workspaces`), live source proxy, worker WebSocket/leases, admin controls.
+- Endpoints: webhooks (GitHub/PostHog/Slack), GitHub OAuth console auth (`/auth/github/*`, `/auth/logout`), metadata-only console API (`/api/me`, `/api/workspaces`, `/api/workspaces/{id}/projects|jobs|servers|usage|overview|billing`), hosted Blood-rendered console pages (`/`, `/workspaces`, `/w/{id}/...`, `/billing*`, `/assets/console.*`; `ADR-0020`), live source proxy, worker WebSocket/leases, admin controls.
 
 ## Commands
 

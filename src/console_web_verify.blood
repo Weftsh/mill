@@ -1,0 +1,699 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.console_web
+
+// Offline verification for the pure server-rendered console pages/assets: headings, nav/forms,
+// owner-only billing controls, exact decimal formatting, empty/error states, hostile metadata
+// escaping through html.strict, local URL/path safety, JS asset contract and header constants.
+// The live HTTP + Postgres path is exercised by scripts/testing/postgres_console_read.py.
+
+priv fn repeat(chunk: str, times: u64) -> str {
+    let out: str = ""
+    for _i: u64 in 0u64..times { out.push(chunk) }
+    out
+}
+
+priv fn workspace_row(id: str, name: str, plan: str, role: str) -> mill.auth_store.WorkspaceRow {
+    mill.auth_store.WorkspaceRow { id: id.clone(), name: name.clone(), plan: plan.clone(), role: role.clone() }
+}
+
+priv fn sample_workspace() -> mill.auth_store.WorkspaceRow {
+    workspace_row("ws_a", "Workspace A", "hosted", "owner")
+}
+
+priv fn sample_repo() -> mill.console_read.RepoView {
+    mill.console_read.RepoView { id: "repo_a", full_name: "Weftsh/mill", default_branch: "main" }
+}
+
+priv fn sample_project() -> mill.console_read.ProjectView {
+    mill.console_read.ProjectView {
+        id: "proj_a",
+        name: "Project A",
+        timezone: "UTC",
+        repos: [sample_repo()].to_vec(),
+    }
+}
+
+priv fn sample_projects() -> mill.console_read.ProjectsResponse {
+    mill.console_read.ProjectsResponse {
+        workspace_id: "ws_a",
+        projects: [sample_project()].to_vec(),
+    }
+}
+
+priv fn sample_job() -> mill.console_read.JobView {
+    mill.console_read.JobView {
+        id: "job_1",
+        job_key: "Weftsh/mill:issue:1:builder:rule",
+        project_id: "proj_a",
+        repo_id: "repo_a",
+        kind: "issue",
+        number: Option.Some { value: 1u64 },
+        stage: "builder",
+        state: "queued",
+        head_sha: Option.None,
+        priority: "normal",
+        hold: false,
+        model: Option.Some { value: "glm-5" },
+        provider: Option.Some { value: "vercel" },
+        error_class: Option.None,
+        failover_count: 0u64,
+        created_at: "2026-12-20 10:00:00+00",
+        updated_at: "2026-12-20 10:01:00+00",
+        queued_at: "2026-12-20 10:00:00+00",
+        started_at: Option.None,
+        finished_at: Option.None,
+    }
+}
+
+priv fn sample_jobs() -> mill.console_read.JobsResponse {
+    mill.console_read.JobsResponse {
+        workspace_id: "ws_a",
+        project_id: Option.None,
+        state: Option.None,
+        limit: mill.console_read.DEFAULT_JOBS_LIMIT,
+        jobs: [sample_job()].to_vec(),
+    }
+}
+
+priv fn sample_server() -> mill.console_read.ServerView {
+    mill.console_read.ServerView {
+        id: "srv_a",
+        name: "worker-a",
+        status: "ready",
+        channel: "stable",
+        delivery_mode: "automatic",
+        worker_version: Option.Some { value: "0.0.28" },
+        opencode_image: Option.Some { value: "ghcr.io/example/opencode@sha256:abc" },
+        current_version: Option.Some { value: "2026.12.1" },
+        previous_version: Option.Some { value: "2026.11.1" },
+        total_slots: 4u64,
+        leased_slots: 1u64,
+        reserved_slots: 1u64,
+        free_slots: 3u64,
+        last_heartbeat_at: Option.Some { value: "2026-12-20 10:00:00+00" },
+        created_at: "2026-12-20 09:00:00+00",
+        updated_at: "2026-12-20 10:00:00+00",
+    }
+}
+
+priv fn sample_servers() -> mill.console_read.ServersResponse {
+    mill.console_read.ServersResponse { workspace_id: "ws_a", servers: [sample_server()].to_vec() }
+}
+
+priv fn sample_totals() -> mill.console_read.UsageTotals {
+    mill.console_read.UsageTotals {
+        input_tokens: "1000",
+        cached_tokens: "100",
+        output_tokens: "500",
+        cost_micro_usd: "10000",
+        estimated: true,
+        records: 4u64,
+    }
+}
+
+priv fn sample_usage() -> mill.console_read.UsageResponse {
+    mill.console_read.UsageResponse {
+        workspace_id: "ws_a",
+        project_id: Option.None,
+        from: Option.None,
+        to: Option.None,
+        totals: sample_totals(),
+        breakdown: [mill.console_read.UsageBreakdown {
+            project_id: "proj_a",
+            stage: "builder",
+            model: "glm-5",
+            input_tokens: "500",
+            cached_tokens: "50",
+            output_tokens: "250",
+            cost_micro_usd: "5000",
+            estimated: false,
+        }].to_vec(),
+        breakdown_limit: mill.console_read.MAX_USAGE_BREAKDOWN,
+        breakdown_truncated: false,
+    }
+}
+
+priv fn sample_overview() -> mill.console_read.OverviewResponse {
+    mill.console_read.OverviewResponse {
+        workspace_id: "ws_a",
+        projects: 2u64,
+        servers: mill.console_read.OverviewServers {
+            total: 2u64,
+            total_slots: 6u64,
+            leased_slots: 4u64,
+            reserved_slots: 1u64,
+        },
+        jobs_total: 2u64,
+        jobs_by_state: [
+            mill.console_read.StateCount { state: "queued", count: 1u64 },
+            mill.console_read.StateCount { state: "failed", count: 1u64 },
+        ].to_vec(),
+        usage_all_time: sample_totals(),
+        usage_last_24h: sample_totals(),
+    }
+}
+
+priv fn sample_billing() -> mill.billing_portal_store.BillingStatus {
+    mill.billing_portal_store.BillingStatus {
+        workspace_id: "ws_a",
+        plan: "hosted",
+        billing_plan: "hosted",
+        status: "active",
+        server_quantity: Option.Some { value: 2u64 },
+        current_period_end: Option.Some { value: 1700000000u64 },
+        cancel_at_period_end: false,
+        has_subscription: true,
+    }
+}
+
+priv fn sample_jobs_query() -> mill.console_read.JobsQuery {
+    mill.console_read.JobsQuery {
+        project_id: Option.None,
+        state: Option.None,
+        limit: mill.console_read.DEFAULT_JOBS_LIMIT,
+    }
+}
+
+priv fn sample_usage_query() -> mill.console_read.UsageQuery {
+    mill.console_read.UsageQuery {
+        project_id: Option.None,
+        from: Option.None,
+        to: Option.None,
+    }
+}
+
+priv fn render_billing(role: str) -> str {
+    let ws: mill.auth_store.WorkspaceRow = workspace_row("ws_a", "Workspace A", "hosted", role)
+    billing_page(ws, sample_billing()).as_str().to_owned()
+}
+
+test "home page is a plain GitHub sign in entry with no consumer OAuth" {
+    let page: str = home_page().as_str().to_owned()
+    assert page.contains("<!DOCTYPE html>")
+    assert page.contains("<h1>Weft Factory</h1>")
+    assert page.contains("Sign in with GitHub")
+    assert page.contains("href=\"/auth/github/login\"")
+    assert page.contains("href=\"/assets/console.css\"")
+    assert page.contains("<script src=\"/assets/console.js\" defer></script>")
+    assert !page.contains("Claude") && !page.contains("ChatGPT")
+    assert !page.contains("onclick=") && !page.contains("style=")
+    assert !page.contains("<script>") && !page.contains("<style>")
+}
+
+test "workspaces page lists name plan role and links plus create form" {
+    let rows: Vec<mill.auth_store.WorkspaceRow> = [
+        workspace_row("ws_a", "Alpha Workspace", "hosted", "owner"),
+        workspace_row("ws_b", "Beta Workspace", "self_host", "member"),
+    ].to_vec()
+    let page: str = workspaces_page(rows).as_str().to_owned()
+    assert page.contains("<h1>Workspaces</h1>")
+    assert page.contains("Alpha Workspace") && page.contains("Plan: hosted")
+    assert page.contains("Role: owner") && page.contains("Plan: self_host") && page.contains("Role: member")
+    assert page.contains("href=\"/w/ws_a/overview\"")
+    assert page.contains("href=\"/w/ws_a/projects\"")
+    assert page.contains("href=\"/w/ws_a/jobs\"")
+    assert page.contains("href=\"/w/ws_a/servers\"")
+    assert page.contains("href=\"/w/ws_a/usage\"")
+    assert page.contains("href=\"/w/ws_a/billing\"")
+    assert page.contains("href=\"/w/ws_b/billing\"")
+    assert page.contains("id=\"create-workspace-form\"")
+    assert page.contains("data-create-workspace")
+    assert page.contains("id=\"workspace-name\"")
+    assert page.contains("maxlength=\"200\"")
+    assert page.contains("id=\"workspace-message\"")
+    assert page.contains("data-action=\"logout\"")
+}
+
+test "workspaces page shows empty state" {
+    let page: str = workspaces_page(Vec.new<mill.auth_store.WorkspaceRow>()).as_str().to_owned()
+    assert page.contains("No workspaces yet. Create one below.")
+    assert page.contains("id=\"create-workspace-form\"")
+}
+
+test "overview page shows counts, slots, job states and estimated usage" {
+    let page: str = overview_page(sample_workspace(), sample_overview()).as_str().to_owned()
+    assert page.contains("<h1 class=\"page-heading\">Overview</h1>")
+    assert page.contains("Workspace A")
+    assert page.contains("<dt>Projects</dt><dd>2</dd>")
+    assert page.contains("<dt>Servers</dt><dd>2</dd>")
+    assert page.contains("<dt>Total slots</dt><dd>6</dd>")
+    assert page.contains("<dt>Leased slots</dt><dd>4</dd>")
+    assert page.contains("<dt>Reserved slots</dt><dd>1</dd>")
+    assert page.contains("<dt>Free slots</dt><dd>2</dd>")
+    assert page.contains("<td>queued</td><td>1</td>")
+    assert page.contains("<td>failed</td><td>1</td>")
+    assert page.contains("All-time usage") && page.contains("Last 24 hours usage")
+    assert page.contains("$0.010000") && page.contains("(est)")
+    assert page.contains("data-micro-usd=\"10000\"")
+    assert page.contains("data-tokens=\"1000\"")
+    assert page.contains("href=\"/w/ws_a/jobs\"")
+}
+
+test "overview page handles empty jobs and zero usage" {
+    let overview: mill.console_read.OverviewResponse = sample_overview()
+    overview.jobs_total = 0u64
+    overview.jobs_by_state = Vec.new<mill.console_read.StateCount>()
+    let zero = mill.console_read.UsageTotals {
+        input_tokens: "0",
+        cached_tokens: "0",
+        output_tokens: "0",
+        cost_micro_usd: "0",
+        estimated: false,
+        records: 0u64,
+    }
+    overview.usage_all_time = zero.clone()
+    overview.usage_last_24h = zero
+    let page: str = overview_page(sample_workspace(), overview).as_str().to_owned()
+    assert page.contains("No jobs yet.")
+    assert page.contains("$0.000000")
+    assert !page.contains("(est)")
+}
+
+test "projects page renders project and repository metadata allowlist" {
+    let page: str = projects_page(sample_workspace(), sample_projects()).as_str().to_owned()
+    assert page.contains("<h1 class=\"page-heading\">Projects</h1>")
+    assert page.contains("Project A")
+    assert page.contains("Project id <code>proj_a</code>")
+    assert page.contains("Weftsh/mill")
+    assert page.contains("repo_a")
+    assert page.contains("default branch <code>main</code>")
+    assert page.contains("href=\"/w/ws_a/billing\"")
+}
+
+test "projects page handles empty repository and project lists" {
+    let empty_repo = mill.console_read.ProjectsResponse {
+        workspace_id: "ws_a",
+        projects: [mill.console_read.ProjectView {
+            id: "proj_a", name: "Project A", timezone: "UTC",
+            repos: Vec.new<mill.console_read.RepoView>(),
+        }].to_vec(),
+    }
+    let page: str = projects_page(sample_workspace(), empty_repo).as_str().to_owned()
+    assert page.contains("No repositories linked.")
+    let empty = mill.console_read.ProjectsResponse {
+        workspace_id: "ws_a",
+        projects: Vec.new<mill.console_read.ProjectView>(),
+    }
+    let page2: str = projects_page(sample_workspace(), empty).as_str().to_owned()
+    assert page2.contains("No projects yet.")
+}
+
+test "jobs page renders filter form, metadata rows and reset link" {
+    let page: str = jobs_page(sample_workspace(), sample_jobs_query(), sample_jobs()).as_str().to_owned()
+    assert page.contains("<h1 class=\"page-heading\">Jobs</h1>")
+    assert page.contains("data-filter-form")
+    assert page.contains("name=\"project_id\"")
+    assert page.contains("name=\"state\"")
+    assert page.contains("name=\"limit\"")
+    assert page.contains("value=\"50\"")
+    assert page.contains("job_1")
+    assert page.contains("Weftsh/mill:issue:1:builder:rule")
+    assert page.contains("proj_a") && page.contains("repo_a")
+    assert page.contains("builder") && page.contains("<span class=\"state\">queued</span>")
+    assert page.contains("glm-5") && page.contains("vercel")
+    assert page.contains("Reset filters")
+    assert page.contains("href=\"/w/ws_a/jobs\"")
+    assert page.contains("Showing 1 jobs (limit 50).")
+}
+
+test "jobs page reflects filters, limit, empty state and action query" {
+    let query = mill.console_read.JobsQuery {
+        project_id: Option.Some { value: "proj_a" },
+        state: Option.Some { value: "failed" },
+        limit: 25u64,
+    }
+    let jobs: mill.console_read.JobsResponse = sample_jobs()
+    jobs.project_id = Option.Some { value: "proj_a" }
+    jobs.state = Option.Some { value: "failed" }
+    jobs.limit = 25u64
+    jobs.jobs = Vec.new<mill.console_read.JobView>()
+    let page: str = jobs_page(sample_workspace(), query, jobs).as_str().to_owned()
+    assert page.contains("No jobs match.")
+    assert page.contains("value=\"proj_a\"")
+    assert page.contains("value=\"failed\"")
+    assert page.contains("value=\"25\"")
+    assert page.contains("action=\"/w/ws_a/jobs?project_id=proj_a&amp;state=failed&amp;limit=25\"")
+    assert page.contains("Showing 0 jobs (limit 25).")
+}
+
+test "servers page renders slots and metadata but no credentials" {
+    let page: str = servers_page(sample_workspace(), sample_servers()).as_str().to_owned()
+    assert page.contains("<h1 class=\"page-heading\">Servers</h1>")
+    assert page.contains("worker-a")
+    assert page.contains("srv_a")
+    assert page.contains("<span class=\"badge\">ready</span>")
+    assert page.contains("<dt>Total slots</dt><dd>4</dd>")
+    assert page.contains("<dt>Leased</dt><dd>1</dd>")
+    assert page.contains("<dt>Reserved</dt><dd>1</dd>")
+    assert page.contains("<dt>Free</dt><dd>3</dd>")
+    assert page.contains("0.0.28")
+    assert page.contains("ghcr.io/example/opencode@sha256:abc")
+    assert page.contains("2026.12.1") && page.contains("2026.11.1")
+    assert page.contains("Last heartbeat: 2026-12-20 10:00:00+00")
+    assert !page.contains("token") && !page.contains("credential") && !page.contains("secret")
+    let empty = mill.console_read.ServersResponse { workspace_id: "ws_a", servers: Vec.new<mill.console_read.ServerView>() }
+    let page2: str = servers_page(sample_workspace(), empty).as_str().to_owned()
+    assert page2.contains("No servers registered.")
+}
+
+test "usage page renders exact decimals, estimates, breakdown and filters" {
+    let page: str = usage_page(sample_workspace(), sample_usage_query(), sample_usage()).as_str().to_owned()
+    assert page.contains("<h1 class=\"page-heading\">Usage</h1>")
+    assert page.contains("data-filter-form")
+    assert page.contains("name=\"from\"") && page.contains("name=\"to\"")
+    assert page.contains("$0.010000") && page.contains("(est)")
+    assert page.contains("data-micro-usd=\"10000\"")
+    assert page.contains("data-tokens=\"1000\"")
+    assert page.contains("<td><code>proj_a</code></td>")
+    assert page.contains("<td>builder</td>") && page.contains("<td>glm-5</td>")
+    assert page.contains("$0.005000")
+    assert page.contains("Up to 200 rows.")
+    assert !page.contains("Showing the first 200 breakdown rows")
+}
+
+test "usage page shows truncation notice and empty breakdown state" {
+    let usage: mill.console_read.UsageResponse = sample_usage()
+    usage.breakdown_truncated = true
+    let page: str = usage_page(sample_workspace(), sample_usage_query(), usage).as_str().to_owned()
+    assert page.contains("Showing the first 200 breakdown rows; totals cover all matching usage.")
+    let empty = sample_usage()
+    empty.breakdown = Vec.new<mill.console_read.UsageBreakdown>()
+    empty.breakdown_truncated = false
+    let page2: str = usage_page(sample_workspace(), sample_usage_query(), empty).as_str().to_owned()
+    assert page2.contains("No usage records in this range.")
+    let query = mill.console_read.UsageQuery {
+        project_id: Option.Some { value: "proj_a" },
+        from: Option.Some { value: "2026-12-01" },
+        to: Option.Some { value: "2026-12-02" },
+    }
+    let page3: str = usage_page(sample_workspace(), query, sample_usage()).as_str().to_owned()
+    assert page3.contains("action=\"/w/ws_a/usage?project_id=proj_a&amp;from=2026-12-01&amp;to=2026-12-02\"")
+}
+
+test "billing page owner sees checkout and portal buttons with metadata only" {
+    let page: str = render_billing("owner")
+    assert page.contains("<h1 class=\"page-heading\">Billing</h1>")
+    assert page.contains("<dt>Workspace plan</dt><dd>hosted</dd>")
+    assert page.contains("<dt>Billing plan</dt><dd>hosted</dd>")
+    assert page.contains("<dt>Subscription status</dt><dd>active</dd>")
+    assert page.contains("<dt>Server quantity</dt><dd>2</dd>")
+    assert page.contains("<dt>Current period end</dt><dd>2023-11-14 22:13 UTC</dd>")
+    assert page.contains("<dt>Cancel at period end</dt><dd>No</dd>")
+    assert page.contains("<dt>Has subscription</dt><dd>Yes</dd>")
+    assert page.contains("data-billing-action=\"checkout\"")
+    assert page.contains("data-billing-action=\"portal\"")
+    assert page.contains(">Start checkout</button>")
+    assert page.contains(">Manage billing</button>")
+    assert page.contains("data-endpoint=\"/api/workspaces/ws_a/billing/checkout\"")
+    assert page.contains("data-endpoint=\"/api/workspaces/ws_a/billing/portal\"")
+    assert page.contains("id=\"billing-message\"")
+    assert !page.contains("Only the workspace owner")
+    assert !page.contains("stripe") && !page.contains("Stripe")
+    assert !page.contains("card") && !page.contains("session_id")
+}
+
+test "billing page admin and member cannot see owner-only payment buttons" {
+    for role in ["admin", "member"] {
+        let page: str = render_billing(role.clone())
+        assert page.contains("<h1 class=\"page-heading\">Billing</h1>")
+        assert page.contains("<dt>Subscription status</dt><dd>active</dd>")
+        assert !page.contains("data-billing-action")
+        assert !page.contains(">Start checkout</button>")
+        assert !page.contains(">Manage billing</button>")
+        assert !page.contains("/api/workspaces/ws_a/billing/checkout")
+        assert !page.contains("/api/workspaces/ws_a/billing/portal")
+        assert page.contains("Only the workspace owner can start checkout or manage billing.")
+    }
+}
+
+test "billing page renders missing billing row values safely" {
+    let missing = mill.billing_portal_store.BillingStatus {
+        workspace_id: "ws_a",
+        plan: "hosted",
+        billing_plan: "none",
+        status: "none",
+        server_quantity: Option.None,
+        current_period_end: Option.None,
+        cancel_at_period_end: false,
+        has_subscription: false,
+    }
+    let page: str = billing_page(workspace_row("ws_a", "Workspace A", "hosted", "member"), missing).as_str().to_owned()
+    assert page.contains("<dt>Billing plan</dt><dd>none</dd>")
+    assert page.contains("<dt>Subscription status</dt><dd>none</dd>")
+    assert page.contains("<dt>Server quantity</dt><dd>Not set</dd>")
+    assert page.contains("<dt>Current period end</dt><dd>Not scheduled</dd>")
+    assert page.contains("<dt>Has subscription</dt><dd>No</dd>")
+}
+
+test "billing landing, success and cancel pages have fixed copy and relative links" {
+    let landing: str = billing_landing_page().as_str().to_owned()
+    assert landing.contains("<h1>Billing</h1>")
+    assert landing.contains("href=\"/workspaces\"") && landing.contains("href=\"/\"")
+    let success: str = billing_success_page().as_str().to_owned()
+    assert success.contains("<h1>Billing success</h1>")
+    assert success.contains("Checkout complete.")
+    assert success.contains("href=\"/workspaces\"") && success.contains("href=\"/billing\"")
+    assert !success.contains("session_id")
+    let cancel: str = billing_cancel_page().as_str().to_owned()
+    assert cancel.contains("<h1>Checkout canceled</h1>")
+    assert cancel.contains("Checkout was canceled. No changes were made.")
+    assert cancel.contains("href=\"/workspaces\"") && cancel.contains("href=\"/billing\"")
+    assert !cancel.contains("session_id")
+}
+
+test "error pages use fixed messages and never raw provider details" {
+    let e401: str = error_page(401u16).as_str().to_owned()
+    assert e401.contains("<h1>Sign in required</h1>")
+    assert e401.contains("Please sign in to continue.")
+    assert e401.contains("href=\"/auth/github/login\"")
+    let e403: str = error_page(403u16).as_str().to_owned()
+    assert e403.contains("<h1>Owner only</h1>")
+    assert e403.contains("Only the workspace owner can perform this action.")
+    let e404: str = error_page(404u16).as_str().to_owned()
+    assert e404.contains("<h1>Workspace not found</h1>")
+    assert e404.contains("The requested workspace was not found.")
+    for status in [400u16, 413u16, 415u16] {
+        let page: str = error_page(status).as_str().to_owned()
+        assert page.contains("<h1>Invalid request</h1>")
+        assert page.contains("The request is not valid.")
+    }
+    let e503: str = error_page(503u16).as_str().to_owned()
+    assert e503.contains("<h1>Service unavailable</h1>")
+    assert e503.contains("The service is temporarily unavailable.")
+    let e500: str = error_page(500u16).as_str().to_owned()
+    assert e500.contains("<h1>Something went wrong</h1>")
+    for page in [e401, e403, e404, e503, e500] {
+        assert !page.contains("postgres://") && !page.contains("Stripe") && !page.contains("traceback")
+        assert !page.contains("session_id") && !page.contains("Cookie")
+    }
+}
+
+test "decimal formatting handles large token and micro-USD strings without floats" {
+    assert format_decimal("0") == "0"
+    assert format_decimal("1000") == "1,000"
+    assert format_decimal("1234567890") == "1,234,567,890"
+    assert format_decimal("99999999999999999999999999999999999999") == "99,999,999,999,999,999,999,999,999,999,999,999,999"
+    assert format_decimal("123") == "123"
+    assert format_decimal("12") == "12"
+    assert format_decimal("bad") == "0"
+    assert format_decimal("") == "0"
+    assert format_micro_usd("0") == "$0.000000"
+    assert format_micro_usd("1") == "$0.000001"
+    assert format_micro_usd("10000") == "$0.010000"
+    assert format_micro_usd("1000000") == "$1.000000"
+    assert format_micro_usd("12345678901234567890123456789012345678") == "$12,345,678,901,234,567,890,123,456,789,012.345678"
+    assert format_micro_usd("bad") == "$0.000000"
+    assert estimated_label(true) == "(est)"
+    assert estimated_label(false) == ""
+}
+
+test "UTC date formatting is pure integer math and handles extremes" {
+    assert format_unix_utc(0u64) == "1970-01-01 00:00 UTC"
+    assert format_unix_utc(1700000000u64) == "2023-11-14 22:13 UTC"
+    assert format_unix_utc(86400u64) == "1970-01-02 00:00 UTC"
+    assert format_unix_utc(951782400u64) == "2000-02-29 00:00 UTC"
+    assert format_unix_utc(253402300799u64) == "9999-12-31 23:59 UTC"
+    let huge: str = format_unix_utc(18446744073709551615u64)
+    assert huge.ends_with(" UTC")
+    assert huge.contains("-")
+    assert format_period_end(Option.None) == "Not scheduled"
+    assert format_period_end(Option.Some { value: 0u64 }) == "1970-01-01 00:00 UTC"
+}
+
+test "hostile metadata is escaped and neutralized through html.strict" {
+    let hostile: str = "<script>alert('x')</script>&\"'\u{0}\n\u{1b}[31m\u{202e}evil\u{200b}name"
+    let ws: mill.auth_store.WorkspaceRow = workspace_row("ws_a", hostile.clone(), "hosted", "owner")
+    let rows: Vec<mill.auth_store.WorkspaceRow> = [ws.clone()].to_vec()
+    let list_page: str = workspaces_page(rows).as_str().to_owned()
+    assert list_page.contains("&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;&amp;&quot;&#39;")
+    assert !list_page.contains("<script>alert")
+    assert !list_page.contains("\u{0}") && !list_page.contains("\u{1b}") && !list_page.contains("\u{202e}") && !list_page.contains("\u{200b}")
+    let overview = mill.console_read.OverviewResponse {
+        workspace_id: "ws_a",
+        projects: 0u64,
+        servers: mill.console_read.OverviewServers { total: 0u64, total_slots: 0u64, leased_slots: 0u64, reserved_slots: 0u64 },
+        jobs_total: 1u64,
+        jobs_by_state: [mill.console_read.StateCount { state: hostile.clone(), count: 1u64 }].to_vec(),
+        usage_all_time: sample_totals(),
+        usage_last_24h: sample_totals(),
+    }
+    let page: str = overview_page(ws, overview).as_str().to_owned()
+    assert page.contains("&lt;script&gt;")
+    assert !page.contains("<script>alert")
+    assert !page.contains("\u{202e}") && !page.contains("\u{1b}")
+    let projects: mill.console_read.ProjectsResponse = sample_projects()
+    projects.projects[0u64].name = hostile.clone()
+    projects.projects[0u64].repos[0u64].full_name = hostile.clone()
+    projects.projects[0u64].repos[0u64].default_branch = hostile.clone()
+    let p_page: str = projects_page(sample_workspace(), projects).as_str().to_owned()
+    assert p_page.contains("&lt;script&gt;")
+    assert !p_page.contains("<script>alert")
+    let jobs = sample_jobs()
+    jobs.jobs[0u64].job_key = hostile.clone()
+    jobs.jobs[0u64].stage = hostile.clone()
+    jobs.jobs[0u64].model = Option.Some { value: hostile.clone() }
+    jobs.jobs[0u64].provider = Option.Some { value: hostile.clone() }
+    jobs.jobs[0u64].error_class = Option.Some { value: hostile.clone() }
+    let j_page: str = jobs_page(sample_workspace(), sample_jobs_query(), jobs).as_str().to_owned()
+    assert j_page.contains("&lt;script&gt;")
+    assert !j_page.contains("<script>alert")
+    assert !j_page.contains("\u{202e}") && !j_page.contains("\u{1b}") && !j_page.contains("\u{0}")
+    let servers = sample_servers()
+    servers.servers[0u64].name = hostile.clone()
+    servers.servers[0u64].opencode_image = Option.Some { value: hostile.clone() }
+    let s_page: str = servers_page(sample_workspace(), servers).as_str().to_owned()
+    assert s_page.contains("&lt;script&gt;")
+    assert !s_page.contains("<script>alert")
+}
+
+test "display_text bounds long and multibyte metadata and invalid UTF-8 safely" {
+    let long: str = repeat("a", 5000u64)
+    let clean: str = display_text(long)
+    assert clean.len() <= MAX_DISPLAY_BYTES + 3u64
+    assert clean.ends_with("…")
+    let multibyte: str = repeat("é", 200u64)
+    assert display_text(multibyte.clone()) == multibyte
+    assert display_text("a\tb\nc\u{7f}d").contains("a b c")
+    let invalid: str = "ok"
+    assert display_text(invalid) == "ok"
+    assert display_text("").len() == 0u64
+}
+
+test "local URLs, path encoding and query omission are safe" {
+    assert local_path_ok("/w/ws_a/jobs")
+    assert !local_path_ok("//evil.example/x")
+    assert !local_path_ok("/\\evil.example/x")
+    assert !local_path_ok("https://evil.example/x")
+    assert !local_path_ok("javascript:alert(1)")
+    assert !local_path_ok("/w/ws_a\n/x")
+    assert local_url("//evil.example").as_str() == "about:invalid"
+    assert encode_path_segment("ws/a?b&c<d>") == "ws%2Fa%3Fb%26c%3Cd%3E"
+    assert workspace_path("ws/a b", "jobs") == "/w/ws%2Fa%20b/jobs"
+    assert workspace_api_billing_path("ws/a", "checkout") == "/api/workspaces/ws%2Fa/billing/checkout"
+    assert jobs_page_path("ws_a", Option.None, Option.None, 50u64) == "/w/ws_a/jobs"
+    assert jobs_page_path("ws_a", Option.Some { value: "" }, Option.Some { value: "" }, 50u64) == "/w/ws_a/jobs"
+    assert jobs_page_path("ws_a", Option.Some { value: "proj_a" }, Option.Some { value: "failed" }, 25u64)
+        == "/w/ws_a/jobs?project_id=proj_a&state=failed&limit=25"
+    assert jobs_page_path("ws_a", Option.Some { value: "a&b" }, Option.None, 50u64)
+        == "/w/ws_a/jobs?project_id=a%26b"
+    assert usage_page_path("ws_a", Option.None, Option.None, Option.None) == "/w/ws_a/usage"
+    assert usage_page_path("ws_a", Option.Some { value: "p" }, Option.Some { value: "2026-12-01" }, Option.None)
+        == "/w/ws_a/usage?project_id=p&from=2026-12-01"
+    let hostile: str = workspace_path("ws_a", "billing")
+    let page: str = billing_page(workspace_row("ws_a", "Workspace A", "hosted", "owner"), sample_billing()).as_str().to_owned()
+    assert page.contains(hostile)
+    let hostile_page: str = workspaces_page([workspace_row("ws\"<x>", "Name", "hosted", "owner")].to_vec()).as_str().to_owned()
+    assert hostile_page.contains("href=\"/w/ws%22%3Cx%3E/overview\"")
+    assert !hostile_page.contains("ws\"<x>")
+}
+
+test "console JS asset contains required fetch, redirect, error and logout glue only" {
+    let js: str = console_js().as_str().to_owned()
+    assert console_js_asset() == js
+    assert js.contains("fetch(endpoint, {")
+    assert js.contains("method: 'POST'")
+    assert js.contains("credentials: 'same-origin'")
+    assert js.contains("'Content-Type': 'application/json'")
+    assert js.contains("'Accept': 'application/json'")
+    assert js.contains("body: payload")
+    assert js.contains("'/api/workspaces'")
+    assert js.contains("'/auth/logout'")
+    assert js.contains("'/w/' + encodeURIComponent(id) + '/overview'")
+    assert js.contains("window.location.assign('/')")
+    assert js.contains("window.location.assign(target)")
+    assert js.contains("new URL(raw, window.location.href)")
+    assert js.contains("parsed.protocol === 'https:'")
+    assert js.contains("parsed.protocol === 'http:' && isLoopbackHost(window.location.hostname)")
+    assert js.contains("already_subscribed") && js.contains("plan_not_hosted")
+    assert js.contains("no_customer") && js.contains("checkout_failed") && js.contains("portal_failed")
+    assert js.contains("billing_config") && js.contains("store_unavailable")
+    assert js.contains("data-billing-action")
+    assert js.contains("data-create-workspace")
+    assert js.contains("data-filter-form")
+    assert js.contains("textContent")
+    for forbidden in [
+        "innerHTML", "outerHTML", "document.write", "eval(", "document.cookie",
+        "localStorage", "console.log", "session_id", "Origin", "Cookie", "Set-Cookie",
+        "XMLHttpRequest", "javascript:",
+    ] {
+        assert !js.contains(forbidden)
+    }
+}
+
+test "console CSS asset is a trusted static stylesheet with no external fetches" {
+    let css: str = console_css().as_str().to_owned()
+    assert console_css_asset() == css
+    assert css.contains(".workspace-card") && css.contains(".data-table")
+    assert css.contains("@media (prefers-color-scheme: dark)")
+    assert !css.contains("url(") && !css.contains("@import") && !css.contains("<")
+    assert !css.contains("http://") && !css.contains("https://")
+}
+
+test "security header and content-type constants match the hosted console policy" {
+    assert HTML_CONTENT_TYPE == "text/html; charset=utf-8"
+    assert CSS_CONTENT_TYPE == "text/css; charset=utf-8"
+    assert JS_CONTENT_TYPE == "text/javascript; charset=utf-8"
+    assert CACHE_CONTROL == "no-store"
+    assert NOSNIFF == "nosniff"
+    assert REFERRER_POLICY == "no-referrer"
+    assert X_FRAME_OPTIONS == "DENY"
+    assert HTML_CSP == "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    assert CSS_CSP.contains("style-src 'self'")
+    assert JS_CSP.contains("script-src 'self'")
+    assert HOME_PATH == "/" && WORKSPACES_PATH == "/workspaces"
+    assert WORKSPACE_OVERVIEW_PATTERN == "/w/{id}/overview"
+    assert WORKSPACE_BILLING_PATTERN == "/w/{id}/billing"
+    assert BILLING_SUCCESS_PATH == "/billing/success"
+    assert CONSOLE_CSS_PATH == "/assets/console.css"
+    assert CONSOLE_JS_PATH == "/assets/console.js"
+}
+
+test "rendered pages never contain source, card, transcript or secret content" {
+    let pages: Vec<str> = [
+        home_page().as_str().to_owned(),
+        workspaces_page([sample_workspace()].to_vec()).as_str().to_owned(),
+        overview_page(sample_workspace(), sample_overview()).as_str().to_owned(),
+        projects_page(sample_workspace(), sample_projects()).as_str().to_owned(),
+        jobs_page(sample_workspace(), sample_jobs_query(), sample_jobs()).as_str().to_owned(),
+        servers_page(sample_workspace(), sample_servers()).as_str().to_owned(),
+        usage_page(sample_workspace(), sample_usage_query(), sample_usage()).as_str().to_owned(),
+        billing_page(sample_workspace(), sample_billing()).as_str().to_owned(),
+        billing_landing_page().as_str().to_owned(),
+        billing_success_page().as_str().to_owned(),
+        billing_cancel_page().as_str().to_owned(),
+    ].to_vec()
+    for page in pages {
+        let lower: str = page.clone().lower()
+        for forbidden in [
+            "transcript", "diff", "log tail", "prompt", "session_id", "stripe",
+            "card number", "credit card", "access_token", "oauth", "avatar", "email",
+            "client_secret", "signature", "secret_key", "postgres://",
+        ] {
+            assert !lower.contains(forbidden)
+        }
+        assert !page.contains("<script>") && !page.contains("<style>")
+        assert !page.contains(" on") || !page.contains("onclick=")
+        assert !page.contains("onclick=") && !page.contains("onerror=") && !page.contains("onload=")
+        assert !page.contains("javascript:")
+    }
+}

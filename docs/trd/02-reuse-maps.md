@@ -24,7 +24,7 @@ Checked against `anomalyco/opencode` v2.7.0 and OpenCode docs; `sst/opencode` re
 | Hard denies | policies: binary, never prompt, only tighten | Deny pushes to main, secret files, unapproved providers; defense in depth |
 | Providers and keys | `GET /api/provider`, `GET /api/model`, integration connect/key, `/api/credential` | Worker-side credential broker owns keys; sandbox never sees raw keys |
 | Clients | `@opencode/client` (fetch), `@opencode/sdk` (in-process) | Worker calls the server through `@opencode/client` from imported bridge or Blood `http` |
-| UI | Web UI served by the server; `@opencode/ui` components | Reuse transcript and diff views behind live proxy; build metadata views in Blood/UI stack |
+| UI | Web UI served by the server; `@opencode/ui` components | Hosted metadata views are server-rendered HTML in Blood with a small vanilla JS asset (`ADR-0020`, `pkg/html`); reuse `@opencode/ui` only for future live-proxied transcript/diff source views |
 | Extensions | `@opencode/plugin` | Factory plugin for stage context, start marks, guardrails |
 | Schedules | `/api/experimental/automation` | Not used in v1; control plane owns cron |
 

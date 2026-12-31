@@ -73,7 +73,7 @@ stored, returned or logged in the control plane.
   self-host registration -> `409 app_not_registered`; global conflict -> `409
   installation_in_use` with no partial write). Unknown/consumed/expired -> `401`; wrong state
   user/non-owner -> `403`.
-- **HTTP routes (19 -> 24) in `src/http_api.blood`/`src/http_service.blood`.** All workspace
+- **HTTP routes (32 -> 37 after the hosted UI routes; five routes added) in `src/http_api.blood`/`src/http_service.blood`.** All workspace
   routes require a live console session and reuse `authorize` membership context (non-member or
   unknown workspace `404`), owner-only for mutating routes (`403` non-owner), same-origin
   `Origin` (`403`) and JSON `Content-Type` (`415`) plus handler body caps (`413`):
@@ -97,7 +97,7 @@ stored, returned or logged in the control plane.
 
 ## Verification
 
-Offline Blood tests (`./scripts/gates.sh`, 300 tests total): `src/github_apps_verify.blood` 4
+Offline Blood tests (`./scripts/gates.sh`, 330 tests total): `src/github_apps_verify.blood` 4
 tests (hosted env config/IDs/slugs/refs/URL rules, install state digest/cookie/URL/callback
 strict query parsing, deterministic per-role manifests with no secret fields, strict
 registration body allowlist and metadata views) and `src/github_apps_store_verify.blood` 2 tests
