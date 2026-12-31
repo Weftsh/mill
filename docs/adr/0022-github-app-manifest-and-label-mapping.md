@@ -124,5 +124,5 @@ non-human role bot identities; canonical/trigger label set validation; issue/PR 
 trigger role-label consistency; and a hostile-string sweep. Local Postgres suites on merged
 `origin/main` (`e00e98d`, including console budget-state API/page PR #40 and owner-approval
 merge guard PR #38, 34 routes preserved) pass:
-schema 24, store 46, http 34, console_read 127 and worker 132 (no migration added by this
+schema 24, store 46, http 34, console_read 127 and worker 133 (no migration added by this
 slice). No migration, dependency or protected gate/workflow/checker change is included.

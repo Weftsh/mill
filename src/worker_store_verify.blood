@@ -68,6 +68,7 @@ test "worker store SQL constants are parameterized, metadata-only and scoped" {
 
 test "worker store lock order, fencing, claim eligibility and slot accounting are explicit" {
     // server -> job -> lease lock order and epoch/revocation/heartbeat freshness.
+    assert SQL_ACTIVE_LEASES_FOR_SERVER.contains("ORDER BY l.project_id ASC, l.id ASC")
     assert SQL_LOCK_SERVER.contains("FOR UPDATE")
     assert SQL_LOCK_SERVER.contains("workspace_id = $1 AND id = $2")
     assert SQL_LOCK_SERVER.contains("connect_revoked_at IS NOT NULL")
@@ -102,7 +103,7 @@ test "worker store lock order, fencing, claim eligibility and slot accounting ar
     assert SQL_SELECT_CLAIM_JOB.contains("j.max_time_seconds")
     assert SQL_SELECT_CLAIM_JOB.contains("r.full_name")
     assert SQL_SELECT_CLAIM_JOB.contains("repo_environment_meta")
-    assert SQL_LOCK_CLAIM_PROJECT.contains("FOR UPDATE")
+    assert SQL_LOCK_CLAIM_PROJECT.contains("FOR NO KEY UPDATE")
     assert SQL_CLAIM_PROJECT_REFS.contains("jsonb_each_text")
     assert SQL_CLAIM_PROJECT_REFS.contains("LIMIT 65")
     assert SQL_CLAIM_TOKEN_CONFIG.contains("review_token_configured")

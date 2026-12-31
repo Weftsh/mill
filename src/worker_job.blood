@@ -181,37 +181,23 @@ pub fn environment_hash_ok(value: Option<str>) -> bool {
     }
 }
 
-priv fn ref_suffix_ok(value: str) -> bool {
-    let n: u64 = value.len()
-    if n == 0u64 { return false }
-    let first: u8 = value.byte(0u64)
-    let last: u8 = value.byte(n - 1u64)
-    if first == 47u8 || last == 47u8 { return false }
-    let prev_slash: bool = false
-    for i: u64 in 0u64..n {
-        let b: u8 = value.byte(i)
-        let allowed: bool = (b >= 48u8 && b <= 57u8)
-            || (b >= 65u8 && b <= 90u8)
-            || (b >= 97u8 && b <= 122u8)
-            || b == 95u8 || b == 45u8 || b == 46u8 || b == 47u8
-        if !allowed { return false }
-        if b == 47u8 && prev_slash { return false }
-        prev_slash = (b == 47u8)
-    }
-    true
-}
-
 /// A secret reference is a name/pointer in the worker secret store, never a value.
-/// Only `worker:` and `secret-ref://` names with a bounded safe path are accepted; raw
-/// PEM blocks, JWTs, bearer tokens, URLs with credentials and whitespace fail closed.
+/// Accepted canonical prefixes are `kms://`, `secret-ref://` and `worker:`; the body and
+/// secret-shape checks are shared with `mill.github_app_manifest.secret_ref_body_ok`
+/// (`secret_like` plus secret-prefixed segments), so raw PEM, JWT, GitHub/Stripe/Anthropic/
+/// Slack token shapes, AWS key ids, traversal, whitespace/control bytes and values over 256
+/// bytes all fail closed regardless of prefix.
 pub fn secret_ref_ok(value: str) -> bool {
     let n: u64 = value.len()
     if n == 0u64 || n > MAX_REF_BYTES { return false }
-    if value.starts_with("worker:") {
-        return ref_suffix_ok(value[7u64..].clone())
+    if value.starts_with("kms://") {
+        return mill.github_app_manifest.secret_ref_body_ok(value, 6u64)
     }
     if value.starts_with("secret-ref://") {
-        return ref_suffix_ok(value[13u64..].clone())
+        return mill.github_app_manifest.secret_ref_body_ok(value, 13u64)
+    }
+    if value.starts_with("worker:") {
+        return mill.github_app_manifest.secret_ref_body_ok(value, 7u64)
     }
     false
 }

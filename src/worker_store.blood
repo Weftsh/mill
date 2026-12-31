@@ -9,7 +9,10 @@ namespace mill.worker_store
 // `resolve_server(server_id)` (the gateway authenticates by server id + digest before any
 // workspace is known). The digest is computed and compared in Blood; no raw credential, bearer
 // header, frame body, transcript, diff, log or secret value is ever passed to SQL or stored.
-// Lock order for lease mutations is server -> job -> lease.
+// Lock order for lease mutations is server -> job -> lease; claim reserves budget as
+// server -> job -> project (FOR NO KEY UPDATE) -> budget rows -> lease. start_session expiry
+// loops active leases ordered by project_id so transactions that expire multiple leases
+// acquire project locks in a canonical order.
 
 pub const SQL_RESOLVE_SERVER: str = "SELECT id, workspace_id, connect_digest, (connect_revoked_at IS NOT NULL), status, connection_epoch::text, total_slots::text, leased_slots::text, runtime_supported FROM server WHERE id = $1"
 pub const SQL_SET_CONNECT_DIGEST: str = "UPDATE server SET connect_digest = $3, connect_digest_issued_at = now(), connect_revoked_at = NULL, updated_at = now() WHERE workspace_id = $1 AND id = $2 RETURNING id"
@@ -21,9 +24,9 @@ pub const SQL_LOCK_HEARTBEAT_ONLY: str = "UPDATE server SET last_heartbeat_at = 
 pub const SQL_DELETE_CAPABILITIES: str = "DELETE FROM server_capability WHERE workspace_id = $1 AND server_id = $2"
 pub const SQL_INSERT_CAPABILITY: str = "INSERT INTO server_capability (workspace_id, server_id, kind, name, status, reported_at) VALUES ($1, $2, $3, $4, $5, now())"
 pub const SQL_RECALC_LEASED_SLOTS: str = "UPDATE server s SET leased_slots = COALESCE((SELECT SUM(l.slot_weight)::bigint FROM lease l WHERE l.workspace_id = s.workspace_id AND l.server_id = s.id AND l.state = 'active'), 0)::int, updated_at = now() WHERE s.workspace_id = $1 AND s.id = $2 RETURNING leased_slots::text"
-pub const SQL_ACTIVE_LEASES_FOR_SERVER: str = "SELECT l.project_id, l.job_id, l.attempt::text, COALESCE(l.worker_id, ''), (l.expires_at <= now()), l.slot_weight::text, (l.acked_at IS NOT NULL), j.state FROM lease l JOIN job j ON j.workspace_id = l.workspace_id AND j.project_id = l.project_id AND j.id = l.job_id WHERE l.workspace_id = $1 AND l.server_id = $2 AND l.state = 'active' ORDER BY l.id"
+pub const SQL_ACTIVE_LEASES_FOR_SERVER: str = "SELECT l.project_id, l.job_id, l.attempt::text, COALESCE(l.worker_id, ''), (l.expires_at <= now()), l.slot_weight::text, (l.acked_at IS NOT NULL), j.state FROM lease l JOIN job j ON j.workspace_id = l.workspace_id AND j.project_id = l.project_id AND j.id = l.job_id WHERE l.workspace_id = $1 AND l.server_id = $2 AND l.state = 'active' ORDER BY l.project_id ASC, l.id ASC"
 pub const SQL_SELECT_CLAIM_JOB: str = "SELECT j.id, j.project_id, j.repo_id, j.stage, j.kind, j.number, j.model, j.provider, j.slot_weight::text, j.head_sha, j.release_version, j.max_tokens::text, j.max_time_seconds::text, j.budget_reserve_micro_usd::text, j.environment_name, r.full_name, r.default_branch, rem.profile_version, rem.profile_hash FROM job j JOIN repository r ON r.workspace_id = j.workspace_id AND r.id = j.repo_id LEFT JOIN repo_environment_meta rem ON rem.workspace_id = j.workspace_id AND rem.repo_id = j.repo_id WHERE j.workspace_id = $1 AND j.state = 'queued' AND j.hold = false AND j.slot_weight <= $3::int AND (j.provider IS NULL OR EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'provider' AND c.name = j.provider AND c.status = 'ready')) AND (j.model IS NULL OR EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'model' AND c.name = j.model AND c.status = 'ready')) AND (j.environment_name IS NULL OR EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'environment' AND c.name = j.environment_name AND c.status = 'ready')) AND NOT EXISTS (SELECT 1 FROM job_model_chain jmc WHERE jmc.workspace_id = j.workspace_id AND jmc.project_id = j.project_id AND jmc.job_id = j.id AND (NOT EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'provider' AND c.name = jmc.provider AND c.status = 'ready') OR NOT EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'model' AND c.name = jmc.model AND c.status = 'ready'))) ORDER BY (CASE WHEN j.priority = 'urgent' THEN 0 ELSE 1 END) ASC, j.queued_at ASC, j.id ASC LIMIT 1 FOR UPDATE OF j SKIP LOCKED"
-pub const SQL_LOCK_CLAIM_PROJECT: str = "SELECT 1 FROM project WHERE workspace_id = $1 AND id = $2 FOR UPDATE"
+pub const SQL_LOCK_CLAIM_PROJECT: str = "SELECT 1 FROM project WHERE workspace_id = $1 AND id = $2 FOR NO KEY UPDATE"
 pub const SQL_CLAIM_PROJECT_REFS: str = "SELECT DISTINCT e.val FROM project p, LATERAL jsonb_each_text(p.model_credential_refs) AS e(k, val) WHERE p.workspace_id = $1 AND p.id = $2 ORDER BY 1 LIMIT 65"
 pub const SQL_CLAIM_TOKEN_CONFIG: str = "SELECT review_token_configured, review_token_ref, qa_token_configured, qa_token_ref, build_token_configured, build_token_ref, merge_token_configured, merge_token_ref, ops_token_configured, ops_token_ref FROM workspace WHERE id = $1"
 pub const SQL_CLAIM_MODEL_CHAIN: str = "SELECT provider, model FROM job_model_chain WHERE workspace_id = $1 AND project_id = $2 AND job_id = $3 ORDER BY position ASC LIMIT 65"
@@ -377,8 +380,9 @@ pub fn start_session(mut conn: pg.Conn, req: HelloRequest) -> Option<HelloOutcom
 
         let resumed: Vec<mill.worker.ResumedLease> = Vec.new<mill.worker.ResumedLease>()
         let lost: Vec<mill.worker.ActiveLeaseRef> = Vec.new<mill.worker.ActiveLeaseRef>()
-        // Candidate active leases on this server (no row lock here: expire_lease_in_tx takes
-        // job -> lease locks in the shared order).
+        // Candidate active leases on this server ordered by project_id then id (no row lock
+        // here: expire_lease_in_tx takes job -> lease -> project/budget locks; canonical
+        // project order prevents two reconnect transactions from deadlocking on projects).
         let active: pg.QueryResult = c.query(SQL_ACTIVE_LEASES_FOR_SERVER, [
             pg.Param.text(req.workspace_id.clone()),
             pg.Param.text(req.server_id.clone()),

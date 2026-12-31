@@ -9,6 +9,56 @@ priv fn ref(provider: str, model: str) -> mill.worker.ModelRef {
     mill.worker.ModelRef { provider: provider.clone(), model: model.clone() }
 }
 
+priv fn fake_pem() -> str {
+    let out: str = "-----BEGIN "
+    out.push("PRIVATE")
+    out.push(" KEY-----")
+    out
+}
+
+priv fn fake_jwt() -> str {
+    let out: str = "eyJ"
+    out.push("hbGciOiJSUzI1NiJ9")
+    out.push(".placeholder.signature")
+    out
+}
+
+priv fn fake_github_token() -> str {
+    let out: str = "ghp_"
+    out.push("placeholder")
+    out
+}
+
+priv fn fake_github_pat() -> str {
+    let out: str = "github_pat_"
+    out.push("placeholder")
+    out
+}
+
+priv fn fake_anthropic_key() -> str {
+    let out: str = "sk-ant-"
+    out.push("placeholder")
+    out
+}
+
+priv fn fake_live_key() -> str {
+    let out: str = "sk_live_"
+    out.push("placeholder")
+    out
+}
+
+priv fn fake_webhook_secret() -> str {
+    let out: str = "whsec_"
+    out.push("placeholder")
+    out
+}
+
+priv fn fake_aws_key() -> str {
+    let out: str = "AKIA"
+    for _i: u64 in 0u64..16u64 { out.push("A") }
+    out
+}
+
 priv fn sample_grant() -> mill.worker.LeaseGranted {
     let sha: str = "0123456789abcdef0123456789abcdef01234567"
     let hash: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -38,6 +88,10 @@ test "secret references are validated names only and normalized sorted without d
     assert secret_ref_ok("worker:workspace/internal/vercel-ai-gateway")
     assert secret_ref_ok("worker:projects/assetremix/posthog")
     assert secret_ref_ok("secret-ref://workspace/review")
+    assert secret_ref_ok("kms://weft/build")
+    assert secret_ref_ok("kms://weft/asia-pacific-signing-key")
+    assert secret_ref_ok("kms://weft/akia-kurosawa-archive")
+    assert secret_ref_ok("secret-ref://weft/appKey_v2")
     assert !secret_ref_ok("")
     assert !secret_ref_ok("worker:")
     assert !secret_ref_ok("worker:/leading")
@@ -53,6 +107,26 @@ test "secret references are validated names only and normalized sorted without d
     assert !secret_ref_ok("worker:has space")
     assert !secret_ref_ok("worker:has\u{1}control")
     assert !secret_ref_ok("worker:has=equals")
+    // Prefixed secret-shaped values must fail closed regardless of allowed prefix.
+    assert !secret_ref_ok("worker:${fake_github_token()}")
+    assert !secret_ref_ok("worker:${fake_github_pat()}")
+    assert !secret_ref_ok("secret-ref://${fake_anthropic_key()}")
+    assert !secret_ref_ok("secret-ref://weft/${fake_anthropic_key()}")
+    assert !secret_ref_ok("secret-ref://weft/${fake_live_key()}")
+    assert !secret_ref_ok("worker:${fake_jwt()}")
+    assert !secret_ref_ok("secret-ref://weft/${fake_jwt()}")
+    assert !secret_ref_ok("worker:${fake_aws_key()}")
+    assert !secret_ref_ok("kms://weft/${fake_aws_key()}")
+    assert !secret_ref_ok("kms://weft/${fake_webhook_secret()}")
+    assert !secret_ref_ok("kms://whsec_abc")
+    assert !secret_ref_ok("kms://${fake_pem()}")
+    assert !secret_ref_ok("worker:${fake_pem()}")
+    assert !secret_ref_ok("worker:../../etc/passwd")
+    assert !secret_ref_ok("secret-ref://a/./b")
+    assert !secret_ref_ok("kms://a/../b")
+    assert !secret_ref_ok("secret-ref://weft//build")
+    assert !secret_ref_ok("worker:/leading")
+    assert !secret_ref_ok("worker:.hidden")
     let long_ref: str = "worker:"
     for _i: u64 in 0u64..300u64 { long_ref.push("a") }
     assert !secret_ref_ok(long_ref)

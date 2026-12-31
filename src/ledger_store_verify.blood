@@ -336,7 +336,7 @@ test "store SQL plans are parameterized, scoped by workspace/project and lock ro
         assert !sql.contains(";")
         assert !sql.contains("transcript") && !sql.contains("prompt") && !sql.contains("secret")
     }
-    assert SQL_LOCK_PROJECT.contains("FOR UPDATE")
+    assert SQL_LOCK_PROJECT.contains("FOR NO KEY UPDATE")
     assert SQL_GET_PERIOD.contains("FOR UPDATE")
     assert SQL_GET_RESERVATION.contains("FOR UPDATE")
     assert SQL_GET_USAGE.contains("FOR UPDATE")

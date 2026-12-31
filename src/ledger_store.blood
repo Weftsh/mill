@@ -18,7 +18,7 @@ pub const MAX_RATE_PER_MILLION: u64 = 1_000_000_000u64
 pub const MAX_BIGINT: u64 = 9_223_372_036_854_775_807u64
 
 pub const SQL_READ_PROJECT: str = "SELECT daily_soft_micro_usd, daily_hard_micro_usd, monthly_soft_micro_usd, monthly_hard_micro_usd, timezone, hard_cap_backstop_mode, hard_cap_backstop_ref, hard_cap_backstop_cap_micro_usd, budget_margin_micro_usd FROM project WHERE workspace_id = $1 AND id = $2"
-pub const SQL_LOCK_PROJECT: str = "SELECT daily_soft_micro_usd, daily_hard_micro_usd, monthly_soft_micro_usd, monthly_hard_micro_usd, timezone, hard_cap_backstop_mode, hard_cap_backstop_ref, hard_cap_backstop_cap_micro_usd, budget_margin_micro_usd FROM project WHERE workspace_id = $1 AND id = $2 FOR UPDATE"
+pub const SQL_LOCK_PROJECT: str = "SELECT daily_soft_micro_usd, daily_hard_micro_usd, monthly_soft_micro_usd, monthly_hard_micro_usd, timezone, hard_cap_backstop_mode, hard_cap_backstop_ref, hard_cap_backstop_cap_micro_usd, budget_margin_micro_usd FROM project WHERE workspace_id = $1 AND id = $2 FOR NO KEY UPDATE"
 pub const SQL_CURRENT_STARTS: str = "SELECT (now() AT TIME ZONE $1)::date::text, date_trunc('month', now() AT TIME ZONE $1)::date::text"
 pub const SQL_CHECK_JOB: str = "SELECT 1 FROM job WHERE workspace_id = $1 AND project_id = $2 AND id = $3"
 pub const SQL_GET_PERIOD: str = "SELECT period_start::text, (period_start < $4::date), reserved_micro_usd, spent_micro_usd, overrun_micro_usd, has_estimated, hard_stop, gate FROM budget_period WHERE workspace_id = $1 AND project_id = $2 AND window_kind = $3 FOR UPDATE"

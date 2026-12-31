@@ -916,15 +916,20 @@ pub fn complete_lease_in_tx(mut conn: pg.Conn, req: CompleteRequest) -> bool nee
     ], 0u64, pg.PrepareMode.None)?
     if !affected(released) { return false }
     // Active->released is the single winner gate; close the lease-bound reservation
-    // exactly once and release its unused remainder (no-op for leases without one).
+    // exactly once and release its unused remainder (no-op for leases without one). If the
+    // linked reservation cannot be closed (unexpected missing/closed state), fail the
+    // transaction closed/rolled back rather than leaving an orphaned open reservation.
     match reservation_id {
         Option.Some { value: rid } => {
             if rid > 0i64 {
-                let _ = mill.ledger_store.budget_close_in_tx(mut conn, mill.ledger_store.BudgetReservationRef {
+                match mill.ledger_store.budget_close_in_tx(mut conn, mill.ledger_store.BudgetReservationRef {
                     workspace_id: req.workspace_id.clone(),
                     project_id: req.project_id.clone(),
                     reservation_id: rid,
-                })?
+                })? {
+                    Option.Some { value: _ } => (),
+                    Option.None => fail pg.Error.Protocol("lease reservation close failed"),
+                }
             }
         }
         Option.None => (),
@@ -978,8 +983,9 @@ priv fn expire_lease_core(mut conn: pg.Conn, req: LeaseRef, require_due: bool) -
     std.sys.Net, std.sys.Poll, tls.Tls,
 } fails { pg.Error } {
     if !lease_ref_ok(req.clone()) { return ExpireOutcome.Rejected }
-    // Lock order is server -> job -> lease, matching every worker lease operation (claim,
-    // ack, start, renew, complete, heartbeat/session). Look up the server id without a row
+    // Lock order is server -> job -> lease -> project/budget rows, matching every worker
+    // lease operation (claim: server -> job -> project NO KEY UPDATE -> budget -> lease;
+    // completion/expiry: server -> job -> lease -> project NO KEY UPDATE -> budget). Look up the server id without a row
     // lock, then lock the server row before the job/lease locks so expiry/accounting cannot
     // invert against a concurrent lease_complete holding server then waiting on the job.
     let lease_srv: pg.QueryResult = conn.query(SQL_LOOKUP_ACTIVE_LEASE_SERVER, [
@@ -1042,14 +1048,21 @@ priv fn expire_lease_core(mut conn: pg.Conn, req: LeaseRef, require_due: bool) -
                     project_id: req.project_id.clone(),
                     reservation_id: rid,
                 }
-                match disposition {
+                let reserved_ok: bool = match disposition {
                     mill.worker_job.ReservationDisposition.SettleEstimated => {
-                        let _ = mill.ledger_store.budget_settle_estimated_in_tx(mut conn, ref)?
+                        match mill.ledger_store.budget_settle_estimated_in_tx(mut conn, ref)? {
+                            Option.Some { value: _ } => true,
+                            Option.None => false,
+                        }
                     }
                     mill.worker_job.ReservationDisposition.Release => {
-                        let _ = mill.ledger_store.budget_close_in_tx(mut conn, ref)?
+                        match mill.ledger_store.budget_close_in_tx(mut conn, ref)? {
+                            Option.Some { value: _ } => true,
+                            Option.None => false,
+                        }
                     }
                 }
+                if !reserved_ok { fail pg.Error.Protocol("lease reservation disposition failed") }
             }
         }
         Option.None => (),

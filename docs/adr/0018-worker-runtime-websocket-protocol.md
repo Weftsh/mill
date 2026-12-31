@@ -163,7 +163,7 @@ oversize/close codes), SpyRuntime prepare/start ordering and SQL scoping/locking
 `scripts/testing/postgres_worker.py` creates a temp schema applying all sorted migrations
 (`0001`-`0006` plus `0008` currently; `0007` is reserved by the GitHub App branch), builds and
 runs the gateway/shim/sweep driver on loopback with placeholder test-only HMAC digests, and
-passes 132 checks (v1 100 plus the ADR-0024 v2 payload/budget checks) covering handshake/auth missing/malformed/wrong/revoked/unknown generic/no
+passes 133 checks (v1 100 plus the ADR-0024 v2 payload/budget checks) covering handshake/auth missing/malformed/wrong/revoked/unknown generic/no
 leak, 101 accept-key, hello epoch/capacity/status/capabilities replacement/unsupported
 runtime/duplicate capability rejection, heartbeat freshness/revocation, claim
 priority/hold/weight/free-slot/provider+model capability filters, two-worker

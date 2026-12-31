@@ -45,10 +45,16 @@ later merge; whichever branch merges second keeps its reserved filename.
   `environment_name: Option<str>`, `environment_profile_version: Option<str>`,
   `environment_profile_hash: Option<str>` (64 lowercase hex when present),
   `secret_refs: Vec<str>` (cap 64, sorted byte order, deduplicated, validated reference names
-  only from project `model_credential_refs` and configured workspace token refs; only
-  `worker:`/`secret-ref://` safe-path names are accepted, raw PEM/JWT/bearer/token shapes
-  fail closed), and `review_token_configured`/`qa_token_configured` booleans. `lease_none`
-  gains bounded `reason: "empty" | "budget_blocked"` (`empty` default).
+  only from project `model_credential_refs` and configured workspace token refs; accepted
+  canonical prefixes are `kms://`, `secret-ref://` and legacy `worker:` names; body/path
+  and secret-shape checks are shared with `mill.github_app_manifest.secret_ref_body_ok` /
+  `secret_like` — bounded 256 bytes, strict `[A-Za-z0-9._/-]` body with no leading/trailing
+  dot or slash and no `//`, `..` or `/./` segments, rejecting PEM markers, JWT shapes,
+  GitHub/Stripe/Anthropic/Slack token prefixes (including short segment-prefixed values),
+  AWS `AKIA`/`ASIA` + 16 uppercase characters, whitespace/control bytes and oversized names
+  regardless of allowed prefix), and `review_token_configured`/`qa_token_configured`
+  booleans. `lease_none` gains bounded `reason: "empty" | "budget_blocked"` (`empty`
+  default).
 - **Schema `0008` metadata only:** `job_model_chain (workspace_id, project_id, job_id,
   position 0..63, provider, model)` with composite job FK cascade, PK ordered lookup and
   bounded control-free provider (1..128)/model (1..256); `job.environment_name` nullable
@@ -71,11 +77,13 @@ later merge; whichever branch merges second keeps its reserved filename.
 - **Atomic claim + budget admission (`src/worker_store.blood`, `src/ledger_store.blood`,
   `src/store.blood`):** `budget_close_in_tx` and `budget_settle_estimated_in_tx` are extracted
   from the existing wrappers with no behavior change to the budget/usage suite. Claim keeps
-  the consistent lock order `server -> job -> project/budget rows -> lease` (then outbox
-  ordering lock), locks the server, selects the highest-priority eligible queued job
+  the consistent lock order `server -> job -> project (FOR NO KEY UPDATE) / budget rows ->
+  lease` (then outbox ordering lock), locks the server, selects the highest-priority eligible queued job
   (`FOR UPDATE OF j SKIP LOCKED`, ready provider/model capabilities for the job's named
   provider/model and every `job_model_chain` entry, ready environment capability when
-  `environment_name` is set), locks the project, loads metadata (repo/env profile, project
+  `environment_name` is set), locks the project (`FOR NO KEY UPDATE`, which still serializes
+  concurrent budget mutations while remaining compatible with child-row FK `FOR KEY SHARE`
+  checks such as late usage writes), loads metadata (repo/env profile, project
   model refs, workspace token config, chain), validates the complete payload in Blood and
   returns `lease_none` (`empty`) fail-closed with no mutation for incomplete/invalid payloads
   (missing/empty/duplicate chain, bad refs, PR without valid `head_sha`, etc.). Job budget
@@ -94,16 +102,31 @@ later merge; whichever branch merges second keeps its reserved filename.
   releases twice. Leases without a reservation (existing `postgres_store` fixtures) are a
   no-op. Lock order remains consistent by taking the project/budget locks before outbox in
   lease-ending paths (server -> job -> lease -> project/period/reservation -> outbox for
-  completion/expiry, avoiding the claim outbox advisory lock inversion).
-- **Failure/head-of-line decision:** if the selected top candidate is budget-blocked, claim
-  fails closed for that claim and leaves the job queued (no mutation); it does not scan past
-  a blocked head job to a lower-priority job. This is simple and matches the scheduler's
-  urgent/age ordering; a starvation caveat is documented for future scheduler work (a newly
-  created urgent job is still selected first because ordering precedes candidate admission,
-  and an unfixable missing-estimate/chained-capability head job can hold back later jobs in
-  the same server queue until fixed/held). Project soft pauses remain driven by recorded
-  usage via the existing budget gate; over-cap/missing-backstop blocks do not mutate the
-  project gate.
+  completion/expiry, avoiding the claim outbox advisory lock inversion). `start_session`
+  expiry loops server active leases ordered by `project_id ASC, id ASC` so a reconnect that
+  expires leases across multiple projects acquires project locks in canonical order and
+  cannot deadlock with another reconnect. If a linked reservation unexpectedly cannot be
+  closed/settled (`budget_close_in_tx`/`budget_settle_estimated_in_tx` returns `None`), the
+  lease completion/expiry transaction fails closed and rolls back rather than silently
+  leaving an orphaned open reservation for the next claim to trip the one-open-per-job
+  index.
+- **Failure/head-of-line decision:** if the selected top candidate is budget-blocked or has
+  an `empty` payload error (missing/empty chain, invalid/secret-shaped ref, missing
+  `head_sha`, etc.), claim fails closed for that claim and leaves the job queued (no
+  mutation); it does not scan past a blocked head job to a lower-priority job. This is
+  simple and matches the scheduler's urgent/age ordering; a starvation caveat is documented
+  for future scheduler work (a newly created urgent job is still selected first because
+  ordering precedes candidate admission, and an unfixable missing-estimate/invalid-payload/
+  chained-capability head job can hold back later jobs in the same server queue until
+  fixed/held). **Missing producer note:** current job intake (`src/store.blood`
+  `SQL_INSERT_JOB` and other existing enqueue paths) does not populate
+  `budget_reserve_micro_usd`, `max_tokens`, `max_time_seconds`, `job_model_chain` or
+  `environment_name`; until the intake/scheduler slice writes those fields (and updates
+  project/workspace refs where needed), newly enqueued jobs fail closed with `lease_none`
+  `empty` or `budget_blocked` and remain queued at the head. This is intentional fail-closed
+  behavior, not a claim that current intake can lease v2 jobs end-to-end. Project soft
+  pauses remain driven by recorded usage via the existing budget gate; over-cap/
+  missing-backstop blocks do not mutate the project gate.
 - **Gateway/shim/it wiring:** `worker_gateway` maps `ClaimedJob` to the extended
   `LeaseGranted` and `BudgetBlocked` to `lease_none` reason `budget_blocked`; shim
   `WorkItem`/`SpyRuntime.prepared_items` carry the expanded metadata to
@@ -118,17 +141,20 @@ worker_job 4, worker_store 2, worker_gateway 3, worker_shim 6, worker_it 1), che
 self-tests, merge guard 116 tests; no new `.Proved` claim. Live Postgres:
 `scripts/testing/postgres_schema.py` 24 checks (30 tables, 348 required columns, 53 FKs,
 worker job payload chain/job/lease constraints, indices and column-name guard);
-`scripts/testing/postgres_worker.py` 132 checks (the original 100 updated for v2 metadata
-fixtures plus 32 new checks covering exact lease_granted payload/keys/bounds, PR head_sha
-schema requirement, v1 rejection close 1002, lease_none reasons, script empty chain vs model
-empty/duplicate/unknown-capability chain fail-closed, invalid project/workspace ref sentinel
-fail-closed without wire/log/DB leak, soft pause/hard stop/over-cap/missing backstop/missing
-token/time caps/missing estimate budget_blocked with zero job/lease/slot/period/reservation
-mutation, environment capability missing/rate_limited vs ready grant metadata, completion
-close/release once and idempotent replay, failed completion release, expired unstarted
-release, requeue new reservation with no duplicate open, expired running estimated settle
-once and repeat sweep no-op, failed lease insert rollback leaving no orphan reservation,
-two-server concurrent claim serialization with one grant and one budget_blocked; existing
+`scripts/testing/postgres_worker.py` 133 checks (the original 100 updated for v2 metadata
+fixtures plus 33 new checks covering exact lease_granted payload/keys/bounds including a
+`kms://` ref, PR head_sha schema requirement, v1 rejection close 1002, lease_none reasons,
+script empty chain vs model empty/duplicate/unknown-capability/secret-shaped chain
+fail-closed, prefixed secret-shaped project/workspace ref sentinel
+(`worker:ghp_...`) fail-closed without wire/log/DB leak, soft pause/hard stop/over-cap/
+missing backstop/missing token/time caps/missing estimate budget_blocked with zero
+job/lease/slot/period/reservation mutation, environment capability missing/rate_limited vs
+ready grant metadata, completion close/release once and idempotent replay, failed completion
+release, unexpected closed reservation fails completion closed and rolls back lease/job,
+expired unstarted release, requeue new reservation with no duplicate open, expired running
+estimated settle once and repeat sweep no-op, failed lease insert rollback leaving no
+orphan reservation, two-server concurrent claim serialization with one grant and one
+budget_blocked; existing
 store 46 and budget/usage 23 suites pass unchanged). No new test script was added (worker suite extended in existing `postgres_worker.py`,
 which CI already runs), but `scripts/testing/postgres_schema.py` and
 `scripts/testing/postgres_worker.py` are under main's `scripts/testing/**` protected gate
@@ -141,6 +167,8 @@ script changes are made.
 Real sandbox/OpenCode runtime adapter, worker credential broker/secret-store value
 resolution and consumption of the expanded payload, environment profile runner,
 durable local worker state/reconnect reconciliation across restart, worker usage reporting
-and late-usage reconciliation, head-of-line scheduler starvation mitigation, and production
-gateway TLS/rate limiting. `0007` from the GitHub App onboarding branch still needs to land
-before/with its merge; the harnesses apply sorted migrations dynamically.
+and late-usage reconciliation, head-of-line scheduler starvation mitigation, the
+intake/scheduler producer for `budget_reserve_micro_usd`, caps, `job_model_chain` and
+`environment_name` (new jobs fail closed until populated), and production gateway TLS/rate
+limiting. `0007` from the GitHub App onboarding branch still needs to land before/with its
+merge; the harnesses apply sorted migrations dynamically.

@@ -78,7 +78,7 @@ CRED_MAL = "local-worker-cred-mal-placeholder"
 CRED_OTHER = "local-worker-cred-other-placeholder"
 CRED_BGT1 = "local-worker-cred-bgt1-placeholder"
 CRED_BGT2 = "local-worker-cred-bgt2-placeholder"
-RAW_REF_SENTINEL = "raw-token-sentinel-0123456789"
+RAW_REF_SENTINEL = "worker:" + "ghp_" + "abcdefghijklmnopqrstuvwxyz0123456789"
 ALL_SECRETS = [
     AUTH_SECRET, CRED_A1, CRED_A2, CRED_A3, CRED_B, CRED_REV, CRED_EDGE,
     CRED_C1, CRED_C2, CRED_SHIM, CRED_RESUME, CRED_DL, CRED_MAL, CRED_OTHER,
@@ -2130,7 +2130,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             payload_hash = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
             w_payload, proj_payload, repo_payload = create_fixture(
                 "payload", daily_hard=1000000, monthly_hard=10000000,
-                refs="'{\"gateway\":\"worker:workspace/internal/vercel-ai-gateway\",\"secondary\":\"secret-ref://project/secondary\"}'::jsonb",
+                refs="'{\"gateway\":\"worker:workspace/internal/vercel-ai-gateway\",\"secondary\":\"secret-ref://project/secondary\",\"kms\":\"kms://weft/vercel-key\"}'::jsonb",
             )
             run_sql(
                 "INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_version, profile_hash) "
@@ -2154,6 +2154,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 "review_token_configured", "qa_token_configured",
             }
             expected_refs = [
+                "kms://weft/vercel-key",
                 "secret-ref://project/secondary",
                 "secret-ref://workspace/qa",
                 "secret-ref://workspace/review",
@@ -2683,6 +2684,40 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 f"granted={granted_job} res={granted_res}",
             )
             ws_conc1.close(); ws_conc2.close()
+
+            # 26. Unexpected reservation state during completion fails closed/rolled back.
+            run_sql("UPDATE job SET hold = true WHERE workspace_id = 'ws_b' AND state = 'queued';")
+            w_cr, proj_cr, repo_cr = create_fixture("closedres", daily_hard=100000, monthly_hard=1000000)
+            seed_job("job_closedres", workspace=w_cr, project=proj_cr, repo=repo_cr,
+                     provider="stub-provider", model="stub-model", budget_reserve_micro_usd=250)
+            ws_cr, ack_cr = hello_session(port, "srv_bgt1", CRED_BGT1, "worker-closedres",
+                                          runtime_supported=True, caps=bgt_caps)
+            epoch_cr = int(ack_cr["connection_epoch"])
+            cr_grant = claim(ws_cr, "worker-closedres", epoch_cr)
+            cr_res = cr_grant.get("budget_reservation_id") if isinstance(cr_grant, dict) else 0
+            send_op(ws_cr, "worker-closedres", epoch_cr, "lease_ack", "job_closedres", 1)
+            send_op(ws_cr, "worker-closedres", epoch_cr, "lease_start", "job_closedres", 1)
+            run_sql(
+                "UPDATE budget_reservation SET state = 'closed', closed_at = now(), "
+                f"remaining_micro_usd = 0 WHERE id = {int(cr_res or 0)};"
+            )
+            cr_resp = send_op(ws_cr, "worker-closedres", epoch_cr, "lease_complete",
+                              "job_closedres", 1, "succeeded")
+            record(
+                isinstance(cr_grant, dict) and cr_grant.get("type") == "lease_granted"
+                and cr_resp is not None and cr_resp.get("type") == "error"
+                and cr_resp.get("code") == "store_unavailable"
+                and scalar("SELECT state FROM lease WHERE job_id = 'job_closedres' AND attempt = 1;") == "active"
+                and scalar("SELECT state FROM job WHERE id = 'job_closedres';") == "running"
+                and scalar("SELECT state FROM budget_reservation WHERE id = " + str(int(cr_res or 0)) + ";") == "closed"
+                and scalar(
+                    "SELECT reserved_micro_usd FROM budget_period "
+                    f"WHERE workspace_id = 'ws_b' AND project_id = '{proj_cr}' AND window_kind = 'daily';"
+                ) == "250",
+                "unexpected closed reservation fails completion closed and rolls back lease/job",
+                f"resp={cr_resp}",
+            )
+            ws_cr.close()
 
             # --- Config fail-closed checks ------------------------------------
             env_missing = os.environ.copy()
