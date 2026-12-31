@@ -135,24 +135,37 @@ test "ws codec rejects unmasked client frames, binary data, invalid continuation
 
 test "connection tokens supersede same-server connections and timeout helpers are bounded" {
     let pool: ConnPool = conn_pool_new(2u64)
-    let t1: Option<u64> = conn_pool_reserve(pool, "srv_1")
+    let t1: Option<u64> = conn_pool_reserve(pool, "srv_1", 0u64)
     assert t1 is Option.Some { .. }
     let tok1: u64 = match t1 { Option.Some { value } => value, Option.None => 0u64 }
     assert conn_pool_is_current(pool, tok1)
     // Reconnecting the same server supersedes its old token even at the cap.
-    let t2: Option<u64> = conn_pool_reserve(pool, "srv_1")
+    let t2: Option<u64> = conn_pool_reserve(pool, "srv_1", 0u64)
     assert t2 is Option.Some { .. }
     let tok2: u64 = match t2 { Option.Some { value } => value, Option.None => 0u64 }
     assert tok2 != tok1
     assert !conn_pool_is_current(pool, tok1)
     assert conn_pool_is_current(pool, tok2)
+    assert conn_pool_claim(pool, tok2)
     // Another server can use the remaining slot; a third is refused by the cap.
-    let t3: Option<u64> = conn_pool_reserve(pool, "srv_2")
+    let t3: Option<u64> = conn_pool_reserve(pool, "srv_2", 0u64)
     assert t3 is Option.Some { .. }
-    assert conn_pool_reserve(pool, "srv_3") is Option.None
+    assert conn_pool_reserve(pool, "srv_3", 0u64) is Option.None
     conn_pool_done(pool, tok2)
-    let t4: Option<u64> = conn_pool_reserve(pool, "srv_3")
+    let t4: Option<u64> = conn_pool_reserve(pool, "srv_3", 0u64)
     assert t4 is Option.Some { .. }
+    // An unclaimed reservation (aborted handshake before on_upgrade) is reclaimed by the reaper;
+    // a claimed one survives.
+    let t4_token: u64 = match t4 { Option.Some { value } => value, Option.None => 0u64 }
+    assert !conn_pool_claim(pool, t4_token + 100u64)
+    conn_pool_reap(pool, 2_000_000_000u64)
+    assert !conn_pool_is_current(pool, t4_token)
+    let t5: Option<u64> = conn_pool_reserve(pool, "srv_4", 3_000_000_000u64)
+    assert t5 is Option.Some { .. }
+    let t5_token: u64 = match t5 { Option.Some { value } => value, Option.None => 0u64 }
+    assert conn_pool_claim(pool, t5_token)
+    conn_pool_reap(pool, 10_000_000_000u64)
+    assert conn_pool_is_current(pool, t5_token)
     conn_pool_release(pool)
 
     let limits: ConnLimits = conn_limits_new(100u64, 500u64)

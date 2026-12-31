@@ -245,7 +245,7 @@ pub fn client_on_started(mut state: ClientState, job_id: str, attempt: u64, now:
             let item: WorkItem = lease.item.clone()
             state.leases.insert(key, ClientLease {
                 item: lease.item.clone(), phase: ClientLeasePhase.Started,
-                deadline_secs: lease.deadline_secs, started_at_secs: now, resume_running: false,
+                deadline_secs: lease.deadline_secs, started_at_secs: now, resume_running: true,
             })
             Option.Some { value: item }
         }
@@ -332,11 +332,10 @@ pub fn client_suspend_all(mut state: ClientState) -> Vec<WorkItem> {
         match state.leases.lookup(key.clone()) {
             Option.Some { value: lease } => {
                 if !(lease.phase is ClientLeasePhase.Suspended) { out.push(lease.item.clone()) }
-                let was_running: bool = if lease.phase is ClientLeasePhase.Suspended {
-                    lease.resume_running
-                } else {
-                    lease.phase is ClientLeasePhase.Started
-                }
+                // Never clear resume_running once set: a second drop can happen before the
+                // resumed ack reply arrives while the local phase is Granted.
+                let was_running: bool = lease.resume_running
+                    || (lease.phase is ClientLeasePhase.Started)
                 let updated: ClientLease = ClientLease {
                     item: lease.item.clone(), phase: ClientLeasePhase.Suspended,
                     deadline_secs: lease.deadline_secs, started_at_secs: lease.started_at_secs,
@@ -369,22 +368,25 @@ pub fn client_apply_hello_ack(mut state: ClientState, ack: mill.worker.HelloAck,
     let lost_work: Vec<WorkItem> = Vec.new<WorkItem>()
     let keys: Vec<str> = Vec.new<str>()
     for key in state.leases.keys_view() { keys.push(key.clone()) }
-    let resumed_refs: Vec<mill.worker.ActiveLeaseRef> = ack.resumed.clone()
+    let resumed_refs: Vec<mill.worker.ResumedLease> = ack.resumed.clone()
     for key in keys {
         match state.leases.lookup(key.clone()) {
             Option.Some { value: lease } => {
                 let matched: bool = false
+                let server_running: bool = false
                 for i in 0u64..resumed_refs.len() {
                     let res = resumed_refs[i]
-                    if res.job_id == lease.item.job_id && res.attempt == lease.item.attempt { matched = true }
+                    if res.job_id == lease.item.job_id && res.attempt == lease.item.attempt {
+                        matched = true
+                        if res.job_state == "running" { server_running = true }
+                    }
                 }
                 if matched {
                     resumed_work.push(lease.item.clone())
-                    let was_running: bool = if lease.phase is ClientLeasePhase.Suspended {
-                        lease.resume_running
-                    } else {
-                        lease.phase is ClientLeasePhase.Started
-                    }
+                    // Server truth (job_state) wins, but never clear a locally known running
+                    // flag across nested drops before the resumed ack reply.
+                    let was_running: bool = server_running || lease.resume_running
+                        || (lease.phase is ClientLeasePhase.Started)
                     let updated: ClientLease = ClientLease {
                         item: lease.item.clone(), phase: ClientLeasePhase.Granted,
                         deadline_secs: now + DEFAULT_LEASE_SECS, started_at_secs: 0u64,
@@ -400,6 +402,21 @@ pub fn client_apply_hello_ack(mut state: ClientState, ack: mill.worker.HelloAck,
         }
     }
     ConnResumeResult { resumed: resumed_work, lost: lost_work }
+}
+
+/// Removes all local leases and returns them for cancel/reconcile (used when a server error
+/// frame has no target lease id).
+pub fn client_clear_all(mut state: ClientState) -> Vec<WorkItem> {
+    let out: Vec<WorkItem> = Vec.new<WorkItem>()
+    let keys: Vec<str> = Vec.new<str>()
+    for key in state.leases.keys_view() { keys.push(key.clone()) }
+    for key in keys {
+        match state.leases.remove(key) {
+            Option.Some { value: lease } => out.push(lease.item.clone()),
+            Option.None => (),
+        }
+    }
+    out
 }
 
 @derive(Eq, Show)
@@ -432,6 +449,10 @@ pub fn parse_server_message(text: str) -> Option<ServerMessage> {
     if env.v != mill.worker.PROTOCOL_VERSION { return Option.None }
     if env.r#type == "hello_ack" {
         let ack: mill.worker.HelloAck = decode_typed<mill.worker.HelloAck>(text)?
+        if ack.resumed.len() > mill.worker.MAX_LEASES_PER_FRAME { return Option.None }
+        for item in ack.resumed.clone() {
+            if !mill.worker.resumed_lease_ok(item) { return Option.None }
+        }
         return Option.Some { value: ServerMessage.HelloAck { ack: ack } }
     }
     if env.r#type == "heartbeat_ack" {
@@ -888,7 +909,21 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                                 }
                                 ServerMessage.ServerError { error } => {
                                     std.sys.Stdio.eprintln(shim_log("server_error", error.code.clone()))
-                                    if error.code == "stale_epoch" || error.code == "revoked" {
+                                    if error.code == "invalid_state" {
+                                        // Treat an invalid lease transition as lost and
+                                        // reconnect to reconcile from server state instead of
+                                        // renewing a wedged lease forever.
+                                        if !error.job_id.is_empty() {
+                                            match client_on_lost(mut mut_state, error.job_id.clone(), error.attempt) {
+                                                Option.Some { value: item } => runtime.cancel(item),
+                                                Option.None => (),
+                                            }
+                                        } else {
+                                            let dropped: Vec<WorkItem> = client_clear_all(mut mut_state)
+                                            for item in dropped { runtime.cancel(item) }
+                                        }
+                                        connected = false
+                                    } else if error.code == "stale_epoch" || error.code == "revoked" {
                                         connected = false
                                     }
                                 }

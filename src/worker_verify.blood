@@ -324,7 +324,7 @@ test "session lease phases enforce hello, claim eligibility, ack, prepare, start
     // Reconnect validates matching resumed leases and loses unmatched ones.
     let local: Vec<ActiveLeaseRef> = [ActiveLeaseRef { job_id: "job_1", attempt: 1u64 },
         ActiveLeaseRef { job_id: "job_2", attempt: 2u64 }].to_vec()
-    let resumed: Vec<ActiveLeaseRef> = [ActiveLeaseRef { job_id: "job_1", attempt: 1u64 }].to_vec()
+    let resumed: Vec<ResumedLease> = [ResumedLease { job_id: "job_1", attempt: 1u64, acked: true, job_state: "leased" }].to_vec()
     let (kept, lost): (Vec<ActiveLeaseRef>, Vec<ActiveLeaseRef>) = reconnect_validate(local.clone(), resumed.clone(), 5u64)
     assert kept.len() == 1u64 && kept[0].job_id == "job_1"
     assert lost.len() == 1u64 && lost[0].job_id == "job_2"
