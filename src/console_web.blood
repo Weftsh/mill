@@ -1,0 +1,1153 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.console_web
+
+// Pure server-rendered HTML for the hosted metadata-only console (TRD-12, ADR-0020,
+// ADR-0001, INV-META-1, INV-SEC-4). No sockets, Postgres or environment reads live here.
+// Every metadata string passes through `display_text` (bounded scan, control/bidi/format
+// stripping) and then through `html.strict` templates, which escape all HTML/attribute sinks
+// and reject unsafe URLs. Dynamic attributes use `html.Attrs` and local links use
+// `html.Url.parse_local`; no `Html.raw_trusted` is applied to database or API metadata.
+// The only raw-trusted values are the fixed program-controlled CSS/JS asset strings below.
+// Pages never include transcripts, diffs, logs, prompts, session content, email/avatar,
+// OAuth tokens, Stripe ids, card/PII or secrets.
+
+
+pub const HOME_PATH: str = "/"
+pub const WORKSPACES_PATH: str = "/workspaces"
+pub const WORKSPACE_OVERVIEW_PATTERN: str = "/w/{id}/overview"
+pub const WORKSPACE_PROJECTS_PATTERN: str = "/w/{id}/projects"
+pub const WORKSPACE_JOBS_PATTERN: str = "/w/{id}/jobs"
+pub const WORKSPACE_SERVERS_PATTERN: str = "/w/{id}/servers"
+pub const WORKSPACE_USAGE_PATTERN: str = "/w/{id}/usage"
+pub const WORKSPACE_BILLING_PATTERN: str = "/w/{id}/billing"
+pub const BILLING_PATH: str = "/billing"
+pub const BILLING_SUCCESS_PATH: str = "/billing/success"
+pub const BILLING_CANCEL_PATH: str = "/billing/cancel"
+pub const CONSOLE_CSS_PATH: str = "/assets/console.css"
+pub const CONSOLE_JS_PATH: str = "/assets/console.js"
+
+pub const HTML_CONTENT_TYPE: str = "text/html; charset=utf-8"
+pub const CSS_CONTENT_TYPE: str = "text/css; charset=utf-8"
+pub const JS_CONTENT_TYPE: str = "text/javascript; charset=utf-8"
+pub const CACHE_CONTROL: str = "no-store"
+pub const NOSNIFF: str = "nosniff"
+pub const REFERRER_POLICY: str = "no-referrer"
+pub const X_FRAME_OPTIONS: str = "DENY"
+pub const HTML_CSP: str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+pub const CSS_CSP: str = "default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'"
+pub const JS_CSP: str = "default-src 'none'; script-src 'self'; base-uri 'none'; frame-ancestors 'none'"
+
+pub const MAX_DISPLAY_SCALARS: u64 = 1024u64
+pub const MAX_DISPLAY_BYTES: u64 = 4096u64
+pub const MAX_DECIMAL_DIGITS: u64 = 64u64
+
+pub const MSG_SIGN_IN: str = "Please sign in to continue."
+pub const MSG_OWNER_ONLY: str = "Only the workspace owner can perform this action."
+pub const MSG_WORKSPACE_NOT_FOUND: str = "The requested workspace was not found."
+pub const MSG_INVALID_REQUEST: str = "The request is not valid."
+pub const MSG_UNAVAILABLE: str = "The service is temporarily unavailable."
+pub const MSG_OWNER_BILLING_NOTE: str = "Only the workspace owner can start checkout or manage billing."
+pub const MSG_BREAKDOWN_TRUNCATED: str = "Showing the first 200 breakdown rows; totals cover all matching usage."
+
+pub fn local_url(path: str) -> html.Url {
+    if !local_path_ok(path.clone()) { return html.Url.invalid() }
+    html.Url.parse_local(path) ?? html.Url.invalid()
+}
+
+pub fn local_path_ok(path: str) -> bool {
+    let parsed: html.Url = html.Url.parse_local(path) ?? html.Url.invalid()
+    parsed.as_str() != "about:invalid"
+}
+
+pub fn is_format_scalar(cp: u32) -> bool {
+    (cp >= 0x200bu32 && cp <= 0x200fu32)
+        || (cp >= 0x202au32 && cp <= 0x202eu32)
+        || (cp >= 0x2060u32 && cp <= 0x2069u32)
+        || cp == 0xfeffu32
+        || (cp >= 0xfff9u32 && cp <= 0xfffbu32)
+        || (cp >= 0xe0001u32 && cp <= 0xe007fu32)
+}
+
+/// Bounded, UTF-8-safe display normalization for untrusted metadata: strips C0/C1 controls
+/// (replacing tabs/newlines with spaces), bidi/format/invisible scalars, and invalid UTF-8
+/// tails, and bounds output to MAX_DISPLAY_SCALARS scalars / MAX_DISPLAY_BYTES bytes with an
+/// ellipsis. Output is plain text, still escaped by `html.strict` at every sink.
+pub fn display_text(value: str) -> str {
+    let out: str = ""
+    let n: u64 = value.len()
+    let at: u64 = 0u64
+    let count: u64 = 0u64
+    let truncated: bool = false
+    while at < n {
+        let d: std.text.Decoded = std.text.decode_char_bounded(value, at, n)
+        if d.len == 0u64 {
+            truncated = true
+            break
+        }
+        let start: u64 = at
+        let end: u64 = at + d.len
+        at = end
+        let cp: u32 = d.c
+        let is_control: bool = cp < 0x20u32 || (cp >= 0x7fu32 && cp <= 0x9fu32)
+        let is_format: bool = is_format_scalar(cp)
+        if is_control || is_format {
+            if (cp == 0x09u32 || cp == 0x0au32 || cp == 0x0du32)
+                && count < MAX_DISPLAY_SCALARS && out.len() + 1u64 <= MAX_DISPLAY_BYTES {
+                out.push(" ")
+                count += 1u64
+            }
+            continue
+        }
+        if count >= MAX_DISPLAY_SCALARS || out.len() + d.len > MAX_DISPLAY_BYTES {
+            truncated = true
+            break
+        }
+        out.push(value[start..end])
+        count += 1u64
+    }
+    if truncated {
+        out.push("…")
+    }
+    out
+}
+
+fn digits_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > MAX_DECIMAL_DIGITS { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+/// Groups a non-negative decimal digit string with commas from the right without parsing an
+/// integer, so arbitrarily long token/cost strings never overflow. Invalid input renders "0".
+pub fn format_decimal(value: str) -> str {
+    if !digits_ok(value.clone()) { return "0" }
+    let n: u64 = value.len()
+    let first: u64 = if n % 3u64 == 0u64 { 3u64 } else { n % 3u64 }
+    let out: str = ""
+    let at: u64 = 0u64
+    while at < n {
+        let width: u64 = if at == 0u64 { first } else { 3u64 }
+        if at > 0u64 { out.push(",") }
+        out.push(value[at..at + width])
+        at += width
+    }
+    out
+}
+
+/// Formats an exact non-negative integer micro-USD decimal string as dollars with six
+/// fractional digits using only string operations (no float parse, no overflow). For example
+/// "10000" -> "$0.010000"; invalid input renders "$0.000000".
+pub fn format_micro_usd(value: str) -> str {
+    if !digits_ok(value.clone()) { return "$0.000000" }
+    let n: u64 = value.len()
+    let padded: str = ""
+    if n < 7u64 {
+        for _i: u64 in 0u64..(7u64 - n) { padded.push("0") }
+    }
+    padded.push(value)
+    let total: u64 = padded.len()
+    let int_len: u64 = total - 6u64
+    let integer: str = padded[0..int_len]
+    let fraction: str = padded[int_len..total]
+    let out: str = "$"
+    out.push(format_decimal(integer))
+    out.push(".")
+    out.push(fraction)
+    out
+}
+
+pub fn estimated_label(estimated: bool) -> str {
+    if estimated { "(est)" } else { "" }
+}
+
+fn push_two_digits(mut out: str, value: u64) {
+    if value < 10u64 { out.push("0") }
+    out.push("${value}")
+}
+
+fn push_four_digits(mut out: str, value: u64) {
+    if value < 1000u64 { out.push("0") }
+    if value < 100u64 { out.push("0") }
+    if value < 10u64 { out.push("0") }
+    out.push("${value}")
+}
+
+priv fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z: i64 = days + 719468i64
+    let era: i64 = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe: i64 = z - era * 146097i64
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m: i64 = mp + if mp < 10i64 { 3i64 } else { -9i64 }
+    let year: i64 = if m <= 2i64 { y + 1i64 } else { y }
+    (year, m, d)
+}
+
+/// Formats a non-negative Unix timestamp in UTC with integer arithmetic only (no floats).
+pub fn format_unix_utc(secs: u64) -> str {
+    let days: i64 = (secs / 86400u64).to_i64()
+    let rem: u64 = secs % 86400u64
+    let (year, month, day) = civil_from_days(days)
+    let hour: u64 = rem / 3600u64
+    let minute: u64 = (rem % 3600u64) / 60u64
+    let out: str = ""
+    if year < 0i64 { out.push("-"); push_four_digits(mut out, (-year).to_u64()) } else {
+        push_four_digits(mut out, year.to_u64())
+    }
+    out.push("-")
+    push_two_digits(mut out, month.to_u64())
+    out.push("-")
+    push_two_digits(mut out, day.to_u64())
+    out.push(" ")
+    push_two_digits(mut out, hour)
+    out.push(":")
+    push_two_digits(mut out, minute)
+    out.push(" UTC")
+    out
+}
+
+pub fn format_period_end(value: Option<u64>) -> str {
+    match value {
+        Option.Some { value: secs } => format_unix_utc(secs),
+        Option.None => "Not scheduled",
+    }
+}
+
+pub fn encode_path_segment(value: str) -> str {
+    let out: str = ""
+    std.url.encode_component(mut out, value)
+    out
+}
+
+pub fn workspace_path(workspace_id: str, section: str) -> str {
+    let out: str = "/w/"
+    out.push(encode_path_segment(workspace_id))
+    out.push("/")
+    out.push(encode_path_segment(section))
+    out
+}
+
+pub fn workspace_api_billing_path(workspace_id: str, suffix: str) -> str {
+    let out: str = "/api/workspaces/"
+    out.push(encode_path_segment(workspace_id))
+    out.push("/billing")
+    if suffix.len() > 0u64 {
+        out.push("/")
+        out.push(encode_path_segment(suffix))
+    }
+    out
+}
+
+fn push_query_value(mut out: str, key: str, value: str) {
+    if value.len() == 0u64 { return }
+    if out.contains("?") { out.push("&") } else { out.push("?") }
+    out.push(key)
+    out.push("=")
+    std.url.encode_component(mut out, value)
+}
+
+fn push_query_option(mut out: str, key: str, value: Option<str>) {
+    match value {
+        Option.Some { value: text } => push_query_value(mut out, key, text),
+        Option.None => (),
+    }
+}
+
+/// Same strict query parameters as the read API: None/empty values are omitted, and `limit` is
+/// included only when it differs from the default 50. Values are percent-encoded.
+pub fn jobs_page_path(
+    workspace_id: str,
+    project_id: Option<str>,
+    state: Option<str>,
+    limit: u64,
+) -> str {
+    let out: str = workspace_path(workspace_id, "jobs")
+    push_query_option(mut out, "project_id", project_id)
+    push_query_option(mut out, "state", state)
+    if limit != mill.console_read.DEFAULT_JOBS_LIMIT {
+        push_query_value(mut out, "limit", "${limit}")
+    }
+    out
+}
+
+pub fn usage_page_path(
+    workspace_id: str,
+    project_id: Option<str>,
+    from: Option<str>,
+    to: Option<str>,
+) -> str {
+    let out: str = workspace_path(workspace_id, "usage")
+    push_query_option(mut out, "project_id", project_id)
+    push_query_option(mut out, "from", from)
+    push_query_option(mut out, "to", to)
+    out
+}
+
+priv fn anchor(label: str, path: str, class_name: str) -> html.Html {
+    let clean: str = display_text(label)
+    let url: html.Url = local_url(path)
+    let attrs: html.Attrs = html.Attrs.new().url("href", url).class(class_name)
+    html.strict"<a $attrs>$clean</a>" ?? html.Html.empty()
+}
+
+priv fn text_or_dash(value: Option<str>) -> str {
+    match value {
+        Option.Some { value: text } => {
+            let clean: str = display_text(text)
+            if clean.len() == 0u64 { "—" } else { clean }
+        }
+        Option.None => "—",
+    }
+}
+
+priv fn bool_label(value: bool, yes: str, no: str) -> str {
+    if value { yes.clone() } else { no.clone() }
+}
+
+priv fn layout(title: str, body: html.Html) -> html.Html {
+    let clean_title: str = display_text(title)
+    html.strict"""
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>$clean_title — Weft Factory</title>
+<link rel="stylesheet" href="/assets/console.css">
+<script src="/assets/console.js" defer></script>
+</head>
+<body>
+<main class="page">
+$body
+</main>
+</body>
+</html>
+""" ?? html.Html.empty()
+}
+
+pub fn home_page() -> html.Html {
+    let body: html.Html = (html.strict"""
+<section class="sign-in-card">
+<h1>Weft Factory</h1>
+<p>Sign in to manage your hosted workspaces.</p>
+<p class="sign-in"><a class="button" href="/auth/github/login">Sign in with GitHub</a></p>
+</section>
+""") ?? html.Html.empty()
+    layout("Sign in", body)
+}
+
+fn workspace_header(workspace: mill.auth_store.WorkspaceRow, active: str) -> html.Html {
+    let name: str = display_text(workspace.name)
+    let plan: str = display_text(workspace.plan)
+    let role: str = display_text(workspace.role)
+    let overview: html.Html = anchor("Overview", workspace_path(workspace.id.clone(), "overview"), if active == "overview" { "nav-link active" } else { "nav-link" })
+    let projects: html.Html = anchor("Projects", workspace_path(workspace.id.clone(), "projects"), if active == "projects" { "nav-link active" } else { "nav-link" })
+    let jobs: html.Html = anchor("Jobs", workspace_path(workspace.id.clone(), "jobs"), if active == "jobs" { "nav-link active" } else { "nav-link" })
+    let servers: html.Html = anchor("Servers", workspace_path(workspace.id.clone(), "servers"), if active == "servers" { "nav-link active" } else { "nav-link" })
+    let usage: html.Html = anchor("Usage", workspace_path(workspace.id.clone(), "usage"), if active == "usage" { "nav-link active" } else { "nav-link" })
+    let billing: html.Html = anchor("Billing", workspace_path(workspace.id.clone(), "billing"), if active == "billing" { "nav-link active" } else { "nav-link" })
+    let all_link: html.Html = anchor("All workspaces", WORKSPACES_PATH, "nav-link")
+    html.strict"""
+<header class="workspace-header">
+<p class="brand"><a href="/">Weft Factory</a></p>
+<p class="workspace-meta"><span class="workspace-name">$name</span> <span class="badge">Plan: $plan</span> <span class="badge">Role: $role</span></p>
+<button type="button" class="button ghost" data-action="logout">Sign out</button>
+</header>
+<nav class="workspace-nav" aria-label="Workspace">$overview $projects $jobs $servers $usage $billing $all_link</nav>
+""" ?? html.Html.empty()
+}
+
+fn workspace_shell(workspace: mill.auth_store.WorkspaceRow, active: str, heading: str, content: html.Html) -> html.Html {
+    let header: html.Html = workspace_header(workspace, active)
+    let clean_heading: str = display_text(heading)
+    let body: html.Html = (html.strict"$header\n<h1 class=\"page-heading\">$clean_heading</h1>\n$content") ?? html.Html.empty()
+    layout(heading, body)
+}
+
+pub fn error_page(status: u16) -> html.Html {
+    let heading: str = match status {
+        400u16 | 413u16 | 415u16 => "Invalid request",
+        401u16 => "Sign in required",
+        403u16 => "Owner only",
+        404u16 => "Workspace not found",
+        503u16 => "Service unavailable",
+        _ => "Something went wrong",
+    }
+    let message: str = match status {
+        400u16 | 413u16 | 415u16 => MSG_INVALID_REQUEST,
+        401u16 => MSG_SIGN_IN,
+        403u16 => MSG_OWNER_ONLY,
+        404u16 => MSG_WORKSPACE_NOT_FOUND,
+        503u16 => MSG_UNAVAILABLE,
+        _ => MSG_UNAVAILABLE,
+    }
+    let action: html.Html = if status == 401u16 {
+        (html.strict"<p><a class=\"button\" href=\"/auth/github/login\">Sign in with GitHub</a></p>") ?? html.Html.empty()
+    } else if status == 404u16 || status == 403u16 || status == 503u16 {
+        (html.strict"<p><a href=\"/workspaces\">Back to workspaces</a></p>") ?? html.Html.empty()
+    } else {
+        html.Html.empty()
+    }
+    let body: html.Html = (html.strict"""
+<section class="error-panel">
+<h1>$heading</h1>
+<p>$message</p>
+$action
+</section>
+""") ?? html.Html.empty()
+    layout(heading, body)
+}
+
+pub fn signed_out_required_page() -> html.Html {
+    error_page(401u16)
+}
+
+pub fn workspaces_page(workspaces: Vec<mill.auth_store.WorkspaceRow>) -> html.Html {
+    let list_buf: html.Buffer = html.Buffer.new()
+    let count: u64 = workspaces.len()
+    for i: u64 in 0u64..count {
+        let row = workspaces[i]
+        let id: str = row.id.clone()
+        let name: str = display_text(row.name.clone())
+        let plan: str = display_text(row.plan.clone())
+        let role: str = display_text(row.role.clone())
+        let overview: html.Html = anchor("Overview", workspace_path(id.clone(), "overview"), "button")
+        let projects: html.Html = anchor("Projects", workspace_path(id.clone(), "projects"), "button ghost")
+        let jobs: html.Html = anchor("Jobs", workspace_path(id.clone(), "jobs"), "button ghost")
+        let servers: html.Html = anchor("Servers", workspace_path(id.clone(), "servers"), "button ghost")
+        let usage: html.Html = anchor("Usage", workspace_path(id.clone(), "usage"), "button ghost")
+        let billing: html.Html = anchor("Billing", workspace_path(id.clone(), "billing"), "button ghost")
+        let card: html.Html = (html.strict"""
+<li class="workspace-card">
+<h2>$name</h2>
+<p><span class="badge">Plan: $plan</span> <span class="badge">Role: $role</span></p>
+<p class="card-links">$overview $projects $jobs $servers $usage $billing</p>
+</li>
+""") ?? html.Html.empty()
+        list_buf.html(card)
+    }
+    let list_html: html.Html = list_buf.finish()
+    let content: html.Html = if count == 0u64 {
+        (html.strict"<p class=\"empty\">No workspaces yet. Create one below.</p>") ?? html.Html.empty()
+    } else {
+        let list: html.Html = (html.strict"<ul class=\"workspace-list\">$list_html</ul>") ?? html.Html.empty()
+        (html.strict"""
+<p>Your workspaces</p>
+$list
+""") ?? html.Html.empty()
+    }
+    let body: html.Html = (html.strict"""
+<header class="site-header">
+<h1>Workspaces</h1>
+<button type="button" class="button ghost" data-action="logout">Sign out</button>
+</header>
+$content
+<section class="panel">
+<h2>Create workspace</h2>
+<form id="create-workspace-form" data-create-workspace>
+<label for="workspace-name">Workspace name</label>
+<input id="workspace-name" name="name" type="text" maxlength="200" required>
+<button type="submit" class="button">Create workspace</button>
+<p id="workspace-message" class="status" role="status" aria-live="polite"></p>
+</form>
+</section>
+""") ?? html.Html.empty()
+    layout("Workspaces", body)
+}
+
+fn usage_totals_card(title: str, totals: mill.console_read.UsageTotals) -> html.Html {
+    let clean_title: str = display_text(title)
+    let input_tokens: str = format_decimal(totals.input_tokens.clone())
+    let cached_tokens: str = format_decimal(totals.cached_tokens.clone())
+    let output_tokens: str = format_decimal(totals.output_tokens.clone())
+    let raw_input: str = display_text(totals.input_tokens.clone())
+    let raw_cached: str = display_text(totals.cached_tokens.clone())
+    let raw_output: str = display_text(totals.output_tokens.clone())
+    let cost: str = format_micro_usd(totals.cost_micro_usd.clone())
+    let raw_cost: str = display_text(totals.cost_micro_usd.clone())
+    let est: str = estimated_label(totals.estimated)
+    let records: u64 = totals.records
+    html.strict"""
+<section class="totals-card">
+<h3>$clean_title</h3>
+<dl class="stats">
+<div><dt>Input tokens</dt><dd data-tokens="$raw_input">$input_tokens</dd></div>
+<div><dt>Cached tokens</dt><dd data-tokens="$raw_cached">$cached_tokens</dd></div>
+<div><dt>Output tokens</dt><dd data-tokens="$raw_output">$output_tokens</dd></div>
+<div><dt>Cost</dt><dd data-micro-usd="$raw_cost">$cost $est</dd></div>
+<div><dt>Records</dt><dd>$records</dd></div>
+</dl>
+</section>
+""" ?? html.Html.empty()
+}
+
+pub fn overview_page(
+    workspace: mill.auth_store.WorkspaceRow,
+    overview: mill.console_read.OverviewResponse,
+) -> html.Html {
+    let projects: u64 = overview.projects
+    let server_count: u64 = overview.servers.total
+    let total_slots: u64 = overview.servers.total_slots
+    let leased_slots: u64 = overview.servers.leased_slots
+    let reserved_slots: u64 = overview.servers.reserved_slots
+    let free_slots: u64 = mill.slots.free_slots(overview.servers.total_slots, overview.servers.leased_slots)
+    let jobs_total: u64 = overview.jobs_total
+    let states_buf: html.Buffer = html.Buffer.new()
+    let state_count: u64 = overview.jobs_by_state.len()
+    for i: u64 in 0u64..state_count {
+        let row = overview.jobs_by_state[i]
+        let state: str = display_text(row.state.clone())
+        let count: u64 = row.count
+        let line: html.Html = (html.strict"<tr><td>$state</td><td>$count</td></tr>") ?? html.Html.empty()
+        states_buf.html(line)
+    }
+    let states_html: html.Html = states_buf.finish()
+    let states_section: html.Html = if state_count == 0u64 {
+        (html.strict"<p class=\"empty\">No jobs yet.</p>") ?? html.Html.empty()
+    } else {
+        (html.strict"""
+<table class="data-table">
+<thead><tr><th>State</th><th>Count</th></tr></thead>
+<tbody>$states_html</tbody>
+</table>
+""") ?? html.Html.empty()
+    }
+    let all_time: html.Html = usage_totals_card("All-time usage", overview.usage_all_time)
+    let last_24h: html.Html = usage_totals_card("Last 24 hours usage", overview.usage_last_24h)
+    let content: html.Html = (html.strict"""
+<section class="panel">
+<h2>Summary</h2>
+<dl class="stats">
+<div><dt>Projects</dt><dd>$projects</dd></div>
+<div><dt>Servers</dt><dd>$server_count</dd></div>
+<div><dt>Total slots</dt><dd>$total_slots</dd></div>
+<div><dt>Leased slots</dt><dd>$leased_slots</dd></div>
+<div><dt>Reserved slots</dt><dd>$reserved_slots</dd></div>
+<div><dt>Free slots</dt><dd>$free_slots</dd></div>
+<div><dt>Jobs</dt><dd>$jobs_total</dd></div>
+</dl>
+</section>
+<section class="panel">
+<h2>Jobs by state</h2>
+$states_section
+</section>
+<section class="panel">
+<h2>Usage</h2>
+$all_time
+$last_24h
+</section>
+""") ?? html.Html.empty()
+    workspace_shell(workspace, "overview", "Overview", content)
+}
+
+pub fn projects_page(
+    workspace: mill.auth_store.WorkspaceRow,
+    projects: mill.console_read.ProjectsResponse,
+) -> html.Html {
+    let buf: html.Buffer = html.Buffer.new()
+    let count: u64 = projects.projects.len()
+    for i: u64 in 0u64..count {
+        let project = projects.projects[i]
+        let id: str = display_text(project.id.clone())
+        let name: str = display_text(project.name.clone())
+        let timezone: str = display_text(project.timezone.clone())
+        let repos_buf: html.Buffer = html.Buffer.new()
+        let repo_count: u64 = project.repos.len()
+        for j: u64 in 0u64..repo_count {
+            let repo = project.repos[j]
+            let repo_id: str = display_text(repo.id.clone())
+            let full_name: str = display_text(repo.full_name.clone())
+            let branch: str = display_text(repo.default_branch.clone())
+            let item: html.Html = (html.strict"""
+<li><code>$full_name</code> <span class="muted">(repo <code>$repo_id</code>, default branch <code>$branch</code>)</span></li>
+""") ?? html.Html.empty()
+            repos_buf.html(item)
+        }
+        let repos_html: html.Html = repos_buf.finish()
+        let repos_section: html.Html = if repo_count == 0u64 {
+            (html.strict"<p class=\"empty\">No repositories linked.</p>") ?? html.Html.empty()
+        } else {
+            (html.strict"<ul class=\"repo-list\">$repos_html</ul>") ?? html.Html.empty()
+        }
+        let card: html.Html = (html.strict"""
+<article class="panel project-card">
+<h2>$name</h2>
+<p class="muted">Project id <code>$id</code> · Timezone <code>$timezone</code></p>
+<h3>Repositories</h3>
+$repos_section
+</article>
+""") ?? html.Html.empty()
+        buf.html(card)
+    }
+    let cards: html.Html = buf.finish()
+    let content: html.Html = if count == 0u64 {
+        (html.strict"<p class=\"empty\">No projects yet.</p>") ?? html.Html.empty()
+    } else {
+        cards
+    }
+    workspace_shell(workspace, "projects", "Projects", content)
+}
+
+fn filter_input(name: str, label: str, input_type: str, value: str) -> html.Html {
+    let clean_label: str = display_text(label)
+    let clean_value: str = display_text(value)
+    let id: str = "filter-${name}"
+    let attrs: html.Attrs = html.Attrs.new()
+        .set("id", id.clone())
+        .set("name", name)
+        .set("type", input_type)
+        .set("value", clean_value)
+    html.strict"<p class=\"field\"><label for=\"$id\">$clean_label</label> <input $attrs></p>" ?? html.Html.empty()
+}
+
+pub fn jobs_page(
+    workspace: mill.auth_store.WorkspaceRow,
+    query: mill.console_read.JobsQuery,
+    jobs: mill.console_read.JobsResponse,
+) -> html.Html {
+    let project_value: str = match query.project_id {
+        Option.Some { value } => value.clone(),
+        Option.None => "",
+    }
+    let project_input: html.Html = filter_input("project_id", "Project ID", "text", project_value)
+    let state_value: str = match query.state {
+        Option.Some { value } => value.clone(),
+        Option.None => "",
+    }
+    let state_input: html.Html = filter_input("state", "State", "text", state_value)
+    let limit_value: str = "${query.limit}"
+    let limit_input: html.Html = filter_input("limit", "Limit (1-200)", "number", limit_value)
+    let action_path: str = jobs_page_path(workspace.id.clone(), query.project_id.clone(), query.state.clone(), query.limit)
+    let action_url: html.Url = local_url(action_path)
+    let form_attrs: html.Attrs = html.Attrs.new().url("action", action_url).set("method", "get")
+    let reset_path: str = workspace_path(workspace.id.clone(), "jobs")
+    let reset: html.Html = anchor("Reset filters", reset_path, "button ghost")
+    let form: html.Html = (html.strict"""
+<form class="filter-form" $form_attrs data-filter-form>
+$project_input
+$state_input
+$limit_input
+<button type="submit" class="button">Filter</button>
+$reset
+</form>
+""") ?? html.Html.empty()
+    let rows_buf: html.Buffer = html.Buffer.new()
+    let count: u64 = jobs.jobs.len()
+    for i: u64 in 0u64..count {
+        let job = jobs.jobs[i]
+        let id: str = display_text(job.id.clone())
+        let job_key: str = display_text(job.job_key.clone())
+        let project_id: str = display_text(job.project_id.clone())
+        let repo_id: str = display_text(job.repo_id.clone())
+        let kind: str = display_text(job.kind.clone())
+        let number: str = match job.number {
+            Option.Some { value } => "${value}",
+            Option.None => "—",
+        }
+        let stage: str = display_text(job.stage.clone())
+        let state: str = display_text(job.state.clone())
+        let model: str = text_or_dash(job.model)
+        let provider: str = text_or_dash(job.provider)
+        let error_class: str = text_or_dash(job.error_class)
+        let priority: str = display_text(job.priority.clone())
+        let hold: str = bool_label(job.hold, "on hold", "no")
+        let failover_count: u64 = job.failover_count
+        let updated: str = display_text(job.updated_at.clone())
+        let created: str = display_text(job.created_at.clone())
+        let row: html.Html = (html.strict"""
+<tr>
+<td><code>$id</code><br><span class="muted">$job_key</span></td>
+<td><code>$project_id</code> / <code>$repo_id</code></td>
+<td>$kind $number</td>
+<td>$stage</td>
+<td><span class="state">$state</span></td>
+<td>$model</td>
+<td>$provider</td>
+<td>$error_class</td>
+<td>$priority · $hold · failover $failover_count</td>
+<td>$updated<br><span class="muted">created $created</span></td>
+</tr>
+""") ?? html.Html.empty()
+        rows_buf.html(row)
+    }
+    let rows: html.Html = rows_buf.finish()
+    let table_section: html.Html = if count == 0u64 {
+        (html.strict"<p class=\"empty\">No jobs match.</p>") ?? html.Html.empty()
+    } else {
+        (html.strict"""
+<table class="data-table jobs-table">
+<thead><tr><th>Job</th><th>Project / repo</th><th>Kind</th><th>Stage</th><th>State</th><th>Model</th><th>Provider</th><th>Error</th><th>Priority</th><th>Updated</th></tr></thead>
+<tbody>$rows</tbody>
+</table>
+""") ?? html.Html.empty()
+    }
+    let summary: str = "Showing ${count} jobs (limit ${jobs.limit})."
+    let content: html.Html = (html.strict"""
+<section class="panel">
+$form
+</section>
+<p class="muted">$summary</p>
+$table_section
+""") ?? html.Html.empty()
+    workspace_shell(workspace, "jobs", "Jobs", content)
+}
+
+pub fn servers_page(
+    workspace: mill.auth_store.WorkspaceRow,
+    servers: mill.console_read.ServersResponse,
+) -> html.Html {
+    let buf: html.Buffer = html.Buffer.new()
+    let count: u64 = servers.servers.len()
+    for i: u64 in 0u64..count {
+        let server = servers.servers[i]
+        let id: str = display_text(server.id.clone())
+        let name: str = display_text(server.name.clone())
+        let status: str = display_text(server.status.clone())
+        let channel: str = display_text(server.channel.clone())
+        let delivery_mode: str = display_text(server.delivery_mode.clone())
+        let worker_version: str = text_or_dash(server.worker_version)
+        let image: str = text_or_dash(server.opencode_image)
+        let current_version: str = text_or_dash(server.current_version)
+        let previous_version: str = text_or_dash(server.previous_version)
+        let total_slots: u64 = server.total_slots
+        let leased_slots: u64 = server.leased_slots
+        let reserved_slots: u64 = server.reserved_slots
+        let free_slots: u64 = server.free_slots
+        let heartbeat: str = text_or_dash(server.last_heartbeat_at)
+        let updated: str = display_text(server.updated_at.clone())
+        let created: str = display_text(server.created_at.clone())
+        let card: html.Html = (html.strict"""
+<article class="panel server-card">
+<h2>$name <span class="badge">$status</span></h2>
+<p class="muted">Server id <code>$id</code> · channel <code>$channel</code> · delivery <code>$delivery_mode</code></p>
+<dl class="stats">
+<div><dt>Total slots</dt><dd>$total_slots</dd></div>
+<div><dt>Leased</dt><dd>$leased_slots</dd></div>
+<div><dt>Reserved</dt><dd>$reserved_slots</dd></div>
+<div><dt>Free</dt><dd>$free_slots</dd></div>
+</dl>
+<p>Worker version: $worker_version · Current version: $current_version · Previous version: $previous_version</p>
+<p>Image: <code>$image</code></p>
+<p>Last heartbeat: $heartbeat</p>
+<p class="muted">Updated $updated · created $created</p>
+</article>
+""") ?? html.Html.empty()
+        buf.html(card)
+    }
+    let cards: html.Html = buf.finish()
+    let content: html.Html = if count == 0u64 {
+        (html.strict"<p class=\"empty\">No servers registered.</p>") ?? html.Html.empty()
+    } else {
+        cards
+    }
+    workspace_shell(workspace, "servers", "Servers", content)
+}
+
+pub fn usage_page(
+    workspace: mill.auth_store.WorkspaceRow,
+    query: mill.console_read.UsageQuery,
+    usage: mill.console_read.UsageResponse,
+) -> html.Html {
+    let project_value: str = match query.project_id {
+        Option.Some { value } => value.clone(),
+        Option.None => "",
+    }
+    let from_value: str = match query.from {
+        Option.Some { value } => value.clone(),
+        Option.None => "",
+    }
+    let to_value: str = match query.to {
+        Option.Some { value } => value.clone(),
+        Option.None => "",
+    }
+    let project_input: html.Html = filter_input("project_id", "Project ID", "text", project_value)
+    let from_input: html.Html = filter_input("from", "From (YYYY-MM-DD UTC)", "date", from_value)
+    let to_input: html.Html = filter_input("to", "To (YYYY-MM-DD UTC)", "date", to_value)
+    let action_path: str = usage_page_path(workspace.id.clone(), query.project_id.clone(), query.from.clone(), query.to.clone())
+    let action_url: html.Url = local_url(action_path)
+    let form_attrs: html.Attrs = html.Attrs.new().url("action", action_url).set("method", "get")
+    let reset: html.Html = anchor("Reset filters", workspace_path(workspace.id.clone(), "usage"), "button ghost")
+    let form: html.Html = (html.strict"""
+<form class="filter-form" $form_attrs data-filter-form>
+$project_input
+$from_input
+$to_input
+<button type="submit" class="button">Filter</button>
+$reset
+</form>
+""") ?? html.Html.empty()
+    let totals_input: str = format_decimal(usage.totals.input_tokens.clone())
+    let totals_cached: str = format_decimal(usage.totals.cached_tokens.clone())
+    let totals_output: str = format_decimal(usage.totals.output_tokens.clone())
+    let totals_raw_input: str = display_text(usage.totals.input_tokens.clone())
+    let totals_raw_cached: str = display_text(usage.totals.cached_tokens.clone())
+    let totals_raw_output: str = display_text(usage.totals.output_tokens.clone())
+    let totals_cost: str = format_micro_usd(usage.totals.cost_micro_usd.clone())
+    let totals_raw_cost: str = display_text(usage.totals.cost_micro_usd.clone())
+    let totals_est: str = estimated_label(usage.totals.estimated)
+    let totals_records: u64 = usage.totals.records
+    let rows_buf: html.Buffer = html.Buffer.new()
+    let count: u64 = usage.breakdown.len()
+    for i: u64 in 0u64..count {
+        let row = usage.breakdown[i]
+        let project_id: str = display_text(row.project_id.clone())
+        let stage: str = display_text(row.stage.clone())
+        let model: str = display_text(row.model.clone())
+        let input_tokens: str = format_decimal(row.input_tokens.clone())
+        let cached_tokens: str = format_decimal(row.cached_tokens.clone())
+        let output_tokens: str = format_decimal(row.output_tokens.clone())
+        let cost: str = format_micro_usd(row.cost_micro_usd.clone())
+        let raw_cost: str = display_text(row.cost_micro_usd.clone())
+        let est: str = estimated_label(row.estimated)
+        let html_row: html.Html = (html.strict"""
+<tr>
+<td><code>$project_id</code></td>
+<td>$stage</td>
+<td>$model</td>
+<td>$input_tokens</td>
+<td>$cached_tokens</td>
+<td>$output_tokens</td>
+<td data-micro-usd="$raw_cost">$cost $est</td>
+</tr>
+""") ?? html.Html.empty()
+        rows_buf.html(html_row)
+    }
+    let rows: html.Html = rows_buf.finish()
+    let breakdown_section: html.Html = if count == 0u64 {
+        (html.strict"<p class=\"empty\">No usage records in this range.</p>") ?? html.Html.empty()
+    } else {
+        (html.strict"""
+<table class="data-table usage-table">
+<thead><tr><th>Project</th><th>Stage</th><th>Model</th><th>Input tokens</th><th>Cached tokens</th><th>Output tokens</th><th>Cost</th></tr></thead>
+<tbody>$rows</tbody>
+</table>
+""") ?? html.Html.empty()
+    }
+    let trunc_buf: html.Buffer = html.Buffer.new()
+    if usage.breakdown_truncated {
+        let notice: html.Html = (html.strict"<p class=\"notice\" role=\"status\">$MSG_BREAKDOWN_TRUNCATED</p>") ?? html.Html.empty()
+        trunc_buf.html(notice)
+    }
+    let truncation: html.Html = trunc_buf.finish()
+    let breakdown_limit: u64 = usage.breakdown_limit
+    let content: html.Html = (html.strict"""
+<section class="panel">
+$form
+</section>
+<section class="panel">
+<h2>Totals</h2>
+<dl class="stats">
+<div><dt>Input tokens</dt><dd data-tokens="$totals_raw_input">$totals_input</dd></div>
+<div><dt>Cached tokens</dt><dd data-tokens="$totals_raw_cached">$totals_cached</dd></div>
+<div><dt>Output tokens</dt><dd data-tokens="$totals_raw_output">$totals_output</dd></div>
+<div><dt>Cost</dt><dd data-micro-usd="$totals_raw_cost">$totals_cost $totals_est</dd></div>
+<div><dt>Records</dt><dd>$totals_records</dd></div>
+</dl>
+</section>
+<section class="panel">
+<h2>Breakdown</h2>
+<p class="muted">Up to $breakdown_limit rows.</p>
+$truncation
+$breakdown_section
+</section>
+""") ?? html.Html.empty()
+    workspace_shell(workspace, "usage", "Usage", content)
+}
+
+pub fn billing_page(
+    workspace: mill.auth_store.WorkspaceRow,
+    billing: mill.billing_portal_store.BillingStatus,
+) -> html.Html {
+    let plan: str = display_text(billing.plan.clone())
+    let billing_plan: str = display_text(billing.billing_plan.clone())
+    let status: str = display_text(billing.status.clone())
+    let quantity: str = match billing.server_quantity {
+        Option.Some { value } => "${value}",
+        Option.None => "Not set",
+    }
+    let period_end: str = format_period_end(billing.current_period_end)
+    let cancel_note: str = bool_label(billing.cancel_at_period_end, "Yes", "No")
+    let has_sub: str = bool_label(billing.has_subscription, "Yes", "No")
+    let actions: html.Html = if workspace.role == "owner" {
+        let checkout_path: str = workspace_api_billing_path(workspace.id.clone(), "checkout")
+        let portal_path: str = workspace_api_billing_path(workspace.id.clone(), "portal")
+        let checkout_url: html.Url = local_url(checkout_path)
+        let portal_url: html.Url = local_url(portal_path)
+        let checkout_attrs: html.Attrs = html.Attrs.new()
+            .set("type", "button")
+            .set("class", "button")
+            .set("data-billing-action", "checkout")
+            .url("data-endpoint", checkout_url)
+        let portal_attrs: html.Attrs = html.Attrs.new()
+            .set("type", "button")
+            .set("class", "button ghost")
+            .set("data-billing-action", "portal")
+            .url("data-endpoint", portal_url)
+        (html.strict"""
+<section class="panel billing-actions">
+<h2>Manage subscription</h2>
+<button $checkout_attrs>Start checkout</button>
+<button $portal_attrs>Manage billing</button>
+<p id="billing-message" class="status" role="status" aria-live="polite"></p>
+</section>
+""") ?? html.Html.empty()
+    } else {
+        (html.strict"<section class=\"panel\"><p class=\"notice\">$MSG_OWNER_BILLING_NOTE</p></section>") ?? html.Html.empty()
+    }
+    let content: html.Html = (html.strict"""
+<section class="panel billing-summary">
+<h2>Billing status</h2>
+<dl class="stats">
+<div><dt>Workspace plan</dt><dd>$plan</dd></div>
+<div><dt>Billing plan</dt><dd>$billing_plan</dd></div>
+<div><dt>Subscription status</dt><dd>$status</dd></div>
+<div><dt>Server quantity</dt><dd>$quantity</dd></div>
+<div><dt>Current period end</dt><dd>$period_end</dd></div>
+<div><dt>Cancel at period end</dt><dd>$cancel_note</dd></div>
+<div><dt>Has subscription</dt><dd>$has_sub</dd></div>
+</dl>
+</section>
+$actions
+""") ?? html.Html.empty()
+    workspace_shell(workspace, "billing", "Billing", content)
+}
+
+pub fn billing_landing_page() -> html.Html {
+    let body: html.Html = (html.strict"""
+<header class="site-header"><h1>Billing</h1></header>
+<section class="panel">
+<p>Billing is managed per workspace from its Billing page.</p>
+<p><a class="button" href="/workspaces">Go to workspaces</a> <a class="button ghost" href="/">Home</a></p>
+</section>
+""") ?? html.Html.empty()
+    layout("Billing", body)
+}
+
+pub fn billing_success_page() -> html.Html {
+    let body: html.Html = (html.strict"""
+<header class="site-header"><h1>Billing success</h1></header>
+<section class="panel">
+<p>Checkout complete. Your workspace billing status will update shortly.</p>
+<p><a class="button" href="/workspaces">Go to workspaces</a> <a class="button ghost" href="/billing">Billing</a></p>
+</section>
+""") ?? html.Html.empty()
+    layout("Billing success", body)
+}
+
+pub fn billing_cancel_page() -> html.Html {
+    let body: html.Html = (html.strict"""
+<header class="site-header"><h1>Checkout canceled</h1></header>
+<section class="panel">
+<p>Checkout was canceled. No changes were made.</p>
+<p><a class="button" href="/workspaces">Go to workspaces</a> <a class="button ghost" href="/billing">Billing</a></p>
+</section>
+""") ?? html.Html.empty()
+    layout("Checkout canceled", body)
+}
+
+pub fn console_css_text() -> str {
+    let out: str = ""
+    out.push(":root { color-scheme: light dark; --bg: #f7f7f5; --fg: #1c1c1a; --muted: #5c5c57; --card: #ffffff; --border: #d9d9d3; --accent: #1f5eff; }\n")
+    out.push("@media (prefers-color-scheme: dark) { :root { --bg: #151514; --fg: #f1f1ed; --muted: #a6a6a0; --card: #1f1f1d; --border: #3a3a36; --accent: #7da2ff; } }\n")
+    out.push("* { box-sizing: border-box; }\n")
+    out.push("body { margin: 0; background: var(--bg); color: var(--fg); font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; line-height: 1.5; }\n")
+    out.push(".page { max-width: 1100px; margin: 0 auto; padding: 24px 16px 64px; }\n")
+    out.push("a { color: var(--accent); }\n")
+    out.push("h1, h2, h3 { line-height: 1.2; }\n")
+    out.push(".site-header, .workspace-header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; margin-bottom: 16px; }\n")
+    out.push(".workspace-header .brand { font-weight: 700; margin: 0; }\n")
+    out.push(".workspace-meta { margin: 0; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }\n")
+    out.push(".workspace-name { font-weight: 600; }\n")
+    out.push(".badge { display: inline-block; border: 1px solid var(--border); border-radius: 999px; padding: 2px 10px; font-size: 0.85em; color: var(--muted); }\n")
+    out.push(".workspace-nav { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 24px; }\n")
+    out.push(".nav-link { text-decoration: none; padding: 6px 10px; border-radius: 6px; }\n")
+    out.push(".nav-link.active { background: var(--accent); color: #ffffff; }\n")
+    out.push(".panel, .workspace-card, .sign-in-card, .error-panel, .totals-card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 16px; }\n")
+    out.push(".workspace-list, .repo-list { list-style: none; padding: 0; margin: 0; }\n")
+    out.push(".workspace-card { list-style: none; }\n")
+    out.push(".card-links { display: flex; flex-wrap: wrap; gap: 8px; }\n")
+    out.push(".button { display: inline-block; border: 1px solid var(--accent); background: var(--accent); color: #ffffff; border-radius: 6px; padding: 6px 12px; text-decoration: none; cursor: pointer; font: inherit; }\n")
+    out.push(".button.ghost { background: transparent; color: var(--accent); }\n")
+    out.push(".button:disabled { opacity: 0.6; cursor: wait; }\n")
+    out.push("label { display: block; font-weight: 600; margin-bottom: 4px; }\n")
+    out.push("input, select { font: inherit; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--card); color: var(--fg); }\n")
+    out.push(".field { margin: 0 8px 8px 0; display: inline-block; }\n")
+    out.push(".filter-form { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }\n")
+    out.push(".stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin: 0; }\n")
+    out.push(".stats > div { border: 1px solid var(--border); border-radius: 8px; padding: 10px; }\n")
+    out.push(".stats dt { color: var(--muted); font-size: 0.85em; }\n")
+    out.push(".stats dd { margin: 4px 0 0; font-weight: 600; overflow-wrap: anywhere; }\n")
+    out.push(".data-table { width: 100%; border-collapse: collapse; font-size: 0.92em; }\n")
+    out.push(".data-table th, .data-table td { border-bottom: 1px solid var(--border); padding: 8px; text-align: left; vertical-align: top; overflow-wrap: anywhere; }\n")
+    out.push(".muted { color: var(--muted); }\n")
+    out.push(".notice { border-left: 4px solid var(--accent); padding: 8px 12px; background: var(--bg); }\n")
+    out.push(".status { min-height: 1.5em; color: var(--muted); }\n")
+    out.push(".empty { color: var(--muted); font-style: italic; }\n")
+    out.push("code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }\n")
+    out
+}
+
+pub fn console_js_text() -> str {
+    let out: str = ""
+    out.push("'use strict';\n")
+    out.push("function errorMessage(status, code) {\n")
+    out.push("  if (status === 401) { return 'Please sign in to continue.'; }\n")
+    out.push("  if (status === 403) { return 'Only the workspace owner can perform this action.'; }\n")
+    out.push("  if (status === 404) { return 'The requested workspace was not found.'; }\n")
+    out.push("  if (status === 400 || status === 413 || status === 415) { return 'The request is not valid.'; }\n")
+    out.push("  if (status === 503) { return 'The service is temporarily unavailable.'; }\n")
+    out.push("  if (status === 409) {\n")
+    out.push("    if (code === 'already_subscribed') { return 'This workspace already has an active subscription.'; }\n")
+    out.push("    if (code === 'plan_not_hosted') { return 'Billing actions are only available on the hosted plan.'; }\n")
+    out.push("    if (code === 'no_customer') { return 'No billing customer exists for this workspace yet.'; }\n")
+    out.push("    return 'The request conflicts with the current workspace state.';\n")
+    out.push("  }\n")
+    out.push("  if (status === 502) {\n")
+    out.push("    if (code === 'checkout_failed') { return 'Checkout could not be started. Try again later.'; }\n")
+    out.push("    if (code === 'portal_failed') { return 'The billing portal could not be opened. Try again later.'; }\n")
+    out.push("    return 'The billing provider is temporarily unavailable.';\n")
+    out.push("  }\n")
+    out.push("  if (code === 'billing_config') { return 'Billing is not configured right now.'; }\n")
+    out.push("  if (code === 'store_unavailable') { return 'The service is temporarily unavailable.'; }\n")
+    out.push("  return 'The request could not be completed.';\n")
+    out.push("}\n")
+    out.push("function postJson(endpoint, payload) {\n")
+    out.push("  return fetch(endpoint, {\n")
+    out.push("    method: 'POST',\n")
+    out.push("    credentials: 'same-origin',\n")
+    out.push("    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },\n")
+    out.push("    body: payload\n")
+    out.push("  });\n")
+    out.push("}\n")
+    out.push("function readJson(response) {\n")
+    out.push("  let parsed = Promise.resolve({});\n")
+    out.push("  try {\n")
+    out.push("    parsed = response.json().catch(function () { return {}; });\n")
+    out.push("  } catch (error) {\n")
+    out.push("    parsed = Promise.resolve({});\n")
+    out.push("  }\n")
+    out.push("  return parsed.then(function (data) {\n")
+    out.push("    return { ok: response.ok, status: response.status, data: data || {} };\n")
+    out.push("  });\n")
+    out.push("}\n")
+    out.push("function isLoopbackHost(hostname) {\n")
+    out.push("  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname === '[::1]';\n")
+    out.push("}\n")
+    out.push("function safeRedirect(raw) {\n")
+    out.push("  if (typeof raw !== 'string' || raw.length === 0 || raw.length > 2048) { return null; }\n")
+    out.push("  let parsed;\n")
+    out.push("  try {\n")
+    out.push("    parsed = new URL(raw, window.location.href);\n")
+    out.push("  } catch (error) {\n")
+    out.push("    return null;\n")
+    out.push("  }\n")
+    out.push("  if (parsed.username || parsed.password) { return null; }\n")
+    out.push("  if (parsed.protocol === 'https:') { return parsed.href; }\n")
+    out.push("  if (parsed.protocol === 'http:' && isLoopbackHost(window.location.hostname)) { return parsed.href; }\n")
+    out.push("  return null;\n")
+    out.push("}\n")
+    out.push("function setMessage(id, text) {\n")
+    out.push("  const node = document.getElementById(id);\n")
+    out.push("  if (node) { node.textContent = text; }\n")
+    out.push("}\n")
+    out.push("function createWorkspace(form) {\n")
+    out.push("  const input = form.querySelector('input[name=\"name\"]');\n")
+    out.push("  const name = input ? input.value.trim() : '';\n")
+    out.push("  if (name.length === 0) { setMessage('workspace-message', 'Enter a workspace name.'); return; }\n")
+    out.push("  postJson('/api/workspaces', JSON.stringify({ name: name })).then(readJson).then(function (result) {\n")
+    out.push("    if (!result.ok) {\n")
+    out.push("      setMessage('workspace-message', errorMessage(result.status, result.data.error));\n")
+    out.push("      return;\n")
+    out.push("    }\n")
+    out.push("    const id = result.data.id;\n")
+    out.push("    if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) {\n")
+    out.push("      setMessage('workspace-message', 'The request could not be completed.');\n")
+    out.push("      return;\n")
+    out.push("    }\n")
+    out.push("    window.location.assign('/w/' + encodeURIComponent(id) + '/overview');\n")
+    out.push("  }).catch(function () {\n")
+    out.push("    setMessage('workspace-message', 'The service is temporarily unavailable.');\n")
+    out.push("  });\n")
+    out.push("}\n")
+    out.push("function runBillingAction(button) {\n")
+    out.push("  const endpoint = button.getAttribute('data-endpoint') || '';\n")
+    out.push("  if (endpoint.indexOf('/api/workspaces/') !== 0 || endpoint.indexOf('..') !== -1) {\n")
+    out.push("    setMessage('billing-message', errorMessage(400, 'bad_request'));\n")
+    out.push("    return;\n")
+    out.push("  }\n")
+    out.push("  button.disabled = true;\n")
+    out.push("  postJson(endpoint, '{}').then(readJson).then(function (result) {\n")
+    out.push("    if (!result.ok) {\n")
+    out.push("      setMessage('billing-message', errorMessage(result.status, result.data.error));\n")
+    out.push("      button.disabled = false;\n")
+    out.push("      return;\n")
+    out.push("    }\n")
+    out.push("    const target = safeRedirect(result.data.url);\n")
+    out.push("    if (!target) {\n")
+    out.push("      setMessage('billing-message', 'The billing redirect was invalid.');\n")
+    out.push("      button.disabled = false;\n")
+    out.push("      return;\n")
+    out.push("    }\n")
+    out.push("    window.location.assign(target);\n")
+    out.push("  }).catch(function () {\n")
+    out.push("    setMessage('billing-message', 'The service is temporarily unavailable.');\n")
+    out.push("    button.disabled = false;\n")
+    out.push("  });\n")
+    out.push("}\n")
+    out.push("function logout() {\n")
+    out.push("  postJson('/auth/logout', '{}').then(function () {\n")
+    out.push("    window.location.assign('/');\n")
+    out.push("  }, function () {\n")
+    out.push("    window.location.assign('/');\n")
+    out.push("  });\n")
+    out.push("}\n")
+    out.push("document.addEventListener('submit', function (event) {\n")
+    out.push("  const form = event.target;\n")
+    out.push("  if (!(form instanceof HTMLFormElement)) { return; }\n")
+    out.push("  if (form.hasAttribute('data-create-workspace')) {\n")
+    out.push("    event.preventDefault();\n")
+    out.push("    createWorkspace(form);\n")
+    out.push("    return;\n")
+    out.push("  }\n")
+    out.push("  if (form.hasAttribute('data-filter-form')) {\n")
+    out.push("    const controls = form.querySelectorAll('input[name], select[name]');\n")
+    out.push("    for (let i = 0; i < controls.length; i++) {\n")
+    out.push("      if (controls[i].value === '') { controls[i].disabled = true; }\n")
+    out.push("    }\n")
+    out.push("  }\n")
+    out.push("});\n")
+    out.push("document.addEventListener('click', function (event) {\n")
+    out.push("  const target = event.target;\n")
+    out.push("  if (!(target instanceof Element)) { return; }\n")
+    out.push("  if (target.closest('[data-action=\"logout\"]')) {\n")
+    out.push("    logout();\n")
+    out.push("    return;\n")
+    out.push("  }\n")
+    out.push("  const button = target.closest('button[data-billing-action]');\n")
+    out.push("  if (button) { runBillingAction(button); }\n")
+    out.push("});\n")
+    out
+}
+
+pub fn console_css() -> html.Css {
+    html.Css.raw_trusted(console_css_text())
+}
+
+pub fn console_js() -> html.Js {
+    html.Js.raw_trusted(console_js_text())
+}
+
+pub fn console_css_asset() -> str {
+    html.Css.into_str(console_css())
+}
+
+pub fn console_js_asset() -> str {
+    html.Js.into_str(console_js())
+}
