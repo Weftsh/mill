@@ -789,6 +789,253 @@ INSERT INTO workspace_member (workspace_id, github_user_id, role) VALUES
     )
 
 
+def intake_checks(
+    psql: Psql,
+    browser: Browser,
+    log_path: Path,
+    record,
+    tokens: dict[str, str],
+) -> None:
+    """Console intake configuration; `browser` serves a hook bound to ws_intake/proj_in/repo_in."""
+    ws = "ws_intake"
+    stage_path = f"/api/workspaces/{ws}/intake/stage"
+    models_path = f"/api/workspaces/{ws}/intake/models"
+    page_path = f"/w/{ws}/intake"
+    origin = f"http://{HOST}:{browser.port}"
+    psql.run(f"""
+INSERT INTO workspace (id, name, plan) VALUES
+    ('{ws}', 'Intake Workspace', 'self_host'), ('ws_intake_other', 'Other Intake', 'self_host');
+INSERT INTO project (id, workspace_id, name) VALUES
+    ('proj_in', '{ws}', 'Intake project'), ('proj_in2', '{ws}', 'Second project'),
+    ('proj_other', 'ws_intake_other', 'Foreign project');
+INSERT INTO repository (id, workspace_id, full_name) VALUES
+    ('repo_in', '{ws}', 'Weftsh/intake'), ('repo_in2', '{ws}', 'Weftsh/intake-two'),
+    ('repo_other', 'ws_intake_other', 'Weftsh/foreign-repo');
+INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
+    ('{ws}', 'proj_in', 'repo_in'), ('{ws}', 'proj_in2', 'repo_in2'),
+    ('ws_intake_other', 'proj_other', 'repo_other');
+INSERT INTO console_user (github_user_id, login) VALUES
+    (5001, 'iowner'), (5002, 'iadmin'), (5003, 'imember'), (5004, 'ioutsider');
+INSERT INTO console_login_session (session_digest, github_user_id, expires_at) VALUES
+    ('{session_digest(tokens["owner"])}', 5001, now() + interval '1 day'),
+    ('{session_digest(tokens["admin"])}', 5002, now() + interval '1 day'),
+    ('{session_digest(tokens["member"])}', 5003, now() + interval '1 day'),
+    ('{session_digest(tokens["outsider"])}', 5004, now() + interval '1 day');
+INSERT INTO workspace_member (workspace_id, github_user_id, role) VALUES
+    ('{ws}', 5001, 'owner'), ('{ws}', 5002, 'admin'), ('{ws}', 5003, 'member'),
+    ('ws_intake_other', 5004, 'owner');
+""")
+
+    def page(who):
+        status, headers, raw = browser.raw("GET", page_path, token=tokens.get(who))
+        return status, headers, raw.decode("utf-8", errors="replace")
+
+    def put(path, body, who="owner", *, req_origin=origin, content_type="application/json"):
+        headers = {"Content-Type": content_type}
+        if req_origin is not None:
+            headers["Origin"] = req_origin
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        status, _, raw = browser.raw(
+            "PUT", path, token=tokens.get(who), headers=headers, body=data,
+        )
+        try:  # the framework's own 413 is not JSON
+            return status, json.loads(raw.decode("utf-8"))
+        except ValueError:
+            return status, None
+
+    def stage(**changes):
+        body = {
+            "project_id": "proj_in", "repo_id": "repo_in", "stage": "builder",
+            "budget_reserve_micro_usd": "2500000", "max_tokens": "100000",
+            "max_time_seconds": "3600", "environment_name": None, "codex_first": False,
+        }
+        body.update(changes)
+        return body
+
+    def models(entries, tier="build", **changes):
+        body = {
+            "project_id": "proj_in", "repo_id": "repo_in", "tier": tier,
+            "models": [
+                {"provider": provider, "model": model, "image_input": False}
+                for provider, model in entries
+            ],
+        }
+        body.update(changes)
+        return body
+
+    def rows() -> str:
+        return psql.scalar(
+            "SELECT (SELECT count(*) FROM job_intake_config) || ':' || "
+            "(SELECT count(*) FROM job_intake_model);"
+        )
+
+    def hook(delivery: str, number: int, agent: str):
+        payload = {
+            "version": 1, "delivery_id": delivery, "repo": "Weftsh/intake", "kind": "issue",
+            "number": number, "rule": "build", "agent": agent, "label": "build", "head_sha": "",
+            "url": f"https://github.com/Weftsh/intake/issues/{number}",
+        }
+        status, _, raw = browser.raw(
+            "POST", "/api/job-hook", body=json.dumps(payload).encode(),
+            headers={"Authorization": f"Bearer {HOOK_TOKEN}", "Content-Type": "application/json"},
+        )
+        return status, json.loads(raw.decode("utf-8"))
+
+    def job_payload(job_id: str) -> str:
+        return psql.scalar(
+            "SELECT concat_ws('|', coalesce(budget_reserve_micro_usd::text, '-'), "
+            "coalesce(max_tokens::text, '-'), coalesce(max_time_seconds::text, '-'), "
+            "coalesce(environment_name, '-'), coalesce((SELECT string_agg(provider || ':' || model, "
+            "',' ORDER BY position) FROM job_model_chain c WHERE c.job_id = job.id), '-')) "
+            f"FROM job WHERE id = {sql_literal(job_id)};"
+        )
+
+    for who in ("owner", "admin"):
+        status, headers, html = page(who)
+        record(
+            status == 200
+            and headers.get("content-security-policy") == HTML_CSP
+            and headers.get("cache-control") == "no-store"
+            and f'data-endpoint="{stage_path}"' in html
+            and f'data-endpoint="{models_path}"' in html
+            and 'id="intake-model-row"' in html
+            and "Weftsh/intake-two" in html and "foreign-repo" not in html
+            and "onsubmit" not in html and "onclick" not in html and "style=" not in html,
+            f"intake page offers the {who} forms for this workspace's repos under the strict CSP",
+        )
+    status, _, html = page("member")
+    record(
+        status == 200
+        and "Only a workspace owner or admin can change intake configuration." in html
+        and "Weftsh/intake" in html
+        and "data-endpoint" not in html and "<form" not in html and "<input" not in html,
+        "intake page is read-only for a member",
+    )
+    record(
+        page(None)[0] == 401 and page("outsider")[0] == 404,
+        "intake page needs a session and a membership",
+    )
+
+    for path, body in ((stage_path, stage()), (models_path, models([("openai", "m-a")]))):
+        record(
+            put(path, body, None)[0] == 401
+            and put(path, body, "member")[0] == 403
+            and put(path, body, "outsider")[0] == 404
+            and put(path, body, req_origin=None)[0] == 403
+            and put(path, body, req_origin="https://evil.example")[0] == 403
+            and put(path, body, content_type="text/plain")[0] == 415
+            and put(path, b"x" * 70000)[0] == 413
+            and rows() == "0:0",
+            f"{path.rsplit('/', 1)[1]} write without session, role, same origin or JSON changes nothing",
+        )
+    record(
+        all(put(stage_path, stage(**changes)) == (400, {"error": code}) for changes, code in (
+            ({"budget_reserve_micro_usd": "0"}, "invalid_budget"),
+            ({"budget_reserve_micro_usd": "9223372036854775808"}, "invalid_budget"),
+            ({"budget_reserve_micro_usd": 5}, "invalid_budget"),
+            ({"max_tokens": "2147483648"}, "invalid_max_tokens"),
+            ({"max_time_seconds": "-1"}, "invalid_max_time"),
+            ({"stage": "nope"}, "invalid_stage"),
+            ({"environment_name": "a\u0085b"}, "invalid_environment"),
+            ({"workspace_id": ws}, "invalid_request"),
+        ))
+        and all(put(models_path, body) == (400, {"error": code}) for body, code in (
+            (models([("google", "m")]), "invalid_provider"),
+            (models([("openai", "")]), "invalid_model"),
+            (models([("openai", "m")], tier="utility"), "invalid_tier"),
+            (models([("openai", "m"), ("openai", "m")]), "duplicate_model"),
+            (models([("openai", f"m{i}") for i in range(65)]), "too_many_models"),
+        ))
+        and rows() == "0:0",
+        "invalid caps, stage, environment, provider, model and tier get fixed codes and write nothing",
+    )
+    record(
+        all(put(path, make(project_id=project, repo_id=repo))[0] == 404
+            for path, make in (
+                (stage_path, stage),
+                (models_path, lambda **kw: models([("openai", "m")], **kw)),
+            )
+            for project, repo in (
+                ("proj_other", "repo_other"), ("proj_in", "repo_other"), ("proj_in", "repo_in2"),
+            ))
+        and put("/api/workspaces/ws_intake_other/intake/stage",
+                stage(project_id="proj_other", repo_id="repo_other"))[0] == 404
+        and rows() == "0:0",
+        "another tenant's or an unmapped project/repo is 404 and writes nothing",
+    )
+
+    before = hook("intake-before", 1, "builder")
+    record(
+        before[0] == 201 and job_payload(before[1]["job_id"]) == "-|-|-|-|-",
+        "an unconfigured repo is accepted without a payload",
+    )
+    record(
+        put(stage_path, stage())[0] == 204
+        and ">Incomplete</span>" in page("owner")[2],
+        "a saved stage without models is listed as incomplete",
+    )
+    record(
+        put(models_path, models([("openai", "m-b"), ("openai", "m-a")]), "admin")[0] == 204
+        and put(stage_path, stage(environment_name="web", max_tokens="5000"), "admin")[0] == 204
+        and rows() == "1:2",
+        "an admin adds ordered models and updates the stage in place",
+    )
+    _, _, html = page("member")
+    record(
+        "$2.500000" in html and "5,000" in html and ">Complete</span>" in html
+        and 0 <= html.find("m-b") < html.find("m-a"),
+        "a member sees the saved stage and model order",
+    )
+    after = hook("intake-after", 2, "builder")
+    record(
+        after[0] == 201
+        and job_payload(after[1]["job_id"]) == "2500000|5000|3600|web|openai:m-b,openai:m-a"
+        and job_payload(before[1]["job_id"]) == "-|-|-|-|-",
+        "a newly configured repo/stage gets its payload through the job hook; old jobs do not change",
+    )
+    record(
+        put(models_path, models([("openai", "m-a")]))[0] == 204 and rows() == "1:1"
+        and job_payload(after[1]["job_id"]).endswith("openai:m-b,openai:m-a"),
+        "saving a tier replaces its whole list without rewriting accepted jobs",
+    )
+    record(
+        put(stage_path, stage(stage="merger", budget_reserve_micro_usd="7"))[0] == 204
+        and job_payload(hook("intake-script", 3, "merger")[1]["job_id"]) == "7|100000|3600|-|-",
+        "a configured script stage gets caps and no model chain",
+    )
+    hostile = '<img src=x onerror=alert(1)>"&'
+    record(
+        put(models_path, models([("xai", hostile)], tier="judgment"))[0] == 204
+        and "&lt;img src=x onerror=alert(1)&gt;" in page("owner")[2]
+        and "<img" not in page("owner")[2],
+        "a hostile model id is escaped on the page",
+    )
+    record(
+        put(models_path, models([], tier="judgment"))[0] == 204 and rows() == "2:1",
+        "an empty list clears a tier",
+    )
+
+    script = browser.raw("GET", "/assets/console.js")[2].decode("utf-8")
+    record(
+        all(text in script for text in (
+            "data-intake-stage", "data-intake-models", "intakeErrorMessage", "method: 'PUT'",
+            "window.location.reload();",
+        ))
+        and "innerHTML" not in script and "eval(" not in script,
+        "console script carries the intake glue without unsafe DOM APIs",
+    )
+
+    log_text = log_path.read_text(encoding="utf-8", errors="replace")
+    record(
+        not any(value in log_text for value in (
+            *tokens.values(), *(session_digest(t) for t in tokens.values()),
+            "m-a", "m-b", "onerror", "iowner", ws, HOOK_TOKEN,
+        ))
+        and "route=47 status=204" in log_text and "route=48 status=204" in log_text,
+        "intake configuration logs stay route/status only",
+    )
+
+
 def main() -> int:
     url = os.environ.get("WEFT_TEST_DATABASE_URL")
     if not url:
@@ -3383,6 +3630,30 @@ INSERT INTO server_release (workspace_id, server_id, release_id, channel, delive
         }
         hints.extend(form_tokens.values())
         server_form_checks(psql, member_clients[1], member_logs[1], record, form_tokens)
+
+        intake_tokens = {
+            key: secrets.token_hex(32) for key in ("owner", "admin", "member", "outsider")
+        }
+        hints.extend(intake_tokens.values())
+        intake_log = tmp / "service-intake.log"
+        intake_port = free_port()
+        intake_env = service_env(url, schema, intake_port)
+        intake_env.update({
+            "WEFT_HOOK_WORKSPACE_ID": "ws_intake",
+            "WEFT_HOOK_PROJECT_ID": "proj_in",
+            "WEFT_HOOK_REPO_ID": "repo_in",
+            "WEFT_HOOK_REPO": "Weftsh/intake",
+            "WEFT_HOOK_PATH": "/api/job-hook",
+        })
+        with intake_log.open("wb") as intake_file:
+            intake_proc = subprocess.Popen(
+                [str(binary)], cwd=str(ROOT), env=intake_env,
+                stdout=subprocess.DEVNULL, stderr=intake_file,
+            )
+        member_procs.append(intake_proc)
+        intake_client = Browser(intake_port)
+        wait_ready(intake_client, intake_proc, intake_log, redact)
+        intake_checks(psql, intake_client, intake_log, record, intake_tokens)
 
         print(f"INTEGRATION: {passed} passed, {failed} failed")
         code = 0 if failed == 0 else 1

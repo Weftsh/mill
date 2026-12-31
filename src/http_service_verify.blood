@@ -9,12 +9,12 @@ test "http_service registers health, configurable hook path, jobs, Stripe webhoo
     let b: http.RouterBuilder = http.RouterBuilder.new()
     build_routes(mut b, "/api/job-hook")?
     let router: http.Router = b.compile()?
-    assert http.Router.len(router) == 46u64
+    assert http.Router.len(router) == 49u64
 
     let custom: http.RouterBuilder = http.RouterBuilder.new()
     build_routes(mut custom, "/hooks/github")?
     let custom_router: http.Router = custom.compile()?
-    assert http.Router.len(custom_router) == 46u64
+    assert http.Router.len(custom_router) == 49u64
     assert mill.console_read.BUDGETS_PATTERN == "/api/workspaces/{id}/budgets"
     assert mill.console_web.WORKSPACE_BUDGETS_PATTERN == "/w/{id}/budgets"
     assert mill.console_read.RELEASES_PATTERN == "/api/workspaces/{id}/releases"
@@ -24,6 +24,11 @@ test "http_service registers health, configurable hook path, jobs, Stripe webhoo
     assert mill.console_web.WORKSPACE_MEMBERS_PATTERN == "/w/{id}/members"
     assert ROUTE_API_WORKSPACE_MEMBERS == 42u32 && ROUTE_API_WORKSPACE_MEMBER_UPDATE == 43u32
     assert ROUTE_API_WORKSPACE_MEMBER_DELETE == 44u32 && ROUTE_WORKSPACE_MEMBERS_PAGE == 45u32
+    assert mill.console_web.WORKSPACE_INTAKE_PATTERN == "/w/{id}/intake"
+    assert mill.intake_config.STAGE_PATTERN == "/api/workspaces/{id}/intake/stage"
+    assert mill.intake_config.MODELS_PATTERN == "/api/workspaces/{id}/intake/models"
+    assert ROUTE_WORKSPACE_INTAKE_PAGE == 46u32 && ROUTE_API_WORKSPACE_INTAKE_STAGE == 47u32
+    assert ROUTE_API_WORKSPACE_INTAKE_MODELS == 48u32
 }
 
 test "http_service responses and logs are metadata-only" {

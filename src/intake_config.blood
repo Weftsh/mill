@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.intake_config
+
+// Pure validation for the console intake configuration API (ADR-0028, TRD-12). Request bodies
+// are strict: unknown, duplicate or missing fields fail. Value rules reuse the intake planner
+// (`mill.job_intake`) and claim validators (`mill.worker_job`) and stay at least as strict as
+// migration 0011. Every rejection is a fixed code; no request content is echoed back.
+
+pub const STAGE_PATTERN: str = "/api/workspaces/{id}/intake/stage"
+pub const MODELS_PATTERN: str = "/api/workspaces/{id}/intake/models"
+pub const MAX_BODY: u64 = 65536u64
+pub const MAX_ID_BYTES: u64 = 128u64
+pub const MAX_TIER_MODELS: u64 = 64u64
+
+pub const INVALID_REQUEST: str = "invalid_request"
+pub const INVALID_STAGE: str = "invalid_stage"
+pub const INVALID_BUDGET: str = "invalid_budget"
+pub const INVALID_MAX_TOKENS: str = "invalid_max_tokens"
+pub const INVALID_MAX_TIME: str = "invalid_max_time"
+pub const INVALID_ENVIRONMENT: str = "invalid_environment"
+pub const INVALID_TIER: str = "invalid_tier"
+pub const INVALID_PROVIDER: str = "invalid_provider"
+pub const INVALID_MODEL: str = "invalid_model"
+pub const DUPLICATE_MODEL: str = "duplicate_model"
+pub const TOO_MANY_MODELS: str = "too_many_models"
+
+@derive(Eq)
+pub struct StageInput {
+    pub project_id: str,
+    pub repo_id: str,
+    pub stage: str,
+    pub config: mill.job_intake.StageConfig,
+}
+
+/// The complete ordered model list for one repo and tier; an empty list clears the tier.
+@derive(Eq)
+pub struct ModelsInput {
+    pub project_id: str,
+    pub repo_id: str,
+    pub tier: str,
+    pub models: Vec<mill.job_intake.ModelRow>,
+}
+
+pub fn tier_ok(tier: str) -> bool {
+    tier == "ops" || tier == "build" || tier == "judgment"
+}
+
+pub fn id_ok(value: str) -> bool {
+    mill.worker_job.bounded_visible(value, MAX_ID_BYTES)
+}
+
+// Postgres `[[:cntrl:]]` also matches C1 controls, which the byte-level claim validator allows.
+priv fn has_c1_control(value: str) -> bool {
+    let n: u64 = value.len()
+    for i: u64 in 0u64..n {
+        if value.byte(i) == 0xc2u8 && i + 1u64 < n && value.byte(i + 1u64) <= 0x9fu8 { return true }
+    }
+    false
+}
+
+/// A canonical positive decimal: digits only, no sign or leading zero, at most 19 digits.
+pub fn parse_positive(text: str) -> Option<u64> {
+    let n: u64 = text.len()
+    if n == 0u64 || n > 19u64 || text.byte(0u64) == 48u8 { return Option.None }
+    for i: u64 in 0u64..n {
+        let b: u8 = text.byte(i)
+        if b < 48u8 || b > 57u8 { return Option.None }
+    }
+    let parsed: Option<u64> = try {
+        Option.Some { value: std.num.parse_u64(text)? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    parsed
+}
+
+priv fn string_field(node: std.json.DocNode, key: str) -> Option<str> {
+    match node.get(key) {
+        Option.Some { value } => value.as_str(),
+        Option.None => Option.None,
+    }
+}
+
+priv fn bool_field(node: std.json.DocNode, key: str) -> Option<bool> {
+    match node.get(key) {
+        Option.Some { value } => value.as_bool(),
+        Option.None => Option.None,
+    }
+}
+
+/// True when the object has exactly the given keys, each once.
+priv fn exact_keys(node: std.json.DocNode, keys: Vec<str>) -> bool {
+    if !node.is_object() { return false }
+    let seen: Vec<str> = []
+    let fields = node.fields()
+    loop {
+        match fields.next(node) {
+            Option.Some { value: f } => {
+                let key: str = f.key_str()
+                if !keys.contains(key) || seen.contains(key) { return false }
+                seen.push(key)
+            }
+            Option.None => break,
+        }
+    }
+    seen.len() == keys.len()
+}
+
+pub fn parse_stage_body(body: [u8]) -> Result<StageInput, str> {
+    let bad: Result<StageInput, str> = Result.Err { error: INVALID_REQUEST }
+    if body.len() == 0u64 || body.len() > MAX_BODY { return bad }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => return Result.Err { error: INVALID_REQUEST },
+    }
+    let root = doc.root()
+    if !exact_keys(root, [
+        "project_id", "repo_id", "stage", "budget_reserve_micro_usd", "max_tokens",
+        "max_time_seconds", "environment_name", "codex_first",
+    ].to_vec()) {
+        return bad
+    }
+    let .Some { value: project_id } = string_field(root, "project_id") else { return bad }
+    let .Some { value: repo_id } = string_field(root, "repo_id") else { return bad }
+    if !id_ok(project_id.clone()) || !id_ok(repo_id.clone()) { return bad }
+    let .Some { value: stage } = string_field(root, "stage") else { return Result.Err { error: INVALID_STAGE } }
+    if mill.job_intake.stage_of(stage.clone()) is Option.None { return Result.Err { error: INVALID_STAGE } }
+    // Amounts travel as strings so values above 2^53 are never rounded by the browser.
+    let budget: u64 = parse_positive(string_field(root, "budget_reserve_micro_usd") ?? "") ?? 0u64
+    if !mill.worker_job.budget_amount_ok(budget) { return Result.Err { error: INVALID_BUDGET } }
+    let max_tokens: u64 = parse_positive(string_field(root, "max_tokens") ?? "") ?? 0u64
+    if !mill.worker_job.job_cap_ok(max_tokens) { return Result.Err { error: INVALID_MAX_TOKENS } }
+    let max_time: u64 = parse_positive(string_field(root, "max_time_seconds") ?? "") ?? 0u64
+    if !mill.worker_job.job_cap_ok(max_time) { return Result.Err { error: INVALID_MAX_TIME } }
+    let .Some { value: environment_node } = root.get("environment_name") else { return bad }
+    let environment_name: Option<str> = if environment_node.is_null() {
+        Option.None
+    } else {
+        let .Some { value: name } = environment_node.as_str() else {
+            return Result.Err { error: INVALID_ENVIRONMENT }
+        }
+        if !mill.worker_job.environment_name_ok(Option.Some { value: name.clone() }) || has_c1_control(name.clone()) {
+            return Result.Err { error: INVALID_ENVIRONMENT }
+        }
+        Option.Some { value: name }
+    }
+    let .Some { value: codex_first } = bool_field(root, "codex_first") else { return bad }
+    Result.Ok { value: StageInput {
+        project_id: project_id,
+        repo_id: repo_id,
+        stage: stage,
+        config: mill.job_intake.StageConfig {
+            budget_reserve_micro_usd: budget,
+            max_tokens: max_tokens,
+            max_time_seconds: max_time,
+            environment_name: environment_name,
+            codex_first: codex_first,
+        },
+    } }
+}
+
+pub fn parse_models_body(body: [u8]) -> Result<ModelsInput, str> {
+    let bad: Result<ModelsInput, str> = Result.Err { error: INVALID_REQUEST }
+    if body.len() == 0u64 || body.len() > MAX_BODY { return bad }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => return Result.Err { error: INVALID_REQUEST },
+    }
+    let root = doc.root()
+    if !exact_keys(root, ["project_id", "repo_id", "tier", "models"].to_vec()) { return bad }
+    let .Some { value: project_id } = string_field(root, "project_id") else { return bad }
+    let .Some { value: repo_id } = string_field(root, "repo_id") else { return bad }
+    if !id_ok(project_id.clone()) || !id_ok(repo_id.clone()) { return bad }
+    let .Some { value: tier } = string_field(root, "tier") else { return Result.Err { error: INVALID_TIER } }
+    if !tier_ok(tier.clone()) { return Result.Err { error: INVALID_TIER } }
+    let .Some { value: list } = root.get("models") else { return bad }
+    if !list.is_array() { return bad }
+    let count: u64 = list.len()
+    if count > MAX_TIER_MODELS { return Result.Err { error: TOO_MANY_MODELS } }
+    let models: Vec<mill.job_intake.ModelRow> = []
+    for i: u64 in 0u64..count {
+        let .Some { value: item } = list.at(i) else { return bad }
+        if !exact_keys(item, ["provider", "model", "image_input"].to_vec()) { return bad }
+        let provider: str = string_field(item, "provider") ?? ""
+        if mill.job_intake.provider_of(provider.clone()) is Option.None {
+            return Result.Err { error: INVALID_PROVIDER }
+        }
+        let model: str = string_field(item, "model") ?? ""
+        if !mill.worker_job.model_name_ok(model.clone()) || has_c1_control(model.clone()) {
+            return Result.Err { error: INVALID_MODEL }
+        }
+        let .Some { value: image_input } = bool_field(item, "image_input") else { return bad }
+        for earlier in models {
+            if earlier.provider == provider && earlier.model == model {
+                return Result.Err { error: DUPLICATE_MODEL }
+            }
+        }
+        models.push(mill.job_intake.ModelRow {
+            tier: tier.clone(), provider: provider, model: model, image_input: image_input,
+        })
+    }
+    Result.Ok { value: ModelsInput { project_id: project_id, repo_id: repo_id, tier: tier, models: models } }
+}

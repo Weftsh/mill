@@ -24,6 +24,7 @@ pub const WORKSPACE_BUDGETS_PATTERN: str = "/w/{id}/budgets"
 pub const WORKSPACE_RELEASES_PATTERN: str = "/w/{id}/releases"
 pub const WORKSPACE_BILLING_PATTERN: str = "/w/{id}/billing"
 pub const WORKSPACE_MEMBERS_PATTERN: str = "/w/{id}/members"
+pub const WORKSPACE_INTAKE_PATTERN: str = "/w/{id}/intake"
 pub const BILLING_PATH: str = "/billing"
 pub const BILLING_SUCCESS_PATH: str = "/billing/success"
 pub const BILLING_CANCEL_PATH: str = "/billing/cancel"
@@ -53,6 +54,12 @@ pub const MSG_UNAVAILABLE: str = "The service is temporarily unavailable."
 pub const MSG_OWNER_BILLING_NOTE: str = "Only the workspace owner can start checkout or manage billing."
 pub const MSG_MEMBERS_READ_ONLY: str = "Only the workspace owner can change roles or remove members."
 pub const MSG_SERVERS_READ_ONLY: str = "Only a workspace owner or admin can register servers."
+pub const MSG_INTAKE_READ_ONLY: str = "Only a workspace owner or admin can change intake configuration."
+pub const MSG_INTAKE_SCOPE_NOTE: str = "New jobs copy this configuration when they are accepted. Existing jobs do not change."
+pub const MSG_INTAKE_MODELS_NOTE: str = "Model lists belong to the repository, not to a stage. Changing a tier changes every stage that uses it."
+pub const MSG_INTAKE_ORDER_NOTE: str = "Judgment tries local CLIs, then direct APIs, then gateways. Ops and build try gateways, then direct APIs, then local CLIs. Your order applies within each group, and the reviewer prefers a model other than the builder's."
+pub const MSG_INTAKE_STATUS_NOTE: str = "Incomplete means new jobs for that stage will not be claimed: check its tier's model list. QA tester and design explorer need a model with image input."
+pub const MSG_INTAKE_TRUNCATED: str = "Showing part of the intake configuration: at most 100 repositories are listed."
 pub const MSG_SERVER_OFFLINE_NOTE: str = "A new server is listed as offline. Connecting a worker to it is not available yet."
 pub const MSG_BREAKDOWN_TRUNCATED: str = "Showing the first 200 breakdown rows; totals cover all matching usage."
 pub const MSG_ROLLOUTS_TRUNCATED: str = "Showing the first 200 server rollout rows ordered by server id; additional workspace rollouts may be omitted."
@@ -429,13 +436,14 @@ fn workspace_header(workspace: mill.auth_store.WorkspaceRow, active: str) -> htm
     let releases: html.Html = anchor("Updates", workspace_path(workspace.id.clone(), "releases"), if active == "releases" { "nav-link active" } else { "nav-link" })
     let billing: html.Html = anchor("Billing", workspace_path(workspace.id.clone(), "billing"), if active == "billing" { "nav-link active" } else { "nav-link" })
     let members: html.Html = anchor("Members", workspace_path(workspace.id.clone(), "members"), if active == "members" { "nav-link active" } else { "nav-link" })
+    let intake: html.Html = anchor("Intake", workspace_path(workspace.id.clone(), "intake"), if active == "intake" { "nav-link active" } else { "nav-link" })
     let all_link: html.Html = anchor("All workspaces", WORKSPACES_PATH, "nav-link")
     html.strict"""
 <header class="workspace-header">
 <p class="brand"><a href="/">Weft Factory</a></p>
 <p class="workspace-meta"><span class="workspace-name">$name</span> <span class="badge">Plan: $plan</span> <span class="badge">Role: $role</span></p>
 </header>
-<nav class="workspace-nav" aria-label="Workspace">$overview $projects $jobs $servers $usage $budgets $releases $members $billing $all_link</nav>
+<nav class="workspace-nav" aria-label="Workspace">$overview $projects $jobs $intake $servers $usage $budgets $releases $members $billing $all_link</nav>
 <div class="side-foot"><button type="button" class="button ghost" data-action="logout">Sign out</button></div>
 """ ?? html.Html.empty()
 }
@@ -517,11 +525,12 @@ pub fn workspaces_page(workspaces: Vec<mill.auth_store.WorkspaceRow>) -> html.Ht
         let releases: html.Html = anchor("Updates", workspace_path(id.clone(), "releases"), "button ghost")
         let members: html.Html = anchor("Members", workspace_path(id.clone(), "members"), "button ghost")
         let billing: html.Html = anchor("Billing", workspace_path(id.clone(), "billing"), "button ghost")
+        let intake: html.Html = anchor("Intake", workspace_path(id.clone(), "intake"), "button ghost")
         let card: html.Html = (html.strict"""
 <li class="workspace-card">
 <h2>$name</h2>
 <p><span class="badge">Plan: $plan</span> <span class="badge">Role: $role</span></p>
-<p class="card-links">$overview $projects $jobs $servers $usage $budgets $releases $members $billing</p>
+<p class="card-links">$overview $projects $jobs $intake $servers $usage $budgets $releases $members $billing</p>
 </li>
 """) ?? html.Html.empty()
         list_buf.html(card)
@@ -1338,6 +1347,274 @@ $note
     workspace_shell(workspace, "members", "Members", content)
 }
 
+priv fn flag_attrs(name: str, on: bool) -> html.Attrs {
+    if on { html.Attrs.new().set(name, name) } else { html.Attrs.new() }
+}
+
+priv fn provider_select(current: str) -> html.Html {
+    let vercel: html.Attrs = flag_attrs("selected", current == "vercel")
+    let openrouter: html.Attrs = flag_attrs("selected", current == "openrouter")
+    let opencode_go: html.Attrs = flag_attrs("selected", current == "opencode_go")
+    let anthropic: html.Attrs = flag_attrs("selected", current == "anthropic")
+    let openai: html.Attrs = flag_attrs("selected", current == "openai")
+    let xai: html.Attrs = flag_attrs("selected", current == "xai")
+    let claude_cli: html.Attrs = flag_attrs("selected", current == "claude_cli")
+    let codex_cli: html.Attrs = flag_attrs("selected", current == "codex_cli")
+    (html.strict"<select name=\"provider\" aria-label=\"Provider\"><option value=\"vercel\" $vercel>vercel</option><option value=\"openrouter\" $openrouter>openrouter</option><option value=\"opencode_go\" $opencode_go>opencode_go</option><option value=\"anthropic\" $anthropic>anthropic</option><option value=\"openai\" $openai>openai</option><option value=\"xai\" $xai>xai</option><option value=\"claude_cli\" $claude_cli>claude_cli</option><option value=\"codex_cli\" $codex_cli>codex_cli</option></select>") ?? html.Html.empty()
+}
+
+priv fn model_row_fields(provider: str, model: str, image_input: bool) -> html.Html {
+    let select: html.Html = provider_select(provider)
+    let value: str = display_text(model)
+    let checked: html.Attrs = flag_attrs("checked", image_input)
+    (html.strict"""
+<li class="model-row" data-model-row>
+$select
+<input name="model" type="text" maxlength="256" value="$value" aria-label="Model" placeholder="Model id" autocomplete="off" spellcheck="false" required>
+<label class="check"><input name="image_input" type="checkbox" $checked> Image input</label>
+<span class="row-actions">
+<button type="button" class="button ghost" data-model-action="up" aria-label="Move model up">Up</button>
+<button type="button" class="button ghost" data-model-action="down" aria-label="Move model down">Down</button>
+<button type="button" class="button ghost" data-model-action="remove" aria-label="Remove model">Remove</button>
+</span>
+</li>
+""") ?? html.Html.empty()
+}
+
+priv fn intake_target_attrs(workspace_id: str, repo: mill.intake_config_store.RepoConfig, suffix: str) -> html.Attrs {
+    html.Attrs.new()
+        .set("data-endpoint", "/api/workspaces/${encode_path_segment(workspace_id)}/intake/${suffix}")
+        .set("data-project-id", display_text(repo.project_id.clone()))
+        .set("data-repo-id", display_text(repo.repo_id.clone()))
+}
+
+priv fn stage_fields(config: Option<mill.job_intake.StageConfig>) -> html.Html {
+    let budget: str = ""
+    let tokens: str = ""
+    let time: str = ""
+    let environment: str = ""
+    let codex_first: bool = false
+    match config {
+        Option.Some { value } => {
+            budget = "${value.budget_reserve_micro_usd}"
+            tokens = "${value.max_tokens}"
+            time = "${value.max_time_seconds}"
+            environment = match value.environment_name {
+                Option.Some { value: name } => display_text(name.clone()),
+                Option.None => "",
+            }
+            codex_first = value.codex_first
+        }
+        Option.None => (),
+    }
+    let checked: html.Attrs = flag_attrs("checked", codex_first)
+    (html.strict"""
+<label class="field">Budget reserve (micro-USD)<input name="budget_reserve_micro_usd" type="text" inputmode="numeric" pattern="[1-9][0-9]*" maxlength="19" value="$budget" required></label>
+<label class="field">Max tokens<input name="max_tokens" type="text" inputmode="numeric" pattern="[1-9][0-9]*" maxlength="10" value="$tokens" required></label>
+<label class="field">Max time (seconds)<input name="max_time_seconds" type="text" inputmode="numeric" pattern="[1-9][0-9]*" maxlength="10" value="$time" required></label>
+<label class="field">Environment name (optional)<input name="environment_name" type="text" maxlength="200" value="$environment" autocomplete="off"></label>
+<label class="check"><input name="codex_first" type="checkbox" $checked> Prefer Codex CLI over Claude CLI</label>
+<button type="submit" class="button">Save stage</button>
+<p class="status" role="status" aria-live="polite"></p>
+""") ?? html.Html.empty()
+}
+
+priv fn stage_edit_form(
+    workspace_id: str,
+    repo: mill.intake_config_store.RepoConfig,
+    row: mill.intake_config_store.StageRow,
+) -> html.Html {
+    let stage: str = display_text(row.stage.clone())
+    let attrs: html.Attrs = intake_target_attrs(workspace_id, repo, "stage")
+    let fields: html.Html = stage_fields(Option.Some { value: row.config.clone() })
+    (html.strict"""
+<details class="intake-edit">
+<summary>Edit $stage</summary>
+<form class="intake-form" data-intake-stage $attrs>
+<input type="hidden" name="stage" value="$stage">
+$fields
+</form>
+</details>
+""") ?? html.Html.empty()
+}
+
+priv fn stage_add_form(workspace_id: str, repo: mill.intake_config_store.RepoConfig) -> html.Html {
+    let attrs: html.Attrs = intake_target_attrs(workspace_id, repo, "stage")
+    let fields: html.Html = stage_fields(Option.None)
+    (html.strict"""
+<details class="intake-edit">
+<summary>Add or replace a stage</summary>
+<form class="intake-form" data-intake-stage $attrs>
+<label class="field">Stage<select name="stage">
+<option value="builder">builder</option><option value="fixer">fixer</option><option value="error_fixer">error_fixer</option>
+<option value="reviewer">reviewer</option><option value="qa_tester">qa_tester</option><option value="planner">planner</option>
+<option value="design_explorer">design_explorer</option><option value="gardener">gardener</option><option value="releaser">releaser</option>
+<option value="coordinator">coordinator</option><option value="merger">merger</option><option value="issue_checker">issue_checker</option>
+<option value="deploy_watcher">deploy_watcher</option><option value="release_watcher">release_watcher</option>
+<option value="questions">questions</option><option value="scoreboard">scoreboard</option>
+</select></label>
+$fields
+</form>
+</details>
+""") ?? html.Html.empty()
+}
+
+priv fn stage_table(repo: mill.intake_config_store.RepoConfig) -> html.Html {
+    if repo.stages.len() == 0u64 {
+        return (html.strict"<p class=\"empty\">No stages configured. Jobs for this repository will not be claimed.</p>") ?? html.Html.empty()
+    }
+    let rows_buf: html.Buffer = html.Buffer.new()
+    for row in repo.stages {
+        let stage: str = display_text(row.stage.clone())
+        let budget: str = format_micro_usd("${row.config.budget_reserve_micro_usd}")
+        let raw_budget: str = "${row.config.budget_reserve_micro_usd}"
+        let tokens: str = format_decimal("${row.config.max_tokens}")
+        let time: str = format_decimal("${row.config.max_time_seconds}")
+        let environment: str = text_or_dash(row.config.environment_name)
+        let codex_first: str = bool_label(row.config.codex_first, "yes", "no")
+        let complete: bool = mill.job_intake.plan(row.stage.clone(), row.config, repo.models) is .Some(_)
+        let tone: str = if complete { "tone-ok" } else { "tone-bad" }
+        let status: str = if complete { "Complete" } else { "Incomplete" }
+        let html_row: html.Html = (html.strict"""
+<tr><td>$stage</td><td data-micro-usd="$raw_budget">$budget</td><td>$tokens</td><td>$time</td><td>$environment</td><td>$codex_first</td><td class="$tone"><span class="state">$status</span></td></tr>
+""") ?? html.Html.empty()
+        rows_buf.html(html_row)
+    }
+    let rows: html.Html = rows_buf.finish()
+    (html.strict"""
+<div class="table-wrap">
+<table class="data-table intake-table">
+<thead><tr><th scope="col">Stage</th><th scope="col">Budget reserve</th><th scope="col">Max tokens</th><th scope="col">Max seconds</th><th scope="col">Environment</th><th scope="col">Codex first</th><th scope="col">Status</th></tr></thead>
+<tbody>$rows</tbody>
+</table>
+</div>
+""") ?? html.Html.empty()
+}
+
+priv fn tier_block(
+    workspace_id: str,
+    repo: mill.intake_config_store.RepoConfig,
+    tier: str,
+    title: str,
+    used_by: str,
+    editable: bool,
+) -> html.Html {
+    let list_buf: html.Buffer = html.Buffer.new()
+    let fields_buf: html.Buffer = html.Buffer.new()
+    let count: u64 = 0u64
+    for row in repo.models {
+        if row.tier != tier { continue }
+        count += 1u64
+        let provider: str = display_text(row.provider.clone())
+        let model: str = display_text(row.model.clone())
+        let image: str = if row.image_input { "image input" } else { "" }
+        let item: html.Html = (html.strict"<li><code>$provider</code> <code>$model</code> <span class=\"muted\">$image</span></li>") ?? html.Html.empty()
+        list_buf.html(item)
+        fields_buf.html(model_row_fields(row.provider.clone(), row.model.clone(), row.image_input))
+    }
+    let listed: html.Html = if count == 0u64 {
+        (html.strict"<p class=\"muted\">No models listed.</p>") ?? html.Html.empty()
+    } else {
+        let items: html.Html = list_buf.finish()
+        (html.strict"<ol class=\"model-list\">$items</ol>") ?? html.Html.empty()
+    }
+    let editor: html.Html = if editable {
+        let attrs: html.Attrs = intake_target_attrs(workspace_id, repo, "models").set("data-tier", tier.clone())
+        let fields: html.Html = fields_buf.finish()
+        (html.strict"""
+<details class="intake-edit">
+<summary>Edit $title models</summary>
+<form class="model-form" data-intake-models $attrs>
+<ol class="model-rows">$fields</ol>
+<p class="action-row"><button type="button" class="button ghost" data-model-action="add">Add model</button> <button type="submit" class="button">Save $title models</button></p>
+<p class="status" role="status" aria-live="polite"></p>
+</form>
+</details>
+""") ?? html.Html.empty()
+    } else {
+        html.Html.empty()
+    }
+    (html.strict"""
+<section class="tier">
+<h4>$title tier</h4>
+<p class="muted">Used by $used_by.</p>
+$listed
+$editor
+</section>
+""") ?? html.Html.empty()
+}
+
+/// Intake configuration per mapped repository (ADR-0028). Every member sees it; owners and
+/// admins also get the forms, which call the owner/admin JSON API through the console script.
+pub fn intake_page(
+    workspace: mill.auth_store.WorkspaceRow,
+    view: mill.intake_config_store.IntakeView,
+) -> html.Html {
+    let editable: bool = mill.auth.role_at_least(workspace.role.clone(), "admin")
+    let buf: html.Buffer = html.Buffer.new()
+    for repo in view.repos {
+        let full_name: str = display_text(repo.full_name.clone())
+        let project_name: str = display_text(repo.project_name.clone())
+        let project_id: str = display_text(repo.project_id.clone())
+        let repo_id: str = display_text(repo.repo_id.clone())
+        let table: html.Html = stage_table(repo)
+        let forms_buf: html.Buffer = html.Buffer.new()
+        if editable {
+            for row in repo.stages {
+                forms_buf.html(stage_edit_form(workspace.id, repo, row))
+            }
+            forms_buf.html(stage_add_form(workspace.id, repo))
+        }
+        let forms: html.Html = forms_buf.finish()
+        let ops: html.Html = tier_block(workspace.id, repo, "ops", "Ops", "releaser", editable)
+        let build: html.Html = tier_block(workspace.id, repo, "build", "Build", "builder, fixer and error_fixer", editable)
+        let judgment: html.Html = tier_block(workspace.id, repo, "judgment", "Judgment", "reviewer, qa_tester, planner, design_explorer and gardener", editable)
+        let card: html.Html = (html.strict"""
+<article class="panel intake-card">
+<h2>$full_name</h2>
+<p class="muted">Project $project_name · project id <code>$project_id</code> · repo id <code>$repo_id</code></p>
+<h3>Stage limits</h3>
+$table
+$forms
+<h3>Models for this repository</h3>
+<p class="muted">$MSG_INTAKE_MODELS_NOTE</p>
+$ops
+$build
+$judgment
+</article>
+""") ?? html.Html.empty()
+        buf.html(card)
+    }
+    let cards: html.Html = if view.repos.len() == 0u64 {
+        (html.strict"<p class=\"empty\">No repositories are linked to a project yet.</p>") ?? html.Html.empty()
+    } else {
+        buf.finish()
+    }
+    let note: html.Html = if editable {
+        // Cloned by the console script for "Add model"; the CSP forbids building markup in JS.
+        let blank: html.Html = model_row_fields("anthropic", "", false)
+        (html.strict"<ul id=\"intake-model-row\" hidden>$blank</ul>") ?? html.Html.empty()
+    } else {
+        let text: str = MSG_INTAKE_READ_ONLY
+        (html.strict"<p class=\"notice\">$text</p>") ?? html.Html.empty()
+    }
+    let truncation_buf: html.Buffer = html.Buffer.new()
+    if view.truncated {
+        let notice: html.Html = (html.strict"<p class=\"notice\" role=\"status\">$MSG_INTAKE_TRUNCATED</p>") ?? html.Html.empty()
+        truncation_buf.html(notice)
+    }
+    let truncation: html.Html = truncation_buf.finish()
+    let content: html.Html = (html.strict"""
+<p class="muted">$MSG_INTAKE_SCOPE_NOTE</p>
+<p class="muted">$MSG_INTAKE_STATUS_NOTE</p>
+<p class="muted">$MSG_INTAKE_ORDER_NOTE</p>
+$note
+$truncation
+$cards
+""") ?? html.Html.empty()
+    workspace_shell(workspace, "intake", "Intake", content)
+}
+
 pub fn billing_page(
     workspace: mill.auth_store.WorkspaceRow,
     billing: mill.billing_portal_store.BillingStatus,
@@ -1579,6 +1856,21 @@ pub fn console_css_text() -> str {
     out.push(".members-table { min-width: 760px; }\n")
     out.push(".member-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s3); }\n")
     out.push(".member-actions select { width: auto; min-width: 120px; height: 36px; }\n")
+    out.push(".intake-table { min-width: 720px; }\n")
+    out.push(".intake-card h2, .intake-card p, .model-list li { overflow-wrap: anywhere; }\n")
+    out.push(".intake-edit { border-top: 1px solid var(--line-soft); padding-top: var(--s3); }\n")
+    out.push(".intake-edit summary { cursor: pointer; font-weight: 500; }\n")
+    out.push(".intake-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: var(--s4); align-items: end; margin-top: var(--s4); }\n")
+    out.push(".intake-form .status { grid-column: 1 / -1; }\n")
+    out.push(".intake-form .button { justify-self: start; }\n")
+    out.push(".check { display: flex; align-items: center; gap: var(--s2); margin: 0; min-height: 38px; }\n")
+    out.push(".check input { width: 16px; height: 16px; flex: none; }\n")
+    out.push(".intake-card > * + *, .tier > * + * { margin-top: var(--s3); }\n")
+    out.push(".intake-card > h3, .intake-card > .tier { margin-top: var(--s6); }\n")
+    out.push(".model-rows { margin: 0 0 var(--s3); padding: 0; list-style: none; }\n")
+    out.push(".model-row { display: grid; grid-template-columns: 160px minmax(0, 1fr) auto auto; gap: var(--s3); align-items: center; padding: var(--s3) 0; border-top: 1px solid var(--line-soft); }\n")
+    out.push(".row-actions { display: flex; flex-wrap: wrap; gap: var(--s2); }\n")
+    out.push(".model-list { padding-left: var(--s6); list-style: decimal; }\n")
     out.push(".sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }\n")
     out.push(".data-table th, .data-table td { padding: 11px 12px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line-soft); overflow-wrap: break-word; }\n")
     out.push(".data-table th { background: var(--column); border-bottom-color: var(--line); color: var(--ink-3); font: 500 12px/1.3 var(--font-ui); white-space: nowrap; }\n")
@@ -1627,6 +1919,8 @@ pub fn console_css_text() -> str {
     out.push("  .filter-form .button, #create-workspace-form .button { width: 100%; }\n")
     out.push("  #register-server-form .field { flex-basis: 100%; max-width: none; }\n")
     out.push("  #register-server-form .button { width: 100%; }\n")
+    out.push("  .model-row { grid-template-columns: minmax(0, 1fr); }\n")
+    out.push("  .intake-form .button { width: 100%; }\n")
     out.push("  .data-table th, .data-table td { padding: 9px 10px; }\n")
     out.push("  .billing-actions .button { width: 100%; margin: 0 0 var(--s3); }\n")
     out.push("}\n")
@@ -1824,6 +2118,96 @@ pub fn console_js_text() -> str {
     out.push("    if (button) { button.disabled = false; }\n")
     out.push("  });\n")
     out.push("}\n")
+    out.push("const INTAKE_ERRORS = {\n")
+    out.push("  invalid_request: 'The request is not valid. Reload the page and try again.',\n")
+    out.push("  invalid_stage: 'Choose a listed stage.',\n")
+    out.push("  invalid_budget: 'Budget reserve must be a whole number of micro-USD from 1.',\n")
+    out.push("  invalid_max_tokens: 'Max tokens must be a whole number from 1 to 2147483647.',\n")
+    out.push("  invalid_max_time: 'Max time must be a whole number of seconds from 1 to 2147483647.',\n")
+    out.push("  invalid_environment: 'Environment name must be at most 200 bytes without control characters.',\n")
+    out.push("  invalid_tier: 'Choose a listed tier.',\n")
+    out.push("  invalid_provider: 'Choose a listed provider for every model.',\n")
+    out.push("  invalid_model: 'Each model id must be 1 to 256 bytes without control characters.',\n")
+    out.push("  duplicate_model: 'A tier cannot list the same provider and model twice.',\n")
+    out.push("  too_many_models: 'A tier can list at most 64 models.',\n")
+    out.push("  forbidden: 'Only a workspace owner or admin can change intake configuration.',\n")
+    out.push("  not_found: 'That repository was not found in this workspace. Reload the page.'\n")
+    out.push("};\n")
+    out.push("function intakeErrorMessage(status, code) {\n")
+    out.push("  if (status === 400 && Object.prototype.hasOwnProperty.call(INTAKE_ERRORS, code)) { return INTAKE_ERRORS[code]; }\n")
+    out.push("  if (status === 403) { return INTAKE_ERRORS.forbidden; }\n")
+    out.push("  if (status === 404) { return INTAKE_ERRORS.not_found; }\n")
+    out.push("  return errorMessage(status, code);\n")
+    out.push("}\n")
+    out.push("function fieldValue(node, name) {\n")
+    out.push("  const input = node.querySelector('[name=\"' + name + '\"]');\n")
+    out.push("  return input ? input.value : '';\n")
+    out.push("}\n")
+    out.push("function fieldChecked(node, name) {\n")
+    out.push("  const input = node.querySelector('[name=\"' + name + '\"]');\n")
+    out.push("  return input ? input.checked : false;\n")
+    out.push("}\n")
+    out.push("function saveIntake(form) {\n")
+    out.push("  const endpoint = form.getAttribute('data-endpoint') || '';\n")
+    out.push("  const status = form.querySelector('.status');\n")
+    out.push("  const show = function (text) { if (status) { status.textContent = text; } };\n")
+    out.push("  if (endpoint.indexOf('..') !== -1 || !/^\\/api\\/workspaces\\/[^\\/?#]+\\/intake\\/(stage|models)$/.test(endpoint)) {\n")
+    out.push("    show(errorMessage(400, 'bad_request'));\n")
+    out.push("    return;\n")
+    out.push("  }\n")
+    out.push("  const body = {\n")
+    out.push("    project_id: form.getAttribute('data-project-id') || '',\n")
+    out.push("    repo_id: form.getAttribute('data-repo-id') || ''\n")
+    out.push("  };\n")
+    out.push("  if (form.hasAttribute('data-intake-stage')) {\n")
+    out.push("    body.stage = fieldValue(form, 'stage');\n")
+    out.push("    body.budget_reserve_micro_usd = fieldValue(form, 'budget_reserve_micro_usd').trim();\n")
+    out.push("    body.max_tokens = fieldValue(form, 'max_tokens').trim();\n")
+    out.push("    body.max_time_seconds = fieldValue(form, 'max_time_seconds').trim();\n")
+    out.push("    body.environment_name = fieldValue(form, 'environment_name') || null;\n")
+    out.push("    body.codex_first = fieldChecked(form, 'codex_first');\n")
+    out.push("  } else {\n")
+    out.push("    body.tier = form.getAttribute('data-tier') || '';\n")
+    out.push("    body.models = Array.from(form.querySelectorAll('[data-model-row]')).map(function (row) {\n")
+    out.push("      return { provider: fieldValue(row, 'provider'), model: fieldValue(row, 'model'), image_input: fieldChecked(row, 'image_input') };\n")
+    out.push("    });\n")
+    out.push("  }\n")
+    out.push("  const button = form.querySelector('button[type=\"submit\"]');\n")
+    out.push("  if (button) { button.disabled = true; }\n")
+    out.push("  show('');\n")
+    out.push("  fetch(endpoint, {\n")
+    out.push("    method: 'PUT',\n")
+    out.push("    credentials: 'same-origin',\n")
+    out.push("    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },\n")
+    out.push("    body: JSON.stringify(body)\n")
+    out.push("  }).then(readJson).then(function (result) {\n")
+    out.push("    if (!result.ok) {\n")
+    out.push("      show(intakeErrorMessage(result.status, result.data.error));\n")
+    out.push("      if (button) { button.disabled = false; }\n")
+    out.push("      return;\n")
+    out.push("    }\n")
+    out.push("    window.location.reload();\n")
+    out.push("  }).catch(function () {\n")
+    out.push("    show('The service is temporarily unavailable.');\n")
+    out.push("    if (button) { button.disabled = false; }\n")
+    out.push("  });\n")
+    out.push("}\n")
+    out.push("function runModelAction(button) {\n")
+    out.push("  const form = button.closest('form[data-intake-models]');\n")
+    out.push("  const list = form ? form.querySelector('.model-rows') : null;\n")
+    out.push("  if (!list) { return; }\n")
+    out.push("  const action = button.getAttribute('data-model-action');\n")
+    out.push("  if (action === 'add') {\n")
+    out.push("    const blank = document.getElementById('intake-model-row');\n")
+    out.push("    if (blank && blank.firstElementChild && list.children.length < 64) { list.appendChild(blank.firstElementChild.cloneNode(true)); }\n")
+    out.push("    return;\n")
+    out.push("  }\n")
+    out.push("  const row = button.closest('[data-model-row]');\n")
+    out.push("  if (!row) { return; }\n")
+    out.push("  if (action === 'remove') { row.remove(); }\n")
+    out.push("  if (action === 'up' && row.previousElementSibling) { list.insertBefore(row, row.previousElementSibling); button.focus(); }\n")
+    out.push("  if (action === 'down' && row.nextElementSibling) { list.insertBefore(row.nextElementSibling, row); button.focus(); }\n")
+    out.push("}\n")
     out.push("function logout() {\n")
     out.push("  postJson('/auth/logout', '{}').then(function () {\n")
     out.push("    window.location.assign('/');\n")
@@ -1868,6 +2252,11 @@ pub fn console_js_text() -> str {
     out.push("    registerServer(form);\n")
     out.push("    return;\n")
     out.push("  }\n")
+    out.push("  if (form.hasAttribute('data-intake-stage') || form.hasAttribute('data-intake-models')) {\n")
+    out.push("    event.preventDefault();\n")
+    out.push("    saveIntake(form);\n")
+    out.push("    return;\n")
+    out.push("  }\n")
     out.push("  if (form.hasAttribute('data-filter-form')) {\n")
     out.push("    const controls = form.querySelectorAll('input[name], select[name]');\n")
     out.push("    for (let i = 0; i < controls.length; i++) {\n")
@@ -1884,6 +2273,8 @@ pub fn console_js_text() -> str {
     out.push("  }\n")
     out.push("  const member = target.closest('button[data-member-action]');\n")
     out.push("  if (member) { runMemberAction(member); return; }\n")
+    out.push("  const model = target.closest('button[data-model-action]');\n")
+    out.push("  if (model) { runModelAction(model); return; }\n")
     out.push("  const button = target.closest('button[data-billing-action]');\n")
     out.push("  if (button) { runBillingAction(button); }\n")
     out.push("});\n")

@@ -84,7 +84,7 @@ Read [`AGENTS.md`](../AGENTS.md) first. Then load only the context packet and ca
 | [`adr/0025-server-registration-and-hosted-server-limit.md`](adr/0025-server-registration-and-hosted-server-limit.md) | Authenticated metadata-only server registration and hosted plan server-limit enforcement |
 | [`adr/0026-environment-profile-runner.md`](adr/0026-environment-profile-runner.md) | Environment profile metadata, protocol v3 and worker lifecycle runner |
 | [`adr/0027-worker-lease-grant-metadata.md`](adr/0027-worker-lease-grant-metadata.md) | Lease-bound GitHub App grant metadata endpoint and replay ledger; no token minting |
-| [`adr/0028-job-intake-payload.md`](adr/0028-job-intake-payload.md) | Job intake writes caps, budget estimate, environment and model chain from server configuration |
+| [`adr/0028-job-intake-payload.md`](adr/0028-job-intake-payload.md) | Job intake writes caps, budget estimate, environment and model chain from server configuration; console editing of that configuration |
 | [`adr/0029-claim-skip-budget-any-model.md`](adr/0029-claim-skip-budget-any-model.md) | Claim skips over-budget jobs (bounded) and needs only one ready model chain entry |
 
 ## Invariants and context packets

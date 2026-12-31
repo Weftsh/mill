@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.intake_config
+
+// Offline verification of the intake configuration request parsers. The live HTTP + Postgres
+// path is exercised by scripts/testing/postgres_console_read.py.
+
+priv fn bytes(text: str) -> [u8] {
+    let out: [u8] = text
+    out
+}
+
+priv fn stage_json(stage: str, budget: str, tokens: str, time: str, environment: str, codex: str) -> str {
+    "{\"project_id\":\"p\",\"repo_id\":\"r\",\"stage\":${stage},\"budget_reserve_micro_usd\":${budget},\"max_tokens\":${tokens},\"max_time_seconds\":${time},\"environment_name\":${environment},\"codex_first\":${codex}}"
+}
+
+priv fn stage_error(text: str) -> str {
+    match parse_stage_body(bytes(text)) {
+        Result.Ok { value: _ } => "",
+        Result.Err { error } => error,
+    }
+}
+
+priv fn models_error(text: str) -> str {
+    match parse_models_body(bytes(text)) {
+        Result.Ok { value: _ } => "",
+        Result.Err { error } => error,
+    }
+}
+
+priv fn models_json(tier: str, list: str) -> str {
+    "{\"project_id\":\"p\",\"repo_id\":\"r\",\"tier\":\"${tier}\",\"models\":[${list}]}"
+}
+
+priv fn model_json(provider: str, model: str) -> str {
+    "{\"provider\":\"${provider}\",\"model\":\"${model}\",\"image_input\":false}"
+}
+
+test "stage body accepts every job stage at the cap boundaries" {
+    for name in mill.worker_job.MODEL_STAGES {
+        assert stage_error(stage_json("\"${name}\"", "\"1\"", "\"1\"", "\"1\"", "null", "false")) == ""
+    }
+    for name in mill.worker_job.SCRIPT_STAGES {
+        assert stage_error(stage_json("\"${name}\"", "\"1\"", "\"1\"", "\"1\"", "null", "false")) == ""
+    }
+    let max: str = stage_json("\"builder\"", "\"9223372036854775807\"", "\"2147483647\"", "\"2147483647\"", "\"web\"", "true")
+    match parse_stage_body(bytes(max)) {
+        Result.Ok { value } => {
+            assert value.config.budget_reserve_micro_usd == 9_223_372_036_854_775_807u64
+            assert value.config.max_tokens == 2_147_483_647u64
+            assert value.config.max_time_seconds == 2_147_483_647u64
+            assert value.config.environment_name == Option.Some { value: "web" }
+            assert value.config.codex_first
+        }
+        Result.Err { error: _ } => assert false,
+    }
+}
+
+test "stage body rejects invalid stages, caps, environment names and shapes" {
+    for stage in ["\"feedback_classification\"", "\"Builder\"", "\"\"", "1", "null"] {
+        assert stage_error(stage_json(stage, "\"1\"", "\"1\"", "\"1\"", "null", "false")) == INVALID_STAGE
+    }
+    for bad in ["\"0\"", "\"-1\"", "\"01\"", "\"1.5\"", "\"1e3\"", "\"\"", "\" 1\"", "1", "null", "\"9223372036854775808\"", "\"99999999999999999999\""] {
+        assert stage_error(stage_json("\"builder\"", bad, "\"1\"", "\"1\"", "null", "false")) == INVALID_BUDGET
+    }
+    for bad in ["\"0\"", "\"2147483648\"", "1"] {
+        assert stage_error(stage_json("\"builder\"", "\"1\"", bad, "\"1\"", "null", "false")) == INVALID_MAX_TOKENS
+        assert stage_error(stage_json("\"builder\"", "\"1\"", "\"1\"", bad, "null", "false")) == INVALID_MAX_TIME
+    }
+    let long: str = ""
+    for _i: u64 in 0u64..201u64 { long.push("e") }
+    for bad in ["\"\"", "\"a\\nb\"", "\"a\\u0085b\"", "1", "false", "\"${long}\""] {
+        assert stage_error(stage_json("\"builder\"", "\"1\"", "\"1\"", "\"1\"", bad, "false")) == INVALID_ENVIRONMENT
+    }
+    let good: str = stage_json("\"builder\"", "\"1\"", "\"1\"", "\"1\"", "null", "false")
+    assert stage_error(good.clone()) == ""
+    for bad in [
+        "", "[]", "{}", "{not json",
+        stage_json("\"builder\"", "\"1\"", "\"1\"", "\"1\"", "null", "\"false\""),
+        "{\"extra\":1,${good[1u64..good.len()]}",
+        "{\"stage\":\"fixer\",${good[1u64..good.len()]}",
+    ] {
+        assert stage_error(bad) == INVALID_REQUEST
+    }
+}
+
+test "models body keeps order and rejects bad tiers, providers, models and duplicates" {
+    for provider in ["vercel", "openrouter", "opencode_go", "anthropic", "openai", "xai", "claude_cli", "codex_cli"] {
+        assert models_error(models_json("ops", model_json(provider, "m"))) == ""
+    }
+    match parse_models_body(bytes(models_json("build", "${model_json("openai", "b")},${model_json("openai", "a")}"))) {
+        Result.Ok { value } => {
+            assert value.tier == "build" && value.models.len() == 2u64
+            assert value.models[0u64].model == "b" && value.models[1u64].model == "a"
+        }
+        Result.Err { error: _ } => assert false,
+    }
+    assert models_error(models_json("judgment", "")) == ""
+    for tier in ["utility", "Build", ""] {
+        assert models_error(models_json(tier, "")) == INVALID_TIER
+    }
+    assert models_error(models_json("build", model_json("google", "m"))) == INVALID_PROVIDER
+    let long: str = ""
+    for _i: u64 in 0u64..257u64 { long.push("m") }
+    for bad in ["", "a\\tb", "a\\u0085b", long] {
+        assert models_error(models_json("build", model_json("openai", bad))) == INVALID_MODEL
+    }
+    assert models_error(models_json("build", "${model_json("openai", "m")},${model_json("openai", "m")}")) == DUPLICATE_MODEL
+    let many: str = ""
+    for i: u64 in 0u64..65u64 {
+        if i > 0u64 { many.push(",") }
+        many.push(model_json("openai", "m${i}"))
+    }
+    assert models_error(models_json("build", many)) == TOO_MANY_MODELS
+    for bad in [
+        "{}",
+        models_json("build", "{\"provider\":\"openai\",\"model\":\"m\"}"),
+        models_json("build", "{\"provider\":\"openai\",\"model\":\"m\",\"image_input\":false,\"position\":0}"),
+        models_json("build", "1"),
+        "{\"project_id\":\"p\",\"repo_id\":\"r\",\"tier\":\"ops\",\"models\":{}}",
+        "{\"project_id\":\"\",\"repo_id\":\"r\",\"tier\":\"ops\",\"models\":[]}",
+    ] {
+        assert models_error(bad) == INVALID_REQUEST
+    }
+}

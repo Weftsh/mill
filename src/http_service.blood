@@ -69,6 +69,9 @@ pub const ROUTE_API_WORKSPACE_MEMBERS: u32 = 42u32
 pub const ROUTE_API_WORKSPACE_MEMBER_UPDATE: u32 = 43u32
 pub const ROUTE_API_WORKSPACE_MEMBER_DELETE: u32 = 44u32
 pub const ROUTE_WORKSPACE_MEMBERS_PAGE: u32 = 45u32
+pub const ROUTE_WORKSPACE_INTAKE_PAGE: u32 = 46u32
+pub const ROUTE_API_WORKSPACE_INTAKE_STAGE: u32 = 47u32
+pub const ROUTE_API_WORKSPACE_INTAKE_MODELS: u32 = 48u32
 
 /// Single metadata-only log line shape: no token, URL, headers, body or payload fields.
 pub fn log_line(route: u32, status: u16) -> str {
@@ -198,6 +201,13 @@ pub fn build_routes(mut b: http.RouterBuilder, hook_path: str) fails { http.Rout
     b.add(http.Method.Post, mill.http_api.API_WORKSPACE_GITHUB_APP_INSTALL_PATTERN, ROUTE_API_WORKSPACE_GITHUB_APP_INSTALL)?
     b.add(http.Method.Get, mill.http_api.GITHUB_APP_INSTALL_CALLBACK_PATH, ROUTE_GITHUB_APP_INSTALL_CALLBACK)?
     b.add(http.Method.Get, mill.members.MEMBERS_PATTERN, ROUTE_API_WORKSPACE_MEMBERS)?
+    b.add(http.Method.Get, mill.console_web.WORKSPACE_INTAKE_PATTERN, ROUTE_WORKSPACE_INTAKE_PAGE)?
+    b.add(http.Method.Put, mill.intake_config.STAGE_PATTERN, ROUTE_API_WORKSPACE_INTAKE_STAGE, http.RoutePolicy {
+        max_body: Option.Some { value: mill.intake_config.MAX_BODY },
+    })?
+    b.add(http.Method.Put, mill.intake_config.MODELS_PATTERN, ROUTE_API_WORKSPACE_INTAKE_MODELS, http.RoutePolicy {
+        max_body: Option.Some { value: mill.intake_config.MAX_BODY },
+    })?
     b.add(http.Method.Patch, mill.members.MEMBER_PATTERN, ROUTE_API_WORKSPACE_MEMBER_UPDATE)?
     b.add(http.Method.Delete, mill.members.MEMBER_PATTERN, ROUTE_API_WORKSPACE_MEMBER_DELETE)?
     b.add(http.Method.Get, mill.console_web.WORKSPACE_MEMBERS_PATTERN, ROUTE_WORKSPACE_MEMBERS_PAGE)?
@@ -2636,6 +2646,168 @@ priv fn handle_workspace_members_page(
     }
 }
 
+// Job intake configuration (ADR-0028). Any member may view the page; only owners and admins may
+// write, with the same-origin and JSON checks used by other session mutations.
+
+priv fn store_load_intake(
+    cfg: mill.http_api.ServiceConfig,
+    workspace_id: str,
+) -> Option<mill.intake_config_store.IntakeView> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<mill.intake_config_store.IntakeView> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let view: mill.intake_config_store.IntakeView =
+            mill.intake_config_store.load(mut conn, workspace_id.clone())?
+        Option.Some { value: view }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
+priv fn store_save_intake_stage(
+    cfg: mill.http_api.ServiceConfig,
+    workspace_id: str,
+    github_user_id: u64,
+    input: mill.intake_config.StageInput,
+) -> Option<mill.intake_config_store.SaveOutcome> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<mill.intake_config_store.SaveOutcome> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let result: mill.intake_config_store.SaveOutcome =
+            mill.intake_config_store.save_stage(mut conn, workspace_id.clone(), github_user_id, input)?
+        Option.Some { value: result }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
+priv fn store_save_intake_models(
+    cfg: mill.http_api.ServiceConfig,
+    workspace_id: str,
+    github_user_id: u64,
+    input: mill.intake_config.ModelsInput,
+) -> Option<mill.intake_config_store.SaveOutcome> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<mill.intake_config_store.SaveOutcome> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let result: mill.intake_config_store.SaveOutcome =
+            mill.intake_config_store.save_models(mut conn, workspace_id.clone(), github_user_id, input)?
+        Option.Some { value: result }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
+priv fn intake_save_response(outcome: Option<mill.intake_config_store.SaveOutcome>) -> http.Response {
+    match outcome {
+        Option.None => error_response(503u16),
+        Option.Some { value: mill.intake_config_store.SaveOutcome.Saved } =>
+            metadata_response(http.Response.no_content()),
+        Option.Some { value: mill.intake_config_store.SaveOutcome.NotFound } => error_response(404u16),
+        Option.Some { value: mill.intake_config_store.SaveOutcome.ForbiddenRole } => error_response(403u16),
+    }
+}
+
+/// PUT of one stage row (`models` false) or one tier's model list (`models` true).
+priv fn handle_api_workspace_intake_save(
+    cfg: mill.http_api.ServiceConfig,
+    req: http.Request,
+    models: bool,
+) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let user: mill.auth_store.SessionUser = match authenticate_session(cfg.clone(), req) {
+        Result.Ok { value } => value,
+        Result.Err { error: status } => return error_response(status),
+    }
+    let .Some { value: auth } = cfg.auth_config.clone() else { return error_response(503u16) }
+    if !mill.auth.origin_matches(auth.expected_origin.clone(), req.header("Origin")) {
+        return error_response(403u16)
+    }
+    if !mill.auth.content_type_is_json(req.header("Content-Type")) {
+        return error_response(415u16)
+    }
+    let .Some { value: workspace_id } = req.param(0u64) else { return error_response(404u16) }
+    if !mill.auth.workspace_id_ok(workspace_id.clone()) { return error_response(404u16) }
+    let .Some { value: query } = request_query(req) else { return error_response(400u16) }
+    match mill.console_read.parse_no_query(query) {
+        Result.Ok { value: _ } => (),
+        Result.Err { error: _ } => return error_response(400u16),
+    }
+    let body: [u8] = req.body_bytes()
+    if body.len() > mill.intake_config.MAX_BODY { return error_response(413u16) }
+    if models {
+        match mill.intake_config.parse_models_body(body) {
+            Result.Ok { value } => intake_save_response(
+                store_save_intake_models(cfg, workspace_id, user.github_user_id, value)),
+            Result.Err { error: code } => error_response_code(400u16, code),
+        }
+    } else {
+        match mill.intake_config.parse_stage_body(body) {
+            Result.Ok { value } => intake_save_response(
+                store_save_intake_stage(cfg, workspace_id, user.github_user_id, value)),
+            Result.Err { error: code } => error_response_code(400u16, code),
+        }
+    }
+}
+
+priv fn handle_workspace_intake_page(
+    cfg: mill.http_api.ServiceConfig,
+    req: http.Request,
+) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let context: WorkspacePageContext = match authorize_console_workspace_page(cfg.clone(), req) {
+        Result.Ok { value } => value,
+        Result.Err { error: status } => return html_error_response(status),
+    }
+    let .Some { value: query } = request_query(req) else { return html_error_response(400u16) }
+    match mill.console_read.parse_no_query(query) {
+        Result.Ok { value: _ } => (),
+        Result.Err { error: _ } => return html_error_response(400u16),
+    }
+    match store_load_intake(cfg, context.workspace.id.clone()) {
+        Option.None => html_error_response(503u16),
+        Option.Some { value: view } =>
+            html_response(200u16, mill.console_web.intake_page(context.workspace, view)),
+    }
+}
+
 layer ControlPlaneApp(move cfg: mill.http_api.ServiceConfig): http.App needs {
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
     std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls, http.Client,
@@ -2691,6 +2863,9 @@ layer ControlPlaneApp(move cfg: mill.http_api.ServiceConfig): http.App needs {
             ROUTE_API_WORKSPACE_MEMBER_UPDATE => handle_api_workspace_member_change(cfg, req, false),
             ROUTE_API_WORKSPACE_MEMBER_DELETE => handle_api_workspace_member_change(cfg, req, true),
             ROUTE_WORKSPACE_MEMBERS_PAGE => handle_workspace_members_page(cfg, req),
+            ROUTE_WORKSPACE_INTAKE_PAGE => handle_workspace_intake_page(cfg, req),
+            ROUTE_API_WORKSPACE_INTAKE_STAGE => handle_api_workspace_intake_save(cfg, req, false),
+            ROUTE_API_WORKSPACE_INTAKE_MODELS => handle_api_workspace_intake_save(cfg, req, true),
             ROUTE_BILLING => html_response(200u16, mill.console_web.billing_landing_page()),
             ROUTE_BILLING_SUCCESS => html_response(200u16, mill.console_web.billing_success_page()),
             ROUTE_BILLING_CANCEL => html_response(200u16, mill.console_web.billing_cancel_page()),
