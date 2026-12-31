@@ -27,6 +27,26 @@ Implementation has started (Blood `0.0.28`). See [`docs/STATUS.md`](docs/STATUS.
 | Invariants and verification targets | [`docs/invariants/README.md`](docs/invariants/README.md) |
 | One-page task packets | [`docs/context/README.md`](docs/context/README.md) |
 
+## Verification
+
+Run the local gates (Blood check/lint/test/build smoke plus rule and tooling checks; no local Postgres required):
+
+```sh
+./scripts/gates.sh
+```
+
+CI runs the `blood`, `rules` and `postgres` jobs on every pull request and push to `main`. The `postgres` job uses an ephemeral `postgres:16` service container with CI-only trust auth (no production secrets) and runs all five integration suites against it:
+
+```sh
+WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_schema.py
+WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_store.py
+WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_http.py
+WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_budget_usage.py
+WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_stripe_webhook.py
+```
+
+Each script creates and drops its own temporary schema; credentials stay in the environment and output is redacted.
+
 ## Local control-plane HTTP service
 
 The minimal Blood control-plane HTTP service slice (`mill.http_service.main`) exposes `GET /healthz`, authenticated `POST /api/job-hook` (configurable via `WEFT_HOOK_PATH`, default `/api/job-hook`) and authenticated metadata-only `GET /api/jobs`. It binds `127.0.0.1` only, accepts only loopback Postgres hosts (`localhost`/`127.0.0.1`/`::1`; non-loopback URLs fail closed), and is local/dev HTTP; terminate TLS at Caddy/nginx/Cloudflare in production (no hand-written TLS). Configure it with env only (`FACTORY_HOOK_TOKEN`, `WEFT_HOOK_WORKSPACE_ID`, `WEFT_HOOK_PROJECT_ID`, `WEFT_HOOK_REPO_ID`, `WEFT_HOOK_REPO`, `WEFT_DATABASE_URL`, optional `WEFT_DATABASE_SCHEMA`, `WEFT_HTTP_PORT` default `8787`):

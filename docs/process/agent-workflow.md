@@ -72,7 +72,7 @@ In a session where custom agent IDs are not selectable, launch `general` subagen
    ```
 
    The guard refuses unless: PR is open, not a draft, base `main`, mergeable; every check is
-   `pass`; required checks `blood` and `rules` exist; labels `review-pass` and `qa-pass` are
+   `pass`; required checks `blood`, `rules` and `postgres` exist; labels `review-pass` and `qa-pass` are
    present; `needs-fix` is absent; the newest reviewer and QA comments are signed `— Reviewer` /
    `— QA` by an `OWNER`, `MEMBER` or `COLLABORATOR`, start on their first non-empty line with an
    exact verdict, parse as PASS, and carry the current head SHA; and the reviewer comment has a
@@ -85,8 +85,8 @@ In a session where custom agent IDs are not selectable, launch `general` subagen
    unsigned, signed with a changed signature, or from an untrusted author; they block instead of
    falling back to an older PASS. QA pushing new commits clears the guarantee because the SHA
    changes.
-7. `main` branch protection requires the `blood` and `rules` checks, a pull request, and no force
-   pushes; changes land only through the guard.
+7. `main` branch protection requires the `blood`, `rules` and `postgres` checks, a pull request, and no force
+   pushes; changes land only through the guard. The merge guard requires `postgres` even before the repository ruleset adds it.
 
 ## Labels
 

@@ -4,7 +4,7 @@
 
 A pull request may merge only when:
 - it is open, not a draft, targets `main`, and is mergeable;
-- every CI check passed and the required checks `blood` and `rules` are present;
+- every CI check passed and the required checks `blood`, `rules` and `postgres` are present;
 - labels `review-pass` and `qa-pass` are set;
 - the `needs-fix` label is absent;
 - the newest reviewer verdict and newest QA verdict on the PR are trusted-author
@@ -29,7 +29,7 @@ import subprocess
 import sys
 from typing import Any
 
-REQUIRED_CHECKS = ("blood", "rules")
+REQUIRED_CHECKS = ("blood", "rules", "postgres")
 REQUIRED_LABELS = ("review-pass", "qa-pass")
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 REVIEW_VERDICT = re.compile(r"^VERDICT:\s*(PASS|BLOCK)\s*$")

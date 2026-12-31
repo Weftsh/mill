@@ -58,6 +58,7 @@ def good_checks() -> list[dict[str, str]]:
     return [
         {"name": "blood", "state": "SUCCESS", "bucket": "pass"},
         {"name": "rules", "state": "SUCCESS", "bucket": "pass"},
+        {"name": "postgres", "state": "SUCCESS", "bucket": "pass"},
     ]
 
 
@@ -85,6 +86,7 @@ class MergeGuardTests(unittest.TestCase):
         checks = [
             {"name": "blood", "state": "PENDING", "bucket": "pending"},
             {"name": "rules", "state": "SUCCESS", "bucket": "pass"},
+            {"name": "postgres", "state": "SUCCESS", "bucket": "pass"},
         ]
         self.assert_blocked(good_pr(), checks, good_comments())
 
@@ -92,11 +94,35 @@ class MergeGuardTests(unittest.TestCase):
         checks = [
             {"name": "blood", "state": "SUCCESS", "bucket": "pass"},
             {"name": "rules", "state": "FAILURE", "bucket": "fail"},
+            {"name": "postgres", "state": "SUCCESS", "bucket": "pass"},
         ]
         self.assert_blocked(good_pr(), checks, good_comments())
 
     def test_missing_required_check_is_blocked(self) -> None:
         self.assert_blocked(good_pr(), [good_checks()[0]], good_comments())
+
+    def test_missing_postgres_check_is_blocked(self) -> None:
+        checks = [c for c in good_checks() if c["name"] != "postgres"]
+        reasons = merge_pr.evaluate(good_pr(), checks, good_comments())
+        self.assertIn("missing required check `postgres`", reasons)
+
+    def test_pending_postgres_check_is_blocked(self) -> None:
+        checks = [
+            {"name": "blood", "state": "SUCCESS", "bucket": "pass"},
+            {"name": "rules", "state": "SUCCESS", "bucket": "pass"},
+            {"name": "postgres", "state": "PENDING", "bucket": "pending"},
+        ]
+        reasons = merge_pr.evaluate(good_pr(), checks, good_comments())
+        self.assertIn("check `postgres` is pending, expected pass", reasons)
+
+    def test_failed_postgres_check_is_blocked(self) -> None:
+        checks = [
+            {"name": "blood", "state": "SUCCESS", "bucket": "pass"},
+            {"name": "rules", "state": "SUCCESS", "bucket": "pass"},
+            {"name": "postgres", "state": "FAILURE", "bucket": "fail"},
+        ]
+        reasons = merge_pr.evaluate(good_pr(), checks, good_comments())
+        self.assertIn("check `postgres` is fail, expected pass", reasons)
 
     def test_no_checks_is_blocked(self) -> None:
         self.assert_blocked(good_pr(), [], good_comments())
