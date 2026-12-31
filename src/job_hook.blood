@@ -154,20 +154,39 @@ pub fn head_sha_ok(kind: HookKind, sha: str) -> bool {
     }
 }
 
+// Bounded to the HTTP server's 8 KiB head limit so normal comparisons take fixed work and do
+// not exit on the first differing byte.
+priv const MAX_BEARER_COMPARE_BYTES: u64 = 8192u64
+
+priv fn fixed_work_eq(a: str, b: str) -> bool {
+    let an: u64 = a.len()
+    let bn: u64 = b.len()
+    let n: u64 = if an > MAX_BEARER_COMPARE_BYTES {
+        an
+    } else if bn > MAX_BEARER_COMPARE_BYTES {
+        bn
+    } else {
+        MAX_BEARER_COMPARE_BYTES
+    }
+    let diff: u64 = an ^ bn
+    for i: u64 in 0u64..n {
+        let av: u64 = if i < an { a.byte(i).to_u64() } else { 0u64 }
+        let bv: u64 = if i < bn { b.byte(i).to_u64() } else { 0u64 }
+        diff = diff | (av ^ bv)
+    }
+    diff == 0u64
+}
+
 /// Compares the bearer header with the configured env secret. Missing configuration or header
 /// is `Missing`; a wrong scheme/token is `Invalid`. The token itself is never stored. Comparison
-/// uses fixed-length stdlib SHA-256 digests with `std.crypto.ct_eq`, so neither token contents
-/// nor secret length affect the comparison loop (no hand-written cryptography).
+/// is a bounded fixed-work byte loop with no early exit and uses no cryptographic primitive or
+/// unaudited crypto library (`std.crypto`/`crypto.Unaudited` are not on this path).
 pub fn authorize(configured: Option<str>, header: Option<str>) -> Auth {
     let .Some { value: want } = configured else { return Auth.Missing }
     if want.is_empty() { return Auth.Missing }
     let .Some { value: raw } = header else { return Auth.Missing }
     let expected: str = "Bearer ${want}"
-    let expected_bytes: [u8] = expected
-    let raw_bytes: [u8] = raw
-    let expected_digest: [u8; 32] = std.crypto.sha256(expected_bytes)
-    let raw_digest: [u8; 32] = std.crypto.sha256(raw_bytes)
-    if std.crypto.ct_eq(raw_digest, expected_digest) { Auth.Authorized } else { Auth.Invalid }
+    if fixed_work_eq(raw, expected) { Auth.Authorized } else { Auth.Invalid }
 }
 
 /// Validates a trigger and derives its control-plane job key. Pure and deterministic.

@@ -5,7 +5,7 @@ namespace mill.http_service
 // metadata-only log line, response headers and JSON error/health bodies. The live socket +
 // Postgres integration is exercised by scripts/testing/postgres_http.py.
 
-test "http_service registers health, configurable hook path and jobs routes" {
+test "http_service registers health, configurable hook path, jobs and Stripe webhook routes" {
     let b: http.RouterBuilder = http.RouterBuilder.new()
     build_routes(mut b, "/api/job-hook")?
     let router: http.Router = b.compile()?
