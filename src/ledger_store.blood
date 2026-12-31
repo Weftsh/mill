@@ -18,7 +18,7 @@ pub const MAX_RATE_PER_MILLION: u64 = 1_000_000_000u64
 pub const MAX_BIGINT: u64 = 9_223_372_036_854_775_807u64
 
 pub const SQL_READ_PROJECT: str = "SELECT daily_soft_micro_usd, daily_hard_micro_usd, monthly_soft_micro_usd, monthly_hard_micro_usd, timezone, hard_cap_backstop_mode, hard_cap_backstop_ref, hard_cap_backstop_cap_micro_usd, budget_margin_micro_usd FROM project WHERE workspace_id = $1 AND id = $2"
-pub const SQL_LOCK_PROJECT: str = "SELECT daily_soft_micro_usd, daily_hard_micro_usd, monthly_soft_micro_usd, monthly_hard_micro_usd, timezone, hard_cap_backstop_mode, hard_cap_backstop_ref, hard_cap_backstop_cap_micro_usd, budget_margin_micro_usd FROM project WHERE workspace_id = $1 AND id = $2 FOR UPDATE"
+pub const SQL_LOCK_PROJECT: str = "SELECT daily_soft_micro_usd, daily_hard_micro_usd, monthly_soft_micro_usd, monthly_hard_micro_usd, timezone, hard_cap_backstop_mode, hard_cap_backstop_ref, hard_cap_backstop_cap_micro_usd, budget_margin_micro_usd FROM project WHERE workspace_id = $1 AND id = $2 FOR NO KEY UPDATE"
 pub const SQL_CURRENT_STARTS: str = "SELECT (now() AT TIME ZONE $1)::date::text, date_trunc('month', now() AT TIME ZONE $1)::date::text"
 pub const SQL_CHECK_JOB: str = "SELECT 1 FROM job WHERE workspace_id = $1 AND project_id = $2 AND id = $3"
 pub const SQL_GET_PERIOD: str = "SELECT period_start::text, (period_start < $4::date), reserved_micro_usd, spent_micro_usd, overrun_micro_usd, has_estimated, hard_stop, gate FROM budget_period WHERE workspace_id = $1 AND project_id = $2 AND window_kind = $3 FOR UPDATE"
@@ -1041,37 +1041,48 @@ pub fn budget_close(mut conn: pg.Conn, req: BudgetReservationRef) -> Option<Budg
 } fails { pg.Error } {
     if !budget_reservation_ref_ok(req.clone()) { return Option.None }
     conn.tx<Option<BudgetReservation>>(|mut c: pg.Conn| -> Option<BudgetReservation> {
-        let .Some { value: ctx } = load_budget_ctx_in_tx(
-            mut c, req.workspace_id.clone(), req.project_id.clone(),
-        )? else { return Option.None }
-        let .Some { value: current } = read_reservation_in_tx(
-            mut c, req.workspace_id.clone(), req.project_id.clone(), req.reservation_id, true,
-        )? else { return Option.None }
-        if !current.open { return Option.None }
-        let r = mill.budget.Reservation {
-            amount: current.amount_micro_usd,
-            remaining: current.remaining_micro_usd,
-            recorded: current.recorded_micro_usd,
-            open: true,
-        }
-        let .Some { value: step } = mill.budget.close(ctx.project, r) else { return Option.None }
-        persist_project_in_tx(
-            mut c, req.workspace_id.clone(), req.project_id.clone(),
-            ctx.daily_start, ctx.monthly_start, step.project,
-        )?
-        update_reservation_in_tx(
-            mut c, req.workspace_id.clone(), req.project_id.clone(), current.id,
-            step.reservation.remaining, step.reservation.recorded, "closed", false,
-        )?
-        Option.Some { value: BudgetReservation {
-            id: current.id,
-            amount_micro_usd: step.reservation.amount,
-            remaining_micro_usd: step.reservation.remaining,
-            recorded_micro_usd: step.reservation.recorded,
-            open: false,
-            estimated: false,
-        } }
+        budget_close_in_tx(mut c, req.clone())?
     })?
+}
+
+/// In-transaction close/release used by budget_close and lease completion/expiry paths.
+/// Locks project/current periods then the reservation row; returns None for an already
+/// closed/settled reservation without mutation (exactly-once release).
+@inline
+pub fn budget_close_in_tx(mut conn: pg.Conn, req: BudgetReservationRef) -> Option<BudgetReservation> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !budget_reservation_ref_ok(req.clone()) { return Option.None }
+    let .Some { value: ctx } = load_budget_ctx_in_tx(
+        mut conn, req.workspace_id.clone(), req.project_id.clone(),
+    )? else { return Option.None }
+    let .Some { value: current } = read_reservation_in_tx(
+        mut conn, req.workspace_id.clone(), req.project_id.clone(), req.reservation_id, true,
+    )? else { return Option.None }
+    if !current.open { return Option.None }
+    let r = mill.budget.Reservation {
+        amount: current.amount_micro_usd,
+        remaining: current.remaining_micro_usd,
+        recorded: current.recorded_micro_usd,
+        open: true,
+    }
+    let .Some { value: step } = mill.budget.close(ctx.project, r) else { return Option.None }
+    persist_project_in_tx(
+        mut conn, req.workspace_id.clone(), req.project_id.clone(),
+        ctx.daily_start, ctx.monthly_start, step.project,
+    )?
+    update_reservation_in_tx(
+        mut conn, req.workspace_id.clone(), req.project_id.clone(), current.id,
+        step.reservation.remaining, step.reservation.recorded, "closed", false,
+    )?
+    Option.Some { value: BudgetReservation {
+        id: current.id,
+        amount_micro_usd: step.reservation.amount,
+        remaining_micro_usd: step.reservation.remaining,
+        recorded_micro_usd: step.reservation.recorded,
+        open: false,
+        estimated: false,
+    } }
 }
 
 pub fn budget_settle_estimated(mut conn: pg.Conn, req: BudgetReservationRef) -> Option<BudgetReservation> needs {
@@ -1079,39 +1090,50 @@ pub fn budget_settle_estimated(mut conn: pg.Conn, req: BudgetReservationRef) -> 
 } fails { pg.Error } {
     if !budget_reservation_ref_ok(req.clone()) { return Option.None }
     conn.tx<Option<BudgetReservation>>(|mut c: pg.Conn| -> Option<BudgetReservation> {
-        let .Some { value: ctx } = load_budget_ctx_in_tx(
-            mut c, req.workspace_id.clone(), req.project_id.clone(),
-        )? else { return Option.None }
-        let .Some { value: current } = read_reservation_in_tx(
-            mut c, req.workspace_id.clone(), req.project_id.clone(), req.reservation_id, true,
-        )? else { return Option.None }
-        if !current.open { return Option.None }
-        let r = mill.budget.Reservation {
-            amount: current.amount_micro_usd,
-            remaining: current.remaining_micro_usd,
-            recorded: current.recorded_micro_usd,
-            open: true,
-        }
-        let .Some { value: step } = mill.budget.settle_estimated(ctx.project, r) else {
-            return Option.None
-        }
-        persist_project_in_tx(
-            mut c, req.workspace_id.clone(), req.project_id.clone(),
-            ctx.daily_start, ctx.monthly_start, step.project,
-        )?
-        update_reservation_in_tx(
-            mut c, req.workspace_id.clone(), req.project_id.clone(), current.id,
-            step.reservation.remaining, step.reservation.recorded, "settled", true,
-        )?
-        Option.Some { value: BudgetReservation {
-            id: current.id,
-            amount_micro_usd: step.reservation.amount,
-            remaining_micro_usd: step.reservation.remaining,
-            recorded_micro_usd: step.reservation.recorded,
-            open: false,
-            estimated: true,
-        } }
+        budget_settle_estimated_in_tx(mut c, req.clone())?
     })?
+}
+
+/// In-transaction settle-estimated used by budget_settle_estimated and lease expiry paths.
+/// Locks project/current periods then the reservation row; returns None for a closed/settled
+/// reservation without mutation (exactly-once charge).
+@inline
+pub fn budget_settle_estimated_in_tx(mut conn: pg.Conn, req: BudgetReservationRef) -> Option<BudgetReservation> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !budget_reservation_ref_ok(req.clone()) { return Option.None }
+    let .Some { value: ctx } = load_budget_ctx_in_tx(
+        mut conn, req.workspace_id.clone(), req.project_id.clone(),
+    )? else { return Option.None }
+    let .Some { value: current } = read_reservation_in_tx(
+        mut conn, req.workspace_id.clone(), req.project_id.clone(), req.reservation_id, true,
+    )? else { return Option.None }
+    if !current.open { return Option.None }
+    let r = mill.budget.Reservation {
+        amount: current.amount_micro_usd,
+        remaining: current.remaining_micro_usd,
+        recorded: current.recorded_micro_usd,
+        open: true,
+    }
+    let .Some { value: step } = mill.budget.settle_estimated(ctx.project, r) else {
+        return Option.None
+    }
+    persist_project_in_tx(
+        mut conn, req.workspace_id.clone(), req.project_id.clone(),
+        ctx.daily_start, ctx.monthly_start, step.project,
+    )?
+    update_reservation_in_tx(
+        mut conn, req.workspace_id.clone(), req.project_id.clone(), current.id,
+        step.reservation.remaining, step.reservation.recorded, "settled", true,
+    )?
+    Option.Some { value: BudgetReservation {
+        id: current.id,
+        amount_micro_usd: step.reservation.amount,
+        remaining_micro_usd: step.reservation.remaining,
+        recorded_micro_usd: step.reservation.recorded,
+        open: false,
+        estimated: true,
+    } }
 }
 
 pub fn budget_should_interrupt(mut conn: pg.Conn, req: BudgetReservationRef) -> bool needs {

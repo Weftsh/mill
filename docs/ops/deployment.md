@@ -60,7 +60,7 @@ blood run mill.http_service.main
 Install the built binary (for example `/opt/weft/bin/mill-http`) and run it under the systemd
 template with `EnvironmentFile=/etc/weft/control-plane.env` (root-owned, mode `0600`). There is no
 automatic migration runner: apply `db/migrations/0001_control_plane.sql` through
-`0007_github_apps.sql` in order to Postgres before starting.
+`0008_worker_job_payload.sql` (including `0007_github_apps.sql`) in order to Postgres before starting.
 
 ### Postgres (current main limit)
 

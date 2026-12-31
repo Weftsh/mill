@@ -859,21 +859,14 @@ priv fn ref_segment_secret_prefix(value: str, prefix_len: u64) -> bool {
     false
 }
 
-/// Strict secret-reference grammar compatible with the credential boundary: only
-/// `kms://...` or `secret-ref://...`, bounded to 256 bytes, strict `[A-Za-z0-9._/-]` body with
-/// no leading/trailing dot or slash, no `//`, `..` or `/./` segments, and explicit rejection of
-/// PEM, JWT, token and secret-shaped values. Names only; values never enter this module.
-pub fn secret_ref_ok(value: str) -> bool {
+/// Strict secret-reference body grammar shared by the credential and worker-payload
+/// boundaries: bounded to 256 bytes, strict `[A-Za-z0-9._/-]` body after the validated
+/// prefix with no leading/trailing dot or slash, no `//`, `..` or `/./` segments, and explicit
+/// rejection of PEM, JWT, token and secret-shaped values anywhere in the reference. Names
+/// only; values never enter this module.
+pub fn secret_ref_body_ok(value: str, prefix: u64) -> bool {
     let n: u64 = value.len()
-    if n == 0u64 || n > MAX_REF_LEN { return false }
-    let prefix: u64 = if value.starts_with("kms://") {
-        6u64
-    } else if value.starts_with("secret-ref://") {
-        13u64
-    } else {
-        return false
-    }
-    if n <= prefix { return false }
+    if n == 0u64 || n > MAX_REF_LEN || prefix == 0u64 || n <= prefix { return false }
     if secret_like(value.clone()) { return false }
     if ref_segment_secret_prefix(value.clone(), prefix) { return false }
     let body: str = value[prefix..n].clone()
@@ -888,6 +881,23 @@ pub fn secret_ref_ok(value: str) -> bool {
         if !allowed { return false }
     }
     true
+}
+
+/// Strict secret-reference grammar compatible with the credential boundary: only
+/// `kms://...` or `secret-ref://...`, bounded to 256 bytes, strict `[A-Za-z0-9._/-]` body with
+/// no leading/trailing dot or slash, no `//`, `..` or `/./` segments, and explicit rejection of
+/// PEM, JWT, token and secret-shaped values. Names only; values never enter this module.
+pub fn secret_ref_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > MAX_REF_LEN { return false }
+    let prefix: u64 = if value.starts_with("kms://") {
+        6u64
+    } else if value.starts_with("secret-ref://") {
+        13u64
+    } else {
+        return false
+    }
+    secret_ref_body_ok(value, prefix)
 }
 
 /// Exactly one `owner/name` repository with GitHub-safe owner/name bounds and no

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 namespace mill.worker
 
-// Worker runtime control-plane protocol v1: pure DTOs, strict JSON validation, connection
+// Worker runtime control-plane protocol v2: pure DTOs, strict JSON validation, connection
 // credential digest, environment config validation, lease/session phase state machine and
 // metadata-only log shapes (ADR-0018, TRD-04). No sockets, Postgres or environment reads live
 // here; the gateway is in `src/worker_gateway.blood`, the store in `src/worker_store.blood`
@@ -17,7 +17,7 @@ namespace mill.worker
 //   secret content is a protocol field, stored, or logged.
 // - Every frame is bounded to 64 KiB, capabilities to 256 entries and lease arrays to 64.
 
-pub const PROTOCOL_VERSION: u64 = 1u64
+pub const PROTOCOL_VERSION: u64 = 2u64
 pub const MAX_MESSAGE_BYTES: u64 = 65536u64
 pub const MAX_CAPABILITIES: u64 = 256u64
 pub const MAX_LEASES_PER_FRAME: u64 = 64u64
@@ -30,6 +30,8 @@ pub const MAX_CORES: u64 = 4096u64
 pub const MAX_MEM_GB: u64 = 1_000_000u64
 pub const MAX_DISK_GB: u64 = 10_000_000u64
 pub const MAX_LEASE_SECONDS: u64 = 604800u64
+pub const MAX_MODEL_CHAIN: u64 = 64u64
+pub const MAX_SECRET_REFS: u64 = 64u64
 pub const DEFAULT_LEASE_SECONDS: u64 = 90u64
 pub const HEARTBEAT_FRESH_SECS: u64 = 90u64
 pub const WORKER_CONNECT_DOMAIN: str = "weft-worker-connect-v1"
@@ -57,6 +59,12 @@ pub struct Capability {
     pub kind: str,
     pub name: str,
     pub status: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ModelRef {
+    pub provider: str,
+    pub model: str,
 }
 
 @derive(Eq, Show, std.Json)
@@ -208,12 +216,28 @@ pub struct LeaseGranted {
     pub number: Option<u64>,
     pub model: Option<str>,
     pub provider: Option<str>,
+    pub head_sha: Option<str>,
+    pub release_version: Option<str>,
+    pub repo_full_name: str,
+    pub default_branch: str,
+    pub model_chain: Vec<ModelRef>,
+    pub budget_reservation_id: u64,
+    pub budget_amount_micro_usd: u64,
+    pub max_tokens: u64,
+    pub max_time_seconds: u64,
+    pub environment_name: Option<str>,
+    pub environment_profile_version: Option<str>,
+    pub environment_profile_hash: Option<str>,
+    pub secret_refs: Vec<str>,
+    pub review_token_configured: bool,
+    pub qa_token_configured: bool,
 }
 
 @derive(Eq, Show, std.Json)
 pub struct LeaseNone {
     pub v: u64,
     pub r#type: str,
+    pub reason: str,
 }
 
 @derive(Eq, Show, std.Json)
@@ -289,13 +313,28 @@ pub fn hello_ack(epoch: u64, status: str, resumed: Vec<ResumedLease>, lost: Vec<
 }
 
 pub fn lease_granted(job_id: str, attempt: u64, slot_weight: u64, lease_seconds: u64,
-    stage: str, repo_id: str, kind: str, number: Option<u64>, model: Option<str>, provider: Option<str>) -> LeaseGranted {
+    stage: str, repo_id: str, kind: str, number: Option<u64>, model: Option<str>, provider: Option<str>,
+    head_sha: Option<str>, release_version: Option<str>, repo_full_name: str, default_branch: str,
+    model_chain: Vec<ModelRef>, budget_reservation_id: u64, budget_amount_micro_usd: u64,
+    max_tokens: u64, max_time_seconds: u64, environment_name: Option<str>,
+    environment_profile_version: Option<str>, environment_profile_hash: Option<str>,
+    secret_refs: Vec<str>, review_token_configured: bool, qa_token_configured: bool) -> LeaseGranted {
     LeaseGranted { v: PROTOCOL_VERSION, r#type: "lease_granted", job_id: job_id.clone(), attempt, slot_weight,
-        lease_seconds, stage: stage.clone(), repo_id: repo_id.clone(), kind: kind.clone(), number, model: model.clone(), provider: provider.clone() }
+        lease_seconds, stage: stage.clone(), repo_id: repo_id.clone(), kind: kind.clone(), number, model: model.clone(), provider: provider.clone(),
+        head_sha: head_sha.clone(), release_version: release_version.clone(), repo_full_name: repo_full_name.clone(),
+        default_branch: default_branch.clone(), model_chain: model_chain.clone(),
+        budget_reservation_id, budget_amount_micro_usd, max_tokens, max_time_seconds,
+        environment_name: environment_name.clone(), environment_profile_version: environment_profile_version.clone(),
+        environment_profile_hash: environment_profile_hash.clone(), secret_refs: secret_refs.clone(),
+        review_token_configured, qa_token_configured }
 }
 
 pub fn lease_none() -> LeaseNone {
-    LeaseNone { v: PROTOCOL_VERSION, r#type: "lease_none" }
+    LeaseNone { v: PROTOCOL_VERSION, r#type: "lease_none", reason: "empty" }
+}
+
+pub fn lease_none_reason(reason: str) -> LeaseNone {
+    LeaseNone { v: PROTOCOL_VERSION, r#type: "lease_none", reason: reason.clone() }
 }
 
 pub fn lease_acked(job_id: str, attempt: u64) -> LeaseAcked {

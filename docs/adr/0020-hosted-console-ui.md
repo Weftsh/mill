@@ -12,14 +12,14 @@ depends_on: [ADR-0001, ADR-0015, ADR-0016, ADR-0017, TRD-03, TRD-12]
 ## Context
 
 The hosted control plane now has session-authenticated workspace APIs, metadata-only console read
-routes (`projects`, `jobs`, `servers`, `usage`, `overview`, `budgets`), read-only billing status and
+routes (`projects`, `jobs`, `servers`, `usage`, `overview`), read-only billing status and
 owner-only checkout/portal actions, and GitHub OAuth App login. Operators need a real multi-tenant
 web console UI in front of those routes. This slice must stay metadata-only (`ADR-0001`), keep all
 first-party logic in Blood (`ADR-0010`, `R-04`), avoid introducing a Node/Vite/React build chain or
 client-side rendering of metadata, and defer richer live source views (transcript, diff, log tail)
 to the future authenticated live-proxy boundary and `@opencode/ui` components.
 
-Numbering note: ADR-0018 (worker) and ADR-0019 (GitHub apps) are reserved by open branches; this
+Numbering note: ADR-0018 (worker) and ADR-0019 (GitHub apps) were reserved by then-open branches; this
 decision uses the next free number, ADR-0020.
 
 ## Decision
@@ -48,8 +48,8 @@ decision uses the next free number, ADR-0020.
     (`unknown`/`duplicate`/`malformed` -> fixed `400` page; cross-tenant project filter -> `404`).
     HTML page parsers treat empty values only for the page's allowed filter keys (jobs:
     `project_id`, `state`, `limit`; usage: `project_id`, `from`, `to`; budgets: `project_id`;
-    releases: `channel`, `limit`) as absent so no-JS GET submissions render defaults/all
-    results; unknown keys and duplicate keys
+    releases: `channel`, `limit`) as
+    absent so no-JS GET submissions render defaults/all results; unknown keys and duplicate keys
     (including empty duplicates) remain fixed `400`, and the JSON API parsers remain strict and
     reject every empty value with `400`. Empty query parameters are omitted from server-built
     links/forms and pruned by the filter-form JS before native GET submission.
@@ -131,27 +131,29 @@ decision uses the next free number, ADR-0020.
   estimated labels, large decimal/date overflow-safe formatting, empty/error states, hostile
   metadata escaping, covered bidi/format/line-separator stripping (including U+061C,
   U+2028/U+2029), local URL/path safety, JS asset contract/message-order/forbidden APIs, CSS,
-  CSP/header constants, no source/card/secret content) plus `src/console_read_verify.blood`
-  (11 tests including budgets and releases query/DTO validation), `src/console_read_store_verify.blood` (4 tests
-  including budget/release SQL allowlist/scoping/order), `src/http_service_verify.blood` route/header/asset
-  assertions (41 routes; hosted UI/budget/release ids 19-33 and 39-40) and the extended `scripts/testing/postgres_console_read.py`
-  (152 real-service checks: 82 read-API checks including budgets/releases auth/404/strict query/
-  allowlist/exact-string/large-value/tenant/project-filter/workspace-rollout checks plus 70
-  hosted-UI checks covering session/redirects, workspace list/create form, overview/projects/jobs/
-  servers/usage/budgets/releases/billing auth/tenant/escaping/empty/missing-row checks, no-JS
-  empty-filter pages rendering defaults while unknown/duplicate/unsupported empty filter keys stay
-  fixed `400`, owner vs member billing buttons, `/billing/success` ignoring `session_id`, asset
-  headers/CSP and billing error-mapping order, releases metadata/rollout/truncation/filter/escaping
-  checks, hostile metadata escaping (including U+061C/U+2028/U+2029 and the covered bidi/format
-  controls), metadata-only logs and cleanup). No new `.Proved` model is
-  claimed; these are contract/integration tests (`INV-META-1`, `INV-SEC-4`, `INV-UPD-1`/`INV-UPD-2`
-  read-view inputs only). No new migration/index and no gate scripts, workflow or checker files
-  are changed; `scripts/testing/postgres_console_read.py` is a protected `scripts/testing/**` path
-  and requires human owner approval on the exact current head (`R-14`, `INV-GATE-1`). 373 Blood
-  tests total (336 main-module including worker 5, worker_store 2, worker_gateway 3, worker_shim 6,
-  worker_it 1, console_read 11, console_read_store 4 and console_web 32, plus `github_app_manifest`
-  14 and GitHub App onboarding/credential 20; plus 27 broker and 10 console); checker 85
-  self-tests and merge guard 116 tests pass.
+  CSP/header constants, no source/card/secret content, updates/releases rendering/filtering/
+  escaping/empty/truncation states) plus `src/console_read_verify.blood` (11 tests including
+  budgets/releases query and DTO validation), `src/console_read_store_verify.blood` (4 tests
+  including budget/release SQL allowlist/scoping/order), `src/http_service_verify.blood`
+  route/header/asset assertions (41 routes; hosted UI/budget/release ids 19-33 and 39-40) and the
+  extended `scripts/testing/postgres_console_read.py` (152 real-service checks: 82 read-API checks
+  including budgets/releases auth/404/strict query/allowlist/exact-string/large-value/tenant/
+  project-filter/workspace-rollout checks plus 70 hosted-UI checks covering session/redirects,
+  workspace list/create form, overview/projects/jobs/servers/usage/budgets/releases/billing
+  auth/tenant/escaping/empty/missing-row checks, no-JS empty-filter pages rendering defaults while
+  unknown/duplicate/unsupported empty filter keys stay fixed `400`, owner vs member billing
+  buttons, `/billing/success` ignoring `session_id`, asset headers/CSP and billing error-mapping
+  order, releases metadata/rollout/truncation/filter/escaping checks, hostile metadata escaping
+  (including U+061C/U+2028/U+2029 and the covered bidi/format controls), metadata-only logs and
+  cleanup). No new `.Proved` model is claimed; these are contract/integration tests (`INV-META-1`,
+  `INV-SEC-4`, `INV-UPD-1`/`INV-UPD-2` read-view inputs only). No new migration/index and no gate
+  scripts, workflow or checker files are changed; `scripts/testing/postgres_console_read.py` is a
+  protected `scripts/testing/**` path and requires human owner approval on the exact current head
+  (`R-14`, `INV-GATE-1`). 377 Blood tests total (340 main-module including worker 5, worker_job 4,
+  worker_store 2, worker_gateway 3, worker_shim 6, worker_it 1, console_read 11,
+  console_read_store 4 and console_web 32, plus `github_app_manifest` 14 and GitHub App
+  onboarding/credential 20; plus 27 broker and 10 console); checker 85 self-tests and merge guard
+  116 tests pass.
 - Pending: invite/member management UI, checkout/portal multi-step polish and rate limiting,
   logout UX polish, budget reservation detail/PostHog/needs-a-person/
   environment-profile views once backed by APIs, release approval/rollback actions and live

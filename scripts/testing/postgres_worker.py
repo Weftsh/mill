@@ -3,7 +3,8 @@
 """Worker runtime WebSocket gateway + Postgres integration test.
 
 Requires WEFT_TEST_DATABASE_URL to point at a disposable local Postgres database. The script
-creates a unique temporary schema, applies every migration (0001-0006), seeds workspaces,
+creates a unique temporary schema, applies every sorted migration (0001-0006 plus 0008;
+0007 is reserved by the GitHub App onboarding branch), seeds workspaces,
 projects, repos, servers with test-only placeholder connect digests and jobs, builds and starts
 `mill.worker_gateway.main` on a loopback port, and drives both a raw RFC 6455 WebSocket test
 client and `mill.worker_shim.main` against it. It verifies handshake/auth, hello/epoch/capacity/
@@ -11,7 +12,9 @@ capabilities, heartbeat, claim priority/slot weights/capability filters/two-work
 ack/start/renew/complete outcomes/errors/idempotence, stale epoch and wrong server/worker
 fencing, expiry requeue-once/timed-out/slot release, reconnect resume/lost, malformed/oversized
 close policy, connection cap, missing auth secret fail-closed, runtime-supported gating and a
-metadata-only DB/log scan, and injected one-shot Postgres faults (store_unavailable during
+lease-bound v2 job payload + atomic budget admission (exact metadata payload/reservation/lease
+link, fail-closed blocks with zero mutation, completion/expiry exactly-once close/settle,
+concurrent budget serialization, rollback and secret-ref sentinel non-leak), and injected one-shot Postgres faults (store_unavailable during
 lease_ack/lease_start/lease_complete/lease_renew with real shim reconnect/reconcile), then drops
 only the temporary schema.
 
@@ -73,9 +76,14 @@ CRED_RESUME = "local-worker-cred-resume-placeholder"
 CRED_DL = "local-worker-cred-dl-placeholder"
 CRED_MAL = "local-worker-cred-mal-placeholder"
 CRED_OTHER = "local-worker-cred-other-placeholder"
+CRED_BGT1 = "local-worker-cred-bgt1-placeholder"
+CRED_BGT2 = "local-worker-cred-bgt2-placeholder"
+RAW_REF_SENTINEL = "worker:" + "ghp_" + "abcdefghijklmnopqrstuvwxyz0123456789"
+RAW_REF_SENTINEL_SECRETREF = "secret-ref://" + "ghp_" + "abcdefghijklmnopqrstuvwxyz0123456789"
 ALL_SECRETS = [
     AUTH_SECRET, CRED_A1, CRED_A2, CRED_A3, CRED_B, CRED_REV, CRED_EDGE,
     CRED_C1, CRED_C2, CRED_SHIM, CRED_RESUME, CRED_DL, CRED_MAL, CRED_OTHER,
+    CRED_BGT1, CRED_BGT2, RAW_REF_SENTINEL, RAW_REF_SENTINEL_SECRETREF,
 ]
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -324,7 +332,7 @@ def hello_payload(
     disk_gb: int = 40,
 ) -> dict[str, Any]:
     return {
-        "v": 1,
+        "v": 2,
         "type": "hello",
         "worker_id": worker_id,
         "worker_version": "0.1.0",
@@ -613,18 +621,47 @@ def main() -> int:
         provider: str | None = None,
         model: str | None = None,
         queued_offset: int = 0,
-        stage: str = "build",
+        stage: str = "builder",
         state: str = "queued",
+        kind: str = "issue",
+        number: int | None = 1,
+        head_sha: str | None = None,
+        release_version: str | None = "2027.1.0",
+        max_tokens: int | None = 10000,
+        max_time_seconds: int | None = 600,
+        budget_reserve_micro_usd: int | None = 100,
+        environment_name: str | None = None,
+        chain: list[tuple[str, str]] | None = None,
+        insert_chain: bool = True,
     ) -> None:
         provider_sql = "NULL" if provider is None else f"'{provider}'"
         model_sql = "NULL" if model is None else f"'{model}'"
+        number_sql = "NULL" if number is None else f"{number}"
+        head_sql = "NULL" if head_sha is None else f"'{head_sha}'"
+        release_sql = "NULL" if release_version is None else f"'{release_version}'"
+        max_tokens_sql = "NULL" if max_tokens is None else f"{max_tokens}"
+        max_time_sql = "NULL" if max_time_seconds is None else f"{max_time_seconds}"
+        budget_sql = "NULL" if budget_reserve_micro_usd is None else f"{budget_reserve_micro_usd}"
+        env_sql = "NULL" if environment_name is None else f"'{environment_name}'"
         run_sql(
             "INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage, "
-            "state, priority, hold, provider, model, slot_weight, queued_at) VALUES "
-            f"('{job_id}', '{workspace}', '{project}', '{repo}', 'key:{job_id}', 'issue', 1, '{stage}', "
+            "state, priority, hold, provider, model, slot_weight, queued_at, head_sha, release_version, "
+            "max_tokens, max_time_seconds, budget_reserve_micro_usd, environment_name) VALUES "
+            f"('{job_id}', '{workspace}', '{project}', '{repo}', 'key:{job_id}', '{kind}', {number_sql}, '{stage}', "
             f"'{state}', '{priority}', {'true' if hold else 'false'}, {provider_sql}, {model_sql}, "
-            f"{weight}, now() - make_interval(secs => {queued_offset}))"
+            f"{weight}, now() - make_interval(secs => {queued_offset}), {head_sql}, {release_sql}, "
+            f"{max_tokens_sql}, {max_time_sql}, {budget_sql}, {env_sql})"
         )
+        if insert_chain:
+            entries = chain
+            if entries is None:
+                entries = [(provider or "stub-provider", model or "stub-model")]
+            for position, (chain_provider, chain_model) in enumerate(entries):
+                run_sql(
+                    "INSERT INTO job_model_chain (workspace_id, project_id, job_id, position, provider, model) "
+                    f"VALUES ('{workspace}', '{project}', '{job_id}', {position}, "
+                    f"'{chain_provider.replace(chr(39), chr(39)*2)}', '{chain_model.replace(chr(39), chr(39)*2)}')"
+                )
 
     def hello_session(
         port: int,
@@ -886,19 +923,31 @@ def main() -> int:
             ("srv_rev", CRED_REV), ("srv_edge", CRED_EDGE), ("srv_c1", CRED_C1),
             ("srv_c2", CRED_C2), ("srv_shim", CRED_SHIM), ("srv_resume", CRED_RESUME),
             ("srv_dl", CRED_DL), ("srv_mal", CRED_MAL), ("srv_other", CRED_OTHER),
+            ("srv_bgt1", CRED_BGT1), ("srv_bgt2", CRED_BGT2),
         ]:
             digest_rows.append((sid, digest_for(sid, cred)))
         base_sql = """
-INSERT INTO workspace (id, name) VALUES ('ws_a', 'Workspace A'), ('ws_b', 'Workspace B'), ('ws_dl', 'Workspace DL');
-INSERT INTO project (id, workspace_id, name) VALUES
-    ('proj_a', 'ws_a', 'Project A'), ('proj_b', 'ws_b', 'Project B'), ('proj_dl', 'ws_dl', 'Project DL');
+INSERT INTO workspace (id, name, review_token_configured, review_token_ref, qa_token_configured, qa_token_ref)
+VALUES ('ws_a', 'Workspace A', true, 'secret-ref://workspace/review', true, 'secret-ref://workspace/qa'),
+       ('ws_b', 'Workspace B', true, 'secret-ref://workspace/review', true, 'secret-ref://workspace/qa'),
+       ('ws_dl', 'Workspace DL', false, NULL, false, NULL);
+INSERT INTO project (id, workspace_id, name, daily_soft_micro_usd, daily_hard_micro_usd,
+                     monthly_soft_micro_usd, monthly_hard_micro_usd,
+                     hard_cap_backstop_mode, hard_cap_backstop_ref, model_credential_refs)
+VALUES
+    ('proj_a', 'ws_a', 'Project A', 100000000, 200000000, 500000000, 1000000000,
+     'provider_cap', 'placeholder-provider-cap-ref', '{"gateway":"worker:workspace/internal/vercel-ai-gateway"}'),
+    ('proj_b', 'ws_b', 'Project B', 100000000, 200000000, 500000000, 1000000000,
+     'provider_cap', 'placeholder-provider-cap-ref', '{}'),
+    ('proj_dl', 'ws_dl', 'Project DL', 100000000, 200000000, 500000000, 1000000000,
+     'provider_cap', 'placeholder-provider-cap-ref', '{}');
 INSERT INTO repository (id, workspace_id, full_name) VALUES
     ('repo_a', 'ws_a', 'Weftsh/mill'), ('repo_b', 'ws_b', 'Weftsh/other'), ('repo_dl', 'ws_dl', 'Weftsh/dl');
 INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
     ('ws_a', 'proj_a', 'repo_a'), ('ws_b', 'proj_b', 'repo_b'), ('ws_dl', 'proj_dl', 'repo_dl');
 """
         for sid, digest in digest_rows:
-            if sid in ("srv_b", "srv_other"):
+            if sid in ("srv_b", "srv_other", "srv_bgt1", "srv_bgt2"):
                 workspace = "ws_b"
             elif sid == "srv_dl":
                 workspace = "ws_dl"
@@ -992,7 +1041,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             )
             # Unsupported runtime leases nothing.
             seed_job("job_unsupported")
-            ws_a1.send_json({"v": 1, "type": "lease_claim", "worker_id": "worker-a1", "connection_epoch": 1, "lease_seconds": 90})
+            ws_a1.send_json({"v": 2, "type": "lease_claim", "worker_id": "worker-a1", "connection_epoch": 1, "lease_seconds": 90})
             claim_resp = ws_a1.recv_json()
             record(
                 claim_resp is not None and claim_resp.get("type") == "lease_none"
@@ -1016,7 +1065,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 f"epoch={ack1b.get('connection_epoch')} caps={caps_a1b}",
             )
             # Old epoch is fenced.
-            ws_a1b.send_json({"v": 1, "type": "heartbeat", "worker_id": "worker-a1", "connection_epoch": 1,
+            ws_a1b.send_json({"v": 2, "type": "heartbeat", "worker_id": "worker-a1", "connection_epoch": 1,
                               "runtime_supported": False, "cores": 4, "mem_gb": 8, "disk_gb": 40, "capabilities": None})
             stale_resp = ws_a1b.recv_json()
             stale_close = ws_a1b.recv_until_close()
@@ -1031,7 +1080,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             ws_a3neg, ack3neg = hello_session(port, "srv_a3", CRED_A3, "worker-a3", runtime_supported=True)
             before_hb = scalar("SELECT last_heartbeat_at::text FROM server WHERE id = 'srv_a3';")
             time.sleep(0.05)
-            ws_a3neg.send_json({"v": 1, "type": "heartbeat", "worker_id": "worker-a3", "connection_epoch": ack3neg["connection_epoch"],
+            ws_a3neg.send_json({"v": 2, "type": "heartbeat", "worker_id": "worker-a3", "connection_epoch": ack3neg["connection_epoch"],
                                 "runtime_supported": True, "cores": 8, "mem_gb": 16, "disk_gb": 40, "capabilities": None})
             hb_resp = ws_a3neg.recv_json()
             after_hb = scalar("SELECT last_heartbeat_at::text FROM server WHERE id = 'srv_a3';")
@@ -1041,7 +1090,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 "heartbeat accepted updates last_heartbeat_at without touching leased_slots",
             )
             run_sql("UPDATE server SET connect_revoked_at = now() WHERE id = 'srv_a3';")
-            ws_a3neg.send_json({"v": 1, "type": "heartbeat", "worker_id": "worker-a3", "connection_epoch": ack3neg["connection_epoch"],
+            ws_a3neg.send_json({"v": 2, "type": "heartbeat", "worker_id": "worker-a3", "connection_epoch": ack3neg["connection_epoch"],
                                 "runtime_supported": True, "cores": 8, "mem_gb": 16, "disk_gb": 40, "capabilities": None})
             rev_resp = ws_a3neg.recv_json()
             rev_close = ws_a3neg.recv_until_close()
@@ -1068,7 +1117,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             seed_job("job_urgent", queued_offset=5, priority="urgent", provider="stub-provider", model="stub-model")
 
             def claim(ws: RawWS, worker: str, epoch: int) -> dict[str, Any] | None:
-                ws.send_json({"v": 1, "type": "lease_claim", "worker_id": worker, "connection_epoch": epoch, "lease_seconds": 90})
+                ws.send_json({"v": 2, "type": "lease_claim", "worker_id": worker, "connection_epoch": epoch, "lease_seconds": 90})
                 return ws.recv_json()
 
             r1 = claim(ws_a2, "worker-a2", epoch_a2)
@@ -1111,7 +1160,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             )
 
             # --- Ack/start/renew/complete flow, fencing and idempotence --------
-            ws_a2.send_json({"v": 1, "type": "lease_start", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 2, "type": "lease_start", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_urgent", "attempt": 1})
             start_before_ack = ws_a2.recv_json()
             record(
@@ -1121,7 +1170,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 and scalar("SELECT count(*) FROM lease WHERE job_id = 'job_urgent' AND acked_at IS NULL;") == "1",
                 "start before ack refused without mutating lease/job",
             )
-            ws_a2.send_json({"v": 1, "type": "lease_ack", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 2, "type": "lease_ack", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_urgent", "attempt": 1})
             ack_resp = ws_a2.recv_json()
             record(
@@ -1130,7 +1179,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 "ack sets acked_at and returns lease_acked",
             )
             # Wrong attempt/owner cannot mutate another lease.
-            ws_a2.send_json({"v": 1, "type": "lease_ack", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 2, "type": "lease_ack", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_norm1", "attempt": 99})
             wrong_ack = ws_a2.recv_json()
             record(
@@ -1138,7 +1187,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 and scalar("SELECT count(*) FROM lease WHERE job_id = 'job_norm1' AND acked_at IS NULL;") == "1",
                 "wrong attempt cannot ack another lease",
             )
-            ws_a2.send_json({"v": 1, "type": "lease_start", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 2, "type": "lease_start", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_urgent", "attempt": 1})
             start_resp = ws_a2.recv_json()
             record(
@@ -1150,11 +1199,11 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             )
             # Idempotent duplicate ack/start for the same active owner/attempt return ok
             # without extra mutation/outbox/slot changes.
-            ws_a2.send_json({"v": 1, "type": "lease_ack", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 2, "type": "lease_ack", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_urgent", "attempt": 1})
             ack_dup_resp = ws_a2.recv_json()
             slots_before_dup = scalar("SELECT leased_slots FROM server WHERE id = 'srv_a2';")
-            ws_a2.send_json({"v": 1, "type": "lease_start", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 2, "type": "lease_start", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_urgent", "attempt": 1})
             start_dup_resp = ws_a2.recv_json()
             record(
@@ -1168,7 +1217,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             )
             expires_before = scalar("SELECT extract(epoch FROM expires_at)::text FROM lease WHERE job_id = 'job_urgent' AND state = 'active';")
             time.sleep(0.05)
-            ws_a2.send_json({"v": 1, "type": "lease_renew", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 2, "type": "lease_renew", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "leases": [{"job_id": "job_urgent", "attempt": 1}], "lease_seconds": 90})
             renew_resp = ws_a2.recv_json()
             expires_after = scalar("SELECT extract(epoch FROM expires_at)::text FROM lease WHERE job_id = 'job_urgent' AND state = 'active';")
@@ -1182,7 +1231,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             # Elapsed lease renew is reported lost, not renewed.
             run_sql("UPDATE lease SET acquired_at = now() - interval '10 seconds', expires_at = now() - interval '1 second' "
                     "WHERE job_id = 'job_norm1' AND state = 'active';")
-            ws_a2.send_json({"v": 1, "type": "lease_renew", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 2, "type": "lease_renew", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "leases": [{"job_id": "job_norm1", "attempt": 1}], "lease_seconds": 90})
             renew_lost_resp = ws_a2.recv_json()
             lost_frame = ws_a2.recv_json()
@@ -1195,7 +1244,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 "renew of elapsed lease returns lost + lease_lost frame without marking released",
             )
             # Complete of an elapsed (unswept) lease is refused as lost too, without mutation.
-            ws_a2.send_json({"v": 1, "type": "lease_complete", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 2, "type": "lease_complete", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_norm1", "attempt": 1, "outcome": "failed", "error_class": ""})
             expired_complete_resp = ws_a2.recv_json()
             record(
@@ -1207,10 +1256,10 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 f"resp={expired_complete_resp}",
             )
             # Ack job_weight2 then attempt succeeded while only leased (refused), start, complete failed.
-            ws_a2.send_json({"v": 1, "type": "lease_ack", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 2, "type": "lease_ack", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_weight2", "attempt": 1})
             _ack_w2 = ws_a2.recv_json()
-            ws_a2.send_json({"v": 1, "type": "lease_complete", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 2, "type": "lease_complete", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_weight2", "attempt": 1, "outcome": "succeeded", "error_class": ""})
             comp_premature = ws_a2.recv_json()
             record(
@@ -1219,10 +1268,10 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 and scalar("SELECT state FROM job WHERE id = 'job_weight2';") == "leased",
                 "complete succeeded before start refused",
             )
-            ws_a2.send_json({"v": 1, "type": "lease_start", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 2, "type": "lease_start", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_weight2", "attempt": 1})
             _start_w2 = ws_a2.recv_json()
-            ws_a2.send_json({"v": 1, "type": "lease_complete", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 2, "type": "lease_complete", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_weight2", "attempt": 1, "outcome": "failed", "error_class": "sandbox_failed"})
             comp_resp = ws_a2.recv_json()
             record(
@@ -1234,7 +1283,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 and scalar("SELECT leased_slots FROM server WHERE id = 'srv_a2';") == "2",
                 "complete failed maps outcome/error_class and releases weight exactly once",
             )
-            ws_a2.send_json({"v": 1, "type": "lease_complete", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 2, "type": "lease_complete", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_weight2", "attempt": 1, "outcome": "failed", "error_class": "sandbox_failed"})
             comp_again = ws_a2.recv_json()
             record(
@@ -1243,7 +1292,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 and scalar("SELECT leased_slots FROM server WHERE id = 'srv_a2';") == "2",
                 "repeat complete is idempotent and does not decrement slots again",
             )
-            ws_a2.send_json({"v": 1, "type": "lease_start", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 2, "type": "lease_start", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_weight2", "attempt": 1})
             closed_start_resp = ws_a2.recv_json()
             record(
@@ -1254,7 +1303,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 f"resp={closed_start_resp}",
             )
             # Complete urgent succeeded (requires running; error class cleared).
-            ws_a2.send_json({"v": 1, "type": "lease_complete", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 2, "type": "lease_complete", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_urgent", "attempt": 1, "outcome": "succeeded", "error_class": ""})
             comp_ok = ws_a2.recv_json()
             record(
@@ -1271,11 +1320,11 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             )
 
             # --- Due expiry sweep: requeue once, timed_out, slot release ------
-            def sweep() -> int:
+            def sweep(workspace: str = "ws_a") -> int:
                 env = os.environ.copy()
                 env["WEFT_TEST_DATABASE_URL"] = url
                 env["WEFT_TEST_SCHEMA"] = schema
-                env["WEFT_WORKER_SWEEP_WORKSPACE"] = "ws_a"
+                env["WEFT_WORKER_SWEEP_WORKSPACE"] = workspace
                 proc = run_checked([str(driver_bin)], env=env, step="worker sweep driver", timeout=60, redact=redact)
                 match = re.search(r"WORKER_SWEEP applied=(\d+)", (proc.stdout or "") + (proc.stderr or ""))
                 if not match:
@@ -1321,7 +1370,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             record(applied4 == 0 and scalar("SELECT leased_slots FROM server WHERE id = 'srv_a2';") == "0",
                    "repeat timed_out sweep does not double-decrement slots")
             # An expired lease attempt whose job state matches the outcome is not idempotent.
-            ws_a2.send_json({"v": 1, "type": "lease_complete", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 2, "type": "lease_complete", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_norm1", "attempt": 2, "outcome": "timed_out", "error_class": "timeout"})
             expired_idem = ws_a2.recv_json()
             record(
@@ -1343,10 +1392,10 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 r_edge is not None and r_edge.get("type") == "lease_granted" and r_edge.get("job_id") == "job_reconn1",
                 "edge worker claims reconnect fixture job",
             )
-            ws_edge.send_json({"v": 1, "type": "lease_ack", "worker_id": "worker-edge", "connection_epoch": epoch_edge,
+            ws_edge.send_json({"v": 2, "type": "lease_ack", "worker_id": "worker-edge", "connection_epoch": epoch_edge,
                                "job_id": "job_reconn1", "attempt": 1})
             _ = ws_edge.recv_json()
-            ws_edge.send_json({"v": 1, "type": "lease_start", "worker_id": "worker-edge", "connection_epoch": epoch_edge,
+            ws_edge.send_json({"v": 2, "type": "lease_start", "worker_id": "worker-edge", "connection_epoch": epoch_edge,
                                "job_id": "job_reconn1", "attempt": 1})
             _ = ws_edge.recv_json()
             # New connection with same worker/server resuming active lease.
@@ -1394,7 +1443,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 r_edge2 is not None and r_edge2.get("type") == "lease_granted" and r_edge2.get("job_id") == "job_reconn2",
                 "edge worker claims second job for wrong-owner fencing test",
             )
-            ws_a2.send_json({"v": 1, "type": "lease_ack", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+            ws_a2.send_json({"v": 2, "type": "lease_ack", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_reconn2", "attempt": 1})
             wrong_srv_ack = ws_a2.recv_json()
             record(
@@ -1402,7 +1451,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 and scalar("SELECT count(*) FROM lease WHERE job_id = 'job_reconn2' AND acked_at IS NULL;") == "1",
                 "wrong server cannot ack another server's lease",
             )
-            ws_edge3.send_json({"v": 1, "type": "lease_ack", "worker_id": "worker-other",
+            ws_edge3.send_json({"v": 2, "type": "lease_ack", "worker_id": "worker-other",
                                 "connection_epoch": epoch_edge3, "job_id": "job_reconn2", "attempt": 1})
             wrong_worker_resp = ws_edge3.recv_json()
             wrong_worker_close = ws_edge3.recv_until_close()
@@ -1488,7 +1537,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 ws.close()
             # Policy close 1008 for stale epoch after hello.
             ws_mal, ack_mal = hello_session(port, "srv_mal", CRED_MAL, "worker-mal", runtime_supported=True)
-            ws_mal.send_json({"v": 1, "type": "heartbeat", "worker_id": "worker-mal", "connection_epoch": 999,
+            ws_mal.send_json({"v": 2, "type": "heartbeat", "worker_id": "worker-mal", "connection_epoch": 999,
                               "runtime_supported": True, "cores": 8, "mem_gb": 16, "disk_gb": 40, "capabilities": None})
             err_mal = ws_mal.recv_json()
             code_mal = ws_mal.recv_until_close()
@@ -1918,10 +1967,10 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 dl_grant = claim(dl_ws, "worker-dl", epoch_dl)
                 if not (dl_grant and dl_grant.get("type") == "lease_granted" and dl_grant.get("job_id") == "job_dl"):
                     raise CheckFailure(f"deadlock fixture claim failed: {dl_grant}")
-                dl_ws.send_json({"v": 1, "type": "lease_ack", "worker_id": "worker-dl",
+                dl_ws.send_json({"v": 2, "type": "lease_ack", "worker_id": "worker-dl",
                                  "connection_epoch": epoch_dl, "job_id": "job_dl", "attempt": 1})
                 _ = dl_ws.recv_json()
-                dl_ws.send_json({"v": 1, "type": "lease_start", "worker_id": "worker-dl",
+                dl_ws.send_json({"v": 2, "type": "lease_start", "worker_id": "worker-dl",
                                  "connection_epoch": epoch_dl, "job_id": "job_dl", "attempt": 1})
                 _ = dl_ws.recv_json()
                 run_sql("UPDATE lease SET acquired_at = now() - interval '10 seconds', "
@@ -1956,7 +2005,7 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 sweep_proc = subprocess.Popen([str(driver_bin)], cwd=str(ROOT), env=sweep_env, text=True,
                                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 time.sleep(0.5)
-                dl_ws.send_json({"v": 1, "type": "lease_complete", "worker_id": "worker-dl",
+                dl_ws.send_json({"v": 2, "type": "lease_complete", "worker_id": "worker-dl",
                                  "connection_epoch": epoch_dl, "job_id": "job_dl", "attempt": 1,
                                  "outcome": "succeeded", "error_class": ""})
                 time.sleep(0.3)
@@ -1996,6 +2045,688 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                             proc.stdin.close()
                         except Exception:  # noqa: BLE001
                             pass
+
+            # --- Lease-bound job payload + atomic budget admission (v2) --------
+            bgt_caps = default_caps() + [
+                {"kind": "provider", "name": "alt-provider", "status": "ready"},
+                {"kind": "model", "name": "alt-model", "status": "ready"},
+                {"kind": "environment", "name": "node-22", "status": "ready"},
+            ]
+            ws_b1, ack_b1 = hello_session(port, "srv_bgt1", CRED_BGT1, "worker-bgt1",
+                                          runtime_supported=True, caps=bgt_caps)
+            epoch_b1 = int(ack_b1["connection_epoch"])
+
+            def create_fixture(tag: str, *, daily_soft=None, daily_hard=None,
+                               monthly_soft=None, monthly_hard=None, backstop: bool = True,
+                               refs: str = "'{}'::jsonb") -> tuple[str, str, str]:
+                proj = f"proj_bgt_{tag}"
+                repo = f"repo_bgt_{tag}"
+                def n(v):
+                    return "NULL" if v is None else str(v)
+                caps = f"{n(daily_soft)}, {n(daily_hard)}, {n(monthly_soft)}, {n(monthly_hard)}"
+                bs = "'provider_cap', 'placeholder-provider-cap-ref'" if backstop else "NULL, NULL"
+                run_sql(
+                    f"INSERT INTO repository (id, workspace_id, full_name) VALUES ('{repo}', 'ws_b', 'Weftsh/{tag}'); "
+                    f"INSERT INTO project (id, workspace_id, name, daily_soft_micro_usd, daily_hard_micro_usd, "
+                    f"monthly_soft_micro_usd, monthly_hard_micro_usd, hard_cap_backstop_mode, hard_cap_backstop_ref, "
+                    f"model_credential_refs) VALUES ('{proj}', 'ws_b', 'BGT {tag}', {caps}, {bs}, {refs}); "
+                    f"INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES ('ws_b', '{proj}', '{repo}');"
+                )
+                return "ws_b", proj, repo
+
+            def send_op(ws: RawWS, worker: str, epoch: int, kind: str, job_id: str, attempt: int,
+                        outcome: str = "succeeded") -> dict[str, Any] | None:
+                frame: dict[str, Any] = {"v": 2, "type": kind, "worker_id": worker,
+                                         "connection_epoch": epoch, "job_id": job_id, "attempt": attempt}
+                if kind == "lease_complete":
+                    frame["outcome"] = outcome
+                    frame["error_class"] = ""
+                ws.send_json(frame)
+                return ws.recv_json()
+
+            def complete_granted(ws: RawWS, worker: str, epoch: int, job_id: str, attempt: int = 1) -> None:
+                send_op(ws, worker, epoch, "lease_ack", job_id, attempt)
+                send_op(ws, worker, epoch, "lease_start", job_id, attempt)
+                send_op(ws, worker, epoch, "lease_complete", job_id, attempt)
+
+            period_sig_sql = (
+                "SELECT coalesce(string_agg(window_kind || ':' || period_start::text || ':' || "
+                "reserved_micro_usd || ':' || spent_micro_usd || ':' || has_estimated || ':' || "
+                "hard_stop || ':' || gate, ',' ORDER BY window_kind), '') FROM budget_period "
+                "WHERE workspace_id = 'ws_b' AND project_id = '{proj}';"
+            )
+
+            def blocked_claim_case(name: str, tag: str, *, job_kwargs: dict[str, Any] | None = None,
+                                   project_kwargs: dict[str, Any] | None = None, setup_sql: str = "",
+                                   expected_reason: str = "budget_blocked") -> None:
+                pkw = project_kwargs or {}
+                jkw = job_kwargs or {}
+                w, proj, repo = create_fixture(tag, **pkw)
+                job_id = f"job_{tag}"
+                seed_job(job_id, workspace=w, project=proj, repo=repo,
+                         provider="stub-provider", model="stub-model", **jkw)
+                if setup_sql:
+                    run_sql(setup_sql.replace("{proj}", proj))
+                before_slots = scalar("SELECT leased_slots FROM server WHERE id = 'srv_bgt1';")
+                before_period = scalar(period_sig_sql.format(proj=proj))
+                before_job = scalar(f"SELECT state FROM job WHERE id = '{job_id}';")
+                resp = claim(ws_b1, "worker-bgt1", epoch_b1)
+                after_slots = scalar("SELECT leased_slots FROM server WHERE id = 'srv_bgt1';")
+                after_period = scalar(period_sig_sql.format(proj=proj))
+                ok = (
+                    resp is not None and resp.get("type") == "lease_none"
+                    and resp.get("reason") == expected_reason
+                    and before_job == "queued"
+                    and scalar(f"SELECT state FROM job WHERE id = '{job_id}';") == "queued"
+                    and scalar(f"SELECT count(*) FROM lease WHERE job_id = '{job_id}';") == "0"
+                    and scalar(f"SELECT count(*) FROM budget_reservation WHERE workspace_id = 'ws_b' AND project_id = '{proj}';") == "0"
+                    and before_period == after_period and before_slots == after_slots
+                    and scalar("SELECT count(*) FROM outbox WHERE aggregate_id = '" + job_id + "';") == "0"
+                )
+                record(ok, name, f"resp={resp} period={after_period!r} slots={before_slots}->{after_slots}")
+                run_sql(f"UPDATE job SET hold = true WHERE id = '{job_id}';")
+
+            # 1-2. Exact v2 lease_granted payload and reservation/lease/period linkage.
+            payload_sha = "0123456789abcdef0123456789abcdef01234567"
+            payload_hash = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+            w_payload, proj_payload, repo_payload = create_fixture(
+                "payload", daily_hard=1000000, monthly_hard=10000000,
+                refs="'{\"gateway\":\"worker:workspace/internal/vercel-ai-gateway\",\"secondary\":\"secret-ref://project/secondary\",\"kms\":\"kms://weft/vercel-key\"}'::jsonb",
+            )
+            run_sql(
+                "INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_version, profile_hash) "
+                f"VALUES ('ws_b', '{proj_payload}', '{repo_payload}', 'v7', '{payload_hash}');"
+            )
+            seed_job(
+                "job_payload", workspace="ws_b", project=proj_payload, repo=repo_payload,
+                kind="pr", number=7, head_sha=payload_sha, stage="reviewer",
+                release_version="2027.1.0", max_tokens=12345, max_time_seconds=900,
+                budget_reserve_micro_usd=777, environment_name="node-22",
+                provider="stub-provider", model="stub-model",
+                chain=[("stub-provider", "stub-model"), ("alt-provider", "alt-model")],
+            )
+            payload_resp = claim(ws_b1, "worker-bgt1", epoch_b1)
+            expected_keys = {
+                "v", "type", "job_id", "attempt", "slot_weight", "lease_seconds", "stage",
+                "repo_id", "kind", "number", "model", "provider", "head_sha", "release_version",
+                "repo_full_name", "default_branch", "model_chain", "budget_reservation_id",
+                "budget_amount_micro_usd", "max_tokens", "max_time_seconds", "environment_name",
+                "environment_profile_version", "environment_profile_hash", "secret_refs",
+                "review_token_configured", "qa_token_configured",
+            }
+            expected_refs = [
+                "kms://weft/vercel-key",
+                "secret-ref://project/secondary",
+                "secret-ref://workspace/qa",
+                "secret-ref://workspace/review",
+                "worker:workspace/internal/vercel-ai-gateway",
+            ]
+            payload_ok = (
+                isinstance(payload_resp, dict) and set(payload_resp.keys()) == expected_keys
+                and payload_resp.get("type") == "lease_granted" and payload_resp.get("v") == 2
+                and payload_resp.get("job_id") == "job_payload" and payload_resp.get("attempt") == 1
+                and payload_resp.get("slot_weight") == 1 and payload_resp.get("lease_seconds") == 90
+                and payload_resp.get("stage") == "reviewer" and payload_resp.get("repo_id") == repo_payload
+                and payload_resp.get("kind") == "pr" and payload_resp.get("number") == 7
+                and payload_resp.get("model") == "stub-model" and payload_resp.get("provider") == "stub-provider"
+                and payload_resp.get("head_sha") == payload_sha
+                and payload_resp.get("release_version") == "2027.1.0"
+                and payload_resp.get("repo_full_name") == "Weftsh/payload"
+                and payload_resp.get("default_branch") == "main"
+                and payload_resp.get("model_chain") == [
+                    {"provider": "stub-provider", "model": "stub-model"},
+                    {"provider": "alt-provider", "model": "alt-model"},
+                ]
+                and isinstance(payload_resp.get("budget_reservation_id"), int)
+                and payload_resp.get("budget_reservation_id") > 0
+                and payload_resp.get("budget_amount_micro_usd") == 777
+                and payload_resp.get("max_tokens") == 12345
+                and payload_resp.get("max_time_seconds") == 900
+                and payload_resp.get("environment_name") == "node-22"
+                and payload_resp.get("environment_profile_version") == "v7"
+                and payload_resp.get("environment_profile_hash") == payload_hash
+                and payload_resp.get("secret_refs") == expected_refs
+                and payload_resp.get("review_token_configured") is True
+                and payload_resp.get("qa_token_configured") is True
+            )
+            record(payload_ok, "lease_granted v2 carries exact metadata-only job payload",
+                   f"resp={payload_resp}")
+            payload_res_id = payload_resp.get("budget_reservation_id") if isinstance(payload_resp, dict) else 0
+            res_row = scalar(
+                "SELECT workspace_id || '|' || project_id || '|' || job_id || '|' || amount_micro_usd || '|' || "
+                "remaining_micro_usd || '|' || recorded_micro_usd || '|' || state || '|' || estimated "
+                f"FROM budget_reservation WHERE id = {int(payload_res_id or 0)};"
+            )
+            periods = scalar(
+                "SELECT string_agg(window_kind || ':' || reserved_micro_usd || ':' || spent_micro_usd, ',' ORDER BY window_kind) "
+                f"FROM budget_period WHERE workspace_id = 'ws_b' AND project_id = '{proj_payload}';"
+            )
+            lease_link = scalar(
+                "SELECT coalesce(budget_reservation_id::text, '') || ':' || state "
+                "FROM lease WHERE job_id = 'job_payload';"
+            )
+            record(
+                payload_ok
+                and res_row == f"ws_b|{proj_payload}|job_payload|777|777|0|open|false"
+                and periods == "daily:777:0,monthly:777:0"
+                and lease_link == f"{payload_res_id}:active"
+                and scalar("SELECT state FROM job WHERE id = 'job_payload';") == "leased"
+                and scalar("SELECT leased_slots FROM server WHERE id = 'srv_bgt1';") == "1",
+                "claim reserves exact amount atomically and links reservation to lease",
+                f"res={res_row} periods={periods} lease={lease_link}",
+            )
+            complete_granted(ws_b1, "worker-bgt1", epoch_b1, "job_payload")
+
+            # 3. PR head_sha is required at schema level.
+            proj_head = "proj_bgt_head"
+            run_sql(
+                "INSERT INTO repository (id, workspace_id, full_name) VALUES ('repo_bgt_head', 'ws_b', 'Weftsh/head'); "
+                "INSERT INTO project (id, workspace_id, name) VALUES ('proj_bgt_head', 'ws_b', 'BGT head'); "
+                "INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES ('ws_b', 'proj_bgt_head', 'repo_bgt_head');"
+            )
+            head_err = psql.run(
+                "INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage, head_sha) "
+                "VALUES ('job_pr_no_sha', 'ws_b', 'proj_bgt_head', 'repo_bgt_head', 'key:pr_no_sha', 'pr', 1, 'reviewer', NULL);",
+                check=False,
+            )
+            record(
+                head_err.returncode != 0
+                and scalar("SELECT count(*) FROM job WHERE id = 'job_pr_no_sha';") == "0",
+                "PR job without head_sha is rejected by schema",
+                (head_err.stderr or "").strip()[:120],
+            )
+
+            # 4. Protocol v1 is rejected as unsupported_version (close 1002) before SQL.
+            epoch_mal_before = scalar("SELECT connection_epoch FROM server WHERE id = 'srv_mal';")
+            st_v1, _h_v1, _b_v1, ws_v1, _k_v1 = attempt_handshake(port, "srv_mal", CRED_MAL)
+            v1_code = None
+            v1_err = None
+            if st_v1 == 101 and ws_v1 is not None:
+                ws_v1.send_json({**hello_payload("worker-v1"), "v": 1})
+                v1_err = ws_v1.recv_json(2.0)
+                v1_code = ws_v1.recv_until_close(2.0)
+                ws_v1.close()
+            record(
+                st_v1 == 101 and v1_code == 1002 and v1_err is None
+                and scalar("SELECT connection_epoch FROM server WHERE id = 'srv_mal';") == epoch_mal_before,
+                "protocol v1 hello rejected with unsupported_version close 1002 without mutation",
+                f"status={st_v1} code={v1_code} err={v1_err} epoch={epoch_mal_before}",
+            )
+
+            # 5. lease_none carries bounded reason empty when no job is queued.
+            empty_resp = claim(ws_b1, "worker-bgt1", epoch_b1)
+            record(
+                empty_resp is not None and empty_resp.get("type") == "lease_none"
+                and empty_resp.get("reason") == "empty",
+                "lease_none carries reason empty when nothing is claimable",
+                f"resp={empty_resp}",
+            )
+
+            # 6. Script stage with empty chain is allowed; model stage empty chain fails closed.
+            w_script, proj_script, repo_script = create_fixture("script", daily_hard=100000, monthly_hard=1000000)
+            seed_job("job_script", workspace=w_script, project=proj_script, repo=repo_script,
+                     stage="merger", chain=[], provider="stub-provider", model="stub-model")
+            script_resp = claim(ws_b1, "worker-bgt1", epoch_b1)
+            record(
+                isinstance(script_resp, dict) and script_resp.get("type") == "lease_granted"
+                and script_resp.get("job_id") == "job_script" and script_resp.get("stage") == "merger"
+                and script_resp.get("model_chain") == []
+                and scalar("SELECT count(*) FROM budget_reservation WHERE workspace_id = 'ws_b' "
+                           f"AND project_id = '{proj_script}' AND state = 'open';") == "1",
+                "script stage job claims with empty model chain",
+                f"resp={script_resp}",
+            )
+            complete_granted(ws_b1, "worker-bgt1", epoch_b1, "job_script")
+
+            blocked_claim_case(
+                "model stage with empty chain blocks claim without lease/slot/budget mutation",
+                "nochain", job_kwargs={"chain": []}, project_kwargs={"daily_hard": 100000, "monthly_hard": 1000000},
+                expected_reason="empty",
+            )
+
+            # 7. Invalid project model credential ref fails closed and never reaches wire.
+            w_refbad, proj_refbad, repo_refbad = create_fixture(
+                "refbad", daily_hard=100000, monthly_hard=1000000,
+                refs=("'{\"gateway\":\"" + RAW_REF_SENTINEL + "\",\"secondary\":\"" + RAW_REF_SENTINEL_SECRETREF + "\"}'::jsonb"),
+            )
+            seed_job("job_refbad", workspace=w_refbad, project=proj_refbad, repo=repo_refbad,
+                     provider="stub-provider", model="stub-model")
+            refbad_resp = claim(ws_b1, "worker-bgt1", epoch_b1)
+            record(
+                refbad_resp is not None and refbad_resp.get("type") == "lease_none"
+                and refbad_resp.get("reason") == "empty"
+                and RAW_REF_SENTINEL not in json.dumps(refbad_resp)
+                and RAW_REF_SENTINEL_SECRETREF not in json.dumps(refbad_resp)
+                and scalar("SELECT state FROM job WHERE id = 'job_refbad';") == "queued"
+                and scalar("SELECT count(*) FROM lease WHERE job_id = 'job_refbad';") == "0"
+                and scalar("SELECT count(*) FROM budget_reservation WHERE workspace_id = 'ws_b' "
+                           f"AND project_id = '{proj_refbad}';") == "0",
+                "invalid/raw project model reference fails closed without wire leak",
+                f"resp={refbad_resp}",
+            )
+            run_sql(f"UPDATE job SET hold = true WHERE id = 'job_refbad'; "
+                    f"UPDATE project SET model_credential_refs = '{{}}'::jsonb WHERE id = '{proj_refbad}';")
+
+            # 8. Invalid workspace token ref sentinel fails closed; no boolean changes.
+            run_sql(
+                "UPDATE workspace SET review_token_ref = '" + RAW_REF_SENTINEL + "', "
+                "qa_token_ref = '" + RAW_REF_SENTINEL_SECRETREF + "' WHERE id = 'ws_b';"
+            )
+            w_wref, proj_wref, repo_wref = create_fixture("wref", daily_hard=100000, monthly_hard=1000000)
+            seed_job("job_wref", workspace=w_wref, project=proj_wref, repo=repo_wref,
+                     provider="stub-provider", model="stub-model")
+            wref_resp = claim(ws_b1, "worker-bgt1", epoch_b1)
+            record(
+                wref_resp is not None and wref_resp.get("type") == "lease_none"
+                and wref_resp.get("reason") == "empty"
+                and RAW_REF_SENTINEL not in json.dumps(wref_resp)
+                and RAW_REF_SENTINEL_SECRETREF not in json.dumps(wref_resp)
+                and scalar("SELECT state FROM job WHERE id = 'job_wref';") == "queued"
+                and scalar("SELECT count(*) FROM lease WHERE job_id = 'job_wref';") == "0",
+                "raw workspace token reference sentinel fails closed and is not echoed",
+                f"resp={wref_resp}",
+            )
+            run_sql(
+                "UPDATE workspace SET review_token_ref = 'secret-ref://workspace/review', "
+                "qa_token_ref = 'secret-ref://workspace/qa' WHERE id = 'ws_b'; "
+                "UPDATE job SET hold = true WHERE id = 'job_wref';"
+            )
+
+            # 9-14. Budget admission blocks: soft pause, hard stop, missing backstop,
+            # missing token/time caps, missing estimate.
+            paused_periods = (
+                "INSERT INTO budget_period (workspace_id, project_id, window_kind, period_start, "
+                "soft_cap_micro_usd, hard_cap_micro_usd, reserved_micro_usd, spent_micro_usd, overrun_micro_usd, "
+                "has_estimated, hard_stop, gate) VALUES "
+                "('ws_b', '{proj}', 'daily', current_date, 500, 1000, 0, 0, 0, false, false, 'paused'), "
+                "('ws_b', '{proj}', 'monthly', date_trunc('month', current_date)::date, 10000, 20000, 0, 0, 0, false, false, 'clear');"
+            )
+            hard_periods = (
+                "INSERT INTO budget_period (workspace_id, project_id, window_kind, period_start, "
+                "soft_cap_micro_usd, hard_cap_micro_usd, reserved_micro_usd, spent_micro_usd, overrun_micro_usd, "
+                "has_estimated, hard_stop, gate) VALUES "
+                "('ws_b', '{proj}', 'daily', current_date, 500, 1000, 0, 0, 0, false, true, 'clear'), "
+                "('ws_b', '{proj}', 'monthly', date_trunc('month', current_date)::date, 10000, 20000, 0, 0, 0, false, false, 'clear');"
+            )
+            blocked_claim_case(
+                "soft-paused project blocks claim with zero lease/slot/budget mutation",
+                "soft", project_kwargs={"daily_soft": 500, "daily_hard": 1000, "monthly_soft": 10000, "monthly_hard": 20000},
+                setup_sql=paused_periods,
+            )
+            blocked_claim_case(
+                "hard-stopped project blocks claim with zero lease/slot/budget mutation",
+                "hard", project_kwargs={"daily_soft": 500, "daily_hard": 1000, "monthly_soft": 10000, "monthly_hard": 20000},
+                setup_sql=hard_periods,
+            )
+            blocked_claim_case(
+                "hard-cap project without backstop blocks claim with zero budget mutation",
+                "noback", job_kwargs={}, project_kwargs={"daily_hard": 1000, "monthly_hard": 2000, "backstop": False},
+            )
+            blocked_claim_case(
+                "job missing max_tokens blocks claim with zero budget mutation",
+                "notok", job_kwargs={"max_tokens": None}, project_kwargs={"daily_hard": 100000, "monthly_hard": 1000000},
+            )
+            blocked_claim_case(
+                "job missing max_time_seconds blocks claim with zero budget mutation",
+                "notime", job_kwargs={"max_time_seconds": None}, project_kwargs={"daily_hard": 100000, "monthly_hard": 1000000},
+            )
+            blocked_claim_case(
+                "job missing budget estimate blocks claim with zero budget mutation",
+                "noest", job_kwargs={"budget_reserve_micro_usd": None},
+                project_kwargs={"daily_hard": 100000, "monthly_hard": 1000000},
+            )
+            overcap_periods = (
+                "INSERT INTO budget_period (workspace_id, project_id, window_kind, period_start, "
+                "soft_cap_micro_usd, hard_cap_micro_usd, reserved_micro_usd, spent_micro_usd, overrun_micro_usd, "
+                "has_estimated, hard_stop, gate) VALUES "
+                "('ws_b', '{proj}', 'daily', current_date, NULL, 500, 0, 500, 0, false, false, 'clear'), "
+                "('ws_b', '{proj}', 'monthly', date_trunc('month', current_date)::date, NULL, 1000, 0, 0, 0, false, false, 'clear');"
+            )
+            blocked_claim_case(
+                "daily hard cap would be exceeded: claim blocks with zero budget mutation",
+                "overcap", project_kwargs={"daily_hard": 500, "monthly_hard": 1000},
+                setup_sql=overcap_periods,
+            )
+            blocked_claim_case(
+                "duplicate model chain entries fail closed without lease/slot/budget mutation",
+                "dupchain",
+                job_kwargs={"chain": [("stub-provider", "stub-model"), ("stub-provider", "stub-model")]},
+                project_kwargs={"daily_hard": 100000, "monthly_hard": 1000000},
+                expected_reason="empty",
+            )
+            blocked_claim_case(
+                "model chain entry without ready provider/model capability blocks claim",
+                "chaincap",
+                job_kwargs={"chain": [("stub-provider", "stub-model"), ("missing-provider", "missing-model")]},
+                project_kwargs={"daily_hard": 100000, "monthly_hard": 1000000},
+                expected_reason="empty",
+            )
+
+            # 15-16. Environment capability gating and env metadata in grant.
+            w_env, proj_env, repo_env = create_fixture("env", daily_hard=100000, monthly_hard=1000000)
+            env_hash = "1111111111111111111111111111111111111111111111111111111111111111"
+            run_sql(
+                "INSERT INTO repo_environment_meta (workspace_id, project_id, repo_id, profile_version, profile_hash) "
+                f"VALUES ('ws_b', '{proj_env}', '{repo_env}', 'env-v2', '{env_hash}');"
+            )
+            seed_job("job_env", workspace=w_env, project=proj_env, repo=repo_env,
+                     provider="stub-provider", model="stub-model", environment_name="env-node")
+            ws_b2, ack_b2 = hello_session(port, "srv_bgt2", CRED_BGT2, "worker-bgt2", runtime_supported=True)
+            epoch_b2 = int(ack_b2["connection_epoch"])
+            env_blocked = claim(ws_b2, "worker-bgt2", epoch_b2)
+            record(
+                env_blocked is not None and env_blocked.get("type") == "lease_none"
+                and env_blocked.get("reason") == "empty"
+                and scalar("SELECT state FROM job WHERE id = 'job_env';") == "queued"
+                and scalar("SELECT count(*) FROM lease WHERE job_id = 'job_env';") == "0",
+                "job environment capability missing on server blocks claim",
+                f"resp={env_blocked}",
+            )
+            ws_b2.close()
+            not_ready_caps = default_caps() + [{"kind": "environment", "name": "env-node", "status": "rate_limited"}]
+            ws_b2, ack_b2 = hello_session(port, "srv_bgt2", CRED_BGT2, "worker-bgt2",
+                                          runtime_supported=True, caps=not_ready_caps)
+            epoch_b2 = int(ack_b2["connection_epoch"])
+            env_not_ready = claim(ws_b2, "worker-bgt2", epoch_b2)
+            record(
+                env_not_ready is not None and env_not_ready.get("type") == "lease_none"
+                and env_not_ready.get("reason") == "empty"
+                and scalar("SELECT state FROM job WHERE id = 'job_env';") == "queued"
+                and scalar("SELECT count(*) FROM lease WHERE job_id = 'job_env';") == "0",
+                "non-ready environment capability blocks claim",
+                f"resp={env_not_ready}",
+            )
+            ws_b2.close()
+            env_caps = default_caps() + [{"kind": "environment", "name": "env-node", "status": "ready"}]
+            ws_b2, ack_b2 = hello_session(port, "srv_bgt2", CRED_BGT2, "worker-bgt2",
+                                          runtime_supported=True, caps=env_caps)
+            epoch_b2 = int(ack_b2["connection_epoch"])
+            env_grant = claim(ws_b2, "worker-bgt2", epoch_b2)
+            record(
+                isinstance(env_grant, dict) and env_grant.get("type") == "lease_granted"
+                and env_grant.get("job_id") == "job_env"
+                and env_grant.get("environment_name") == "env-node"
+                and env_grant.get("environment_profile_version") == "env-v2"
+                and env_grant.get("environment_profile_hash") == env_hash,
+                "environment capability ready grants env name/profile metadata",
+                f"resp={env_grant}",
+            )
+            complete_granted(ws_b2, "worker-bgt2", epoch_b2, "job_env")
+
+            # 17-18. Completion closes/releases remainder exactly once; replay idempotent.
+            w_comp, proj_comp, repo_comp = create_fixture("comp", daily_hard=100000, monthly_hard=1000000)
+            seed_job("job_comp", workspace=w_comp, project=proj_comp, repo=repo_comp,
+                     provider="stub-provider", model="stub-model", budget_reserve_micro_usd=500)
+            comp_grant = claim(ws_b1, "worker-bgt1", epoch_b1)
+            comp_res = comp_grant.get("budget_reservation_id") if isinstance(comp_grant, dict) else 0
+            complete_granted(ws_b1, "worker-bgt1", epoch_b1, "job_comp")
+            comp_res_row = scalar(
+                "SELECT amount_micro_usd || ':' || remaining_micro_usd || ':' || recorded_micro_usd || ':' || "
+                "state || ':' || estimated FROM budget_reservation "
+                f"WHERE workspace_id = 'ws_b' AND project_id = '{proj_comp}' AND id = {int(comp_res or 0)};"
+            )
+            comp_periods = scalar(
+                "SELECT string_agg(window_kind || ':' || reserved_micro_usd || ':' || spent_micro_usd || ':' || has_estimated, ',' ORDER BY window_kind) "
+                f"FROM budget_period WHERE workspace_id = 'ws_b' AND project_id = '{proj_comp}';"
+            )
+            record(
+                isinstance(comp_grant, dict) and comp_grant.get("type") == "lease_granted"
+                and comp_res_row == "500:0:0:closed:false"
+                and comp_periods == "daily:0:0:false,monthly:0:0:false"
+                and scalar("SELECT state FROM lease WHERE job_id = 'job_comp' AND attempt = 1;") == "released"
+                and scalar("SELECT budget_reservation_id FROM lease WHERE job_id = 'job_comp' AND attempt = 1;") == str(comp_res)
+                and scalar("SELECT state FROM job WHERE id = 'job_comp';") == "succeeded"
+                and scalar("SELECT leased_slots FROM server WHERE id = 'srv_bgt1';") == "0",
+                "lease completion closes reservation and releases remainder once",
+                f"res={comp_res_row} periods={comp_periods}",
+            )
+            comp_closed_at = scalar(
+                f"SELECT closed_at::text FROM budget_reservation WHERE workspace_id = 'ws_b' AND id = {int(comp_res or 0)};"
+            )
+            replay = send_op(ws_b1, "worker-bgt1", epoch_b1, "lease_complete", "job_comp", 1, "succeeded")
+            record(
+                replay is not None and replay.get("type") == "lease_completed"
+                and replay.get("idempotent") is True
+                and scalar(
+                    "SELECT amount_micro_usd || ':' || remaining_micro_usd || ':' || state || ':' || "
+                    "closed_at::text FROM budget_reservation "
+                    f"WHERE workspace_id = 'ws_b' AND id = {int(comp_res or 0)};"
+                ) == f"500:0:closed:{comp_closed_at}"
+                and scalar(
+                    "SELECT string_agg(window_kind || ':' || reserved_micro_usd || ':' || spent_micro_usd, ',' ORDER BY window_kind) "
+                    f"FROM budget_period WHERE workspace_id = 'ws_b' AND project_id = '{proj_comp}';"
+                ) == "daily:0:0,monthly:0:0",
+                "idempotent completion replay does not close/release reservation twice",
+                f"resp={replay}",
+            )
+            w_cf, proj_cf, repo_cf = create_fixture("compfail", daily_hard=100000, monthly_hard=1000000)
+            seed_job("job_compfail", workspace=w_cf, project=proj_cf, repo=repo_cf,
+                     provider="stub-provider", model="stub-model", budget_reserve_micro_usd=350)
+            cf_grant = claim(ws_b1, "worker-bgt1", epoch_b1)
+            send_op(ws_b1, "worker-bgt1", epoch_b1, "lease_ack", "job_compfail", 1)
+            send_op(ws_b1, "worker-bgt1", epoch_b1, "lease_start", "job_compfail", 1)
+            cf_resp = send_op(ws_b1, "worker-bgt1", epoch_b1, "lease_complete", "job_compfail", 1, "failed")
+            record(
+                isinstance(cf_grant, dict) and cf_grant.get("type") == "lease_granted"
+                and cf_resp is not None and cf_resp.get("type") == "lease_completed"
+                and scalar(
+                    "SELECT state || ':' || remaining_micro_usd FROM budget_reservation "
+                    f"WHERE workspace_id = 'ws_b' AND project_id = '{proj_cf}' AND job_id = 'job_compfail';"
+                ) == "closed:0"
+                and scalar(
+                    "SELECT string_agg(window_kind || ':' || reserved_micro_usd || ':' || spent_micro_usd, ',' ORDER BY window_kind) "
+                    f"FROM budget_period WHERE workspace_id = 'ws_b' AND project_id = '{proj_cf}';"
+                ) == "daily:0:0,monthly:0:0"
+                and scalar("SELECT state FROM job WHERE id = 'job_compfail';") == "failed",
+                "failed completion also closes reservation and releases remainder",
+                f"resp={cf_resp}",
+            )
+
+            # 19-22. Expiry: unstarted releases; requeue creates a new reservation (no
+            # duplicate open); expired running settles estimated exactly once.
+            w_exp, proj_exp, repo_exp = create_fixture("exp", daily_hard=100000, monthly_hard=1000000)
+            seed_job("job_exp", workspace=w_exp, project=proj_exp, repo=repo_exp,
+                     provider="stub-provider", model="stub-model", budget_reserve_micro_usd=400)
+            exp_grant = claim(ws_b1, "worker-bgt1", epoch_b1)
+            exp_res = exp_grant.get("budget_reservation_id") if isinstance(exp_grant, dict) else 0
+            run_sql("UPDATE lease SET acquired_at = now() - interval '10 seconds', expires_at = now() - interval '1 second' "
+                    "WHERE job_id = 'job_exp' AND state = 'active';")
+            exp_sweep1 = sweep("ws_b")
+            exp_closed = scalar(
+                "SELECT amount_micro_usd || ':' || remaining_micro_usd || ':' || recorded_micro_usd || ':' || "
+                "state || ':' || estimated FROM budget_reservation "
+                f"WHERE workspace_id = 'ws_b' AND id = {int(exp_res or 0)};"
+            )
+            exp_periods = scalar(
+                "SELECT string_agg(window_kind || ':' || reserved_micro_usd || ':' || spent_micro_usd || ':' || has_estimated, ',' ORDER BY window_kind) "
+                f"FROM budget_period WHERE workspace_id = 'ws_b' AND project_id = '{proj_exp}';"
+            )
+            record(
+                exp_sweep1 >= 1
+                and scalar("SELECT state || ':' || requeue_count FROM job WHERE id = 'job_exp';") == "queued:1"
+                and scalar("SELECT state FROM lease WHERE job_id = 'job_exp' AND attempt = 1;") == "expired"
+                and exp_closed == "400:0:0:closed:false"
+                and exp_periods == "daily:0:0:false,monthly:0:0:false"
+                and scalar("SELECT leased_slots FROM server WHERE id = 'srv_bgt1';") == "0",
+                "expired unstarted lease releases reservation without estimated spend",
+                f"res={exp_closed} periods={exp_periods}",
+            )
+            exp_grant2 = claim(ws_b1, "worker-bgt1", epoch_b1)
+            exp_res2 = exp_grant2.get("budget_reservation_id") if isinstance(exp_grant2, dict) else 0
+            open_for_job = scalar(
+                "SELECT count(*) FROM budget_reservation WHERE workspace_id = 'ws_b' "
+                f"AND project_id = '{proj_exp}' AND job_id = 'job_exp' AND state = 'open';"
+            )
+            record(
+                isinstance(exp_grant2, dict) and exp_grant2.get("type") == "lease_granted"
+                and exp_grant2.get("job_id") == "job_exp" and exp_grant2.get("attempt") == 2
+                and exp_res2 != exp_res and int(exp_res2 or 0) > 0
+                and open_for_job == "1"
+                and scalar("SELECT count(*) FROM budget_reservation WHERE workspace_id = 'ws_b' "
+                           f"AND project_id = '{proj_exp}' AND job_id = 'job_exp' AND state = 'closed';") == "1"
+                and scalar("SELECT string_agg(window_kind || ':' || reserved_micro_usd, ',' ORDER BY window_kind) "
+                           f"FROM budget_period WHERE workspace_id = 'ws_b' AND project_id = '{proj_exp}';") == "daily:400,monthly:400",
+                "requeued claim creates new reservation with no duplicate open reservation",
+                f"first={exp_res} second={exp_res2} open={open_for_job}",
+            )
+            send_op(ws_b1, "worker-bgt1", epoch_b1, "lease_ack", "job_exp", 2)
+            send_op(ws_b1, "worker-bgt1", epoch_b1, "lease_start", "job_exp", 2)
+            run_sql("UPDATE lease SET acquired_at = now() - interval '10 seconds', expires_at = now() - interval '1 second' "
+                    "WHERE job_id = 'job_exp' AND state = 'active' AND attempt = 2;")
+            exp_sweep2 = sweep("ws_b")
+            exp_settled = scalar(
+                "SELECT amount_micro_usd || ':' || remaining_micro_usd || ':' || recorded_micro_usd || ':' || "
+                "state || ':' || estimated FROM budget_reservation "
+                f"WHERE workspace_id = 'ws_b' AND id = {int(exp_res2 or 0)};"
+            )
+            exp_periods2 = scalar(
+                "SELECT string_agg(window_kind || ':' || reserved_micro_usd || ':' || spent_micro_usd || ':' || has_estimated, ',' ORDER BY window_kind) "
+                f"FROM budget_period WHERE workspace_id = 'ws_b' AND project_id = '{proj_exp}';"
+            )
+            record(
+                exp_sweep2 >= 1
+                and scalar("SELECT state || ':' || requeue_count FROM job WHERE id = 'job_exp';") == "timed_out:1"
+                and scalar("SELECT state FROM lease WHERE job_id = 'job_exp' AND attempt = 2;") == "expired"
+                and exp_settled == "400:0:400:settled:true"
+                and exp_periods2 == "daily:0:400:true,monthly:0:400:true"
+                and scalar("SELECT leased_slots FROM server WHERE id = 'srv_bgt1';") == "0",
+                "expired running lease settles remainder as estimated exactly once",
+                f"res={exp_settled} periods={exp_periods2}",
+            )
+            exp_sweep3 = sweep("ws_b")
+            record(
+                exp_sweep3 == 0
+                and scalar(
+                    "SELECT remaining_micro_usd || ':' || recorded_micro_usd || ':' || state || ':' || estimated "
+                    f"FROM budget_reservation WHERE workspace_id = 'ws_b' AND id = {int(exp_res2 or 0)};"
+                ) == "0:400:settled:true"
+                and scalar(
+                    "SELECT string_agg(window_kind || ':' || reserved_micro_usd || ':' || spent_micro_usd || ':' || has_estimated, ',' ORDER BY window_kind) "
+                    f"FROM budget_period WHERE workspace_id = 'ws_b' AND project_id = '{proj_exp}';"
+                ) == "daily:0:400:true,monthly:0:400:true",
+                "repeat expiry sweep does not settle or release again",
+                f"applied={exp_sweep3}",
+            )
+
+            # 23. Rollback on failed lease insert leaves no orphan reservation/period mutation.
+            w_rb, proj_rb, repo_rb = create_fixture("rb", daily_hard=100000, monthly_hard=1000000)
+            seed_job("job_rb", workspace=w_rb, project=proj_rb, repo=repo_rb,
+                     provider="stub-provider", model="stub-model", budget_reserve_micro_usd=300)
+            rb_seq = "fault_seq_rb_lease"
+            rb_fn = "fault_fn_rb_lease"
+            rb_trg = "fault_trg_rb_lease"
+            run_sql(
+                f"CREATE SEQUENCE {rb_seq}; "
+                f"CREATE FUNCTION {rb_fn}() RETURNS trigger LANGUAGE plpgsql AS $$ "
+                f"BEGIN IF nextval('\"{schema}\".{rb_seq}'::regclass) = 1 THEN "
+                f"RAISE EXCEPTION 'injected lease insert fault'; END IF; RETURN NEW; END $$; "
+                f"CREATE TRIGGER {rb_trg} BEFORE INSERT ON lease FOR EACH ROW "
+                f"WHEN (NEW.job_id = 'job_rb') EXECUTE FUNCTION {rb_fn}();"
+            )
+            rb_before_slots = scalar("SELECT leased_slots FROM server WHERE id = 'srv_bgt1';")
+            rb_resp = claim(ws_b1, "worker-bgt1", epoch_b1)
+            rb_fault_state = scalar(f'SELECT is_called::text || \':\' || last_value::text FROM "{schema}".{rb_seq};')
+            record(
+                rb_resp is not None and rb_resp.get("type") == "error"
+                and rb_resp.get("code") == "store_unavailable"
+                and rb_fault_state.startswith("true:")
+                and scalar("SELECT state FROM job WHERE id = 'job_rb';") == "queued"
+                and scalar("SELECT count(*) FROM lease WHERE job_id = 'job_rb';") == "0"
+                and scalar("SELECT count(*) FROM budget_reservation WHERE workspace_id = 'ws_b' "
+                           f"AND project_id = '{proj_rb}';") == "0"
+                and scalar(period_sig_sql.format(proj=proj_rb)) == ""
+                and scalar("SELECT leased_slots FROM server WHERE id = 'srv_bgt1';") == rb_before_slots,
+                "failed lease insert rolls back budget reservation and period mutation",
+                f"resp={rb_resp} fault={rb_fault_state}",
+            )
+            run_sql(f"DROP TRIGGER {rb_trg} ON lease; DROP FUNCTION {rb_fn}(); DROP SEQUENCE {rb_seq}; "
+                    "UPDATE job SET hold = true WHERE id = 'job_rb';")
+
+            # 24-25. Concurrent claims serialize budget admission on the project row.
+            w_conc, proj_conc, repo_conc = create_fixture("conc", daily_hard=1000, monthly_hard=10000)
+            seed_job("job_conc_a", workspace=w_conc, project=proj_conc, repo=repo_conc,
+                     queued_offset=1, budget_reserve_micro_usd=600,
+                     provider="stub-provider", model="stub-model")
+            seed_job("job_conc_b", workspace=w_conc, project=proj_conc, repo=repo_conc,
+                     queued_offset=2, budget_reserve_micro_usd=600,
+                     provider="stub-provider", model="stub-model")
+            ws_conc1, ack_conc1 = hello_session(port, "srv_bgt1", CRED_BGT1, "worker-conc1", runtime_supported=True)
+            ws_conc2, ack_conc2 = hello_session(port, "srv_bgt2", CRED_BGT2, "worker-conc2", runtime_supported=True)
+            conc_results: list[dict[str, Any] | None] = [None, None]
+            def conc_claim(idx: int, ws: RawWS, worker: str, epoch: int) -> None:
+                try:
+                    conc_results[idx] = claim(ws, worker, epoch)
+                except Exception:  # noqa: BLE001
+                    conc_results[idx] = None
+            ct1 = threading.Thread(target=conc_claim, args=(0, ws_conc1, "worker-conc1", int(ack_conc1["connection_epoch"])))
+            ct2 = threading.Thread(target=conc_claim, args=(1, ws_conc2, "worker-conc2", int(ack_conc2["connection_epoch"])))
+            ct1.start(); ct2.start(); ct1.join(5); ct2.join(5)
+            granted = [r for r in conc_results if r and r.get("type") == "lease_granted"]
+            blocked = [r for r in conc_results if r and r.get("type") == "lease_none" and r.get("reason") == "budget_blocked"]
+            record(
+                len(granted) == 1 and len(blocked) == 1
+                and scalar(f"SELECT count(*) FROM budget_reservation WHERE workspace_id = 'ws_b' "
+                           f"AND project_id = '{proj_conc}' AND state = 'open';") == "1"
+                and scalar(f"SELECT sum(amount_micro_usd) FROM budget_reservation WHERE workspace_id = 'ws_b' "
+                           f"AND project_id = '{proj_conc}' AND state = 'open';") == "600"
+                and scalar(f"SELECT string_agg(window_kind || ':' || reserved_micro_usd, ',' ORDER BY window_kind) "
+                           f"FROM budget_period WHERE workspace_id = 'ws_b' AND project_id = '{proj_conc}';") == "daily:600,monthly:600"
+                and scalar(f"SELECT count(*) FROM job WHERE workspace_id = 'ws_b' AND project_id = '{proj_conc}' AND state = 'queued';") == "1",
+                "concurrent claims serialize budget reservation to exactly one grant",
+                f"results={conc_results}",
+            )
+            granted_job = granted[0].get("job_id") if granted else ""
+            granted_res = granted[0].get("budget_reservation_id") if granted else 0
+            record(
+                len(granted) == 1
+                and scalar(
+                    "SELECT coalesce(sum(leased_slots),0) FROM server WHERE id IN ('srv_bgt1','srv_bgt2');"
+                ) == "1"
+                and scalar(
+                    "SELECT state || ':' || budget_reservation_id FROM lease "
+                    f"WHERE workspace_id = 'ws_b' AND job_id = '{granted_job}' AND state = 'active';"
+                ) == f"active:{granted_res}"
+                and scalar(
+                    f"SELECT count(*) FROM lease WHERE workspace_id = 'ws_b' AND job_id IN ('job_conc_a','job_conc_b') AND state = 'active';"
+                ) == "1",
+                "budget-blocked concurrent claim leaves no lease/slot and links winning lease",
+                f"granted={granted_job} res={granted_res}",
+            )
+            ws_conc1.close(); ws_conc2.close()
+
+            # 26. Unexpected reservation state during completion fails closed/rolled back.
+            run_sql("UPDATE job SET hold = true WHERE workspace_id = 'ws_b' AND state = 'queued';")
+            w_cr, proj_cr, repo_cr = create_fixture("closedres", daily_hard=100000, monthly_hard=1000000)
+            seed_job("job_closedres", workspace=w_cr, project=proj_cr, repo=repo_cr,
+                     provider="stub-provider", model="stub-model", budget_reserve_micro_usd=250)
+            ws_cr, ack_cr = hello_session(port, "srv_bgt1", CRED_BGT1, "worker-closedres",
+                                          runtime_supported=True, caps=bgt_caps)
+            epoch_cr = int(ack_cr["connection_epoch"])
+            cr_grant = claim(ws_cr, "worker-closedres", epoch_cr)
+            cr_res = cr_grant.get("budget_reservation_id") if isinstance(cr_grant, dict) else 0
+            send_op(ws_cr, "worker-closedres", epoch_cr, "lease_ack", "job_closedres", 1)
+            send_op(ws_cr, "worker-closedres", epoch_cr, "lease_start", "job_closedres", 1)
+            run_sql(
+                "UPDATE budget_reservation SET state = 'closed', closed_at = now(), "
+                f"remaining_micro_usd = 0 WHERE id = {int(cr_res or 0)};"
+            )
+            cr_resp = send_op(ws_cr, "worker-closedres", epoch_cr, "lease_complete",
+                              "job_closedres", 1, "succeeded")
+            record(
+                isinstance(cr_grant, dict) and cr_grant.get("type") == "lease_granted"
+                and cr_resp is not None and cr_resp.get("type") == "error"
+                and cr_resp.get("code") == "store_unavailable"
+                and scalar("SELECT state FROM lease WHERE job_id = 'job_closedres' AND attempt = 1;") == "active"
+                and scalar("SELECT state FROM job WHERE id = 'job_closedres';") == "running"
+                and scalar("SELECT state FROM budget_reservation WHERE id = " + str(int(cr_res or 0)) + ";") == "closed"
+                and scalar(
+                    "SELECT reserved_micro_usd FROM budget_period "
+                    f"WHERE workspace_id = 'ws_b' AND project_id = '{proj_cr}' AND window_kind = 'daily';"
+                ) == "250",
+                "unexpected closed reservation fails completion closed and rolls back lease/job",
+                f"resp={cr_resp}",
+            )
+            ws_cr.close()
 
             # --- Config fail-closed checks ------------------------------------
             env_missing = os.environ.copy()
@@ -2058,6 +2789,14 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 not log_leaks and "weft-worker-gateway" in logs,
                 "gateway/shim logs contain no credential, auth secret, URL, headers or frame bodies",
                 f"leaks={len(log_leaks)}",
+            )
+            record(
+                RAW_REF_SENTINEL not in logs
+                and RAW_REF_SENTINEL_SECRETREF not in logs
+                and "secret-ref://" not in logs
+                and "worker:workspace/" not in logs,
+                "gateway/shim logs contain no secret reference names or raw sentinel value",
+                f"sentinel_in_logs={RAW_REF_SENTINEL in logs or RAW_REF_SENTINEL_SECRETREF in logs}",
             )
             # Database scan for raw credential values / bearer header / frame body markers.
             db_dump_parts: list[str] = []
