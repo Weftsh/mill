@@ -445,6 +445,23 @@ priv fn jobs_smoke() -> bool {
     q.deliver("d2", key) == mill.jobs.Intake.Created && q.close_queued(key, mill.jobs.JobState.Skipped)
 }
 
+/// Runs pure HTTP service routing/response helpers so the built binary links the HTTP slice.
+priv fn http_smoke() -> bool {
+    let health = mill.http_service.health_response()
+    if health.status != 200u16 || health.content_type != "application/json" {
+        return false
+    }
+    let body_ok: bool = match health.body {
+        http.Body.Text(text) => text.contains("\"metadata_only\":true"),
+        _ => false,
+    }
+    health.status == 200u16
+        && http.Response.header(health, "Cache-Control") == Option.Some { value: "no-store" }
+        && body_ok
+        && mill.http_service.error_response(401u16).status == 401u16
+        && mill.http_service.log_line(mill.http_service.ROUTE_JOB_HOOK, 201u16) == "weft-http route=1 status=201"
+}
+
 /// Runs pure Postgres store planning helpers so the built binary links the store module.
 priv fn store_smoke() -> bool {
     mill.store.schema_ident_ok("weft_smoke")
@@ -584,6 +601,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let usage: str = if usage_smoke() { "" } else { " usage=broken" }
     let posthog: str = if posthog_smoke() { "" } else { " posthog=broken" }
     let store: str = if store_smoke() { "" } else { " store=broken" }
+    let http_service: str = if http_smoke() { "" } else { " http=broken" }
     let ledger: str = if ledger_store_smoke() { "" } else { " ledger=broken" }
-    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${console_tui}${hook}${env}${broker}${usage}${posthog}${store}${ledger}\n")?
+    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${console_tui}${hook}${env}${broker}${usage}${posthog}${store}${http_service}${ledger}\n")?
 }

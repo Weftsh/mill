@@ -230,8 +230,11 @@ priv fn exercise(mut conn: pg.Conn, mut report: Report) -> () needs {
     check(mut report, b1_ok && jobs_b_after == 1i64 && jobs_a_after == 1i64, "same delivery/job_key in another workspace is independent")
 
     let req_bad = issue_trigger(ws_b, proj_a, repo_a, "d_bad", "job_bad", "Weftsh/mill:issue:77:builder:bad", 77u64, "builder")
-    let bad_try: Result<mill.store.AcceptResult, pg.Error> = try mill.store.accept_trigger(mut conn, req_bad)
-    let bad_rejected: bool = bad_try is Result.Err { .. }
+    let req_bad_result: mill.store.AcceptResult = mill.store.accept_trigger(mut conn, req_bad)?
+    let bad_rejected: bool = match req_bad_result {
+        mill.store.AcceptResult.Rejected { reason } => reason == mill.store.RejectReason.UnauthorizedRepo,
+        _ => false,
+    }
     let jobs_b_bad = count_where(mut conn, "job", "workspace_id = $1", [pg.Param.text(ws_b)])?
     let deliveries_b_bad = count_where(mut conn, "delivery", "workspace_id = $1", [pg.Param.text(ws_b)])?
     let outbox_b_bad = count_where(mut conn, "outbox", "workspace_id = $1", [pg.Param.text(ws_b)])?
@@ -550,6 +553,53 @@ priv fn exercise(mut conn: pg.Conn, mut report: Report) -> () needs {
         pg.Param.text(ws_a), pg.Param.text("job_move3"),
     ])?
     check(mut report, move_epoch >= 1u64 && move_complete && m3_ok && job_move3_project == "proj_a2" && job_move1_still == "proj_a" && move_jobs_total == 2i64 && move3_outbox == 1i64, "repo move terminal re-arm creates job in new project while history stays old")
+
+    // 12b. Repo-scoped delivery ID: same delivery ID is independent across repos in one workspace.
+    let req_scope_a = issue_trigger(ws_a, proj_a, repo_a, "d_scope_shared", "job_scope_a", "Weftsh/mill:issue:60:builder:scope-a", 60u64, "builder")
+    let scope_a: mill.store.AcceptResult = mill.store.accept_trigger(mut conn, req_scope_a)?
+    let scope_a_ok: bool = match scope_a {
+        mill.store.AcceptResult.Created { job_id, job_key } => job_id == "job_scope_a" && job_key == "Weftsh/mill:issue:60:builder:scope-a",
+        _ => false,
+    }
+    let req_scope_move = issue_trigger(ws_a, "proj_a2", "repo_move", "d_scope_shared", "job_scope_move", "Weftsh/move:issue:61:builder:scope-b", 61u64, "builder")
+    let scope_move: mill.store.AcceptResult = mill.store.accept_trigger(mut conn, req_scope_move)?
+    let scope_move_ok: bool = match scope_move {
+        mill.store.AcceptResult.Created { job_id, job_key } => job_id == "job_scope_move" && job_key == "Weftsh/move:issue:61:builder:scope-b",
+        _ => false,
+    }
+    let scope_rows: str = scalar_text(mut conn, "SELECT COALESCE(string_agg(scope_repo_id || ':' || job_id, ',' ORDER BY scope_repo_id), '') FROM delivery WHERE workspace_id = $1 AND delivery_id = $2", [
+        pg.Param.text(ws_a), pg.Param.text("d_scope_shared"),
+    ])?
+    let scope_replay: mill.store.AcceptResult = mill.store.accept_trigger(mut conn, issue_trigger(ws_a, "proj_a2", "repo_move", "d_scope_shared", "job_scope_replay", "Weftsh/move:issue:61:builder:scope-b", 61u64, "builder"))?
+    let scope_replay_ok: bool = match scope_replay {
+        mill.store.AcceptResult.Existing { job_id, job_key } => job_id == "job_scope_move" && job_key == "Weftsh/move:issue:61:builder:scope-b",
+        _ => false,
+    }
+    check(mut report, scope_a_ok && scope_move_ok && scope_rows == "repo_a:job_scope_a,repo_move:job_scope_move" && scope_replay_ok, "delivery dedupe is repo-scoped within a workspace and replay stays scoped")
+
+    // 12c. Project/repo ownership is enforced before delivery lookup (repo move keeps history private to new owner).
+    let req_old_owner = issue_trigger(ws_a, proj_a, "repo_move", "d_m2", "job_old_ignored", key_move.clone(), 1u64, "builder")
+    let old_owner_result: mill.store.AcceptResult = mill.store.accept_trigger(mut conn, req_old_owner)?
+    let old_owner_rejected: bool = match old_owner_result {
+        mill.store.AcceptResult.Rejected { reason } => reason == mill.store.RejectReason.UnauthorizedRepo,
+        _ => false,
+    }
+    let req_unauth = issue_trigger(ws_a, proj_a, "repo_move", "d_scope_unauth", "job_scope_unauth", "Weftsh/move:issue:62:builder:unauth", 62u64, "builder")
+    let unauth_result: mill.store.AcceptResult = mill.store.accept_trigger(mut conn, req_unauth)?
+    let unauth_rejected: bool = match unauth_result {
+        mill.store.AcceptResult.Rejected { reason } => reason == mill.store.RejectReason.UnauthorizedRepo,
+        _ => false,
+    }
+    let unauth_jobs = count_where(mut conn, "job", "workspace_id = $1 AND id = $2", [
+        pg.Param.text(ws_a), pg.Param.text("job_scope_unauth"),
+    ])?
+    let unauth_deliveries = count_where(mut conn, "delivery", "workspace_id = $1 AND delivery_id = $2", [
+        pg.Param.text(ws_a), pg.Param.text("d_scope_unauth"),
+    ])?
+    let historical_rows = count_where(mut conn, "delivery", "workspace_id = $1 AND delivery_id = $2", [
+        pg.Param.text(ws_a), pg.Param.text("d_m2"),
+    ])?
+    check(mut report, old_owner_rejected && unauth_rejected && unauth_jobs == 0i64 && unauth_deliveries == 0i64 && historical_rows == 1i64, "unauthorized project/repo binding is rejected before delivery lookup or mutation")
 
     // 13. Interleaved issues: claim_outbox batch order, per-issue FIFO and no starvation.
     let ws_c: str = "ws_c"

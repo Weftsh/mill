@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.http_service
+
+// Offline tests for the HTTP service glue: route registration (default and custom hook path),
+// metadata-only log line, response headers and JSON error/health bodies. The live socket +
+// Postgres integration is exercised by scripts/testing/postgres_http.py.
+
+test "http_service registers health, configurable hook path and jobs routes" {
+    let b: http.RouterBuilder = http.RouterBuilder.new()
+    build_routes(mut b, "/api/job-hook")?
+    let router: http.Router = b.compile()?
+    assert http.Router.len(router) == 3u64
+
+    let custom: http.RouterBuilder = http.RouterBuilder.new()
+    build_routes(mut custom, "/hooks/github")?
+    let custom_router: http.Router = custom.compile()?
+    assert http.Router.len(custom_router) == 3u64
+}
+
+test "http_service responses and logs are metadata-only" {
+    let health: http.Response = health_response()
+    assert health.status == 200u16
+    assert health.content_type == "application/json"
+    assert http.Response.header(health, "Cache-Control") == Option.Some { value: "no-store" }
+    assert http.Response.header(health, "X-Content-Type-Options") == Option.Some { value: "nosniff" }
+    match health.body {
+        http.Body.Text(text) => {
+            assert text.contains("\"status\":\"ok\"")
+            assert text.contains("\"metadata_only\":true")
+        }
+        _ => assert false,
+    }
+
+    let unauthorized: http.Response = error_response(401u16)
+    assert unauthorized.status == 401u16
+    match unauthorized.body {
+        http.Body.Text(text) => assert text.contains("\"error\":\"unauthorized\""),
+        _ => assert false,
+    }
+
+    let line: str = log_line(ROUTE_JOB_HOOK, 201u16)
+    assert line == "weft-http route=1 status=201"
+    assert !line.contains("Bearer")
+    assert !line.contains("Authorization")
+    assert !line.contains("postgres")
+    assert !line.contains("token")
+    assert ROUTE_HEALTH == 0u32 && ROUTE_JOBS == 2u32
+}
