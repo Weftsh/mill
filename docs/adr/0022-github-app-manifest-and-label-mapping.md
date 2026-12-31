@@ -111,7 +111,7 @@ the two generators into one.
 
 `BLOOD_NO_VERDICT_CACHE=1 ./scripts/gates.sh` passes with 346 Blood tests total (309
 main-module including 14 new `mill.github_app_manifest` tests, 27 broker, 10 console), rule
-checker 83 self-tests and merge guard 56 tests. The 14 tests cover role permission/event matrices;
+checker 85 self-tests and merge guard 116 tests. The 14 tests cover role permission/event matrices;
 deterministic manifest JSON and no secret fields; no-hook vs with-hook GitHub schema shapes;
 JSON escaping/bounds/controls/unicode; HTTPS/loopback-dev URL policy, strict host labels and
 callback/setup/hook failures; secret-like input rejection and fixed error labels; innocent
@@ -122,6 +122,7 @@ grammar accept/reject including short `whsec_`/`sk-ant-` prefixes; metadata-only
 column mapping/lineage and encoded DTO non-exposure; conversion field/secret rejection; distinct
 non-human role bot identities; canonical/trigger label set validation; issue/PR numbers and
 trigger role-label consistency; and a hostile-string sweep. Local Postgres suites on merged
-`origin/main` (`75edcbf`, console budget-state API/page PR #40, 34 routes preserved) pass:
+`origin/main` (`e00e98d`, including console budget-state API/page PR #40 and owner-approval
+merge guard PR #38, 34 routes preserved) pass:
 schema 23, store 46, http 34, console_read 127 and worker 100 (no migration added by this
 slice). No migration, dependency or protected gate/workflow/checker change is included.

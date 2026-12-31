@@ -110,7 +110,9 @@ audited `crypto.awslc`/`tls.awslc` boundary (`R-13`).
   `scripts/ci/check_rules.py` pinned digest, `scripts/ci/test_check_rules.py` fixture) and
   requires explicit human owner approval on the final head under `ADR-0008`, `INV-GATE-1` and
   `R-14`; the repository ruleset already requires the `blood`, `rules` and `postgres` checks and
-  the merge guard does not enforce gate-file owner approval itself.
+  the merge guard (`scripts/agents/merge_pr.py`) now enforces gate-file owner approval on the
+  exact current head via a strict unedited column-0 owner-approval comment or write-access
+  `APPROVED` review (owner self-approval requires pinned login `hkd987` with admin permission).
 - Pending work: checkout/portal/status rate limiting and abuse controls, subscription
   update/cancel beyond Stripe's Customer Portal (`ADR-0017` implements read-only billing status
   and owner-only portal sessions), enforcing the hosted plan server limit from
