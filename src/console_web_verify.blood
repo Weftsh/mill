@@ -953,6 +953,60 @@ test "local URLs, path encoding and query omission are safe" {
     assert !hostile_page.contains("ws\"<x>")
 }
 
+priv fn sample_member(id: str, login: str, role: str) -> mill.members.MemberView {
+    mill.members.MemberView {
+        github_user_id: id.clone(),
+        login: login.clone(),
+        role: role.clone(),
+        created_at: "2026-12-20T10:00:00.000000Z",
+    }
+}
+
+priv fn sample_members() -> mill.members.MembersResponse {
+    mill.members.MembersResponse {
+        workspace_id: "ws_a",
+        members: [sample_member("1001", "alice", "owner"), sample_member("1002", "bob", "member")].to_vec(),
+    }
+}
+
+test "members page gives owners labelled controls and others a read-only note" {
+    let owner: str = members_page(sample_workspace(), sample_members(), "1001").as_str().to_owned()
+    assert owner.contains("<h1 class=\"page-heading\">Members</h1>")
+    assert owner.contains("href=\"/w/ws_a/members\"")
+    assert owner.contains("<span class=\"badge\">owner</span>") && owner.contains("<span class=\"badge\">member</span>")
+    assert owner.contains("data-endpoint=\"/api/workspaces/ws_a/members/1002\"")
+    assert owner.contains("data-member-action=\"role\"") && owner.contains("data-member-action=\"remove\"")
+    assert owner.contains("data-self=\"true\"") && owner.contains("data-self=\"false\"")
+    assert owner.contains("for=\"role-1002\"") && owner.contains("<option value=\"member\" selected>member</option>")
+    assert owner.contains("id=\"members-message\"") && !owner.contains(MSG_MEMBERS_READ_ONLY)
+    assert !owner.contains("onclick") && !owner.contains("style=")
+    for role in ["admin", "member"] {
+        let page: str = members_page(workspace_row("ws_a", "Workspace A", "hosted", role), sample_members(), "1002").as_str().to_owned()
+        assert page.contains(MSG_MEMBERS_READ_ONLY) && page.contains("alice")
+        assert !page.contains("data-member-action") && !page.contains("<select")
+    }
+}
+
+test "members page escapes hostile logins" {
+    let response: mill.members.MembersResponse = mill.members.MembersResponse {
+        workspace_id: "ws_a",
+        members: [sample_member("7", "<script>alert(1)</script>\"'&", "member")].to_vec(),
+    }
+    let page: str = members_page(sample_workspace(), response, "1001").as_str().to_owned()
+    assert page.contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+    assert !page.contains("<script>alert")
+    assert !page.contains("Remove <script")
+}
+
+test "console JS member actions use PATCH and DELETE with fixed messages" {
+    let js: str = console_js_asset()
+    assert js.contains("options.method = 'PATCH';") && js.contains("options.method = 'DELETE';")
+    assert js.contains("JSON.stringify({ role: select.value })")
+    assert js.contains("if (status === 409 && code === 'last_owner')")
+    assert js.contains("button[data-member-action]")
+    assert js.contains("window.confirm(")
+}
+
 test "console JS asset contains required fetch, redirect, error and logout glue only" {
     let js: str = console_js().as_str().to_owned()
     assert console_js_asset() == js

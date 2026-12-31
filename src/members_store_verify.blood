@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.members_store
+
+// Offline tests for the member store SQL contract. Live Postgres behavior (locking, concurrent
+// last-owner guard, tenant isolation) is exercised by scripts/testing/postgres_console_read.py.
+
+test "member SQL is parameterized, workspace-scoped and metadata-only" {
+    for sql in [SQL_LIST_MEMBERS, SQL_LOCK_WORKSPACE, SQL_LOCK_MEMBERS, SQL_UPDATE_ROLE, SQL_DELETE_MEMBER] {
+        assert sql.contains("$1")
+        assert sql.contains("workspace_id = $1") || sql == SQL_LOCK_WORKSPACE
+        assert !sql.contains(";")
+        let lowered: str = sql.lower()
+        for forbidden in [
+            "settings", "session", "email", "avatar", "secret", "cookie", "billing", "stripe",
+            "token",
+        ] {
+            assert !lowered.contains(forbidden)
+        }
+    }
+}
+
+test "member SQL orders deterministically and locks workspace before members" {
+    assert SQL_LIST_MEMBERS.contains("ORDER BY m.created_at ASC, m.github_user_id ASC")
+    assert SQL_LIST_MEMBERS.contains("EXISTS (SELECT 1 FROM workspace_member a WHERE a.workspace_id = $1 AND a.github_user_id = $2::bigint)")
+    assert SQL_LOCK_WORKSPACE.ends_with("FOR NO KEY UPDATE")
+    assert SQL_LOCK_MEMBERS.ends_with("ORDER BY m.github_user_id ASC FOR UPDATE OF m")
+    assert SQL_UPDATE_ROLE.contains("WHERE workspace_id = $1 AND github_user_id = $2::bigint")
+    assert SQL_DELETE_MEMBER.starts_with("DELETE FROM workspace_member WHERE workspace_id = $1")
+    assert SQL_DELETE_MEMBER.contains("github_user_id = $2::bigint")
+}

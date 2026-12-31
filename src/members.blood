@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.members
+
+// Pure workspace-member management policy and metadata-only DTOs (ADR-0015, ADR-0020,
+// TRD-03, TRD-08, TRD-12). No sockets, Postgres or environment reads live here: the effectful
+// HTTP handlers live in `src/http_service.blood`, the transactional store in
+// `src/members_store.blood`, the hosted page renderer in `src/console_web.blood` and the offline
+// tests in `src/members_verify.blood`.
+//
+// Security contract:
+// - Members are metadata-only: numeric `github_user_id` as an exact decimal string, validated
+//   `console_user.login`, role (`owner`/`admin`/`member`) and the membership `created_at`
+//   timestamp. No email, avatar, OAuth access token, session digest, cookie, JSONB, settings,
+//   billing id or secret field exists in any member DTO.
+// - Only a workspace owner may change a role or remove a member. The last owner of a workspace can
+//   never be demoted or removed; an owner may demote or remove themselves only while another
+//   owner remains. Promoting an admin or member to owner is allowed.
+// - `PATCH` bodies are strict JSON objects containing exactly one valid `role` string; extra,
+//   unknown, duplicate or non-string fields are rejected.
+
+pub const MEMBERS_PATTERN: str = "/api/workspaces/{id}/members"
+pub const MEMBER_PATTERN: str = "/api/workspaces/{id}/members/{github_user_id}"
+pub const MAX_MEMBER_BODY: u64 = 8192u64
+pub const ROLE_OWNER: str = "owner"
+pub const ROLE_ADMIN: str = "admin"
+pub const ROLE_MEMBER: str = "member"
+pub const LAST_OWNER_ERROR: str = "last_owner"
+
+@derive(Eq, Show, std.Json)
+pub struct MemberView {
+    pub github_user_id: str,
+    pub login: str,
+    pub role: str,
+    pub created_at: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MembersResponse {
+    pub workspace_id: str,
+    pub members: Vec<MemberView>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum MemberGate {
+    Allowed,
+    ForbiddenRole,
+    TargetNotFound,
+    LastOwner,
+    InvalidRole,
+}
+
+/// Role validation shares the canonical owner/admin/member set with `mill.auth`.
+pub fn role_valid(role: str) -> bool {
+    mill.auth.role_ok(role)
+}
+
+/// Parses a canonical positive decimal GitHub user id bounded by the bigint schema limit.
+/// Leading zeros, signs, whitespace, non-digits, zero and overflow all fail closed.
+pub fn parse_github_user_id(value: str) -> Option<u64> {
+    let n: u64 = value.len()
+    if n == 0u64 || n > 19u64 { return Option.None }
+    let first: u8 = value.byte(0u64)
+    if first < 49u8 || first > 57u8 { return Option.None }
+    for i: u64 in 1u64..n {
+        let b: u8 = value.byte(i)
+        if b < 48u8 || b > 57u8 { return Option.None }
+    }
+    let parsed: Option<u64> = try {
+        Option.Some { value: std.num.parse_u64(value.clone())? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    match parsed {
+        Option.Some { value: id } => {
+            if id > 0u64 && id <= mill.auth.MAX_USER_ID {
+                Option.Some { value: id }
+            } else {
+                Option.None
+            }
+        }
+        Option.None => Option.None,
+    }
+}
+
+pub fn github_user_id_text_ok(value: str) -> bool {
+    parse_github_user_id(value.clone()) is Option.Some
+}
+
+/// Fixed-width UTC ISO-8601 timestamp shape emitted by `to_char(... AT TIME ZONE 'UTC',
+/// 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`: `YYYY-MM-DDTHH:MM:SS.ffffffZ`.
+pub fn timestamp_ok(value: str) -> bool {
+    if value.len() != 27u64 { return false }
+    for i: u64 in 0u64..27u64 {
+        let b: u8 = value.byte(i)
+        let sep: bool = i == 4u64 || i == 7u64 || i == 10u64 || i == 13u64
+            || i == 16u64 || i == 19u64 || i == 26u64
+        if sep {
+            let expected: u8 = if i == 10u64 {
+                84u8
+            } else if i == 26u64 {
+                90u8
+            } else if i == 13u64 || i == 16u64 {
+                58u8
+            } else if i == 19u64 {
+                46u8
+            } else {
+                45u8
+            }
+            if b != expected { return false }
+        } else if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates one metadata-only member DTO row: exact decimal GitHub user id, bounded GitHub
+/// login, allowed role and fixed-width UTC membership timestamp.
+pub fn member_view_ok(view: MemberView) -> bool {
+    github_user_id_text_ok(view.github_user_id.clone())
+        && mill.auth.login_ok(view.login)
+        && role_valid(view.role)
+        && timestamp_ok(view.created_at)
+}
+
+pub fn members_response_ok(response: MembersResponse) -> bool {
+    if !mill.auth.workspace_id_ok(response.workspace_id) { return false }
+    for member in response.members {
+        if !member_view_ok(member) { return false }
+    }
+    true
+}
+
+/// Strict PATCH body parser: a JSON object with exactly one `role` field whose value is one of
+/// `owner`, `admin` or `member`. Extra, unknown, duplicate, missing, non-string, malformed or
+/// oversized bodies fail closed.
+pub fn parse_role_body(body: [u8]) -> Option<str> {
+    if body.len() == 0u64 || body.len() > MAX_MEMBER_BODY { return Option.None }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => return Option.None,
+    }
+    let root = doc.root()
+    if !root.is_object() { return Option.None }
+    let fields = root.fields()
+    let role: Option<str> = Option.None
+    let seen: bool = false
+    loop {
+        match fields.next(root) {
+            Option.Some { value: f } => {
+                let key: str = f.key_str()
+                if key != "role" { return Option.None }
+                if seen { return Option.None }
+                seen = true
+                match f.value.as_str() {
+                    Option.Some { value: text } => {
+                        if !role_valid(text.clone()) { return Option.None }
+                        role = Option.Some { value: text }
+                    }
+                    Option.None => return Option.None,
+                }
+            }
+            Option.None => break,
+        }
+    }
+    if !seen { return Option.None }
+    role
+}
+
+/// Role-change gate. The caller must be an owner; the target must be an existing member; the new
+/// role must be valid. Demoting an owner when they are the only owner is rejected (`LastOwner`);
+/// promoting an admin/member to owner is allowed, and an owner may demote themselves when another
+/// owner exists because the owner count is at least two.
+pub fn evaluate_change(
+    actor_role: str,
+    target_role: Option<str>,
+    owner_count: u64,
+    new_role: str,
+) -> MemberGate {
+    if actor_role != ROLE_OWNER { return MemberGate.ForbiddenRole }
+    let target: str = match target_role {
+        Option.Some { value: role } => {
+            if !role_valid(role.clone()) { return MemberGate.TargetNotFound }
+            role
+        }
+        Option.None => return MemberGate.TargetNotFound,
+    }
+    if !role_valid(new_role.clone()) { return MemberGate.InvalidRole }
+    if target == ROLE_OWNER && new_role != ROLE_OWNER && owner_count <= 1u64 {
+        return MemberGate.LastOwner
+    }
+    MemberGate.Allowed
+}
+
+/// Member-removal gate. Only an owner may remove an existing member; removing an owner when they
+/// are the only owner is rejected (`LastOwner`), so an owner may remove themselves only while
+/// another owner remains. Removing an admin/member is allowed.
+pub fn evaluate_remove(
+    actor_role: str,
+    target_role: Option<str>,
+    owner_count: u64,
+) -> MemberGate {
+    if actor_role != ROLE_OWNER { return MemberGate.ForbiddenRole }
+    let target: str = match target_role {
+        Option.Some { value: role } => {
+            if !role_valid(role.clone()) { return MemberGate.TargetNotFound }
+            role
+        }
+        Option.None => return MemberGate.TargetNotFound,
+    }
+    if target == ROLE_OWNER && owner_count <= 1u64 {
+        return MemberGate.LastOwner
+    }
+    MemberGate.Allowed
+}
