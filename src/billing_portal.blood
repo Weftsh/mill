@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.billing_portal
+
+// Pure Stripe Billing Portal Session policy (ADR-0017, ADR-0014, ADR-0016, TRD-11, PRD-39).
+// No sockets, Postgres or environment reads live here: the effectful HTTP handler is in
+// `src/http_service.blood`, the read-only billing-status query in `src/billing_portal_store.blood`
+// and the offline tests in `src/billing_portal_verify.blood`.
+//
+// Security contract:
+// - Opening a Billing Portal Session is owner-only for the authenticated console session; the
+//   portal itself handles payment methods, invoices, cancellation and subscription updates.
+// - `STRIPE_SECRET_KEY` and the console/API configuration are reused from the validated checkout
+//   config (`src/checkout.blood`): no duplicated Stripe config parser, secret exposure or logs.
+// - The returned `{url}` is a short-lived Stripe-hosted session URL; no card data, email,
+//   customer name, customer/subscription id, portal session id or raw Stripe response body is
+//   returned, logged or persisted.
+// - Production requires an absolute HTTPS portal URL; loopback HTTP is accepted only in explicit
+//   `WEFT_DEV_LOCAL=1` mode for local mocks.
+
+pub const PORTAL_PATH: str = "/v1/billing_portal/sessions"
+pub const RETURN_SUFFIX: str = "/billing"
+
+@derive(Eq, Show, std.Json)
+pub struct PortalSession {
+    pub url: str,
+}
+
+@derive(Eq, Show)
+pub enum PortalGate {
+    Proceed { customer_id: str },
+    ForbiddenRole,
+    NoCustomer,
+}
+
+/// Pure gate for opening a Billing Portal Session: requires the `owner` workspace role and a
+/// stored, valid `workspace_billing.stripe_customer_id`. Missing rows/customers and malformed
+/// customer ids fail closed as `NoCustomer` without revealing whether a row or id exists.
+pub fn evaluate_portal(role: str, customer_id: Option<str>) -> PortalGate {
+    if role != "owner" {
+        return PortalGate.ForbiddenRole
+    }
+    match customer_id {
+        Option.Some { value: id } => {
+            if !mill.billing.stripe_id_ok(id.clone()) {
+                return PortalGate.NoCustomer
+            }
+            PortalGate.Proceed { customer_id: id.clone() }
+        }
+        Option.None => PortalGate.NoCustomer,
+    }
+}
+
+/// Builds the Stripe `POST /v1/billing_portal/sessions` form body with only the stored customer
+/// id and the console `/billing` return URL. No card, email, PII or secret is included.
+pub fn portal_form_body(cfg: mill.checkout.CheckoutConfig, customer_id: str) -> Option<str> {
+    if !mill.billing.stripe_id_ok(customer_id.clone()) {
+        return Option.None
+    }
+    let return_url: str = "${cfg.console_url}${RETURN_SUFFIX}"
+    let out: str = ""
+    push_form_field(mut out, "customer", customer_id)
+    push_form_field(mut out, "return_url", return_url)
+    Option.Some { value: out }
+}
+
+pub fn portal_request_url(cfg: mill.checkout.CheckoutConfig) -> str {
+    "${cfg.api_base}${PORTAL_PATH}"
+}
+
+priv fn push_form_field(mut out: str, key: str, value: str) {
+    if out.len() > 0u64 { out.push("&") }
+    out.push(key)
+    out.push("=")
+    std.url.encode_form(mut out, value)
+}
+
+/// Parses the minimal metadata-only Stripe Billing Portal Session response: a JSON object with a
+/// required absolute `url` (HTTPS, or loopback HTTP only in explicit dev mode). All other Stripe
+/// fields (`id`, `customer`, `return_url`, etc.) are ignored and never returned or logged.
+pub fn parse_portal_session_response(body: [u8], dev_local: bool) -> Option<PortalSession> {
+    if body.len() == 0u64 || body.len() > mill.checkout.MAX_STRIPE_RESPONSE {
+        return Option.None
+    }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => return Option.None,
+    }
+    let root = doc.root()
+    if !root.is_object() { return Option.None }
+    let .Some { value: url_node } = root.get("url") else { return Option.None }
+    let .Some { value: url } = url_node.as_str() else { return Option.None }
+    if !mill.checkout.checkout_url_ok(url.clone(), dev_local) { return Option.None }
+    Option.Some { value: PortalSession { url: url } }
+}

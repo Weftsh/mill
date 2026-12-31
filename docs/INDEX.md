@@ -25,7 +25,7 @@ Read [`AGENTS.md`](../AGENTS.md) first. Then load only the context packet and ca
 | [`prd/06-posthog.md`](prd/06-posthog.md) | Errors, feedback, deploy watcher, scoreboard loop |
 | [`prd/07-projects-and-budgets.md`](prd/07-projects-and-budgets.md) | Workspace → project → repos, spend, budgets, reports |
 | [`prd/08-failover.md`](prd/08-failover.md) | Fallback chains, cooldowns, spillover guardrails, reporting |
-| [`prd/09-requirements.md`](prd/09-requirements.md) | Canonical requirement IDs `PRD-1`…`PRD-38` |
+| [`prd/09-requirements.md`](prd/09-requirements.md) | Canonical requirement IDs `PRD-1`…`PRD-39` |
 | [`prd/10-metrics-and-rollout.md`](prd/10-metrics-and-rollout.md) | Success metrics, operational metrics, rollout phases |
 | [`prd/11-licensing-and-risks.md`](prd/11-licensing-and-risks.md) | FSL licensing, risks, open questions |
 
@@ -67,6 +67,8 @@ Read [`AGENTS.md`](../AGENTS.md) first. Then load only the context packet and ca
 | [`adr/0013-reuse-opencode-webhook-plugins.md`](adr/0013-reuse-opencode-webhook-plugins.md) | Reuse MIT opencode-github-triggers + job hook and opencode-slack-notify; do not rebuild |
 | [`adr/0014-stripe-hosted-checkout-billing.md`](adr/0014-stripe-hosted-checkout-billing.md) | Stripe Hosted Checkout and metadata-only billing webhook |
 | [`adr/0015-github-oauth-console-login.md`](adr/0015-github-oauth-console-login.md) | Hosted GitHub OAuth console login and workspace membership |
+| [`adr/0016-stripe-checkout-session-creation.md`](adr/0016-stripe-checkout-session-creation.md) | Authenticated owner-only Stripe Checkout Session creation and metadata-only client |
+| [`adr/0017-stripe-billing-portal-and-status.md`](adr/0017-stripe-billing-portal-and-status.md) | Member-read billing status and owner-only Stripe Billing Portal sessions |
 
 ## Invariants and context packets
 

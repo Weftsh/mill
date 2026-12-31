@@ -1,8 +1,8 @@
 ---
 id: PRD-09
 status: active
-summary: Canonical requirement IDs PRD-1 to PRD-38.
-requirements: [PRD-1, PRD-2, PRD-3, PRD-4, PRD-5, PRD-6, PRD-7, PRD-8, PRD-9, PRD-10, PRD-11, PRD-12, PRD-13, PRD-14, PRD-15, PRD-16, PRD-17, PRD-18, PRD-19, PRD-20, PRD-21, PRD-22, PRD-23, PRD-24, PRD-25, PRD-26, PRD-27, PRD-28, PRD-29, PRD-30, PRD-31, PRD-32, PRD-33, PRD-34, PRD-35, PRD-36, PRD-37, PRD-38]
+summary: Canonical requirement IDs PRD-1 to PRD-39.
+requirements: [PRD-1, PRD-2, PRD-3, PRD-4, PRD-5, PRD-6, PRD-7, PRD-8, PRD-9, PRD-10, PRD-11, PRD-12, PRD-13, PRD-14, PRD-15, PRD-16, PRD-17, PRD-18, PRD-19, PRD-20, PRD-21, PRD-22, PRD-23, PRD-24, PRD-25, PRD-26, PRD-27, PRD-28, PRD-29, PRD-30, PRD-31, PRD-32, PRD-33, PRD-34, PRD-35, PRD-36, PRD-37, PRD-38, PRD-39]
 depends_on: [TRACEABILITY]
 ---
 
@@ -46,7 +46,8 @@ depends_on: [TRACEABILITY]
 | PRD-34 | Refuse to merge changes to gate files without a human approval on the current head; bot approvals never count. |
 | PRD-35 | Write all first-party logic in pinned Blood; catalogue invariants, model-check critical ones to `.Proved`, mutation-test the models, and keep non-Blood SDK bridges stateless. |
 | PRD-36 | Let owners optionally configure dedicated GitHub `REVIEW_TOKEN` and `QA_TOKEN` for Reviewer and QA tester identities via a worker-side comment/review broker (raw tokens never enter sandboxes or control plane); token identities are distinct from each other and the owner/merge account, never count as human gate-file approval, absent tokens use role app identities, invalid/expired tokens fail closed, and the owner/merge identity remains the only merger. |
-| PRD-37 | Hosted workspaces subscribe through Stripe Hosted Checkout; a signed Stripe billing webhook updates metadata-only workspace billing state with idempotent and out-of-order handling, and no card data, email/PII, raw payload or secret values are stored. |
+| PRD-37 | Hosted workspaces subscribe through Stripe Hosted Checkout with owner-only authenticated Checkout Session creation and a signed Stripe billing webhook updating metadata-only workspace billing state with idempotent and out-of-order handling; no card data, email/PII, raw payload, idempotency keys or secret values are stored. |
 | PRD-38 | Let hosted multi-tenant console users sign in only with a GitHub OAuth App using cookie sessions and workspace membership/roles for tenant-scoped console auth; GitHub login only (no consumer Claude/ChatGPT OAuth), metadata-only storage with no OAuth access-token/email/avatar/raw-cookie persistence, and fail-closed auth configuration. |
+| PRD-39 | Let workspace members read metadata-only Stripe billing status (`plan`, `billing_plan`, `status`, `server_quantity`, `current_period_end`, `cancel_at_period_end`, `has_subscription`) and let workspace owners open a CSRF-protected Stripe Customer Portal session; tenant-scoped, no Stripe customer/subscription ids or secrets in responses/logs/storage, missing customer fails closed, and Stripe configuration/upstream failures return non-leaky errors. |
 
 See [`docs/TRACEABILITY.md`](../TRACEABILITY.md) for design and invariant links.

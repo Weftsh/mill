@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.billing_portal
+
+// Offline verification for the pure Stripe Billing Portal Session policy: owner/customer gate,
+// exact form-urlencoded request fields and shared checkout config URL rules, minimal response
+// parsing and metadata-only handling. Origin/JSON Content-Type CSRF policy is tested with the
+// shared auth helpers in src/auth_verify.blood. No real Stripe key is used; live HTTP + Postgres
+// behavior is exercised by scripts/testing/postgres_billing_portal.py.
+
+priv const FIXTURE_SECRET: str = "local-stripe-secret-placeholder"
+priv const FIXTURE_BASE_PRICE: str = "price_test_hosted_base"
+priv const FIXTURE_EXTRA_PRICE: str = "price_test_hosted_extra"
+priv const FIXTURE_CONSOLE: str = "https://console.example"
+
+priv fn portal_env() -> mill.checkout.CheckoutRawEnv {
+    mill.checkout.CheckoutRawEnv {
+        secret_key: Option.Some { value: FIXTURE_SECRET },
+        base_price: Option.Some { value: FIXTURE_BASE_PRICE },
+        extra_server_price: Option.Some { value: FIXTURE_EXTRA_PRICE },
+        console_url: Option.Some { value: FIXTURE_CONSOLE },
+        api_base: Option.None,
+        dev_local: Option.None,
+    }
+}
+
+priv fn dev_portal_env() -> mill.checkout.CheckoutRawEnv {
+    mill.checkout.CheckoutRawEnv {
+        console_url: Option.Some { value: "http://127.0.0.1:8788/" },
+        api_base: Option.Some { value: "http://127.0.0.1:9999/" },
+        dev_local: Option.Some { value: "1" },
+        ..portal_env()
+    }
+}
+
+priv fn expect_cfg(move result: Result<mill.checkout.CheckoutConfig, mill.checkout.CheckoutConfigError>) -> mill.checkout.CheckoutConfig {
+    match result {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => {
+            assert false
+            mill.checkout.CheckoutConfig {
+                secret_key: "",
+                base_price: "",
+                extra_server_price: Option.None,
+                console_url: "",
+                api_base: mill.checkout.DEFAULT_API_BASE,
+                dev_local: false,
+            }
+        }
+    }
+}
+
+priv fn field(body: str, key: str) -> Option<str> {
+    let pairs: Vec<(str, str)> = http.Form.parse(body)
+    http.Form.get_cloned(pairs, key)
+}
+
+test "evaluate_portal requires owner role and a stored valid customer id" {
+    assert evaluate_portal("owner", Option.Some { value: "cus_portal_1" })
+        == PortalGate.Proceed { customer_id: "cus_portal_1" }
+    assert evaluate_portal("owner", Option.None) == PortalGate.NoCustomer
+    assert evaluate_portal("owner", Option.Some { value: "" }) == PortalGate.NoCustomer
+    assert evaluate_portal("owner", Option.Some { value: "bad customer" }) == PortalGate.NoCustomer
+    assert evaluate_portal("owner", Option.Some { value: "cus_brace_{" }) == PortalGate.NoCustomer
+    for role in ["admin", "member", "outsider", ""] {
+        assert evaluate_portal(role, Option.Some { value: "cus_portal_1" }) == PortalGate.ForbiddenRole
+        assert evaluate_portal(role, Option.None) == PortalGate.ForbiddenRole
+    }
+}
+
+test "portal form body carries only customer and console billing return URL" {
+    let cfg: mill.checkout.CheckoutConfig = expect_cfg(mill.checkout.parse_checkout_config(portal_env()))
+    assert portal_request_url(cfg.clone()) == "https://api.stripe.com/v1/billing_portal/sessions"
+    assert PORTAL_PATH == "/v1/billing_portal/sessions"
+    assert RETURN_SUFFIX == "/billing"
+
+    let .Some { value: body } = portal_form_body(cfg.clone(), "cus_portal_1") else {
+        assert false
+        return
+    }
+    assert field(body.clone(), "customer") == Option.Some { value: "cus_portal_1" }
+    assert field(body.clone(), "return_url") == Option.Some { value: "https://console.example/billing" }
+    assert http.Form.parse(body.clone()).len() == 2u64
+    assert !body.contains("email") && !body.contains("card") && !body.contains(FIXTURE_SECRET)
+    assert !body.contains("secret") && !body.contains("session")
+
+    assert portal_form_body(cfg.clone(), "").is_none()
+    assert portal_form_body(cfg.clone(), "cus with space").is_none()
+    assert portal_form_body(cfg.clone(), "cus_brace_{").is_none()
+    let long_customer: str = "cus_"
+    for _i in 0u64..126u64 { long_customer.push("a") }
+    assert portal_form_body(cfg.clone(), long_customer).is_none()
+
+    let dev: mill.checkout.CheckoutConfig = expect_cfg(mill.checkout.parse_checkout_config(dev_portal_env()))
+    assert portal_request_url(dev.clone()) == "http://127.0.0.1:9999/v1/billing_portal/sessions"
+    let .Some { value: dev_body } = portal_form_body(dev, "cus_portal_dev") else {
+        assert false
+        return
+    }
+    assert field(dev_body, "return_url") == Option.Some { value: "http://127.0.0.1:8788/billing" }
+
+    let missing_console = expect_cfg(mill.checkout.parse_checkout_config(portal_env()))
+    assert missing_console.console_url == FIXTURE_CONSOLE
+    assert mill.checkout.parse_checkout_config(mill.checkout.CheckoutRawEnv {
+        secret_key: Option.None,
+        ..portal_env()
+    }) == Result.Err { error: mill.checkout.CheckoutConfigError.MissingSecretKey }
+    assert mill.checkout.parse_checkout_config(mill.checkout.CheckoutRawEnv {
+        console_url: Option.Some { value: "http://127.0.0.1:8788" },
+        ..portal_env()
+    }) == Result.Err { error: mill.checkout.CheckoutConfigError.InvalidConsoleUrl }
+}
+
+test "portal session response parsing is metadata-only and fails closed" {
+    let good: str = "{\"id\":\"bps_test_123\",\"object\":\"billing_portal.session\",\"url\":\"https://billing.stripe.com/p/session/test_123\",\"customer\":\"cus_portal_1\",\"customer_email\":\"buyer@example.invalid\",\"client_secret\":\"bps_secret_marker\",\"card\":\"4242\"}"
+    let parsed = parse_portal_session_response(good, false)
+    match parsed {
+        Option.Some { value: session } => {
+            assert session.url == "https://billing.stripe.com/p/session/test_123"
+            let encoded: str = std.json.encode(session)
+            assert encoded == "{\"url\":\"https://billing.stripe.com/p/session/test_123\"}"
+            assert !encoded.contains("bps_test_123")
+            assert !encoded.contains("cus_portal_1")
+            assert !encoded.contains("buyer@example.invalid")
+            assert !encoded.contains("bps_secret_marker")
+            assert !encoded.contains("4242")
+        }
+        Option.None => assert false,
+    }
+    assert parse_portal_session_response("{}", false).is_none()
+    assert parse_portal_session_response("not json", false).is_none()
+    assert parse_portal_session_response("[]", false).is_none()
+    assert parse_portal_session_response("", false).is_none()
+    assert parse_portal_session_response("{\"id\":\"bps_test_123\"}", false).is_none()
+    assert parse_portal_session_response("{\"url\":123}", false).is_none()
+    assert parse_portal_session_response("{\"url\":\"/billing\"}", false).is_none()
+    assert parse_portal_session_response("{\"url\":\"javascript:alert(1)\"}", false).is_none()
+    assert parse_portal_session_response("{\"url\":\"http://billing.example.test/session\"}", false).is_none()
+    assert parse_portal_session_response("{\"url\":\"http://127.0.0.1:9999/session\"}", false).is_none()
+    assert parse_portal_session_response("{\"url\":\"http://127.0.0.1:9999/session\"}", true).is_some()
+    assert parse_portal_session_response("{\"url\":\"https://billing.stripe.com/p/session/dev\"}", true).is_some()
+    let huge: Vec<u8> = Vec.filled<u8>(mill.checkout.MAX_STRIPE_RESPONSE + 1u64, 32u8)
+    assert parse_portal_session_response(huge.view_of(), false).is_none()
+    let long_url: str = "https://billing.stripe.com/"
+    for _i in 0u64..2049u64 { long_url.push("a") }
+    let long_body: str = "{\"url\":\"${long_url}\"}"
+    assert parse_portal_session_response(long_body, false).is_none()
+}

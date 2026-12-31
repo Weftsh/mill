@@ -18,6 +18,8 @@ Pricing mirrors the Weft game plan at `weft.sh/pricing`: a small flat fee for th
 
 The control plane refuses a server registration above the plan server limit and says which limit applied. Concurrent jobs are computed on each server from its CPU, memory and disk, weighted by stage, so a Rust or Playwright run takes more room than a scoreboard run. The owner may lower the computed limit, never raise it. The formula is in `trd/07-autosizing.md`.
 
+Hosted subscription billing is managed through Stripe Hosted Checkout and the Stripe Customer Portal. Workspace members can read metadata-only plan/subscription status, and only workspace owners can open a portal session; Weft Factory never stores or displays card data, customer PII, Stripe customer/subscription ids in API responses or raw provider payloads (`ADR-0017`, `PRD-39`).
+
 ## Fair use and cost guardrails
 
 The $5 price pays for a hosted control plane whose storage is metadata only (`ADR-0001`) and whose heavy work runs on customer servers. To keep that true, the Hosted plan has internal-to-published fair-use limits that must be decided and published before launch: metadata retention, run history retention, webhook/event volume and support expectations. Until those are set, no unlimited-storage promise is made.

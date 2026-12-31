@@ -35,7 +35,7 @@ Run the local gates (Blood check/lint/test/build smoke plus rule and tooling che
 ./scripts/gates.sh
 ```
 
-CI runs the `blood`, `rules` and `postgres` jobs on every pull request and push to `main`; the repository ruleset `main-protection` requires all three checks and `scripts/agents/merge_pr.py` requires them too. The `postgres` job uses an ephemeral `postgres:16` service container with CI-only trust auth (no production secrets) and runs all six integration suites against it:
+CI runs the `blood`, `rules` and `postgres` jobs on every pull request and push to `main`; the repository ruleset `main-protection` requires all three checks and `scripts/agents/merge_pr.py` requires them too. The `postgres` job uses an ephemeral `postgres:16` service container with CI-only trust auth (no production secrets) and runs all eight integration suites against it:
 
 ```sh
 WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_schema.py
@@ -44,6 +44,8 @@ WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_h
 WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_budget_usage.py
 WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_stripe_webhook.py
 WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_auth.py
+WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_checkout.py
+WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_billing_portal.py
 ```
 
 Each script creates and drops its own temporary schema; credentials stay in the environment and output is redacted.
@@ -67,7 +69,11 @@ WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_h
 
 Hosted console auth adds GitHub OAuth App login and workspace membership routes (`GET /auth/github/login`, `GET /auth/github/callback`, `POST /auth/logout`, `GET /api/me`, `GET/POST /api/workspaces`, `GET /api/workspaces/{id}`) with env-only auth config (`GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET`, `WEFT_OAUTH_REDIRECT_URI` or `WEFT_PUBLIC_URL`, `WEFT_SESSION_SECRET`, optional `WEFT_SESSION_TTL_SECS`, `WEFT_CONSOLE_URL`, and `WEFT_DEV_LOCAL=1` only for local loopback mocks); see [`docs/adr/0015-github-oauth-console-login.md`](docs/adr/0015-github-oauth-console-login.md). Auth configuration missing/invalid fails closed on auth routes only (`503`) while existing health/job-hook/jobs/Stripe routes keep working. Production session/state cookies use `__Host-` prefixed Secure names (non-prefixed only in explicit loopback dev mode), and session-mutating endpoints (`POST /api/workspaces`, `POST /auth/logout`) require same-origin `Origin` (`403` otherwise) plus JSON `Content-Type` (`415` otherwise) for workspace creation.
 
-See [`docs/trd/03-control-plane.md`](docs/trd/03-control-plane.md) for the security boundary, routes, status mapping and pending production hardening. Protected gate files changed by the auth slice (`.github/workflows/ci.yml`, `scripts/ci/check_rules.py`) require human owner approval on the current head (`ADR-0008`/`INV-GATE-1`/`R-14`); the merge guard does not enforce that approval itself.
+Hosted Stripe Checkout Session creation adds the authenticated owner-only `POST /api/workspaces/{workspace_id}/billing/checkout` route (`src/checkout.blood`, `src/checkout_store.blood`) with env-only config (`STRIPE_SECRET_KEY`, `STRIPE_PRICE_HOSTED_BASE`, optional `STRIPE_PRICE_HOSTED_EXTRA_SERVER`, required absolute `WEFT_CONSOLE_URL`, optional `STRIPE_API_BASE`, and `WEFT_DEV_LOCAL=1` only for loopback mock Stripe HTTP); see [`docs/adr/0016-stripe-checkout-session-creation.md`](docs/adr/0016-stripe-checkout-session-creation.md). It requires a live console session via the auth session/cookie helpers (including `__Host-` Secure cookies in production), owner membership, the same same-origin Origin/JSON Content-Type CSRF policy as auth mutating routes, a hosted workspace without an active/past_due stored subscription, accepts optional `server_quantity` 2..100000 (default 2), and returns metadata-only `{id,url,expires_at}` without storing card/PII/secret data.
+
+Read-only billing status and Stripe Billing Portal sessions add member-readable `GET /api/workspaces/{workspace_id}/billing` (`{workspace_id, plan, billing_plan, status, server_quantity, current_period_end, cancel_at_period_end, has_subscription}` metadata only) and owner-only `POST /api/workspaces/{workspace_id}/billing/portal` (`{"url"}` metadata only) using the shared checkout Stripe config and auth CSRF policy (`src/billing_portal.blood`, `src/billing_portal_store.blood`); see [`docs/adr/0017-stripe-billing-portal-and-status.md`](docs/adr/0017-stripe-billing-portal-and-status.md). Missing customer/billing rows fail closed `409 {"error":"no_customer"}`; missing/invalid config fails `503 {"error":"billing_config"}`; upstream/malformed Stripe responses fail `502 {"error":"portal_failed"}` without leaking secrets or customer ids. Rate limiting, hosted plan server-limit enforcement and Stripe portal dashboard configuration remain pending.
+
+See [`docs/trd/03-control-plane.md`](docs/trd/03-control-plane.md) for the security boundary, routes, status mapping and pending production hardening. Protected gate files changed by the auth, checkout and billing portal slices (`.github/workflows/ci.yml`, `scripts/ci/check_rules.py`, `scripts/ci/test_check_rules.py`) require human owner approval on the current head (`ADR-0008`/`INV-GATE-1`/`R-14`); the merge guard does not enforce that approval itself.
 
 ## Local budget/usage persistence test
 
