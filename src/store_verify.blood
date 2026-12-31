@@ -242,6 +242,12 @@ test "outbox claim and expiry plans preserve ordering, locking and due rechecks"
     assert SQL_ADVISORY_LOCK_ORDERING.contains("pg_advisory_xact_lock")
     assert SQL_FIND_ACTIVE_LEASE.contains("(expires_at <= now())")
     assert SQL_FIND_ACTIVE_LEASE.contains("FOR UPDATE")
+    assert SQL_LOOKUP_ACTIVE_LEASE_SERVER.contains("workspace_id = $1")
+        && SQL_LOOKUP_ACTIVE_LEASE_SERVER.contains("server_id")
+        && SQL_LOOKUP_ACTIVE_LEASE_SERVER.contains("state = 'active'")
+    assert SQL_LOCK_SERVER_ROW.contains("workspace_id = $1")
+        && SQL_LOCK_SERVER_ROW.contains("id = $2")
+        && SQL_LOCK_SERVER_ROW.contains("FOR UPDATE")
     assert SQL_DUE_LEASES.contains("project_id")
     assert SQL_DUE_LEASES.contains("expires_at <= now()")
     assert SQL_JOB_STATE_ONE.contains("workspace_id = $1")
@@ -275,6 +281,8 @@ test "every tenant SQL statement is parameterized and workspace scoped" {
         SQL_MARK_LEASED,
         SQL_SELECT_JOB_STATE,
         SQL_FIND_ACTIVE_LEASE,
+        SQL_LOOKUP_ACTIVE_LEASE_SERVER,
+        SQL_LOCK_SERVER_ROW,
         SQL_MARK_RUNNING,
         SQL_RENEW_LEASE,
         SQL_RELEASE_LEASE,

@@ -35,6 +35,7 @@ REQUIRED_TABLES = {
     "project_repo",
     "repository",
     "server",
+    "server_capability",
     "server_release",
     "release",
     "job",
@@ -80,6 +81,11 @@ REQUIRED_COLUMNS = {
         "id", "workspace_id", "name", "status", "channel", "delivery_mode", "current_release_id",
         "previous_release_id", "current_version", "previous_version", "total_slots", "leased_slots",
         "reserved_slots", "last_heartbeat_at", "metadata",
+        "connect_digest", "connect_digest_issued_at", "connect_revoked_at", "connection_epoch",
+        "runtime_supported", "reported_cores", "reported_mem_gb", "reported_disk_gb",
+    },
+    "server_capability": {
+        "workspace_id", "server_id", "kind", "name", "status", "reported_at",
     },
     "release": {
         "id", "version", "channel", "manifest_sha256", "opencode_image", "worker_version",
@@ -94,7 +100,7 @@ REQUIRED_COLUMNS = {
         "head_sha", "schedule_slot", "state", "priority", "hold", "delivery_id",
         "release_version", "model", "provider", "error_class", "failover_count", "requeue_count",
         "max_tokens", "max_time_seconds", "created_at", "updated_at", "queued_at", "started_at",
-        "finished_at",
+        "finished_at", "slot_weight",
     },
     "job_attempt": {
         "id", "workspace_id", "project_id", "repo_id", "job_id", "attempt", "state",
@@ -123,6 +129,7 @@ REQUIRED_COLUMNS = {
     "lease": {
         "id", "workspace_id", "project_id", "job_id", "attempt", "server_id", "worker_id",
         "state", "acquired_at", "heartbeat_at", "expires_at", "released_at", "expired_at",
+        "slot_weight", "acked_at",
     },
     "outbox": {
         "id", "workspace_id", "project_id", "aggregate_type", "aggregate_id", "event_type",
@@ -1235,6 +1242,130 @@ INSERT INTO lease (
         return "one active lease per job; expiry check enforced"
 
     checks.record("lease uniqueness and validity constraints", lease_constraints)
+
+    def worker_runtime_constraints() -> str:
+        psql.run(
+            """
+UPDATE server
+SET connect_digest = repeat('a', 64),
+    connect_digest_issued_at = now(),
+    runtime_supported = true,
+    reported_cores = 8,
+    reported_mem_gb = 16,
+    reported_disk_gb = 80
+WHERE id = 'srv_test';
+INSERT INTO server_capability (workspace_id, server_id, kind, name, status)
+VALUES
+    ('ws_test', 'srv_test', 'provider', 'anthropic', 'ready'),
+    ('ws_test', 'srv_test', 'model', 'claude-sonnet', 'rate_limited'),
+    ('ws_test', 'srv_test', 'runtime', 'cgroup-v2', 'ready');
+"""
+        )
+        psql.run(expect_failure_block(
+            "UPDATE server SET connect_digest = repeat('A', 64) WHERE id = 'srv_test'",
+            "check_violation",
+            "uppercase connect digest accepted",
+        ))
+        psql.run(expect_failure_block(
+            "UPDATE server SET connect_digest = repeat('a', 63) WHERE id = 'srv_test'",
+            "check_violation",
+            "short connect digest accepted",
+        ))
+        psql.run(expect_failure_block(
+            "UPDATE server SET connection_epoch = -1 WHERE id = 'srv_test'",
+            "check_violation",
+            "negative connection epoch accepted",
+        ))
+        psql.run(expect_failure_block(
+            "UPDATE server SET reported_cores = -1 WHERE id = 'srv_test'",
+            "check_violation",
+            "negative reported cores accepted",
+        ))
+        psql.run(expect_failure_block(
+            "UPDATE job SET slot_weight = 0 WHERE id = 'job_2'",
+            "check_violation",
+            "zero job slot weight accepted",
+        ))
+        psql.run(expect_failure_block(
+            "UPDATE job SET slot_weight = 1025 WHERE id = 'job_2'",
+            "check_violation",
+            "oversized job slot weight accepted",
+        ))
+        psql.run(expect_failure_block(
+            "UPDATE lease SET slot_weight = 0 WHERE job_id = 'job_2' AND state = 'active'",
+            "check_violation",
+            "zero lease slot weight accepted",
+        ))
+        psql.run(expect_failure_block(
+            """
+INSERT INTO server_capability (workspace_id, server_id, kind, name, status)
+VALUES ('ws_test', 'srv_test', 'secret', 'x', 'ready')
+""",
+            "check_violation",
+            "invalid capability kind accepted",
+        ))
+        psql.run(expect_failure_block(
+            """
+INSERT INTO server_capability (workspace_id, server_id, kind, name, status)
+VALUES ('ws_test', 'srv_test', 'provider', 'bad', 'bogus')
+""",
+            "check_violation",
+            "invalid capability status accepted",
+        ))
+        psql.run(expect_failure_block(
+            """
+INSERT INTO server_capability (workspace_id, server_id, kind, name, status)
+VALUES ('ws_test', 'srv_test', 'provider', '', 'ready')
+""",
+            "check_violation",
+            "empty capability name accepted",
+        ))
+        psql.run(expect_failure_block(
+            """
+INSERT INTO server_capability (workspace_id, server_id, kind, name, status)
+VALUES ('ws_test', 'srv_test', 'provider', E'bad\nname', 'ready')
+""",
+            "check_violation",
+            "control character capability name accepted",
+        ))
+        psql.run(expect_failure_block(
+            """
+INSERT INTO server_capability (workspace_id, server_id, kind, name, status)
+VALUES ('ws_test', 'srv_test', 'provider', 'anthropic', 'ready')
+""",
+            "unique_violation",
+            "duplicate capability PK accepted",
+        ))
+        psql.run(expect_failure_block(
+            """
+INSERT INTO server_capability (workspace_id, server_id, kind, name, status)
+VALUES ('ws_other', 'srv_test', 'provider', 'cross', 'ready')
+""",
+            "foreign_key_violation",
+            "cross-tenant capability accepted",
+        ))
+        psql.run(expect_failure_block(
+            """
+UPDATE server_capability SET name = 'bad\u0001name'
+WHERE workspace_id = 'ws_test' AND server_id = 'srv_test' AND kind = 'provider' AND name = 'anthropic'
+""",
+            "check_violation",
+            "control character capability update accepted",
+        ))
+        summary = psql.scalar(
+            "SELECT "
+            "(SELECT connection_epoch FROM server WHERE id = 'srv_test') || ':' || "
+            "(SELECT runtime_supported FROM server WHERE id = 'srv_test') || ':' || "
+            "(SELECT count(*) FROM server_capability WHERE workspace_id = 'ws_test' AND server_id = 'srv_test') || ':' || "
+            "(SELECT count(*) FROM server_capability WHERE status = 'ready') || ':' || "
+            "(SELECT slot_weight FROM job WHERE id = 'job_2') || ':' || "
+            "(SELECT slot_weight FROM lease WHERE job_id = 'job_2' AND state = 'active');"
+        )
+        if summary != "0:true:3:2:1:1":
+            raise CheckFailure(f"worker runtime metadata rows wrong: {summary}")
+        return "server digest/epoch/capacity, capability PK/kind/status/name and job/lease slot weight constraints enforced"
+
+    checks.record("worker runtime metadata and capability constraints", worker_runtime_constraints)
 
     def capacity_drop() -> str:
         psql.run(
