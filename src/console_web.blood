@@ -178,6 +178,15 @@ pub fn estimated_label(estimated: bool) -> str {
     if estimated { "(est)" } else { "" }
 }
 
+/// Length-aware sizing class for stat-card numeric values so long money/token
+/// figures fit unbroken at narrow and wide widths instead of clipping.
+priv fn value_size_class(length: u64) -> str {
+    if length > 30u64 { "num-xxl" }
+    else if length > 24u64 { "num-xl" }
+    else if length > 20u64 { "num-lg" }
+    else { "num-md" }
+}
+
 fn push_two_digits(mut out: str, value: u64) {
     if value < 10u64 { out.push("0") }
     out.push("${value}")
@@ -556,15 +565,21 @@ fn usage_totals_card(title: str, totals: mill.console_read.UsageTotals) -> html.
     let raw_cost: str = display_text(totals.cost_micro_usd.clone())
     let est: str = estimated_label(totals.estimated)
     let records: u64 = totals.records
+    let records_text: str = "${records}"
+    let input_cls: str = value_size_class(input_tokens.len())
+    let cached_cls: str = value_size_class(cached_tokens.len())
+    let output_cls: str = value_size_class(output_tokens.len())
+    let cost_cls: str = value_size_class(cost.len())
+    let records_cls: str = value_size_class(records_text.len())
     html.strict"""
 <section class="totals-card">
 <h3>$clean_title</h3>
 <dl class="stats">
-<div><dt>Input tokens</dt><dd data-tokens="$raw_input"><span class="money">$input_tokens</span></dd></div>
-<div><dt>Cached tokens</dt><dd data-tokens="$raw_cached"><span class="money">$cached_tokens</span></dd></div>
-<div><dt>Output tokens</dt><dd data-tokens="$raw_output"><span class="money">$output_tokens</span></dd></div>
-<div><dt>Cost</dt><dd data-micro-usd="$raw_cost"><span class="money">$cost</span> <span class="est">$est</span></dd></div>
-<div><dt>Records</dt><dd><span class="money">$records</span></dd></div>
+<div><dt>Input tokens</dt><dd class="$input_cls" data-tokens="$raw_input"><span class="money">$input_tokens</span></dd></div>
+<div><dt>Cached tokens</dt><dd class="$cached_cls" data-tokens="$raw_cached"><span class="money">$cached_tokens</span></dd></div>
+<div><dt>Output tokens</dt><dd class="$output_cls" data-tokens="$raw_output"><span class="money">$output_tokens</span></dd></div>
+<div><dt>Cost</dt><dd class="$cost_cls" data-micro-usd="$raw_cost"><span class="money">$cost</span> <span class="est">$est</span></dd></div>
+<div><dt>Records</dt><dd class="$records_cls"><span class="money">$records</span></dd></div>
 </dl>
 </section>
 """ ?? html.Html.empty()
@@ -882,6 +897,12 @@ $reset
     let totals_raw_cost: str = display_text(usage.totals.cost_micro_usd.clone())
     let totals_est: str = estimated_label(usage.totals.estimated)
     let totals_records: u64 = usage.totals.records
+    let totals_records_text: str = "${totals_records}"
+    let totals_input_cls: str = value_size_class(totals_input.len())
+    let totals_cached_cls: str = value_size_class(totals_cached.len())
+    let totals_output_cls: str = value_size_class(totals_output.len())
+    let totals_cost_cls: str = value_size_class(totals_cost.len())
+    let totals_records_cls: str = value_size_class(totals_records_text.len())
     let rows_buf: html.Buffer = html.Buffer.new()
     let count: u64 = usage.breakdown.len()
     for i: u64 in 0u64..count {
@@ -935,11 +956,11 @@ $form
 <section class="panel usage-totals">
 <h2>Totals</h2>
 <dl class="stats">
-<div><dt>Input tokens</dt><dd data-tokens="$totals_raw_input"><span class="money">$totals_input</span></dd></div>
-<div><dt>Cached tokens</dt><dd data-tokens="$totals_raw_cached"><span class="money">$totals_cached</span></dd></div>
-<div><dt>Output tokens</dt><dd data-tokens="$totals_raw_output"><span class="money">$totals_output</span></dd></div>
-<div><dt>Cost</dt><dd data-micro-usd="$totals_raw_cost"><span class="money">$totals_cost</span> <span class="est">$totals_est</span></dd></div>
-<div><dt>Records</dt><dd><span class="money">$totals_records</span></dd></div>
+<div><dt>Input tokens</dt><dd class="$totals_input_cls" data-tokens="$totals_raw_input"><span class="money">$totals_input</span></dd></div>
+<div><dt>Cached tokens</dt><dd class="$totals_cached_cls" data-tokens="$totals_raw_cached"><span class="money">$totals_cached</span></dd></div>
+<div><dt>Output tokens</dt><dd class="$totals_output_cls" data-tokens="$totals_raw_output"><span class="money">$totals_output</span></dd></div>
+<div><dt>Cost</dt><dd class="$totals_cost_cls" data-micro-usd="$totals_raw_cost"><span class="money">$totals_cost</span> <span class="est">$totals_est</span></dd></div>
+<div><dt>Records</dt><dd class="$totals_records_cls"><span class="money">$totals_records</span></dd></div>
 </dl>
 </section>
 <section class="panel">
@@ -1348,7 +1369,7 @@ pub fn console_css_text() -> str {
     out.push(".workspace-header { display: flex; flex-direction: column; gap: 10px; }\n")
     out.push(".workspace-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; }\n")
     out.push(".workspace-name { width: 100%; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }\n")
-    out.push(".workspace-nav { display: flex; flex-direction: column; gap: 2px; margin: 0; }\n")
+    out.push(".workspace-nav { display: flex; flex-direction: column; gap: 2px; margin: 0; scroll-padding-inline: var(--s1); }\n")
     out.push(".nav-link { display: flex; align-items: center; height: 34px; padding: 0 10px; border-radius: var(--r-control); color: var(--ink); font-size: 14px; font-weight: 500; text-decoration: none; white-space: nowrap; }\n")
     out.push(".nav-link:hover { background: rgba(17, 17, 17, .045); text-decoration: none; }\n")
     out.push(".nav-link.active { background: var(--side-active); color: var(--ink); font-weight: 600; }\n")
@@ -1411,11 +1432,14 @@ pub fn console_css_text() -> str {
     out.push(".stats dd { margin: 0; color: var(--ink); font-size: clamp(24px, 2.6vw, 34px); line-height: 1.1; font-weight: 600; letter-spacing: -.7px; font-variant-numeric: tabular-nums; overflow-wrap: break-word; }\n")
     out.push(".stats .money { display: inline-block; max-width: 100%; overflow-x: auto; white-space: nowrap; vertical-align: bottom; }\n")
     out.push(".stats .est { white-space: nowrap; }\n")
-    out.push(".totals-card .stats, .usage-totals .stats { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); }\n")
+    out.push(".totals-card .stats, .usage-totals .stats { grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); }\n")
     out.push(".totals-card .stats > div, .usage-totals .stats > div { padding: var(--s4) 12px; border-radius: var(--r-card); }\n")
     out.push(".totals-card .stats dd, .usage-totals .stats dd { font-size: clamp(20px, 2vw, 24px); letter-spacing: -.4px; }\n")
     out.push(".billing-summary .stats > div { padding: var(--s4) 16px; border-radius: var(--r-card); }\n")
     out.push(".billing-summary .stats dd { font-size: 18px; line-height: 1.25; letter-spacing: -.2px; }\n")
+    out.push(".stats dd.num-lg { font-size: clamp(17px, 1.5vw, 20px); letter-spacing: -.3px; }\n")
+    out.push(".stats dd.num-xl { font-size: clamp(15px, 1.2vw, 18px); letter-spacing: -.2px; }\n")
+    out.push(".stats dd.num-xxl { font-size: clamp(11px, 1vw, 13px); letter-spacing: 0; }\n")
     out.push(".table-wrap { width: 100%; margin-bottom: var(--s5); overflow-x: auto; border: 1px solid var(--line); border-radius: var(--r-card); background: var(--surface); }\n")
     out.push(".data-table { width: 100%; border-collapse: collapse; font-size: 13px; }\n")
     out.push(".jobs-table { min-width: 1000px; }\n")
@@ -1465,6 +1489,7 @@ pub fn console_css_text() -> str {
     out.push("  .panel, .workspace-card, .sign-in-card, .error-panel, .totals-card { padding: var(--s5); }\n")
     out.push("  .site-header, .page-head { flex-wrap: wrap; }\n")
     out.push("  .stats { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: var(--s3); }\n")
+    out.push("  .totals-card .stats, .usage-totals .stats { grid-template-columns: 1fr; }\n")
     out.push("  .stats > div { padding: var(--s4); }\n")
     out.push("  .filter-form .field, #create-workspace-form .field { flex-basis: 100%; max-width: none; }\n")
     out.push("  .filter-form .button, #create-workspace-form .button { width: 100%; }\n")
@@ -1605,6 +1630,16 @@ pub fn console_js_text() -> str {
     out.push("revealActiveNav();\n")
     out.push("window.addEventListener('load', revealActiveNav);\n")
     out.push("window.addEventListener('resize', revealActiveNav);\n")
+    out.push("const nav = document.querySelector('.workspace-nav');\n")
+    out.push("if (nav) {\n")
+    out.push("  nav.addEventListener('focusin', function (event) {\n")
+    out.push("    if (nav.scrollWidth <= nav.clientWidth) { return; }\n")
+    out.push("    const target = event.target;\n")
+    out.push("    if (target && target.classList && target.classList.contains('nav-link')) {\n")
+    out.push("      target.scrollIntoView({ block: 'nearest', inline: 'nearest' });\n")
+    out.push("    }\n")
+    out.push("  });\n")
+    out.push("}\n")
     out.push("document.addEventListener('submit', function (event) {\n")
     out.push("  const form = event.target;\n")
     out.push("  if (!(form instanceof HTMLFormElement)) { return; }\n")

@@ -478,6 +478,25 @@ test "usage page shows truncation notice and empty breakdown state" {
     assert page3.contains("action=\"/w/ws_a/usage?project_id=proj_a&amp;from=2026-12-01&amp;to=2026-12-02\"")
 }
 
+test "adaptive numeric classes keep long money and token values unbroken" {
+    assert value_size_class(9u64) == "num-md"
+    assert value_size_class(17u64) == "num-md"
+    assert value_size_class(21u64) == "num-lg"
+    assert value_size_class(25u64) == "num-xl"
+    assert value_size_class(31u64) == "num-xxl"
+    let totals: mill.console_read.UsageTotals = sample_totals()
+    totals.input_tokens = "1000000000000000"
+    totals.cost_micro_usd = "1234567890000"
+    let card: str = usage_totals_card("Long values", totals).as_str().to_owned()
+    assert card.contains("<dd class=\"num-lg\" data-tokens=\"1000000000000000\"><span class=\"money\">1,000,000,000,000,000</span></dd>")
+    assert card.contains("<dd class=\"num-md\" data-micro-usd=\"1234567890000\"><span class=\"money\">$1,234,567.890000</span> <span class=\"est\">(est)</span></dd>")
+    let usage: mill.console_read.UsageResponse = sample_usage()
+    usage.totals = totals
+    let page: str = usage_page(sample_workspace(), sample_usage_query(), usage).as_str().to_owned()
+    assert page.contains("<dd class=\"num-lg\" data-tokens=\"1000000000000000\"><span class=\"money\">1,000,000,000,000,000</span></dd>")
+    assert page.contains("<dd class=\"num-md\" data-micro-usd=\"1234567890000\"><span class=\"money\">$1,234,567.890000</span> <span class=\"est\">(est)</span></dd>")
+}
+
 test "budgets page renders caps, exact micro-USD values, estimates, labels and filters" {
     let budgets: mill.console_read.BudgetsResponse = sample_budgets()
     let monthly = sample_budget()
@@ -970,6 +989,8 @@ test "console JS asset contains required fetch, redirect, error and logout glue 
     assert js.contains("nav.scrollLeft = Math.max(0, Math.min(max, target));")
     assert js.contains("window.addEventListener('resize', revealActiveNav);")
     assert js.contains("window.addEventListener('load', revealActiveNav);")
+    assert js.contains("nav.addEventListener('focusin', function (event) {")
+    assert js.contains("target.scrollIntoView({ block: 'nearest', inline: 'nearest' });")
     for forbidden in [
         "innerHTML", "outerHTML", "document.write", "eval(", "document.cookie",
         "localStorage", "console.log", "session_id", "Origin", "Cookie", "Set-Cookie",
@@ -995,6 +1016,10 @@ test "console CSS asset is a trusted static stylesheet with no external fetches"
     assert css.contains(".stats .est") && css.contains("overflow-wrap: break-word")
     assert css.contains(".panel > * + *, .main > * + *, .page > * + * { margin-top: var(--s4); }")
     assert css.contains(".project-card h2, .server-card h2, .project-card p, .server-card p, .project-card li { overflow-wrap: anywhere; }")
+    assert css.contains("minmax(310px, 1fr)")
+    assert css.contains(".totals-card .stats, .usage-totals .stats { grid-template-columns: 1fr; }")
+    assert css.contains(".stats dd.num-lg") && css.contains(".stats dd.num-xl") && css.contains(".stats dd.num-xxl")
+    assert css.contains("scroll-padding-inline: var(--s1)")
     assert css.contains("minmax(200px, 1fr)")
     assert !css.contains(".stats dd { margin: 0; color: var(--ink); font-size: clamp(24px, 2.6vw, 34px); line-height: 1.1; font-weight: 600; letter-spacing: -.7px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }")
     assert css.contains(".badge, .state")

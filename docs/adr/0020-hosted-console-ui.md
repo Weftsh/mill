@@ -114,9 +114,10 @@ decision uses the next free number, ADR-0020.
   status word, scrollable table wrappers with right-aligned tabular numbers, visible
   `:focus-visible` (inset on the narrow nav row), hover, disabled and reduced-motion states, and a
   system font stack (`Geist` and `Inter` when available; no external font/CDN fetch). Money and
-  numeric values stay unbroken at every width while long project/server metadata wraps safely;
-  the active nav item is revealed in the narrow scroll row on load/resize using small DOM/CSSOM
-  glue only. Markup keeps all existing routes, query forms, labels, numbers, dates, IDs and JS
+  numeric values stay unbroken and fully visible at every width using length-aware adaptive stat
+  sizing and 310px minimum total columns while long project/server metadata wraps safely; the
+  active and focused nav items are revealed in the narrow scroll row on load/resize/focus using
+  small DOM/CSSOM glue only. Markup keeps all existing routes, query forms, labels, numbers, dates, IDs and JS
   hooks; no inline styles/scripts/handlers are added and the CSP remains strict.
 - **Response and error policy.** HTML responses send `Content-Type: text/html; charset=utf-8`,
   `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
@@ -143,7 +144,7 @@ decision uses the next free number, ADR-0020.
 - The hosted console is a small Blood/HTML/vanilla-JS slice with no new native or Node dependency
   and no database migration. Metadata views inherit the existing API tenant, query and no-store
   guarantees.
-- Verification: pure renderer tests in `src/console_web_verify.blood` (34 tests: pages/links/
+- Verification: pure renderer tests in `src/console_web_verify.blood` (35 tests: pages/links/
   forms, owner vs admin/member billing controls, budget caps/uncapped/labels/filter/escaping,
   estimated labels, large decimal/date overflow-safe formatting, empty/error states, hostile
   metadata escaping, covered bidi/format/line-separator stripping (including U+061C,
@@ -169,10 +170,10 @@ decision uses the next free number, ADR-0020.
   route or gate/workflow/checker file is changed by the visual-polish slice, and
   `scripts/testing/postgres_console_read.py` is unchanged here (154 checks) and remains a
   protected `scripts/testing/**` path for any future edit requiring human owner approval on the
-  exact current head (`R-14`, `INV-GATE-1`). 385 Blood tests total (348 main-module including
+  exact current head (`R-14`, `INV-GATE-1`). 386 Blood tests total (349 main-module including
   server_register 4, server_register_store 2, worker 5, worker_job 4, worker_store 2,
   worker_gateway 3, worker_shim 6, worker_it 1, console_read 11, console_read_store 4 and
-  console_web 34, plus `github_app_manifest` 14 and GitHub App onboarding/credential 20; plus 27
+  console_web 35, plus `github_app_manifest` 14 and GitHub App onboarding/credential 20; plus 27
   broker and 10 console); checker 85 self-tests and merge guard 116 tests pass.
 - Pending: invite/member management UI, checkout/portal multi-step polish and rate limiting,
   logout UX polish, budget reservation detail/PostHog/needs-a-person/
