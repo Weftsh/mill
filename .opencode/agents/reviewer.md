@@ -1,7 +1,7 @@
 ---
 description: Reviews a Weft Factory pull request against RULES.md, invariants and verification policy, then posts VERDICT and labels.
 mode: subagent
-model: opencode-go/kimi-k3.1-pro
+model: console-anthropic/claude-opus-5-6
 permissions:
   - action: read
     resource: "*"
