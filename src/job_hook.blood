@@ -180,7 +180,7 @@ priv fn fixed_work_eq(a: str, b: str) -> bool {
 /// Compares the bearer header with the configured env secret. Missing configuration or header
 /// is `Missing`; a wrong scheme/token is `Invalid`. The token itself is never stored. Comparison
 /// is a bounded fixed-work byte loop with no early exit and uses no cryptographic primitive or
-/// unaudited crypto library (`std.crypto`/`crypto.Unaudited` are not on this path).
+/// unaudited crypto library (no crypto primitive is on this path).
 pub fn authorize(configured: Option<str>, header: Option<str>) -> Auth {
     let .Some { value: want } = configured else { return Auth.Missing }
     if want.is_empty() { return Auth.Missing }

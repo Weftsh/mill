@@ -5,16 +5,16 @@ namespace mill.http_service
 // metadata-only log line, response headers and JSON error/health bodies. The live socket +
 // Postgres integration is exercised by scripts/testing/postgres_http.py.
 
-test "http_service registers health, configurable hook path and jobs routes" {
+test "http_service registers health, configurable hook path, jobs and Stripe webhook routes" {
     let b: http.RouterBuilder = http.RouterBuilder.new()
     build_routes(mut b, "/api/job-hook")?
     let router: http.Router = b.compile()?
-    assert http.Router.len(router) == 3u64
+    assert http.Router.len(router) == 4u64
 
     let custom: http.RouterBuilder = http.RouterBuilder.new()
     build_routes(mut custom, "/hooks/github")?
     let custom_router: http.Router = custom.compile()?
-    assert http.Router.len(custom_router) == 3u64
+    assert http.Router.len(custom_router) == 4u64
 }
 
 test "http_service responses and logs are metadata-only" {
@@ -44,5 +44,5 @@ test "http_service responses and logs are metadata-only" {
     assert !line.contains("Authorization")
     assert !line.contains("postgres")
     assert !line.contains("token")
-    assert ROUTE_HEALTH == 0u32 && ROUTE_JOBS == 2u32
+    assert ROUTE_HEALTH == 0u32 && ROUTE_JOBS == 2u32 && ROUTE_STRIPE_WEBHOOK == 3u32
 }

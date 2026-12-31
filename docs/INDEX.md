@@ -65,6 +65,7 @@ Read [`AGENTS.md`](../AGENTS.md) first. Then load only the context packet and ca
 | [`adr/0011-environment-profiles.md`](adr/0011-environment-profiles.md) | Environment profiles for scripts and env injection |
 | [`adr/0012-repo-name-and-fsl-license.md`](adr/0012-repo-name-and-fsl-license.md) | Repo `Weftsh/mill`, license `FSL-1.1-ALv2` |
 | [`adr/0013-reuse-opencode-webhook-plugins.md`](adr/0013-reuse-opencode-webhook-plugins.md) | Reuse MIT opencode-github-triggers + job hook and opencode-slack-notify; do not rebuild |
+| [`adr/0014-stripe-hosted-checkout-billing.md`](adr/0014-stripe-hosted-checkout-billing.md) | Stripe Hosted Checkout and metadata-only billing webhook |
 
 ## Invariants and context packets
 

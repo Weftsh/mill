@@ -16,6 +16,8 @@ namespace mill.http_api
 // processes/ports until a multi-tenant credential registry exists.
 
 pub const MAX_HOOK_BODY: u64 = 65536u64
+pub const MAX_HTTP_BODY: u64 = 262144u64
+pub const STRIPE_WEBHOOK_PATH: str = "/webhooks/stripe"
 pub const DEFAULT_HOOK_PATH: str = "/api/job-hook"
 pub const DEFAULT_HTTP_PORT: u16 = 8787u16
 pub const JOBS_LIMIT: u64 = 100u64
@@ -31,6 +33,7 @@ pub struct RawEnv {
     pub database_schema: Option<str>,
     pub http_port: Option<str>,
     pub hook_path: Option<str>,
+    pub stripe_webhook_secret: Option<str>,
 }
 
 // Secret fields deliberately have no `Show` derive: logs and error paths must never format a
@@ -46,6 +49,7 @@ pub struct ServiceConfig {
     pub database_schema: Option<str>,
     pub http_port: u16,
     pub hook_path: str,
+    pub stripe_webhook_secret: Option<str>,
 }
 
 @derive(Copy, Eq, Show)
@@ -104,6 +108,21 @@ pub struct JobsResponse {
     pub jobs: Vec<JobView>,
 }
 
+@derive(Eq, Show, std.Json)
+pub struct WebhookBody {
+    pub status: str,
+}
+
+@derive(Eq, Show)
+pub enum StripeWebhookDecision {
+    ConfigMissing,
+    TooLarge,
+    Unauthorized,
+    Malformed,
+    Ignore,
+    Apply { update: mill.billing.BillingUpdate },
+}
+
 @derive(Eq, Show)
 pub enum HookDecision {
     Unauthorized,
@@ -136,7 +155,7 @@ pub fn hook_path_ok(path: str) -> bool {
     let n: u64 = path.len()
     if n == 0u64 || n > 128u64 { return false }
     if path.byte(0u64) != 47u8 { return false }
-    if path == "/" || path == "/healthz" || path == "/api/jobs" { return false }
+    if path == "/" || path == "/healthz" || path == "/api/jobs" || path == STRIPE_WEBHOOK_PATH { return false }
     for i: u64 in 0u64..n {
         let b: u8 = path.byte(i)
         let ok: bool = (b >= 48u8 && b <= 57u8)
@@ -166,8 +185,9 @@ priv fn parse_database_url(url: str) -> Option<pg.Config> {
     parsed
 }
 
-/// Local-only service guard: the runnable entrypoint provides test-only plaintext
-/// `crypto.Unaudited`/`tls.Disabled`, so only loopback database hosts are accepted. Query-string
+/// Local-only service guard: the runnable entrypoint uses test-only plaintext `tls.Disabled`
+/// for a loopback Postgres connection (Stripe HMAC uses audited `crypto.awslc`), so only
+/// loopback database hosts are accepted. Query-string
 /// connection overrides (for example `host=`) are rejected by `pg.Config.from_url`.
 pub fn loopback_db_host(host: str) -> bool {
     host == "localhost" || host == "127.0.0.1" || host == "::1"
@@ -267,6 +287,7 @@ pub fn parse_config(move env: RawEnv) -> Result<ServiceConfig, ConfigError> {
         database_schema: database_schema,
         http_port: http_port,
         hook_path: hook_path,
+        stripe_webhook_secret: normalize_token(env.stripe_webhook_secret),
     } }
 }
 
@@ -358,6 +379,40 @@ pub fn evaluate_hook(cfg: ServiceConfig, header: Option<str>, body: [u8]) -> Hoo
         head_sha: head_sha,
         schedule_slot: Option.None,
     } }
+}
+
+/// Stripe webhook policy: missing config fails closed, body cap is enforced, the signature is
+/// verified over the exact raw body before JSON parsing/DB access, and only valid known events
+/// become billing updates. Unknown events return Ignore so the route responds 200 with no
+/// mutation. Secrets, headers and payloads are never echoed or logged.
+pub fn evaluate_stripe_webhook(
+    secret: Option<str>,
+    header: Option<str>,
+    body: [u8],
+    now_secs: u64,
+) -> StripeWebhookDecision needs { crypto.Crypto } {
+    match mill.billing.verify_signature(secret, header, body, now_secs) {
+        mill.billing.VerifyOutcome.ConfigMissing => StripeWebhookDecision.ConfigMissing,
+        mill.billing.VerifyOutcome.TooLarge => StripeWebhookDecision.TooLarge,
+        mill.billing.VerifyOutcome.MissingSignature
+        | mill.billing.VerifyOutcome.InvalidSignature
+        | mill.billing.VerifyOutcome.StaleTimestamp => StripeWebhookDecision.Unauthorized,
+        mill.billing.VerifyOutcome.Verified => {
+            match mill.billing.normalize_event(body) {
+                Result.Ok { value: mill.billing.WebhookDecision.Ignored { event_id: _, event_type: _ } } => {
+                    StripeWebhookDecision.Ignore
+                }
+                Result.Ok { value: mill.billing.WebhookDecision.Apply { update } } => {
+                    StripeWebhookDecision.Apply { update: update }
+                }
+                Result.Err { error: _ } => StripeWebhookDecision.Malformed,
+            }
+        }
+    }
+}
+
+pub fn stripe_webhook_body(status: str) -> WebhookBody {
+    WebhookBody { status: status.clone() }
 }
 
 pub fn reply_for_accept(result: mill.store.AcceptResult) -> Result<HookReply, u16> {

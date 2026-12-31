@@ -3,20 +3,23 @@ namespace mill.http_service
 
 // Minimal control-plane HTTP service slice (docs/trd/03-control-plane.md, INV-JOB-4).
 //
-// Local/dev entrypoint: binds 127.0.0.1 only (`http.listen`), serves HTTP over plaintext
-// loopback, and uses the same test-only `crypto.Unaudited`/`tls.Disabled` layers as the local
-// Postgres integration harness only for a plaintext loopback Postgres connection (config and
-// handlers reject non-loopback database hosts before connecting). Production must terminate TLS
-// at Caddy/nginx/Cloudflare (R-13) and connect to Postgres through audited crypto/TLS layers or
-// a TLS proxy; no hand-written crypto/TLS lives here.
+// Local/dev entrypoint: binds 127.0.0.1 only (`http.listen`) and serves HTTP over plaintext
+// loopback. Stripe webhook HMAC verification uses the audited AWS-LC backend through
+// `provide { crypto.awslc.Sys, crypto.awslc.Live }`. Test-only `tls.Disabled` remains only for
+// the plaintext loopback Postgres connection (config and handlers reject non-loopback database
+// hosts before connecting). Production must terminate HTTPS at Caddy/nginx/Cloudflare (R-13)
+// and connect to Postgres through audited TLS layers or a TLS proxy; no hand-written crypto/TLS
+// lives here.
 //
 // The service is bound to exactly one configured (workspace, project, repo) context from env,
 // authenticated with one bearer secret (`FACTORY_HOOK_TOKEN`). It never guesses a context from
-// the payload or headers and never logs tokens, DB URLs, request bodies or headers.
+// the payload or headers and never logs tokens, DB URLs, request bodies or headers. Stripe
+// billing webhooks use a separate env secret (`STRIPE_WEBHOOK_SECRET`) and metadata-only path.
 
 pub const ROUTE_HEALTH: u32 = 0u32
 pub const ROUTE_JOB_HOOK: u32 = 1u32
 pub const ROUTE_JOBS: u32 = 2u32
+pub const ROUTE_STRIPE_WEBHOOK: u32 = 3u32
 
 /// Single metadata-only log line shape: no token, URL, headers, body or payload fields.
 pub fn log_line(route: u32, status: u16) -> str {
@@ -43,8 +46,11 @@ pub fn error_response(status: u16) -> http.Response {
 
 pub fn build_routes(mut b: http.RouterBuilder, hook_path: str) fails { http.RouteConflict } {
     b.add(http.Method.Get, "/healthz", ROUTE_HEALTH)?
-    b.add(http.Method.Post, hook_path, ROUTE_JOB_HOOK)?
+    b.add(http.Method.Post, hook_path, ROUTE_JOB_HOOK, http.RoutePolicy {
+        max_body: Option.Some { value: mill.http_api.MAX_HOOK_BODY },
+    })?
     b.add(http.Method.Get, "/api/jobs", ROUTE_JOBS)?
+    b.add(http.Method.Post, mill.http_api.STRIPE_WEBHOOK_PATH, ROUTE_STRIPE_WEBHOOK)?
 }
 
 priv fn execute_trigger(cfg: mill.http_api.ServiceConfig, trigger: mill.store.TriggerRequest) -> http.Response needs {
@@ -133,6 +139,70 @@ priv fn handle_jobs(cfg: mill.http_api.ServiceConfig, req: http.Request) -> http
     }
 }
 
+priv fn execute_billing_update(
+    cfg: mill.http_api.ServiceConfig,
+    update: mill.billing.BillingUpdate,
+) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) {
+        return error_response(503u16)
+    }
+    let outcome: Option<mill.billing_store.BillingOutcome> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let result: mill.billing_store.BillingOutcome =
+            mill.billing_store.apply_webhook_event(mut conn, update)?
+        Option.Some { value: result }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    match outcome {
+        Option.Some { value: result } => json_response(
+            200u16,
+            mill.http_api.stripe_webhook_body(mill.billing_store.outcome_name(result)),
+        ),
+        Option.None => error_response(503u16),
+    }
+}
+
+priv fn handle_stripe_webhook(
+    cfg: mill.http_api.ServiceConfig,
+    req: http.Request,
+) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let wall_ns: i64 = std.sys.Clock.wall().ns
+    let now_secs: u64 = if wall_ns <= 0i64 { 0u64 } else {
+        wall_ns.to_u64() / 1_000_000_000u64
+    }
+    let decision: mill.http_api.StripeWebhookDecision = mill.http_api.evaluate_stripe_webhook(
+        cfg.stripe_webhook_secret,
+        req.header("Stripe-Signature"),
+        req.body_bytes(),
+        now_secs,
+    )
+    match decision {
+        mill.http_api.StripeWebhookDecision.ConfigMissing => error_response(503u16),
+        mill.http_api.StripeWebhookDecision.TooLarge => error_response(413u16),
+        mill.http_api.StripeWebhookDecision.Unauthorized => error_response(401u16),
+        mill.http_api.StripeWebhookDecision.Malformed => error_response(400u16),
+        mill.http_api.StripeWebhookDecision.Ignore => json_response(
+            200u16,
+            mill.http_api.stripe_webhook_body("ignored"),
+        ),
+        mill.http_api.StripeWebhookDecision.Apply { update } => execute_billing_update(cfg, update),
+    }
+}
+
 layer ControlPlaneApp(move cfg: mill.http_api.ServiceConfig): http.App needs {
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
     std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls,
@@ -150,6 +220,7 @@ layer ControlPlaneApp(move cfg: mill.http_api.ServiceConfig): http.App needs {
             ROUTE_HEALTH => health_response(),
             ROUTE_JOB_HOOK => handle_hook(cfg, req),
             ROUTE_JOBS => handle_jobs(cfg, req),
+            ROUTE_STRIPE_WEBHOOK => handle_stripe_webhook(cfg, req),
             _ => error_response(404u16),
         }
         std.sys.Stdio.eprintln(log_line(route, response.status))
@@ -166,7 +237,7 @@ priv fn run_server(cfg: mill.http_api.ServiceConfig) -> u8 needs {
         let signals = std.sys.Signals.open([.Int, .Term])?
         defer signals.close() ?? ()
         let options = http.ServeOptions {
-            config: http.Config { max_body: mill.http_api.MAX_HOOK_BODY },
+            config: http.Config { max_body: mill.http_api.MAX_HTTP_BODY },
         }
         http.serve_on_signals(listener, signals, options, { _ms: u64 => http.TickAction.Continue })?
         0u8
@@ -196,6 +267,7 @@ pub fn main() -> u8 needs {
         database_schema: std.sys.Env.var("WEFT_DATABASE_SCHEMA"),
         http_port: std.sys.Env.var("WEFT_HTTP_PORT"),
         hook_path: std.sys.Env.var("WEFT_HOOK_PATH"),
+        stripe_webhook_secret: std.sys.Env.var("STRIPE_WEBHOOK_SECRET"),
     }
     let cfg: mill.http_api.ServiceConfig = match mill.http_api.parse_config(raw) {
         Result.Ok { value } => value,
@@ -206,7 +278,7 @@ pub fn main() -> u8 needs {
     }
     std.sys.Stdio.eprintln("weft-http listening on http://127.0.0.1:${cfg.http_port} hook=${cfg.hook_path}")
     let server_cfg: mill.http_api.ServiceConfig = cfg.clone()
-    provide { crypto.Unaudited, tls.Disabled, ControlPlaneApp(cfg) } {
+    provide { crypto.awslc.Sys, crypto.awslc.Live, tls.Disabled, ControlPlaneApp(cfg) } {
         run_server(server_cfg)
     }
 }

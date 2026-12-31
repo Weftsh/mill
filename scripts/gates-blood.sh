@@ -19,6 +19,7 @@ case "$actual" in
         ;;
 esac
 
+blood pkg fetch
 blood check
 blood lint
 blood test --frozen

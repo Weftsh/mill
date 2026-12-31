@@ -959,7 +959,9 @@ pub fn main() -> u8 needs {
     let scenario: str = std.sys.Env.var("WEFT_LEDGER_SCENARIO") ?? "full"
     match (url, schema) {
         (Option.Some { value: db_url }, Option.Some { value: schema_name }) => {
-            provide { crypto.Unaudited, tls.Disabled } {
+            // Test-only local integration driver: audited crypto.awslc + plaintext loopback
+            // Postgres transport (tls.Disabled).
+            provide { crypto.awslc.Sys, crypto.awslc.Live, tls.Disabled } {
                 run(db_url, schema_name, scenario)
             }
         }
