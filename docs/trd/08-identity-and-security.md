@@ -26,24 +26,34 @@ Hosted uses five Weft-published role apps; self-host operators register their ow
 
 ### Self-host manifest, provisioning conversion and label-mapping helpers
 
-- **Pure offline helpers (`ADR-0022`).** `src/github_app_manifest.blood` (12 offline tests in
+- **Pure offline helpers (`ADR-0022`).** `src/github_app_manifest.blood` (14 offline tests in
   `src/github_app_manifest_verify.blood`) is independent of the control plane, HTTP, Postgres,
   environment and network. It generates deterministic metadata-only GitHub App manifest JSON for
   the five roles (`weft-factory-build`, `weft-factory-qa`, `weft-factory-review`,
-  `weft-factory-merge`, `weft-factory-ops`) using the exact ADR-0019 least-privilege permission
-  matrix; `hook_attributes.active` is always `false`, optional hook URL only (never a webhook
-  secret), `public:false`, `request_oauth_on_install:false`; URLs are bounded HTTPS with loopback
-  HTTP only for redirect/callback/setup/hook under an explicit dev flag (homepage always HTTPS).
-  Conservative minimal `default_events` are an explicit pending-live-wiring assumption. Inputs
-  containing PEM/JWT/token/live-key shapes are rejected with fixed error labels.
+  `weft-factory-merge`, `weft-factory-ops`) using the pending onboarding-registry
+  least-privilege permission matrix (that registry is on the unmerged onboarding branch, not
+  `main`). App names are bounded to GitHub's 1..34 character limit; descriptions are 1..256
+  printable ASCII with full JSON C0 escaping. Follows GitHub's manifest schema: no
+  `hook_attributes` or `default_events` when no hook URL is configured; when a hook URL is
+  provided, `hook_attributes:{"url":"...","active":false}` and conservative minimal per-role
+  `default_events` are emitted (never a webhook secret); `public:false` and
+  `request_oauth_on_install:false` always apply. URLs are bounded HTTPS with strict host-label
+  validation; loopback HTTP is allowed only for redirect/callback/setup/hook under an explicit
+  dev flag (homepage always HTTPS). The secret-shape filter rejects realistic PEM/JWT-dot/
+  GitHub/Stripe/Anthropic/AWS/Slack token shapes with token boundaries and minimum lengths while
+  accepting innocent names such as `network_test_suite`, `task_test_runner`, `slovakia`,
+  `keyjs-lib`, `highs_and_lows`, `monkeyjump` and `nakia`.
 - **Manifest conversion runs outside the control plane.** GitHub's manifest code exchange returns
   a private key and webhook secret that must go directly to KMS/worker secret storage, never to
   this helper or control plane. `convert_provisioning` accepts only metadata (role, app id, slug,
-  owner/repo) and strict `kms://...` / `secret-ref://...` reference names (grammar compatible with
-  the credential boundary), producing metadata-only role-app row inputs (`github_role_app`:
-  `self_host`, `not_installed`, refs only) and owner/repo lineage. It rejects raw secret shapes and
-  has no field for private keys, client secrets, webhook secret values or tokens. Remote manifest
-  code exchange, live GitHub API validation and control-plane routes remain pending.
+  owner/repo) and strict `kms://...` / `secret-ref://...` reference names (bounded 256 bytes,
+  body `[A-Za-z0-9._/-]`, no leading/trailing `.`/`/`, `//`, `..`, `/./`, whitespace, controls,
+  non-ASCII, PEM/JWT or token/secret-shaped prefixes including `whsec_`, `sk-ant-`, live/test
+  keys and `ghp_`), producing metadata-only role-app row inputs (`github_role_app`: `self_host`,
+  `not_installed`, refs only) and owner/repo lineage. It has no field for private keys, client
+  secrets, webhook secret values or tokens. The shape/name check is defense in depth, not proof
+  that an arbitrary name cannot contain a secret. Remote manifest code exchange, live GitHub API
+  validation and control-plane routes remain pending.
 - **Role bot identity and label/trigger metadata.** `RoleBotIdentity` requires non-human
   `<slug>[bot]` logins with five distinct roles, slugs, logins and account IDs. Canonical labels
   and stage-start trigger labels come from PRD-05/06/09; `role_trigger_labels`/`validate_trigger`
@@ -82,6 +92,10 @@ Protected paths: `.github/workflows/**`, `.github/actions/**`, `.github/CODEOWNE
 - Approval means a GitHub review/approval from a non-bot human identity with write access, on the current head. Bot approvals, including Weft agents, configured `REVIEW_TOKEN`/`QA_TOKEN` automation identities and the owner's automations, never count. New commits dismiss approval.
 - The rule is enforced by `merge.py`, not only by the check script. A PR that tries to weaken the rule is itself a gate-file change. The current local merge guard (`scripts/agents/merge_pr.py`) does not yet enforce gate-file owner approval; protected gate-file changes (including `.github/workflows/ci.yml` and `scripts/ci/check_rules.py`) are held for human owner approval on the current head under `ADR-0008`/`INV-GATE-1`/`R-14` until enforcement lands in a separate rule PR.
 - Environment profile files are additionally covered by `ADR-0011`: unapproved PR-head scripts never receive repo secrets.
+
+## Worker runtime connection credentials
+
+- Worker connection credentials travel only in the outbound `Authorization: Bearer <credential>` header alongside `X-Weft-Server-Id`; the gateway authenticates in `check_head` before the WebSocket upgrade (missing/malformed 401, unknown/revoked/wrong generic 403 with no enumeration oracle, store failure 503). Postgres `server.connect_digest` stores only the 64-lowercase-hex `HMAC-SHA256(WEFT_WORKER_AUTH_SECRET, "weft-worker-connect-v1:"+server_id+":"+raw_credential)` computed through pinned `crypto.hmac.sha256` over root-wired audited `crypto.awslc`, compared with fixed-work `digest_eq`; raw credentials, authorization headers, frame bodies and transcripts are never stored or logged. `WEFT_WORKER_AUTH_SECRET` (>=32 bytes) fails closed at gateway startup when missing/invalid; the shim accepts `WEFT_WORKER_CREDENTIAL` or a bounded regular `WEFT_WORKER_CREDENTIAL_FILE` and never logs it. Production workers require `wss://` (plaintext `ws://` loopback only with explicit `WEFT_DEV_LOCAL=1`); local gateway is plaintext loopback with TLS terminated at Caddy/nginx/Cloudflare or audited `tls.awslc` wired at the root, no `tls.Disabled` or `Unauthorized` (see `ADR-0018`, `INV-SEC-6`). Admin digest seed/revoke helpers exist for integration; no unauthenticated enrollment route is exposed.
 
 ## Secrets and logs
 

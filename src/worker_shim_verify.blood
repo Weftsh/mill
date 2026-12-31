@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.worker_shim
+
+// Offline verification for the worker shim pure protocol handler, runtime stub boundary and
+// reconnect/suspend logic. Live WebSocket/Postgres behavior is exercised by
+// scripts/testing/postgres_worker.py.
+
+priv fn sample_grant() -> mill.worker.LeaseGranted {
+    mill.worker.LeaseGranted {
+        v: 1u64, r#type: "lease_granted", job_id: "job_1", attempt: 1u64,
+        slot_weight: 1u64, lease_seconds: 90u64, stage: "build", repo_id: "repo_1",
+        kind: "issue", number: Option.Some { value: 1u64 },
+        model: Option.Some { value: "stub-model" },
+        provider: Option.Some { value: "stub-provider" },
+    }
+}
+
+test "client lease phases require ack before prepare and prepare before start" {
+    let state: ClientState = client_new("worker-1")
+    assert client_active_count(state.clone()) == 0u64
+    assert client_grant(mut state, sample_grant(), 10u64)
+    assert !client_grant(mut state, sample_grant(), 10u64)
+    assert client_active_count(state.clone()) == 1u64
+    // No prepare/start before ack.
+    assert client_on_prepared(mut state, "job_1", 1u64) == false
+    assert client_on_started(mut state, "job_1", 1u64, 11u64) is Option.None
+    let ack_work: Option<WorkItem> = client_on_acked(mut state, "job_1", 1u64, 11u64)
+    assert ack_work is Option.Some { .. }
+    // Start before prepare is refused.
+    assert client_on_started(mut state, "job_1", 1u64, 12u64) is Option.None
+    assert client_on_prepared(mut state, "job_1", 1u64)
+    assert !client_on_prepared(mut state, "job_1", 1u64)
+    let started: Option<WorkItem> = client_on_started(mut state, "job_1", 1u64, 12u64)
+    assert started is Option.Some { .. }
+    assert client_started_elapsed(state.clone(), "job_1", 1u64, 20u64) == Option.Some { value: 8u64 }
+
+    // Renewal extends the deadline; lost removes and returns work.
+    let refreshed: Vec<WorkItem> = client_apply_renewed(
+        mut state,
+        [mill.worker.ActiveLeaseRef { job_id: "job_1", attempt: 1u64 }].to_vec(),
+        Vec.new<mill.worker.ActiveLeaseRef>(), 30u64, 90u64)
+    assert refreshed.len() == 0u64
+    assert client_expired(mut state, 100u64).len() == 0u64
+    // Local deadline self-fence at +120.
+    let expired: Vec<WorkItem> = client_expired(mut state, 121u64)
+    assert expired.len() == 1u64 && expired[0].job_id == "job_1"
+    assert client_active_count(state) == 0u64
+
+    // Lost path.
+    let s2: ClientState = client_new("worker-1")
+    assert client_grant(mut s2, sample_grant(), 1u64)
+    match client_on_lost(mut s2, "job_1", 1u64) {
+        Option.Some { value: item } => assert item.job_id == "job_1",
+        Option.None => assert false,
+    }
+    assert client_on_lost(mut s2, "job_1", 1u64) is Option.None
+}
+
+test "reconnect hello reports active leases and validates resumed/lost leases" {
+    let state: ClientState = client_new("worker-1")
+    assert client_grant(mut state, sample_grant(), 10u64)
+    assert client_on_acked(mut state, "job_1", 1u64, 11u64) is Option.Some { .. }
+    // Suspend on disconnect and abort runtime work.
+    let aborted: Vec<WorkItem> = client_suspend_all(mut state)
+    assert aborted.len() == 1u64
+    let refs: Vec<mill.worker.ActiveLeaseRef> = client_hello_refs(state.clone())
+    assert refs.len() == 1u64 && refs[0].job_id == "job_1"
+    // Server resumes the lease.
+    let ack: mill.worker.HelloAck = mill.worker.HelloAck {
+        v: 1u64, r#type: "hello_ack", connection_epoch: 5u64, server_status: "ready",
+        resumed: [mill.worker.ResumedLease { job_id: "job_1", attempt: 1u64, acked: true, job_state: "leased" }].to_vec(),
+        lost: Vec.new<mill.worker.ActiveLeaseRef>(),
+    }
+    let res: ConnResumeResult = client_apply_hello_ack(mut state, ack, 20u64)
+    assert res.resumed.len() == 1u64 && res.lost.len() == 0u64
+    assert state.hello_acked && state.connection_epoch == 5u64
+    // A resumed lease must not prepare before the server lease_acked reply; after the reply it
+    // returns the work item, prepares once and can be started (leased-job path).
+    assert !client_resume_running(state.clone(), "job_1", 1u64)
+    assert client_on_prepared(mut state, "job_1", 1u64) == false
+    let resumed_item: Option<WorkItem> = client_on_acked(mut state, "job_1", 1u64, 20u64)
+    assert resumed_item is Option.Some { .. }
+    assert client_on_prepared(mut state, "job_1", 1u64)
+    assert client_on_started(mut state, "job_1", 1u64, 21u64) is Option.Some { .. }
+    // Server does not resume: lease is lost.
+    let state2: ClientState = client_new("worker-1")
+    assert client_grant(mut state2, sample_grant(), 1u64)
+    let _ = client_suspend_all(mut state2)
+    let ack2: mill.worker.HelloAck = mill.worker.HelloAck {
+        v: 1u64, r#type: "hello_ack", connection_epoch: 6u64, server_status: "ready",
+        resumed: Vec.new<mill.worker.ResumedLease>(), lost: refs.clone(),
+    }
+    let res2: ConnResumeResult = client_apply_hello_ack(mut state2, ack2, 30u64)
+    assert res2.lost.len() == 1u64 && res2.resumed.len() == 0u64
+    assert client_active_count(state2) == 0u64
+}
+
+test "spy runtime enforces prepare before start and records metadata events only" {
+    let rt: SpyRuntime = spy_runtime_new(true)
+    assert rt.supported()
+    assert rt.runtime_supported
+    let item: WorkItem = WorkItem {
+        job_id: "job_1", attempt: 1u64, repo_id: "repo_1", stage: "build",
+        kind: "issue", number: Option.Some { value: 1u64 },
+        model: Option.Some { value: "stub-model" },
+        provider: Option.Some { value: "stub-provider" }, slot_weight: 1u64,
+    }
+    // Start before prepare is refused.
+    assert !rt.start(item.clone())
+    assert rt.prepare(item.clone())
+    assert rt.start(item.clone())
+    assert rt.events.len() == 3u64
+    assert rt.events[0] == "start:job_1:1"
+    assert rt.events[1] == "prepare:job_1:1"
+    assert rt.events[2] == "start:job_1:1"
+    rt.cancel(item.clone())
+    assert rt.events[3] == "cancel:job_1:1"
+    // take_completion requires prepared and elapsed >= complete_after_secs.
+    assert rt.take_completion(item.clone(), 0u64) is Option.Some { .. }
+    rt.complete_after_secs = 5u64
+    assert rt.take_completion(item.clone(), 4u64) is Option.None
+    assert rt.take_completion(item.clone(), 5u64) is Option.Some { .. }
+    // Unsupported host advertises false and leases nothing.
+    let unsupported: SpyRuntime = spy_runtime_new(false)
+    assert !unsupported.supported()
+    // Failure switch makes prepare fail.
+    let failing: SpyRuntime = spy_runtime_new(true)
+    failing.fail_prepare = true
+    assert !failing.prepare(item)
+}
+
+test "server messages parse strictly and metadata-only shim logs omit secrets" {
+    let ack: mill.worker.LeaseAcked = mill.worker.lease_acked("job_1", 2u64)
+    let text: str = std.json.encode(ack)
+    match parse_server_message(text) {
+        Option.Some { value: ServerMessage.LeaseAcked { ack: parsed } } => {
+            assert parsed.job_id == "job_1" && parsed.attempt == 2u64
+        }
+        _ => assert false,
+    }
+    let err_text: str = std.json.encode(mill.worker.error_frame("stale_epoch"))
+    match parse_server_message(err_text) {
+        Option.Some { value: ServerMessage.ServerError { error } } => assert error.code == "stale_epoch",
+        _ => assert false,
+    }
+    assert parse_server_message("not json") is Option.None
+    assert parse_server_message("{\"v\":2,\"type\":\"lease_acked\"}") is Option.None
+    assert parse_server_message("{\"v\":1,\"type\":\"unknown\"}") is Option.None
+    let line: str = shim_log("connect", "ok")
+    assert line == "weft-worker-shim event=connect result=ok"
+    assert !line.contains("Bearer") && !line.contains("credential")
+}
+
+test "resumed already-running lease restarts locally after lease_acked without a new lease_start" {
+    let state: ClientState = client_new("worker-1")
+    assert client_grant(mut state, sample_grant(), 10u64)
+    assert client_on_acked(mut state, "job_1", 1u64, 11u64) is Option.Some { .. }
+    assert client_on_prepared(mut state, "job_1", 1u64)
+    assert client_on_started(mut state, "job_1", 1u64, 12u64) is Option.Some { .. }
+    let aborted: Vec<WorkItem> = client_suspend_all(mut state)
+    assert aborted.len() == 1u64
+    let ack: mill.worker.HelloAck = mill.worker.HelloAck {
+        v: 1u64, r#type: "hello_ack", connection_epoch: 7u64, server_status: "ready",
+        resumed: [mill.worker.ResumedLease { job_id: "job_1", attempt: 1u64, acked: true, job_state: "running" }].to_vec(),
+        lost: Vec.new<mill.worker.ActiveLeaseRef>(),
+    }
+    let res: ConnResumeResult = client_apply_hello_ack(mut state, ack, 30u64)
+    assert res.resumed.len() == 1u64 && res.lost.len() == 0u64
+    assert client_resume_running(state.clone(), "job_1", 1u64)
+    // Resumed lease is pending ack: server lease_acked reply returns the item; prepare once,
+    // then the caller marks it Started locally (skipping lease_start for an already-running job).
+    let item: Option<WorkItem> = client_on_acked(mut state, "job_1", 1u64, 31u64)
+    assert item is Option.Some { .. }
+    assert client_on_prepared(mut state, "job_1", 1u64)
+    assert client_resume_running(state.clone(), "job_1", 1u64)
+    let started: Option<WorkItem> = client_on_started(mut state, "job_1", 1u64, 32u64)
+    assert started is Option.Some { .. }
+    assert client_resume_running(state.clone(), "job_1", 1u64)
+    // Duplicate lease_acked after Started is ignored (no duplicate prepare/start).
+    assert client_on_acked(mut state, "job_1", 1u64, 33u64) is Option.None
+    // A second drop before lease_acked must not clear the running flag.
+    let aborted2: Vec<WorkItem> = client_suspend_all(mut state)
+    assert aborted2.len() == 1u64
+    assert client_resume_running(state.clone(), "job_1", 1u64)
+    let ack2: mill.worker.HelloAck = mill.worker.HelloAck {
+        v: 1u64, r#type: "hello_ack", connection_epoch: 8u64, server_status: "ready",
+        resumed: [mill.worker.ResumedLease { job_id: "job_1", attempt: 1u64, acked: true, job_state: "running" }].to_vec(),
+        lost: Vec.new<mill.worker.ActiveLeaseRef>(),
+    }
+    let res2: ConnResumeResult = client_apply_hello_ack(mut state, ack2, 40u64)
+    assert res2.resumed.len() == 1u64 && client_resume_running(state.clone(), "job_1", 1u64)
+    assert client_on_acked(mut state, "job_1", 1u64, 41u64) is Option.Some { .. }
+    assert client_on_prepared(mut state, "job_1", 1u64)
+    assert client_on_started(mut state, "job_1", 1u64, 42u64) is Option.Some { .. }
+    // Clear-all helper removes remaining leases.
+    let cleared: Vec<WorkItem> = client_clear_all(mut state)
+    assert cleared.len() == 1u64 && client_active_count(state.clone()) == 0u64
+    // Local log shape is metadata-only.
+    let line: str = shim_runtime_log("runtime_prepare", "job_1", "ok")
+    assert line == "weft-worker-shim event=runtime_prepare job=job_1 result=ok"
+    assert !line.contains("Bearer")
+}
+
+test "pending completion survives store_unavailable reconnect and retries idempotently" {
+    let state: ClientState = client_new("worker-1")
+    assert client_grant(mut state, sample_grant(), 10u64)
+    assert client_on_acked(mut state, "job_1", 1u64, 11u64) is Option.Some { .. }
+    assert client_on_prepared(mut state, "job_1", 1u64)
+    assert client_on_started(mut state, "job_1", 1u64, 12u64) is Option.Some { .. }
+    let done: Completion = Completion { outcome: "succeeded", error_class: "" }
+    assert client_on_completing(mut state, "job_1", 1u64, done.clone())
+    assert !client_on_completing(mut state, "job_1", 1u64, done.clone())
+    assert client_completion_pending(state.clone(), "job_1", 1u64) is Option.Some { .. }
+    // Completing never re-polls or re-prepares; only the stored completion is retried.
+    assert client_on_acked(mut state, "job_1", 1u64, 13u64) is Option.None
+    assert !client_on_prepared(mut state, "job_1", 1u64)
+    // store_unavailable/disconnect suspends but preserves the pending outcome and running flag.
+    let aborted: Vec<WorkItem> = client_suspend_all(mut state)
+    assert aborted.len() == 1u64
+    assert client_resume_running(state.clone(), "job_1", 1u64)
+    assert client_completion_pending(state.clone(), "job_1", 1u64) is Option.Some { .. }
+    let ack: mill.worker.HelloAck = mill.worker.HelloAck {
+        v: 1u64, r#type: "hello_ack", connection_epoch: 9u64, server_status: "ready",
+        resumed: [mill.worker.ResumedLease { job_id: "job_1", attempt: 1u64, acked: true, job_state: "running" }].to_vec(),
+        lost: Vec.new<mill.worker.ActiveLeaseRef>(),
+    }
+    let res: ConnResumeResult = client_apply_hello_ack(mut state, ack, 30u64)
+    assert res.resumed.len() == 1u64 && res.lost.len() == 0u64
+    assert client_resume_running(state.clone(), "job_1", 1u64)
+    assert client_completion_pending(state.clone(), "job_1", 1u64) is Option.Some { .. }
+    // After re-ack the caller resends lease_complete and re-arms Completing (no prepare/start).
+    assert client_on_acked(mut state, "job_1", 1u64, 31u64) is Option.Some { .. }
+    assert client_rearm_completing(mut state, "job_1", 1u64)
+    assert !client_rearm_completing(mut state, "job_1", 1u64)
+    assert client_completion_pending(state.clone(), "job_1", 1u64) is Option.Some { .. }
+    // A server lease_lost/completion removes the pending outcome.
+    match client_on_lost(mut state, "job_1", 1u64) {
+        Option.Some { value: item } => assert item.job_id == "job_1",
+        Option.None => assert false,
+    }
+    assert client_completion_pending(state.clone(), "job_1", 1u64) is Option.None
+    // Failure completions also use Completing from Acked (failed prepare) so they survive retry.
+    let s2: ClientState = client_new("worker-1")
+    assert client_grant(mut s2, sample_grant(), 1u64)
+    assert !client_on_completing(mut s2, "job_1", 1u64, done.clone())
+    assert client_on_acked(mut s2, "job_1", 1u64, 2u64) is Option.Some { .. }
+    assert client_on_completing(mut s2, "job_1", 1u64,
+        Completion { outcome: "failed", error_class: "sandbox_failed" })
+    assert client_completion_pending(s2.clone(), "job_1", 1u64) is Option.Some { .. }
+}

@@ -75,8 +75,9 @@ Read [`AGENTS.md`](../AGENTS.md) first. Then load only the context packet and ca
 | [`adr/0015-github-oauth-console-login.md`](adr/0015-github-oauth-console-login.md) | Hosted GitHub OAuth console login and workspace membership |
 | [`adr/0016-stripe-checkout-session-creation.md`](adr/0016-stripe-checkout-session-creation.md) | Authenticated owner-only Stripe Checkout Session creation and metadata-only client |
 | [`adr/0017-stripe-billing-portal-and-status.md`](adr/0017-stripe-billing-portal-and-status.md) | Member-read billing status and owner-only Stripe Billing Portal sessions |
+| [`adr/0018-worker-runtime-websocket-protocol.md`](adr/0018-worker-runtime-websocket-protocol.md) | Worker runtime v1 WebSocket protocol, gateway, store and shim first slice |
 | [`adr/0020-hosted-console-ui.md`](adr/0020-hosted-console-ui.md) | Hosted console UI: Blood server-rendered HTML, minimal JS action glue, CSP and no Node build chain |
-| [`adr/0022-github-app-manifest-and-label-mapping.md`](adr/0022-github-app-manifest-and-label-mapping.md) | Pure offline GitHub App manifest/provisioning-conversion and role bot label/trigger helpers (0021 reserved by unmerged credential-boundary branch) |
+| [`adr/0022-github-app-manifest-and-label-mapping.md`](adr/0022-github-app-manifest-and-label-mapping.md) | Pure offline GitHub App manifest/provisioning-conversion and role bot label/trigger helpers (first ADR number not reserved by open branches) |
 
 ## Invariants and context packets
 

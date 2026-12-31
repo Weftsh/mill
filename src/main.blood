@@ -613,7 +613,8 @@ priv fn github_app_manifest_smoke() -> bool {
     ].to_vec()
     mill.github_app_manifest.roles().len() == 5u64
         && manifest.contains("\"request_oauth_on_install\":false")
-        && manifest.contains("\"active\":false")
+        && !manifest.contains("\"hook_attributes\"")
+        && !manifest.contains("\"default_events\"")
         && !manifest.lower().contains("secret")
         && record.owner == "Weftsh" && record.repo == "mill"
         && trigger.label == "needs-review"

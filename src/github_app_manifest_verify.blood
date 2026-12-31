@@ -37,6 +37,30 @@ priv fn fake_live_key() -> str {
     out
 }
 
+priv fn fake_anthropic_key() -> str {
+    let out: str = "sk-ant-"
+    out.push("placeholder")
+    out
+}
+
+priv fn fake_webhook_secret() -> str {
+    let out: str = "whsec_"
+    out.push("placeholder")
+    out
+}
+
+priv fn fake_aws_key() -> str {
+    let out: str = "AKIA"
+    out.push(repeat_text("A", 16u64))
+    out
+}
+
+priv fn fake_github_pat() -> str {
+    let out: str = "github_pat_"
+    out.push("placeholder")
+    out
+}
+
 priv fn base_manifest() -> ManifestConfig {
     ManifestConfig {
         role: ROLE_BUILD.clone(),
@@ -174,11 +198,11 @@ test "manifest generation is deterministic metadata-only JSON for all five roles
         assert first.contains("\"url\":\"https://mill.example.com\"")
         assert first.contains("\"redirect_url\":\"https://mill.example.com/github/apps/install/callback\"")
         assert first.contains("\"callback_urls\":[\"https://mill.example.com/auth/github/callback\"]")
-        assert first.contains("\"hook_attributes\":{\"active\":false}")
+        assert !first.contains("\"hook_attributes\"")
+        assert !first.contains("\"default_events\"")
         assert first.contains("\"public\":false")
         assert first.contains("\"request_oauth_on_install\":false")
         assert first.contains("\"default_permissions\":{")
-        assert first.contains("\"default_events\":[")
         let lowered: str = first.lower()
         for forbidden in [
             "webhook_secret",
@@ -207,16 +231,17 @@ test "manifest generation is deterministic metadata-only JSON for all five roles
 
 test "manifest JSON escapes quotes/backslashes and rejects control, unicode and length bounds" {
     assert json_escape("a\"b\\c") == "\"a\\\"b\\\\c\""
+    assert json_escape("a\u{1}b") == "\"a\\u0001b\""
     let cfg: ManifestConfig = base_manifest()
     cfg.description = "Role \"build\" at C:\\temp"
     let manifest: str = expect_manifest(cfg)
     assert manifest.contains("\"description\":\"Role \\\"build\\\" at C:\\\\temp\"")
 
     let long_name: ManifestConfig = base_manifest()
-    long_name.app_name = repeat_text("a", 64u64)
+    long_name.app_name = repeat_text("a", 34u64)
     assert manifest_json(long_name).is_ok()
     let too_long_name: ManifestConfig = base_manifest()
-    too_long_name.app_name = repeat_text("a", 65u64)
+    too_long_name.app_name = repeat_text("a", 35u64)
     assert manifest_json(too_long_name) == Result.Err { error: ManifestError.InvalidAppName }
 
     let long_desc: ManifestConfig = base_manifest()
@@ -257,7 +282,18 @@ test "manifest URL policy requires HTTPS and permits loopback HTTP only with exp
     let manifest: str = expect_manifest(cfg)
     assert manifest.contains("\"setup_url\":\"https://mill.example.com/setup\"")
     assert manifest.contains("\"hook_attributes\":{\"url\":\"https://mill.example.com/hook\",\"active\":false}")
+    assert manifest.contains("\"default_events\":[\"issue_comment\",\"issues\",\"pull_request\"]")
     assert !manifest.lower().contains("webhook_secret")
+    for okay in [
+        "https://monkeyjump.example.com",
+        "https://nakia.dev",
+        "https://my-app.example.com",
+        "https://[::1]:8787/cb",
+    ] {
+        let good: ManifestConfig = base_manifest()
+        good.redirect_url = okay.clone()
+        assert manifest_json(good).is_ok()
+    }
 
     let plain_http: ManifestConfig = base_manifest()
     plain_http.redirect_url = "http://mill.example.com/cb"
@@ -294,6 +330,12 @@ test "manifest URL policy requires HTTPS and permits loopback HTTP only with exp
         "https://mill.example.com/c b",
         "https://mill.example.com/cb\n",
         "https://caf\u{e9}.example.com/cb",
+        "https://..",
+        "https://-bad-",
+        "https://bad-.example.com",
+        "https://.example.com",
+        "https://example..com",
+        "https://exa_mple.com",
         "https://mill.example.com/cb",
     ] {
         if bad_url == "https://mill.example.com/cb" { continue }
@@ -328,9 +370,14 @@ test "manifest URL policy requires HTTPS and permits loopback HTTP only with exp
 test "manifest rejects secret-like inputs and error labels carry no payload" {
     assert secret_like(fake_pem()) && secret_like(fake_jwt())
     assert secret_like(fake_token()) && secret_like(fake_live_key())
+    assert secret_like(fake_anthropic_key()) && secret_like(fake_webhook_secret())
+    assert secret_like(fake_aws_key()) && secret_like(fake_github_pat())
     assert secret_like("-----END something")
     assert !secret_like("Weft Factory build role app.")
-    for secret in [fake_pem(), fake_jwt(), fake_token(), fake_live_key()] {
+    for secret in [
+        fake_pem(), fake_jwt(), fake_token(), fake_live_key(),
+        fake_anthropic_key(), fake_webhook_secret(), fake_aws_key(), fake_github_pat(),
+    ] {
         let bad_name: ManifestConfig = base_manifest()
         bad_name.app_name = secret.clone()
         assert manifest_json(bad_name) == Result.Err { error: ManifestError.SecretLikeInput }
@@ -375,9 +422,12 @@ test "secret references accept only strict bounded KMS/secret-ref names" {
         "kms://weft/build\t",
         "kms://caf\u{e9}/key",
         "kms://weft/-----BEGIN",
-        "kms://weft/eyJhbGciOiJSUzI1NiJ9",
+        "kms://weft/${fake_jwt()}",
         "kms://weft/ghp_placeholder",
         "secret-ref://weft/sk_live_placeholder",
+        "kms://whsec_abc123",
+        "kms://sk-ant-abc123",
+        "secret-ref://weft/${fake_anthropic_key()}",
     ] {
         assert !secret_ref_ok(bad.clone())
     }
@@ -649,6 +699,93 @@ test "issue and PR numbers and trigger metadata validate kind, label and role co
         repo: "Weftsh/${fake_pem()}",
         ..valid_trigger()
     }) == Result.Err { error: TriggerError.SecretLikeInput }
+}
+
+test "manifest hook shapes follow GitHub schema with no hook omitted and URL required when present" {
+    let no_hook: ManifestConfig = base_manifest()
+    let no_hook_manifest: str = expect_manifest(no_hook)
+    assert !no_hook_manifest.contains("hook_attributes")
+    assert !no_hook_manifest.contains("default_events")
+    assert no_hook_manifest.contains("\"default_permissions\":{")
+    assert no_hook_manifest.ends_with("\"request_oauth_on_install\":false}")
+
+    let with_hook: ManifestConfig = base_manifest()
+    with_hook.hook_url = Option.Some { value: "https://mill.example.com/hook" }
+    let hook_manifest: str = expect_manifest(with_hook)
+    assert hook_manifest.contains("\"hook_attributes\":{\"url\":\"https://mill.example.com/hook\",\"active\":false}")
+    assert hook_manifest.contains("\"default_events\":[\"issue_comment\",\"issues\",\"pull_request\"]")
+    assert hook_manifest.contains("\"public\":false")
+    assert hook_manifest.contains("\"request_oauth_on_install\":false")
+    assert !hook_manifest.lower().contains("webhook_secret")
+    assert !hook_manifest.lower().contains("private_key")
+}
+
+test "secret filter accepts innocent names and rejects realistic token patterns only" {
+    for innocent in [
+        "acme/network_test_suite",
+        "acme/task_test_runner",
+        "acme/slovakia",
+        "acme/keyjs-lib",
+        "acme/highs_and_lows",
+        "https://monkeyjump.example.com",
+        "https://nakia.dev",
+    ] {
+        assert !secret_like(innocent.clone())
+    }
+    for repo in [
+        "acme/network_test_suite",
+        "acme/task_test_runner",
+        "acme/slovakia",
+        "acme/keyjs-lib",
+        "acme/highs_and_lows",
+    ] {
+        assert repo_ok(repo.clone())
+        let record = match convert_provisioning(ManifestProvisioning {
+            role: ROLE_BUILD.clone(),
+            app_id: 55u64,
+            app_slug: "weft-factory-build",
+            repo: repo.clone(),
+            signing_key_ref: "kms://acme/build-signing",
+            webhook_secret_ref: Option.None,
+        }) {
+            Result.Ok { value } => value,
+            Result.Err { error: _ } => {
+                assert false
+                ProvisioningRecord {
+                    owner: "",
+                    repo: "",
+                    row: RoleAppConfigRow {
+                        role: "",
+                        source: "",
+                        app_id: 0u64,
+                        app_slug: "",
+                        installation_id: Option.None,
+                        installation_status: "",
+                        signing_key_ref: "",
+                        webhook_secret_ref: Option.None,
+                    },
+                }
+            }
+        }
+        assert record.repo.len() > 0u64
+    }
+    for url in ["https://monkeyjump.example.com", "https://nakia.dev"] {
+        assert manifest_url_ok(url.clone(), false)
+        assert homepage_url_ok(url.clone())
+    }
+    for secret in [
+        fake_pem(), fake_jwt(), fake_token(), fake_live_key(),
+        fake_anthropic_key(), fake_webhook_secret(), fake_aws_key(), fake_github_pat(),
+    ] {
+        assert secret_like(secret.clone())
+        assert !secret_ref_ok("kms://acme/${secret}")
+    }
+    assert secret_like("prefix ghp_${repeat_text("a", 24u64)}")
+    assert secret_like("https://example.com/v1/sk_live_${repeat_text("b", 24u64)}")
+    assert secret_like("AKIA${repeat_text("Z", 16u64)}")
+    assert secret_like("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature")
+    assert !secret_like("eyJnotajwt")
+    assert !secret_like("prefix_ghp_short")
 }
 
 test "hostile strings fail closed across manifest, conversion, labels and triggers" {

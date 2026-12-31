@@ -4,60 +4,79 @@ status: Accepted
 date: 2026-12-31
 requirements: [PRD-1, PRD-4, PRD-12, PRD-36]
 invariants: [INV-SEC-3, INV-META-1]
-depends_on: [ADR-0001, ADR-0013, ADR-0019, ADR-0021, TRD-03, TRD-08]
+depends_on: [ADR-0001, ADR-0013, TRD-03, TRD-08]
 ---
 
 # ADR-0022: Pure GitHub App manifest, provisioning conversion and label-mapping helpers
 
 ## Context
 
-The unmerged onboarding branch (`ADR-0019`) adds a metadata-only `github_role_app` registry and
-manifest redirect; the unmerged credential branch (`ADR-0021`) adds the pure credential boundary
-and strict KMS/secret-store reference grammar. Neither slice converts a generated GitHub App
-Manifest into a real self-host app, nor validates the non-human role bot identity and label
-trigger metadata used by label-driven stages. That conversion involves GitHub's manifest code
-exchange and private-key/webhook-secret handling, which must run outside the control plane
-(`ADR-0001`, `ADR-0002`). This slice adds the pure, independent helper contract so it can merge
-in parallel with both branches without a migration, control-plane HTTP route, network call or
-secret value. The next free ADR number on `main` is 0022; ADR-0019 and ADR-0021 are reserved by
-the unmerged onboarding/credential branches, so this ADR deliberately uses 0022.
+Open branches add a metadata-only `github_role_app` onboarding registry (onboarding branch,
+which reserves ADR-0019) and a pure credential boundary with KMS reference grammar (credential
+branch, which reserves ADR-0021). Neither is merged to `main` yet, and neither converts a
+generated GitHub App Manifest into a real self-host app or validates the non-human role bot
+identity and label trigger metadata used by label-driven stages. That conversion involves
+GitHub's manifest code exchange and private-key/webhook-secret handling, which must run outside
+the control plane (`ADR-0001`, `ADR-0002`). This slice adds the pure, independent helper contract
+so it can merge in parallel without a migration, control-plane HTTP route, network call or
+secret value. ADR-0022 is the first number not reserved by an open branch (0019 and 0021 are
+used by the unmerged onboarding/credential work); no file from those branches is copied here.
+The onboarding branch also has a separate `mill.github_apps.manifest_json` generator with a
+different shape (no hook, events or callbacks); whichever branch merges second must consolidate
+the two generators into one.
 
 ## Decision
 
 - **Pure modules.** `src/github_app_manifest.blood` (no sockets, Postgres, clock, env reads or
-  crypto) and `src/github_app_manifest_verify.blood` (12 offline contract tests) implement three
+  crypto) and `src/github_app_manifest_verify.blood` (14 offline contract tests) implement three
   bounded helper groups. `src/main.blood` runs one pure smoke self-check so the built binary links
   the module without changing smoke output on success.
 - **Manifest template and JSON.** `ManifestConfig`/`default_manifest_config` cover the exact five
   roles from `mill.broker`/`github_role_app` (`build`, `qa`, `review`, `merge`, `ops`) with
-  default names `weft-factory-<role>`. `manifest_json` emits deterministic metadata-only JSON:
-  bounded validated `name` (1..64), `description` (1..256 printable ASCII, JSON-escaped),
-  homepage `url`, `redirect_url`, 1..4 distinct `callback_urls`, optional `setup_url`, optional
-  `hook_url` inside `hook_attributes` with `active:false` (never a webhook secret field), plus
-  `public:false`, `default_permissions`, `default_events` and `request_oauth_on_install:false`.
-  URLs must be absolute HTTPS; loopback HTTP is allowed only for redirect/callback/setup/hook
-  URLs under an explicit `dev_local` flag and never for the homepage. Queries, fragments,
-  userinfo, backslashes, whitespace, controls and non-ASCII bytes are rejected. `default_permissions`
-  follows the documented ADR-0019 self-host least-privilege matrix exactly (no admin,
-  organization, secrets, actions or migration permissions). `default_events` is the conservative
-  minimal per-role set derived from the PRD-05 trigger labels and ADR-0013 webhook-wake events
-  (`issues`, `pull_request`, plus `issue_comment` for review/comment roles and `push` for the ops
-  deploy watcher); this is an explicit assumption pending live webhook wiring, not a claim that
-  GitHub events alone trigger jobs. Manifest config accepts no secret-bearing field and
-  rejects PEM markers, JWT-shaped values, GitHub token prefixes and live/test secret-key shapes in
-  any input, returning fixed error labels with no payload.
+  default names `weft-factory-<role>` (all within GitHub's 34-character App name limit).
+  `manifest_json` emits deterministic metadata-only JSON matching GitHub's manifest schema:
+  bounded validated `name` (1..34 chars), `description` (1..256 printable ASCII, JSON-escaped
+  including all C0 control escapes), homepage `url`, `redirect_url`, 1..4 distinct
+  `callback_urls`, optional `setup_url`, plus `public:false`, `default_permissions` and
+  `request_oauth_on_install:false`. When `hook_url` is absent, both `hook_attributes` and
+  `default_events` are omitted (GitHub requires `hook_attributes.url` whenever that object is
+  present and events are irrelevant without a hook). When `hook_url` is present, JSON includes
+  `hook_attributes:{"url":"...","active":false}` and the conservative minimal per-role
+  `default_events` derived from PRD-05 trigger labels and ADR-0013 webhook-wake events
+  (`issues`, `pull_request`, plus `issue_comment` for build/QA/review/merge and `push` for ops);
+  this event set is an explicit pending-live-wiring assumption, not a claim that GitHub events
+  alone trigger jobs. URLs must be absolute HTTPS with validated DNS/IPv4/bracketed-IPv6 host
+  labels; loopback HTTP is allowed only for redirect/callback/setup/hook URLs under an explicit
+  `dev_local` flag and never for the homepage. Queries, fragments, userinfo, backslashes,
+  whitespace, controls, malformed hosts and non-ASCII bytes are rejected.
+  `default_permissions` follows the pending onboarding-registry least-privilege matrix exactly
+  (no admin, organization, secrets, actions or migration permissions). Manifest config accepts
+  no secret-bearing field and rejects realistic secret shapes in any input, returning fixed
+  error labels with no payload.
+- **Secret-shape filter.** `secret_like` is boundary- and length-aware: PEM `-----BEGIN`/
+  `-----END` markers; case-sensitive JWT-shaped `eyJ...` values with three dot-separated
+  base64url segments; token-boundary GitHub prefixes (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`,
+  `github_pat_`); Stripe/Anthropic webhook prefixes (`sk_live_`, `sk_test_`, `rk_live_`,
+  `rk_test_`, `sk-ant-`, `whsec_`); AWS `AKIA`/`ASIA` plus 16 token characters; and Slack
+  `xox[bapr]-`-style prefixes. Innocent substrings such as `acme/network_test_suite`,
+  `acme/task_test_runner`, `acme/slovakia`, `acme/keyjs-lib`, `acme/highs_and_lows`,
+  `https://monkeyjump.example.com` and `https://nakia.dev` are accepted. This shape filter is
+  defense in depth, not a proof that an arbitrary label or reference name contains no secret;
+  manifest fields have no secret values, and reference names never carry values.
 - **Post-manifest provisioning conversion.** `ManifestProvisioning` accepts only metadata
   (`role`, positive bounded `app_id`, strict lowercase `app_slug`, strict `owner/name` repo) and
   secret-reference names. `convert_provisioning` validates the strict `kms://...` /
-  `secret-ref://...` grammar compatible with the credential boundary (bounded 256 bytes, safe body
-  segments, no traversal/whitespace/control/non-ASCII and no secret-shaped content), requires
-  `signing_key_ref`, allows optional `webhook_secret_ref`, and returns metadata-only
-  `ProvisioningRecord` lineage (`owner`, `repo`) plus `RoleAppConfigRow` matching
-  `github_role_app` insert inputs (`source=self_host`, `installation_status=not_installed`,
-  `installation_id=none`). Raw private keys, client secrets, webhook secret values, PEM/JWT
-  strings and tokens are never input or output fields. The helper never performs GitHub's manifest
-  code exchange: the returned private key and webhook secret must be stored in KMS/worker secret
-  storage outside the control plane and only their reference names may be passed here.
+  `secret-ref://...` grammar compatible with the pending credential boundary: bounded 256 bytes;
+  body bytes in `[A-Za-z0-9._/-]`; no leading/trailing dot or slash, `//`, `..` or `/./`; no
+  whitespace/control/non-ASCII/secret-shape values (including `whsec_*`, `sk-ant-*`, live/test
+  keys, GitHub-style tokens, PEM and JWT shapes). The signing-key reference is required and the
+  webhook-secret reference is optional. Output is metadata-only `ProvisioningRecord` lineage
+  (`owner`, `repo`) plus `RoleAppConfigRow` matching `github_role_app` insert inputs
+  (`source=self_host`, `installation_status=not_installed`, `installation_id=none`, refs only).
+  Raw private keys, client secrets, webhook secret values, PEM/JWT strings and tokens are never
+  input or output fields. The helper never performs GitHub's manifest code exchange: the
+  returned private key and webhook secret must be stored in KMS/worker secret storage outside
+  the control plane and only their reference names may be passed here.
 - **Role bot identity and label/trigger mapping.** `RoleBotIdentity` requires a non-human
   `<app_slug>[bot]` login for each role and `role_bot_identities_valid` requires all five roles
   with distinct roles, slugs, logins and non-zero account IDs. Canonical labels come from
@@ -78,13 +97,15 @@ the unmerged onboarding/credential branches, so this ADR deliberately uses 0022.
 
 ## Verification
 
-`BLOOD_NO_VERDICT_CACHE=1 ./scripts/gates.sh` passes with 322 Blood tests total (285
-main-module including 12 new `mill.github_app_manifest` tests, 27 broker, 10 console), rule
-checker 83 self-tests and merge guard 56 tests. The 12 tests cover role permission/event matrices;
-deterministic manifest JSON and no secret fields; JSON escaping/bounds/controls/unicode;
-HTTPS/loopback-dev URL policy and callback/setup/hook failures; secret-like input rejection and
-fixed error labels; strict secret-ref grammar accept/reject; metadata-only conversion column
+`BLOOD_NO_VERDICT_CACHE=1 ./scripts/gates.sh` passes with 341 Blood tests total (304
+main-module including 14 new `mill.github_app_manifest` tests, 27 broker, 10 console), rule
+checker 83 self-tests and merge guard 56 tests. The 14 tests cover role permission/event matrices;
+deterministic manifest JSON and no secret fields; no-hook vs with-hook GitHub schema shapes;
+JSON escaping/bounds/controls/unicode; HTTPS/loopback-dev URL policy, strict host labels and
+callback/setup/hook failures; secret-like input rejection and fixed error labels; innocent
+name/URL false-positive acceptance and realistic token-shape rejection; strict secret-ref
+grammar accept/reject including `whsec_`/`sk-ant-`; metadata-only conversion column
 mapping/lineage and encoded DTO non-exposure; conversion field/secret rejection; distinct
 non-human role bot identities; canonical/trigger label set validation; issue/PR numbers and
-trigger role-label consistency; and a hostile-string sweep. No migration, dependency or
-protected gate/workflow/checker change is included.
+trigger role-label consistency; and a hostile-string sweep. Local Postgres suites on merged `origin/main` pass: schema 23, store 46, http 34, console_read
+107 and worker 100 (no migration added by this slice). No migration, dependency or protected gate/workflow/checker change is included.

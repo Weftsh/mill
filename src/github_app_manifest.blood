@@ -30,7 +30,7 @@ pub const SOURCE_SELF_HOST: str = "self_host"
 pub const STATUS_NOT_INSTALLED: str = "not_installed"
 
 pub const DEFAULT_APP_PREFIX: str = "weft-factory-"
-pub const MAX_NAME_LEN: u64 = 64u64
+pub const MAX_NAME_LEN: u64 = 34u64
 pub const MAX_DESCRIPTION_LEN: u64 = 256u64
 pub const MAX_URL_LEN: u64 = 1024u64
 pub const MAX_CALLBACK_URLS: u64 = 4u64
@@ -195,26 +195,127 @@ priv fn ascii_alnum(b: u8) -> bool {
     (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
 }
 
-/// Detects PEM markers, JWT-shaped values, GitHub token prefixes, live Stripe keys, AWS access
-/// keys and Slack tokens. Used to fail closed before any metadata crosses a boundary.
+priv fn token_boundary(value: str, at: u64) -> bool {
+    if at == 0u64 { return true }
+    !ascii_alnum(value.byte(at - 1u64))
+}
+
+priv fn prefix_match_ci(value: str, at: u64, prefix_lower: str) -> bool {
+    let plen: u64 = prefix_lower.len()
+    if at + plen > value.len() { return false }
+    for j: u64 in 0u64..plen {
+        let b: u8 = value.byte(at + j)
+        let lower: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if lower != prefix_lower.byte(j) { return false }
+    }
+    true
+}
+
+priv fn token_at_least(value: str, prefix_lower: str, min_suffix: u64) -> bool {
+    let n: u64 = value.len()
+    let plen: u64 = prefix_lower.len()
+    if plen == 0u64 || n < plen + min_suffix { return false }
+    let i: u64 = 0u64
+    while i + plen + min_suffix <= n {
+        if token_boundary(value, i) && prefix_match_ci(value, i, prefix_lower) {
+            let suffix_ok: bool = true
+            let end: u64 = i + plen + min_suffix
+            let j: u64 = i + plen
+            while j < end {
+                let b: u8 = value.byte(j)
+                if !(ascii_alnum(b) || b == 95u8 || b == 45u8) {
+                    suffix_ok = false
+                    break
+                }
+                j += 1u64
+            }
+            if suffix_ok { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn base64url_byte(b: u8) -> bool {
+    ascii_alnum(b) || b == 45u8 || b == 95u8
+}
+
+priv fn jwt_like(value: str) -> bool {
+    let n: u64 = value.len()
+    if n < 20u64 { return false }
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        if token_boundary(value, i)
+            && value.byte(i) == 101u8
+            && value.byte(i + 1u64) == 121u8
+            && value.byte(i + 2u64) == 74u8 {
+            let p: u64 = i
+            while p < n && base64url_byte(value.byte(p)) { p += 1u64 }
+            let header_len: u64 = p - i
+            if p < n && value.byte(p) == 46u8 && header_len >= 8u64 {
+                p += 1u64
+                let payload_start: u64 = p
+                while p < n && base64url_byte(value.byte(p)) { p += 1u64 }
+                let payload_len: u64 = p - payload_start
+                if p < n && value.byte(p) == 46u8 && payload_len >= 4u64 {
+                    p += 1u64
+                    let sig_start: u64 = p
+                    while p < n && base64url_byte(value.byte(p)) { p += 1u64 }
+                    if p - sig_start >= 8u64 { return true }
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Detects realistic secret shapes only: PEM markers, JWT-shaped `eyJ...` dot-separated
+/// tokens, boundary-anchored GitHub/Stripe/Anthropic/Slack token prefixes with bounded suffix
+/// length/alphabet, and AWS `AKIA`/`ASIA` + 16 uppercase alphanumerics. Innocent substrings
+/// such as `network_test_suite`, `task_test_runner`, `slovakia`, `keyjs-lib`,
+/// `highs_and_lows`, `monkeyjump` and `nakia` are accepted.
 pub fn secret_like(value: str) -> bool {
     let lowered: str = value.lower()
     if lowered.contains("-----begin") || lowered.contains("-----end") { return true }
-    if lowered.contains("eyj") { return true }
-    if lowered.contains("ghp_") || lowered.contains("gho_") || lowered.contains("ghu_")
-        || lowered.contains("ghs_") || lowered.contains("ghr_") || lowered.contains("github_pat_") {
+    if jwt_like(value.clone()) { return true }
+    if token_at_least(value.clone(), "ghp_", 8u64)
+        || token_at_least(value.clone(), "gho_", 8u64)
+        || token_at_least(value.clone(), "ghu_", 8u64)
+        || token_at_least(value.clone(), "ghs_", 8u64)
+        || token_at_least(value.clone(), "ghr_", 8u64)
+        || token_at_least(value.clone(), "github_pat_", 8u64) {
         return true
     }
-    if lowered.contains("sk_live_") || lowered.contains("sk_test_")
-        || lowered.contains("rk_live_") || lowered.contains("rk_test_")
-        || lowered.contains("akia") || lowered.contains("xoxb-") || lowered.contains("xoxp-") {
+    if token_at_least(value.clone(), "sk_live_", 6u64)
+        || token_at_least(value.clone(), "sk_test_", 6u64)
+        || token_at_least(value.clone(), "rk_live_", 6u64)
+        || token_at_least(value.clone(), "rk_test_", 6u64)
+        || token_at_least(value.clone(), "sk-ant-", 4u64)
+        || token_at_least(value.clone(), "whsec_", 4u64) {
+        return true
+    }
+    if token_at_least(value.clone(), "akia", 16u64)
+        || token_at_least(value.clone(), "asia", 16u64) {
+        return true
+    }
+    if token_at_least(value.clone(), "xoxb-", 10u64)
+        || token_at_least(value.clone(), "xoxp-", 10u64)
+        || token_at_least(value.clone(), "xoxa-", 10u64)
+        || token_at_least(value.clone(), "xoxr-", 10u64)
+        || token_at_least(value.clone(), "xoxs-", 10u64) {
         return true
     }
     false
 }
 
-/// JSON string escaping for validated printable ASCII metadata. Quotes and backslashes are
-/// escaped; validation rejects control bytes and non-ASCII before serialization.
+priv fn hex_digit(value: u64) -> str {
+    let digits: str = "0123456789abcdef"
+    digits[value..value + 1u64].clone()
+}
+
+/// JSON string escaping for arbitrary text: quotes, backslashes and all C0 control bytes
+/// (including newline, carriage return and tab) are escaped as JSON escapes.
 pub fn json_escape(value: str) -> str {
     let out: str = "\""
     let n: u64 = value.len()
@@ -230,6 +331,11 @@ pub fn json_escape(value: str) -> str {
             out.push("\\r")
         } else if b == 9u8 {
             out.push("\\t")
+        } else if b < 0x20u8 {
+            out.push("\\u00")
+            let v: u64 = b.to_u64()
+            out.push(hex_digit(v / 16u64))
+            out.push(hex_digit(v % 16u64))
         } else {
             out.push(value[i..i + 1u64])
         }
@@ -280,10 +386,49 @@ pub fn slug_ok(value: str) -> bool {
     true
 }
 
-/// Absolute manifest URL: HTTPS always, or loopback HTTP only when the caller explicitly sets
-/// `dev_local`. Queries, fragments, userinfo, backslashes, quotes, whitespace, controls and
-/// non-ASCII bytes are rejected; the URL is bounded to `MAX_URL_LEN`.
-pub fn manifest_url_ok(value: str, dev_local: bool) -> bool {
+priv fn host_ok(host: str) -> bool {
+    let n: u64 = host.len()
+    if n == 0u64 || n > 253u64 { return false }
+    if host.byte(0u64) == 91u8 {
+        if host.byte(n - 1u64) != 93u8 || n <= 2u64 { return false }
+        for i: u64 in 1u64..(n - 1u64) {
+            let b: u8 = host.byte(i)
+            let hex: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+            if !(hex || b == 58u8 || b == 46u8) { return false }
+        }
+        return true
+    }
+    let has_colon: bool = host.contains(":")
+    if has_colon {
+        for i: u64 in 0u64..n {
+            let b: u8 = host.byte(i)
+            let hex: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+            if !(hex || b == 58u8 || b == 46u8) { return false }
+        }
+        return true
+    }
+    if host.byte(0u64) == 46u8 || host.byte(n - 1u64) == 46u8 { return false }
+    let label_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || host.byte(i) == 46u8 {
+            let len: u64 = i - label_start
+            if len == 0u64 || len > 63u64 { return false }
+            if !ascii_alnum(host.byte(label_start)) || !ascii_alnum(host.byte(i - 1u64)) { return false }
+            let j: u64 = label_start
+            while j < i {
+                let b: u8 = host.byte(j)
+                if !(ascii_alnum(b) || b == 45u8) { return false }
+                j += 1u64
+            }
+            label_start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn manifest_url_bytes_ok(value: str) -> bool {
     if value.len() == 0u64 || value.len() > MAX_URL_LEN { return false }
     if secret_like(value.clone()) { return false }
     for i: u64 in 0u64..value.len() {
@@ -294,6 +439,15 @@ pub fn manifest_url_ok(value: str, dev_local: bool) -> bool {
             return false
         }
     }
+    true
+}
+
+/// Absolute manifest URL: HTTPS always, or loopback HTTP only when the caller explicitly sets
+/// `dev_local`. Host labels, IPv4 and bracketed IPv6 are validated; queries, fragments,
+/// userinfo, backslashes, quotes, whitespace, controls and non-ASCII bytes are rejected; the
+/// URL is bounded to `MAX_URL_LEN`.
+pub fn manifest_url_ok(value: str, dev_local: bool) -> bool {
+    if !manifest_url_bytes_ok(value.clone()) { return false }
     let parsed: Option<http.Url> = try {
         Option.Some { value: http.parse_url(value)? }
     } catch {
@@ -301,6 +455,7 @@ pub fn manifest_url_ok(value: str, dev_local: bool) -> bool {
     }
     match parsed {
         Option.Some { value: u } => {
+            if !host_ok(u.host.clone()) { return false }
             if u.scheme is http.Scheme.Https { true }
             else if u.scheme is http.Scheme.Http {
                 dev_local && mill.auth.loopback_host(u.host)
@@ -315,23 +470,14 @@ pub fn manifest_url_ok(value: str, dev_local: bool) -> bool {
 /// Homepage URL is metadata only and always requires HTTPS (loopback HTTP is not accepted even
 /// in dev mode).
 pub fn homepage_url_ok(value: str) -> bool {
-    if value.len() == 0u64 || value.len() > MAX_URL_LEN { return false }
-    if secret_like(value.clone()) { return false }
-    for i: u64 in 0u64..value.len() {
-        let b: u8 = value.byte(i)
-        if b <= 0x20u8 || b >= 0x7fu8 { return false }
-        if b == 34u8 || b == 39u8 || b == 60u8 || b == 62u8 || b == 92u8
-            || b == 63u8 || b == 35u8 || b == 64u8 {
-            return false
-        }
-    }
+    if !manifest_url_bytes_ok(value.clone()) { return false }
     let parsed: Option<http.Url> = try {
         Option.Some { value: http.parse_url(value)? }
     } catch {
         http.BadUrl { .. } => Option.None,
     }
     match parsed {
-        Option.Some { value: u } => u.scheme is http.Scheme.Https,
+        Option.Some { value: u } => host_ok(u.host.clone()) && (u.scheme is http.Scheme.Https),
         Option.None => false,
     }
 }
@@ -358,7 +504,8 @@ pub fn default_role_description(role: str) -> Option<str> {
     }
 }
 
-/// Least-privilege permission matrix documented in ADR-0019 (self-host manifests): no admin,
+/// Least-privilege permission matrix from the pending onboarding-registry design (ADR-0019
+/// lives on the unmerged onboarding branch, not this branch): no admin,
 /// organization, webhook, secrets, actions or migration permissions are ever included.
 pub fn role_permissions(role: str) -> Option<Vec<(str, str)>> {
     match role {
@@ -573,16 +720,16 @@ pub fn manifest_json(cfg: ManifestConfig) -> Result<str, ManifestError> {
     out.push(json_escape(valid.description.clone()))
     out.push(",\"url\":")
     out.push(json_escape(valid.homepage_url.clone()))
-    out.push(",\"hook_attributes\":{")
     match valid.hook_url {
         Option.Some { value } => {
-            out.push("\"url\":")
+            out.push(",\"hook_attributes\":{\"url\":")
             out.push(json_escape(value))
-            out.push(",")
+            out.push(",\"active\":false}")
+            out.push(",\"default_events\":")
+            out.push(events.clone())
         }
         Option.None => {},
     }
-    out.push("\"active\":false}")
     out.push(",\"redirect_url\":")
     out.push(json_escape(valid.redirect_url.clone()))
     out.push(",\"callback_urls\":[")
@@ -602,8 +749,6 @@ pub fn manifest_json(cfg: ManifestConfig) -> Result<str, ManifestError> {
     out.push(",\"public\":false")
     out.push(",\"default_permissions\":")
     out.push(perms)
-    out.push(",\"default_events\":")
-    out.push(events)
     out.push(",\"request_oauth_on_install\":false}")
     Result.Ok { value: out }
 }
