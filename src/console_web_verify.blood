@@ -976,6 +976,7 @@ test "members page gives owners labelled controls and others a read-only note" {
     assert owner.contains("<span class=\"badge\">owner</span>") && owner.contains("<span class=\"badge\">member</span>")
     assert owner.contains("data-endpoint=\"/api/workspaces/ws_a/members/1002\"")
     assert owner.contains("data-member-action=\"role\"") && owner.contains("data-member-action=\"remove\"")
+    assert owner.contains("data-login=\"bob\"")
     assert owner.contains("data-self=\"true\"") && owner.contains("data-self=\"false\"")
     assert owner.contains("for=\"role-1002\"") && owner.contains("<option value=\"member\" selected>member</option>")
     assert owner.contains("id=\"members-message\"") && !owner.contains(MSG_MEMBERS_READ_ONLY)
@@ -1004,7 +1005,10 @@ test "console JS member actions use PATCH and DELETE with fixed messages" {
     assert js.contains("JSON.stringify({ role: select.value })")
     assert js.contains("if (status === 409 && code === 'last_owner')")
     assert js.contains("button[data-member-action]")
-    assert js.contains("window.confirm(")
+    assert js.contains("window.confirm('Remove ' + login + ' from the workspace?')")
+    assert js.contains("button.getAttribute('data-login')")
+    assert js.contains("select.options[i].selected = select.options[i].defaultSelected;")
+    assert js.contains("result.data.error));\n      resetRoleSelect(select);")
 }
 
 test "console JS asset contains required fetch, redirect, error and logout glue only" {
@@ -1081,7 +1085,11 @@ test "console CSS asset is a trusted static stylesheet with no external fetches"
     assert css.contains(".tone-wait .badge, .tone-wait .state")
     assert css.contains(".tone-bad .badge, .tone-bad .state")
     assert css.contains(".tone-track .badge, .tone-track .state")
-    assert css.contains(".table-wrap")
+    // position: relative keeps absolutely positioned .sr-only labels inside the scroll box.
+    let wrap_start: u64 = css.find(".table-wrap {") ?? 0u64
+    let wrap_end: u64 = css.find(".data-table {") ?? 0u64
+    assert wrap_start > 0u64 && wrap_end > wrap_start
+    assert css[wrap_start..wrap_end].contains("position: relative;")
     assert css.contains("@media (max-width: 900px)")
     assert css.contains("@media (max-width: 560px)")
     assert css.contains("@media (prefers-reduced-motion: no-preference)")

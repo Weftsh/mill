@@ -1247,7 +1247,7 @@ priv fn member_controls(workspace_id: str, member: mill.members.MemberView, is_s
 <label class="sr-only" for="$select_id">Role for $login</label>
 $select
 <button type="button" class="button ghost" data-member-action="role" data-endpoint="$endpoint" data-role-select="$select_id" aria-label="Change role for $login">Change role</button>
-<button type="button" class="button ghost" data-member-action="remove" data-endpoint="$endpoint" data-self="$self_value" aria-label="Remove $login">Remove</button>
+<button type="button" class="button ghost" data-member-action="remove" data-endpoint="$endpoint" data-self="$self_value" data-login="$login" aria-label="Remove $login">Remove</button>
 </div>
 """) ?? html.Html.empty()
 }
@@ -1533,7 +1533,7 @@ pub fn console_css_text() -> str {
     out.push(".stats dd.num-lg { font-size: clamp(17px, 1.5vw, 20px); letter-spacing: -.3px; }\n")
     out.push(".stats dd.num-xl { font-size: clamp(15px, 1.2vw, 18px); letter-spacing: -.2px; }\n")
     out.push(".stats dd.num-xxl { font-size: clamp(11px, 1vw, 13px); letter-spacing: 0; }\n")
-    out.push(".table-wrap { width: 100%; margin-bottom: var(--s5); overflow-x: auto; border: 1px solid var(--line); border-radius: var(--r-card); background: var(--surface); }\n")
+    out.push(".table-wrap { width: 100%; margin-bottom: var(--s5); overflow-x: auto; border: 1px solid var(--line); border-radius: var(--r-card); background: var(--surface); position: relative; }\n")
     out.push(".data-table { width: 100%; border-collapse: collapse; font-size: 13px; }\n")
     out.push(".jobs-table { min-width: 1000px; }\n")
     out.push(".usage-table { min-width: 700px; }\n")
@@ -1711,6 +1711,12 @@ pub fn console_js_text() -> str {
     out.push("  if (status === 404) { return 'That member or workspace was not found. Reload the page.'; }\n")
     out.push("  return errorMessage(status, code);\n")
     out.push("}\n")
+    out.push("function resetRoleSelect(select) {\n")
+    out.push("  if (!select) { return; }\n")
+    out.push("  for (let i = 0; i < select.options.length; i++) {\n")
+    out.push("    select.options[i].selected = select.options[i].defaultSelected;\n")
+    out.push("  }\n")
+    out.push("}\n")
     out.push("function runMemberAction(button) {\n")
     out.push("  const endpoint = button.getAttribute('data-endpoint') || '';\n")
     out.push("  if (endpoint.indexOf('..') !== -1 || !/^\\/api\\/workspaces\\/[^\\/?#]+\\/members\\/[1-9][0-9]{0,18}$/.test(endpoint)) {\n")
@@ -1719,11 +1725,13 @@ pub fn console_js_text() -> str {
     out.push("  }\n")
     out.push("  const options = { credentials: 'same-origin', headers: { 'Accept': 'application/json' } };\n")
     out.push("  const removing = button.getAttribute('data-member-action') === 'remove';\n")
+    out.push("  let select = null;\n")
     out.push("  if (removing) {\n")
-    out.push("    if (!window.confirm('Remove this member from the workspace?')) { return; }\n")
+    out.push("    const login = button.getAttribute('data-login') || 'this member';\n")
+    out.push("    if (!window.confirm('Remove ' + login + ' from the workspace?')) { return; }\n")
     out.push("    options.method = 'DELETE';\n")
     out.push("  } else {\n")
-    out.push("    const select = document.getElementById(button.getAttribute('data-role-select') || '');\n")
+    out.push("    select = document.getElementById(button.getAttribute('data-role-select') || '');\n")
     out.push("    if (!select) { return; }\n")
     out.push("    options.method = 'PATCH';\n")
     out.push("    options.headers['Content-Type'] = 'application/json';\n")
@@ -1733,6 +1741,7 @@ pub fn console_js_text() -> str {
     out.push("  fetch(endpoint, options).then(readJson).then(function (result) {\n")
     out.push("    if (!result.ok) {\n")
     out.push("      setMessage('members-message', memberErrorMessage(result.status, result.data.error));\n")
+    out.push("      resetRoleSelect(select);\n")
     out.push("      button.disabled = false;\n")
     out.push("      return;\n")
     out.push("    }\n")
@@ -1743,6 +1752,7 @@ pub fn console_js_text() -> str {
     out.push("    window.location.reload();\n")
     out.push("  }).catch(function () {\n")
     out.push("    setMessage('members-message', 'The service is temporarily unavailable.');\n")
+    out.push("    resetRoleSelect(select);\n")
     out.push("    button.disabled = false;\n")
     out.push("  });\n")
     out.push("}\n")
