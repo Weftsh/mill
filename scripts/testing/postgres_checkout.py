@@ -66,6 +66,7 @@ MOCK_EMAIL_MARKER = "buyer@example.invalid"
 MOCK_SECRET_MARKER = "cs_secret_marker_should_not_leak"
 MOCK_CARD_MARKER = "card_fixture_4242"
 MOCK_BODY_MARKER = "STRIPE_BODY_MARKER_should_not_leak"
+STRIPE_URL_FRAGMENT = "fidkdWxOYHwnPyd1blpxYHZxWjA0"
 
 AUTH_ENV_KEYS = (
     "GITHUB_OAUTH_CLIENT_ID",
@@ -299,7 +300,7 @@ class MockStripe:
                 payload = {
                     "id": f"cs_test_{seq}",
                     "object": "checkout.session",
-                    "url": f"https://checkout.stripe.com/c/pay/cs_test_{seq}",
+                    "url": f"https://checkout.stripe.com/c/pay/cs_test_{seq}#{STRIPE_URL_FRAGMENT}",
                     "expires_at": 1900000000 + seq,
                     "customer_email": MOCK_EMAIL_MARKER,
                     "client_secret": MOCK_SECRET_MARKER,
@@ -712,7 +713,7 @@ def main() -> int:
         response = json_obj(raw)
         response_text = raw.decode("utf-8", errors="replace")
         expected_id = "cs_test_1"
-        expected_url = "https://checkout.stripe.com/c/pay/cs_test_1"
+        expected_url = f"https://checkout.stripe.com/c/pay/cs_test_1#{STRIPE_URL_FRAGMENT}"
         first_request = mock.last()
         first_idem = ""
         record(
@@ -727,6 +728,13 @@ def main() -> int:
             and MOCK_SECRET_MARKER not in response_text
             and MOCK_CARD_MARKER not in response_text,
             "owner default checkout returns 200 metadata-only session with no secret/extra fields",
+        )
+        record(
+            status == 200 and response.get("id") == expected_id
+            and response.get("url") == expected_url
+            and isinstance(response.get("url"), str)
+            and response.get("url", "").endswith(f"#{STRIPE_URL_FRAGMENT}"),
+            "production Stripe checkout URL fragment is preserved verbatim (not stripped)",
         )
         if first_request is not None:
             first_idem = str(first_request["headers"].get("idempotency-key", ""))
