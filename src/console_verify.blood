@@ -320,11 +320,11 @@ test "console untrusted cells sanitize terminal escapes, controls, bidi and invi
     assert unterminated.text == "keep"
     let c1_csi = untrusted_cell("\u{009B}31mred")
     assert c1_csi.text == "red"
-    let whitespace = untrusted_cell("a\n\tb\r\nc\u{2028}d")
-    assert whitespace.text == "a b c d"
+    let whitespace = untrusted_cell("a\n\tb\r\nc\u{2028}d\u{2029}e")
+    assert whitespace.text == "a b c d e"
     let bidi = untrusted_cell("\u{202E}gnp.exe\u{202C}\u{2066}spoof\u{2069}")
     assert bidi.text == "gnp.exespoof"
-    let invisible = untrusted_cell("\u{200B}\u{200C}\u{200D}\u{2060}\u{FEFF}\u{00AD}\u{180E}\u{061C}ok")
+    let invisible = untrusted_cell("\u{200B}\u{200C}\u{200D}\u{2060}\u{FEFF}\u{00AD}\u{180E}\u{061C}\u{206A}\u{206F}\u{E0000}ok")
     assert invisible.text == "ok"
     let controls = untrusted_cell("a\u{07}\u{00}\u{7F}b")
     assert controls.text == "ab"

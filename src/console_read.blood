@@ -414,8 +414,10 @@ pub fn parse_jobs_limit(value: str) -> Option<u64> {
 }
 
 /// Strict query splitter: every segment must be `key=value` with valid percent/UTF-8 escapes,
-/// non-empty keys and values, no empty segments and no control bytes. Empty input yields no pairs.
-priv fn parse_pairs(raw: str) -> Result<Vec<(str, str)>, QueryReject> {
+/// non-empty keys, no empty segments and no control bytes. Empty input yields no pairs. When
+/// `allow_empty` is false (JSON API) non-empty values are required; when true (HTML filter pages)
+/// empty values are retained so each page parser can accept them only for its own filter keys.
+priv fn parse_pairs(raw: str, allow_empty: bool) -> Result<Vec<(str, str)>, QueryReject> {
     if raw.len() > MAX_QUERY_BYTES { return Result.Err { error: QueryReject.TooLong } }
     let out: Vec<(str, str)> = Vec.new()
     if raw.len() == 0u64 { return Result.Ok { value: out } }
@@ -448,7 +450,9 @@ priv fn parse_pairs(raw: str) -> Result<Vec<(str, str)>, QueryReject> {
             if b < 0x20u8 || b == 0x7fu8 { return Result.Err { error: QueryReject.Malformed } }
         }
         if has_control_scalar(val.clone()) { return Result.Err { error: QueryReject.Malformed } }
-        if val.len() == 0u64 { return Result.Err { error: QueryReject.EmptyValue } }
+        if val.len() == 0u64 && !allow_empty {
+            return Result.Err { error: QueryReject.EmptyValue }
+        }
         out.push((key, val))
         if amp >= n { break }
         at = amp + 1u64
@@ -464,8 +468,8 @@ pub fn parse_no_query(raw: str) -> Result<(), QueryReject> {
     Result.Err { error: QueryReject.UnknownParam }
 }
 
-pub fn parse_jobs_query(raw: str) -> Result<JobsQuery, QueryReject> {
-    let pairs: Vec<(str, str)> = parse_pairs(raw)?
+fn parse_jobs_query_with(raw: str, allow_empty: bool) -> Result<JobsQuery, QueryReject> {
+    let pairs: Vec<(str, str)> = parse_pairs(raw, allow_empty)?
     let project_id: Option<str> = Option.None
     let state: Option<str> = Option.None
     let limit: u64 = DEFAULT_JOBS_LIMIT
@@ -476,16 +480,19 @@ pub fn parse_jobs_query(raw: str) -> Result<JobsQuery, QueryReject> {
         if key == "project_id" {
             if seen_project { return Result.Err { error: QueryReject.DuplicateParam } }
             seen_project = true
+            if allow_empty && value.len() == 0u64 { continue }
             if !id_ok(value.clone()) { return Result.Err { error: QueryReject.InvalidProjectId } }
             project_id = Option.Some { value: value.clone() }
         } else if key == "state" {
             if seen_state { return Result.Err { error: QueryReject.DuplicateParam } }
             seen_state = true
+            if allow_empty && value.len() == 0u64 { continue }
             if !job_state_ok(value.clone()) { return Result.Err { error: QueryReject.InvalidState } }
             state = Option.Some { value: value.clone() }
         } else if key == "limit" {
             if seen_limit { return Result.Err { error: QueryReject.DuplicateParam } }
             seen_limit = true
+            if allow_empty && value.len() == 0u64 { continue }
             match parse_jobs_limit(value.clone()) {
                 Option.Some { value: parsed } => limit = parsed,
                 Option.None => return Result.Err { error: QueryReject.InvalidLimit },
@@ -497,8 +504,20 @@ pub fn parse_jobs_query(raw: str) -> Result<JobsQuery, QueryReject> {
     Result.Ok { value: JobsQuery { project_id: project_id, state: state, limit: limit } }
 }
 
-pub fn parse_usage_query(raw: str) -> Result<UsageQuery, QueryReject> {
-    let pairs: Vec<(str, str)> = parse_pairs(raw)?
+pub fn parse_jobs_query(raw: str) -> Result<JobsQuery, QueryReject> {
+    parse_jobs_query_with(raw, false)
+}
+
+/// HTML jobs page parser: strict like the API except empty values for jobs filter keys
+/// (`project_id`, `state`, `limit`) are treated as absent so no-JS submissions render defaults/all
+/// results. Unknown keys, duplicate keys (including empty duplicates) and other empty keys still
+/// fail with 400.
+pub fn parse_jobs_page_query(raw: str) -> Result<JobsQuery, QueryReject> {
+    parse_jobs_query_with(raw, true)
+}
+
+fn parse_usage_query_with(raw: str, allow_empty: bool) -> Result<UsageQuery, QueryReject> {
+    let pairs: Vec<(str, str)> = parse_pairs(raw, allow_empty)?
     let project_id: Option<str> = Option.None
     let from: Option<str> = Option.None
     let to: Option<str> = Option.None
@@ -509,16 +528,19 @@ pub fn parse_usage_query(raw: str) -> Result<UsageQuery, QueryReject> {
         if key == "project_id" {
             if seen_project { return Result.Err { error: QueryReject.DuplicateParam } }
             seen_project = true
+            if allow_empty && value.len() == 0u64 { continue }
             if !id_ok(value.clone()) { return Result.Err { error: QueryReject.InvalidProjectId } }
             project_id = Option.Some { value: value.clone() }
         } else if key == "from" {
             if seen_from { return Result.Err { error: QueryReject.DuplicateParam } }
             seen_from = true
+            if allow_empty && value.len() == 0u64 { continue }
             if !date_ok(value.clone()) { return Result.Err { error: QueryReject.InvalidDate } }
             from = Option.Some { value: value.clone() }
         } else if key == "to" {
             if seen_to { return Result.Err { error: QueryReject.DuplicateParam } }
             seen_to = true
+            if allow_empty && value.len() == 0u64 { continue }
             if !date_ok(value.clone()) { return Result.Err { error: QueryReject.InvalidDate } }
             to = Option.Some { value: value.clone() }
         } else {
@@ -532,6 +554,18 @@ pub fn parse_usage_query(raw: str) -> Result<UsageQuery, QueryReject> {
         _ => (),
     }
     Result.Ok { value: UsageQuery { project_id: project_id, from: from, to: to } }
+}
+
+pub fn parse_usage_query(raw: str) -> Result<UsageQuery, QueryReject> {
+    parse_usage_query_with(raw, false)
+}
+
+/// HTML usage page parser: strict like the API except empty values for usage filter keys
+/// (`project_id`, `from`, `to`) are treated as absent so no-JS submissions render defaults/all
+/// results. Unknown keys, duplicate keys (including empty duplicates) and other empty keys still
+/// fail with 400.
+pub fn parse_usage_page_query(raw: str) -> Result<UsageQuery, QueryReject> {
+    parse_usage_query_with(raw, true)
 }
 
 pub fn repo_view_ok(value: RepoView) -> bool {
