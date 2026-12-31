@@ -1,0 +1,514 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.checkout
+
+// Pure hosted Stripe Checkout Session creation policy (ADR-0016, ADR-0014, TRD-11, PRD-38).
+// No sockets, Postgres or environment reads live here: the effectful HTTP handler is in
+// `src/http_service.blood`, the read-only tenant query in `src/checkout_store.blood` and the
+// offline tests in `src/checkout_verify.blood`.
+//
+// Security contract:
+// - Checkout creation is owner-only for a hosted workspace and is initiated by an authenticated
+//   console session; the caller cannot choose plan, price or role.
+// - `STRIPE_SECRET_KEY` is host-only configuration with no `Show` derive and is never logged,
+//   returned, persisted or placed in the request body. It is sent only as an Authorization
+//   Bearer header to the configured Stripe API endpoint over audited `tls.awslc` in production.
+// - Only metadata (workspace id, hosted plan, server quantity, Stripe price/customer ids and
+//   Checkout Session id/url/expiry) is handled; no card data, email, customer name or raw Stripe
+//   response body is retained or returned.
+// - Production requires HTTPS for the console and API endpoints; `WEFT_DEV_LOCAL=1` is the only
+//   mode that permits loopback HTTP for local mocks.
+
+pub const DEFAULT_SERVER_QUANTITY: u64 = 2u64
+pub const MIN_SERVER_QUANTITY: u64 = 2u64
+pub const MAX_SERVER_QUANTITY: u64 = 100000u64
+pub const MAX_CHECKOUT_BODY: u64 = 8192u64
+pub const MAX_STRIPE_RESPONSE: u64 = 65536u64
+pub const MAX_TIMESTAMP_SECS: u64 = 9_000_000_000u64
+pub const DEFAULT_API_BASE: str = "https://api.stripe.com"
+pub const STRIPE_API_VERSION: str = "2025-03-31.basil"
+pub const CHECKOUT_PATH: str = "/v1/checkout/sessions"
+pub const SUCCESS_SUFFIX: str = "/billing/success?session_id={CHECKOUT_SESSION_ID}"
+pub const CANCEL_SUFFIX: str = "/billing/cancel"
+
+@derive(Eq)
+pub struct CheckoutRawEnv {
+    pub secret_key: Option<str> = Option.None,
+    pub base_price: Option<str> = Option.None,
+    pub extra_server_price: Option<str> = Option.None,
+    pub console_url: Option<str> = Option.None,
+    pub api_base: Option<str> = Option.None,
+    pub dev_local: Option<str> = Option.None,
+}
+
+/// Validated checkout configuration. No `Show` derive: `secret_key` is a Stripe API secret.
+@derive(Eq)
+pub struct CheckoutConfig {
+    pub secret_key: str,
+    pub base_price: str,
+    pub extra_server_price: Option<str>,
+    pub console_url: str,
+    pub console_origin: str,
+    pub api_base: str,
+    pub dev_local: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CheckoutConfigError {
+    MissingSecretKey,
+    InvalidSecretKey,
+    MissingBasePrice,
+    InvalidBasePrice,
+    InvalidExtraPrice,
+    MissingConsoleUrl,
+    InvalidConsoleUrl,
+    InvalidApiBase,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CheckoutRequest {
+    pub server_quantity: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CheckoutBodyError {
+    TooLarge,
+    Malformed,
+    InvalidQuantity,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CheckoutSession {
+    pub id: str,
+    pub url: str,
+    pub expires_at: Option<u64>,
+}
+
+@derive(Eq, Show)
+pub enum CheckoutGate {
+    Proceed { customer_id: Option<str> },
+    ForbiddenRole,
+    PlanNotHosted,
+    AlreadySubscribed,
+    ConfigMissingExtraPrice,
+    InvalidQuantity,
+}
+
+priv fn optional_nonempty(value: Option<str>) -> Option<str> {
+    match value {
+        Option.Some { value } => if value.is_empty() { Option.None } else { Option.Some { value: value.clone() } },
+        Option.None => Option.None,
+    }
+}
+
+priv fn parse_url_ok(value: str) -> Option<http.Url> {
+    if value.len() == 0u64 || value.len() > 2048u64 { return Option.None }
+    for i: u64 in 0u64..value.len() {
+        let b: u8 = value.byte(i)
+        if b <= 0x20u8 || b >= 0x7fu8 { return Option.None }
+    }
+    if value.contains("#") { return Option.None }
+    let parsed: Option<http.Url> = try {
+        Option.Some { value: http.parse_url(value)? }
+    } catch {
+        http.BadUrl { .. } => Option.None,
+    }
+    parsed
+}
+
+priv fn trim_trailing_slashes(value: str) -> str {
+    let end: u64 = value.len()
+    while end > 0u64 && value.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    value[..end].clone()
+}
+
+priv fn loopback_url_ok(u: http.Url, dev_local: bool) -> bool {
+    if u.scheme is http.Scheme.Https { return true }
+    if u.scheme is http.Scheme.Http {
+        return dev_local && mill.auth.loopback_host(u.host.clone())
+    }
+    false
+}
+
+priv fn origin_of(u: http.Url) -> str {
+    let scheme: str = if u.scheme is http.Scheme.Https { "https" } else { "http" }
+    let default_port: u16 = if u.scheme is http.Scheme.Https { 443u16 } else { 80u16 }
+    if u.port == default_port {
+        "${scheme}://${u.host}"
+    } else {
+        "${scheme}://${u.host}:${u.port}"
+    }
+}
+
+priv fn parse_origin_ok(value: str) -> Option<http.Url> {
+    if value.len() == 0u64 || value.len() > 512u64 { return Option.None }
+    if value == "null" { return Option.None }
+    for i: u64 in 0u64..value.len() {
+        let b: u8 = value.byte(i)
+        if b <= 0x20u8 || b >= 0x7fu8 { return Option.None }
+    }
+    if value.contains("?") || value.contains("#") || value.contains("@") { return Option.None }
+    let idx: u64 = try {
+        std.text.find(value, "://")?
+    } catch {
+        std.NotFound { .. } => return Option.None,
+    }
+    if idx == 0u64 || idx + 3u64 >= value.len() { return Option.None }
+    let rest: str = value[idx + 3u64..]
+    for i: u64 in 0u64..rest.len() {
+        if rest.byte(i) == 47u8 { return Option.None }
+    }
+    parse_url_ok(value)
+}
+
+priv fn same_origin(a: http.Url, b: http.Url) -> bool {
+    let a_https: bool = a.scheme is http.Scheme.Https
+    let b_https: bool = b.scheme is http.Scheme.Https
+    a_https == b_https && a.host == b.host && a.port == b.port
+}
+
+/// Same-origin CSRF check for state-changing console POSTs alongside SameSite=Lax cookies.
+/// A missing Origin header (non-browser clients) is allowed; a present Origin must be a valid
+/// scheme://host[:port] origin exactly matching the configured `WEFT_CONSOLE_URL` origin.
+pub fn origin_allowed(origin: Option<str>, cfg: CheckoutConfig) -> bool {
+    match origin {
+        Option.None => true,
+        Option.Some { value: raw } => match parse_origin_ok(raw) {
+            Option.Some { value: got } => match parse_url_ok(cfg.console_origin) {
+                Option.Some { value: expected } => same_origin(got, expected),
+                Option.None => false,
+            },
+            Option.None => false,
+        },
+    }
+}
+
+/// CSRF content-type policy for the JSON checkout POST: only `application/json` (optionally with
+/// media-type parameters such as `; charset=utf-8`) is accepted. Form/multipart/text bodies are
+/// rejected so a simple cross-site form POST cannot target the route.
+pub fn json_content_type_ok(header: Option<str>) -> bool {
+    match header {
+        Option.None => false,
+        Option.Some { value } => {
+            if value.len() == 0u64 || value.len() > 256u64 { return false }
+            let end: u64 = value.len()
+            for i: u64 in 0u64..value.len() {
+                if value.byte(i) == 59u8 {
+                    end = i
+                    break
+                }
+            }
+            let media: str = value[0u64..end]
+            std.text.eq_ignore_ascii_case(media.trim(), "application/json")
+        }
+    }
+}
+
+priv fn secret_key_ok(value: str) -> bool {
+    if value.len() == 0u64 || value.len() > 512u64 { return false }
+    for i: u64 in 0u64..value.len() {
+        let b: u8 = value.byte(i)
+        if b <= 0x20u8 || b >= 0x7fu8 { return false }
+    }
+    true
+}
+
+pub fn price_id_ok(value: str) -> bool {
+    if !value.starts_with("price_") { return false }
+    let n: u64 = value.len()
+    if n < 7u64 || n > 128u64 { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 95u8 || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn console_url_ok(value: str, dev_local: bool) -> Option<http.Url> {
+    if value.len() == 0u64 || value.len() > 1024u64 { return Option.None }
+    if value.contains("?") { return Option.None }
+    let parsed: Option<http.Url> = parse_url_ok(value)
+    match parsed {
+        Option.Some { value: u } => {
+            if loopback_url_ok(u.clone(), dev_local) { Option.Some { value: u } } else { Option.None }
+        }
+        Option.None => Option.None,
+    }
+}
+
+priv fn api_base_shape_ok(value: str, dev_local: bool) -> bool {
+    if value == DEFAULT_API_BASE { return true }
+    if !dev_local { return false }
+    if value.contains("?") { return false }
+    match parse_url_ok(value) {
+        Option.Some { value: u } => {
+            let scheme_ok: bool = (u.scheme is http.Scheme.Https) || (u.scheme is http.Scheme.Http)
+            scheme_ok && mill.auth.loopback_host(u.host.clone()) && u.target == "/"
+        }
+        Option.None => false,
+    }
+}
+
+/// Parses checkout configuration from explicit env values. Missing or invalid configuration
+/// fails closed for the checkout route only (`503` billing_config); non-checkout routes keep
+/// working. Errors carry no secret values.
+pub fn parse_checkout_config(move env: CheckoutRawEnv) -> Result<CheckoutConfig, CheckoutConfigError> {
+    let dev_local: bool = match env.dev_local {
+        Option.Some { value } => value == "1",
+        Option.None => false,
+    }
+    let secret_key: str = match optional_nonempty(env.secret_key) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: CheckoutConfigError.MissingSecretKey },
+    }
+    if !secret_key_ok(secret_key.clone()) {
+        return Result.Err { error: CheckoutConfigError.InvalidSecretKey }
+    }
+    let base_price: str = match optional_nonempty(env.base_price) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: CheckoutConfigError.MissingBasePrice },
+    }
+    if !price_id_ok(base_price.clone()) {
+        return Result.Err { error: CheckoutConfigError.InvalidBasePrice }
+    }
+    let extra_server_price: Option<str> = match optional_nonempty(env.extra_server_price) {
+        Option.Some { value } => {
+            if !price_id_ok(value.clone()) {
+                return Result.Err { error: CheckoutConfigError.InvalidExtraPrice }
+            }
+            Option.Some { value: value }
+        }
+        Option.None => Option.None,
+    }
+    let raw_console: str = match optional_nonempty(env.console_url) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: CheckoutConfigError.MissingConsoleUrl },
+    }
+    let parsed_console: Option<http.Url> = console_url_ok(raw_console.clone(), dev_local)
+    let .Some { value: console_u } = parsed_console else {
+        return Result.Err { error: CheckoutConfigError.InvalidConsoleUrl }
+    }
+    let console_url: str = trim_trailing_slashes(raw_console)
+    if console_url.is_empty() {
+        return Result.Err { error: CheckoutConfigError.InvalidConsoleUrl }
+    }
+    let console_origin: str = origin_of(console_u)
+    let api_base: str = match optional_nonempty(env.api_base) {
+        Option.Some { value } => {
+            if !api_base_shape_ok(value.clone(), dev_local) {
+                return Result.Err { error: CheckoutConfigError.InvalidApiBase }
+            }
+            let trimmed: str = trim_trailing_slashes(value)
+            if trimmed.is_empty() {
+                return Result.Err { error: CheckoutConfigError.InvalidApiBase }
+            }
+            trimmed
+        }
+        Option.None => DEFAULT_API_BASE.clone(),
+    }
+    Result.Ok { value: CheckoutConfig {
+        secret_key: secret_key,
+        base_price: base_price,
+        extra_server_price: extra_server_price,
+        console_url: console_url,
+        console_origin: console_origin,
+        api_base: api_base,
+        dev_local: dev_local,
+    } }
+}
+
+/// Parses `POST /api/workspaces/{id}/billing/checkout` body. Only optional integer
+/// `server_quantity` (default 2, range 2..100000) is accepted; extra fields are ignored so
+/// callers cannot choose plan, price, role or customer.
+pub fn parse_checkout_request(body: [u8]) -> Result<CheckoutRequest, CheckoutBodyError> {
+    if body.len() > MAX_CHECKOUT_BODY {
+        return Result.Err { error: CheckoutBodyError.TooLarge }
+    }
+    if body.len() == 0u64 {
+        return Result.Err { error: CheckoutBodyError.Malformed }
+    }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => return Result.Err { error: CheckoutBodyError.Malformed },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return Result.Err { error: CheckoutBodyError.Malformed }
+    }
+    let quantity: u64 = DEFAULT_SERVER_QUANTITY
+    match root.get("server_quantity") {
+        Option.Some { value: node } => {
+            let .Some { value: q } = node.as_u64() else {
+                return Result.Err { error: CheckoutBodyError.Malformed }
+            }
+            if q < MIN_SERVER_QUANTITY || q > MAX_SERVER_QUANTITY {
+                return Result.Err { error: CheckoutBodyError.InvalidQuantity }
+            }
+            quantity = q
+        }
+        Option.None => (),
+    }
+    Result.Ok { value: CheckoutRequest { server_quantity: quantity } }
+}
+
+/// Pure gate for a loaded workspace context. Role must be `owner`, plan must be `hosted`,
+/// and an active/past_due subscription with a subscription id blocks a second checkout.
+pub fn evaluate_checkout(
+    role: str,
+    plan: str,
+    billing_status: Option<str>,
+    subscription_id: Option<str>,
+    customer_id: Option<str>,
+    quantity: u64,
+    cfg: CheckoutConfig,
+) -> CheckoutGate {
+    if role != "owner" {
+        return CheckoutGate.ForbiddenRole
+    }
+    if plan != "hosted" {
+        return CheckoutGate.PlanNotHosted
+    }
+    let subscribed_status: bool = match billing_status {
+        Option.Some { value: status } => status == "active" || status == "past_due",
+        Option.None => false,
+    }
+    let has_subscription: bool = match subscription_id {
+        Option.Some { value: id } => !id.is_empty(),
+        Option.None => false,
+    }
+    if subscribed_status && has_subscription {
+        return CheckoutGate.AlreadySubscribed
+    }
+    if quantity < MIN_SERVER_QUANTITY || quantity > MAX_SERVER_QUANTITY {
+        return CheckoutGate.InvalidQuantity
+    }
+    if quantity > MIN_SERVER_QUANTITY && cfg.extra_server_price.is_none() {
+        return CheckoutGate.ConfigMissingExtraPrice
+    }
+    CheckoutGate.Proceed { customer_id: customer_id.clone() }
+}
+
+pub fn checkout_request_url(cfg: CheckoutConfig) -> str {
+    "${cfg.api_base}${CHECKOUT_PATH}"
+}
+
+priv fn push_form_field(mut out: str, key: str, value: str) {
+    if out.len() > 0u64 { out.push("&") }
+    out.push(key)
+    out.push("=")
+    std.url.encode_form(mut out, value)
+}
+
+/// Builds the Stripe `POST /v1/checkout/sessions` form body. Only subscription mode, hosted
+/// metadata, server quantity line items and optional existing customer are included; no card,
+/// email or secret is ever part of the body.
+pub fn checkout_form_body(
+    cfg: CheckoutConfig,
+    workspace_id: str,
+    customer_id: Option<str>,
+    req: CheckoutRequest,
+) -> Option<str> {
+    if !mill.auth.workspace_id_ok(workspace_id.clone()) {
+        return Option.None
+    }
+    if req.server_quantity < MIN_SERVER_QUANTITY || req.server_quantity > MAX_SERVER_QUANTITY {
+        return Option.None
+    }
+    let quantity_text: str = "${req.server_quantity}"
+    let success_url: str = "${cfg.console_url}${SUCCESS_SUFFIX}"
+    let cancel_url: str = "${cfg.console_url}${CANCEL_SUFFIX}"
+    let out: str = ""
+    push_form_field(mut out, "mode", "subscription")
+    push_form_field(mut out, "success_url", success_url)
+    push_form_field(mut out, "cancel_url", cancel_url)
+    push_form_field(mut out, "client_reference_id", workspace_id.clone())
+    push_form_field(mut out, "metadata[workspace_id]", workspace_id.clone())
+    push_form_field(mut out, "metadata[plan]", "hosted")
+    push_form_field(mut out, "metadata[server_quantity]", quantity_text.clone())
+    push_form_field(mut out, "subscription_data[metadata][workspace_id]", workspace_id.clone())
+    push_form_field(mut out, "subscription_data[metadata][plan]", "hosted")
+    push_form_field(mut out, "subscription_data[metadata][server_quantity]", quantity_text.clone())
+    push_form_field(mut out, "line_items[0][price]", cfg.base_price.clone())
+    push_form_field(mut out, "line_items[0][quantity]", "1")
+    if req.server_quantity > MIN_SERVER_QUANTITY {
+        let .Some { value: extra } = cfg.extra_server_price.clone() else {
+            return Option.None
+        }
+        let extra_quantity: u64 = req.server_quantity - MIN_SERVER_QUANTITY
+        push_form_field(mut out, "line_items[1][price]", extra)
+        push_form_field(mut out, "line_items[1][quantity]", "${extra_quantity}")
+    }
+    match customer_id {
+        Option.Some { value: existing } => {
+            if !existing.is_empty() {
+                push_form_field(mut out, "customer", existing)
+            }
+        }
+        Option.None => (),
+    }
+    Option.Some { value: out }
+}
+
+priv fn session_id_ok(value: str) -> bool {
+    if !value.starts_with("cs_") { return false }
+    let n: u64 = value.len()
+    if n < 3u64 || n > 255u64 { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 95u8 || b == 45u8 || b == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn checkout_url_ok(value: str, dev_local: bool) -> bool {
+    if value.len() == 0u64 || value.len() > 2048u64 { return false }
+    match parse_url_ok(value) {
+        Option.Some { value: u } => loopback_url_ok(u, dev_local),
+        Option.None => false,
+    }
+}
+
+/// Parses the minimal metadata-only Stripe Checkout Session response. Required `id` starts
+/// with `cs_`, `url` is an absolute HTTPS URL (loopback HTTP only in explicit dev mode), and
+/// optional `expires_at` is an in-range unix timestamp. All other Stripe fields are ignored.
+pub fn parse_checkout_session_response(body: [u8], dev_local: bool) -> Option<CheckoutSession> {
+    if body.len() == 0u64 || body.len() > MAX_STRIPE_RESPONSE {
+        return Option.None
+    }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => return Option.None,
+    }
+    let root = doc.root()
+    if !root.is_object() { return Option.None }
+    let .Some { value: id_node } = root.get("id") else { return Option.None }
+    let .Some { value: id } = id_node.as_str() else { return Option.None }
+    if !session_id_ok(id.clone()) { return Option.None }
+    let .Some { value: url_node } = root.get("url") else { return Option.None }
+    let .Some { value: url } = url_node.as_str() else { return Option.None }
+    if !checkout_url_ok(url.clone(), dev_local) { return Option.None }
+    let expires_at: Option<u64> = match root.get("expires_at") {
+        Option.None => Option.None,
+        Option.Some { value: exp_node } => {
+            let .Some { value: exp } = exp_node.as_u64() else { return Option.None }
+            if exp == 0u64 || exp > MAX_TIMESTAMP_SECS { return Option.None }
+            Option.Some { value: exp }
+        }
+    }
+    Option.Some { value: CheckoutSession {
+        id: id,
+        url: url,
+        expires_at: expires_at,
+    } }
+}

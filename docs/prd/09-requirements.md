@@ -46,5 +46,7 @@ depends_on: [TRACEABILITY]
 | PRD-34 | Refuse to merge changes to gate files without a human approval on the current head; bot approvals never count. |
 | PRD-35 | Write all first-party logic in pinned Blood; catalogue invariants, model-check critical ones to `.Proved`, mutation-test the models, and keep non-Blood SDK bridges stateless. |
 | PRD-36 | Let owners optionally configure dedicated GitHub `REVIEW_TOKEN` and `QA_TOKEN` for Reviewer and QA tester identities via a worker-side comment/review broker (raw tokens never enter sandboxes or control plane); token identities are distinct from each other and the owner/merge account, never count as human gate-file approval, absent tokens use role app identities, invalid/expired tokens fail closed, and the owner/merge identity remains the only merger. |
+| PRD-37 | Hosted workspaces subscribe through Stripe Hosted Checkout with metadata-only billing state, signature-verified webhooks and owner-only authenticated Checkout Session creation; no card data, customer PII, raw payloads, idempotency keys or secret values are stored or logged. |
+| PRD-38 | Hosted console users sign in through a GitHub OAuth App (`read:user` only; no consumer OAuth) with digest-only sessions and member-scoped workspace APIs, and workspace owners can start hosted Stripe Checkout without control-plane card, PII or secret storage. |
 
 See [`docs/TRACEABILITY.md`](../TRACEABILITY.md) for design and invariant links.

@@ -730,6 +730,18 @@ class CheckRulesTests(unittest.TestCase):
         bad = WORKFLOW.replace("    name: postgres\n", "")
         self.assertIn("R-10", rule_ids({".github/workflows/ci.yml": bad}))
 
+    def test_r10_required_postgres_ci_job_runs_integration_suites(self) -> None:
+        for suite in (
+            "postgres_schema.py",
+            "postgres_store.py",
+            "postgres_http.py",
+            "postgres_budget_usage.py",
+            "postgres_stripe_webhook.py",
+            "postgres_auth.py",
+            "postgres_checkout.py",
+        ):
+            self.assertIn(f"python3 scripts/testing/{suite}", WORKFLOW)
+
     def test_r10_merge_guard_must_require_postgres_check(self) -> None:
         guard = MINIMAL_FILES["scripts/agents/merge_pr.py"].replace(
             'REQUIRED_CHECKS = ("blood", "rules", "postgres")\n',

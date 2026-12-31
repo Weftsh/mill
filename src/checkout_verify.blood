@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.checkout
+
+// Offline verification for the pure Stripe Checkout Session creation policy: env config
+// fail-closed shape rules, origin/CSRF policy, request-body validation, owner/plan/subscription
+// gate, exact form-urlencoded request fields/metadata propagation, response validation and
+// metadata-only handling. No real Stripe key is used; live HTTP + Postgres behavior is exercised
+// by scripts/testing/postgres_checkout.py.
+
+priv const FIXTURE_SECRET: str = "local-stripe-secret-placeholder"
+priv const FIXTURE_BASE_PRICE: str = "price_test_hosted_base"
+priv const FIXTURE_EXTRA_PRICE: str = "price_test_hosted_extra"
+
+priv fn checkout_env() -> CheckoutRawEnv {
+    CheckoutRawEnv {
+        secret_key: Option.Some { value: FIXTURE_SECRET },
+        base_price: Option.Some { value: FIXTURE_BASE_PRICE },
+        extra_server_price: Option.Some { value: FIXTURE_EXTRA_PRICE },
+        console_url: Option.Some { value: "https://console.example" },
+        api_base: Option.None,
+        dev_local: Option.None,
+    }
+}
+
+priv fn dev_checkout_env() -> CheckoutRawEnv {
+    CheckoutRawEnv {
+        console_url: Option.Some { value: "http://127.0.0.1:8788/" },
+        api_base: Option.Some { value: "http://127.0.0.1:9999/" },
+        dev_local: Option.Some { value: "1" },
+        ..checkout_env()
+    }
+}
+
+priv fn expect_checkout_config(move result: Result<CheckoutConfig, CheckoutConfigError>) -> CheckoutConfig {
+    match result {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => {
+            assert false
+            CheckoutConfig {
+                secret_key: "",
+                base_price: "",
+                extra_server_price: Option.None,
+                console_url: "",
+                console_origin: "",
+                api_base: DEFAULT_API_BASE,
+                dev_local: false,
+            }
+        }
+    }
+}
+
+priv fn default_config() -> CheckoutConfig {
+    expect_checkout_config(parse_checkout_config(checkout_env()))
+}
+
+priv fn field(body: str, key: str) -> Option<str> {
+    let pairs: Vec<(str, str)> = http.Form.parse(body)
+    http.Form.get_cloned(pairs, key)
+}
+
+test "parse_checkout_config defaults, prod/dev URL rules and fail-closed errors" {
+    let prod: CheckoutConfig = default_config()
+    assert prod.secret_key == FIXTURE_SECRET
+    assert prod.base_price == FIXTURE_BASE_PRICE
+    assert prod.extra_server_price == Option.Some { value: FIXTURE_EXTRA_PRICE }
+    assert prod.console_url == "https://console.example"
+    assert prod.console_origin == "https://console.example"
+    assert prod.api_base == DEFAULT_API_BASE
+    assert prod.api_base == "https://api.stripe.com"
+    assert !prod.dev_local
+    assert CHECKOUT_PATH == "/v1/checkout/sessions"
+    assert STRIPE_API_VERSION == "2025-03-31.basil"
+
+    let no_extra = CheckoutRawEnv { extra_server_price: Option.None, ..checkout_env() }
+    assert expect_checkout_config(parse_checkout_config(no_extra)).extra_server_price.is_none()
+    let empty_extra = CheckoutRawEnv { extra_server_price: Option.Some { value: "" }, ..checkout_env() }
+    assert expect_checkout_config(parse_checkout_config(empty_extra)).extra_server_price.is_none()
+
+    let dev: CheckoutConfig = expect_checkout_config(parse_checkout_config(dev_checkout_env()))
+    assert dev.dev_local
+    assert dev.console_url == "http://127.0.0.1:8788"
+    assert dev.console_origin == "http://127.0.0.1:8788"
+    assert dev.api_base == "http://127.0.0.1:9999"
+
+    let production_http_console = CheckoutRawEnv {
+        console_url: Option.Some { value: "http://127.0.0.1:8788" },
+        ..checkout_env()
+    }
+    assert parse_checkout_config(production_http_console) == Result.Err { error: CheckoutConfigError.InvalidConsoleUrl }
+    let production_override = CheckoutRawEnv {
+        api_base: Option.Some { value: "http://127.0.0.1:9999" },
+        ..checkout_env()
+    }
+    assert parse_checkout_config(production_override) == Result.Err { error: CheckoutConfigError.InvalidApiBase }
+    let production_https_override = CheckoutRawEnv {
+        api_base: Option.Some { value: "https://evil.example" },
+        ..checkout_env()
+    }
+    assert parse_checkout_config(production_https_override) == Result.Err { error: CheckoutConfigError.InvalidApiBase }
+    let dev_non_loopback_base = CheckoutRawEnv {
+        api_base: Option.Some { value: "http://192.0.2.1:9999" },
+        ..dev_checkout_env()
+    }
+    assert parse_checkout_config(dev_non_loopback_base) == Result.Err { error: CheckoutConfigError.InvalidApiBase }
+    let dev_path_base = CheckoutRawEnv {
+        api_base: Option.Some { value: "http://127.0.0.1:9999/v1" },
+        ..dev_checkout_env()
+    }
+    assert parse_checkout_config(dev_path_base) == Result.Err { error: CheckoutConfigError.InvalidApiBase }
+    let dev_https_loopback = CheckoutRawEnv {
+        api_base: Option.Some { value: "https://127.0.0.1:9999" },
+        ..dev_checkout_env()
+    }
+    assert parse_checkout_config(dev_https_loopback).is_ok()
+
+    assert parse_checkout_config(CheckoutRawEnv { secret_key: Option.None, ..checkout_env() })
+        == Result.Err { error: CheckoutConfigError.MissingSecretKey }
+    assert parse_checkout_config(CheckoutRawEnv { secret_key: Option.Some { value: "" }, ..checkout_env() })
+        == Result.Err { error: CheckoutConfigError.MissingSecretKey }
+    assert parse_checkout_config(CheckoutRawEnv { secret_key: Option.Some { value: "bad secret" }, ..checkout_env() })
+        == Result.Err { error: CheckoutConfigError.InvalidSecretKey }
+    assert parse_checkout_config(CheckoutRawEnv { secret_key: Option.Some { value: "bad\nsecret" }, ..checkout_env() })
+        == Result.Err { error: CheckoutConfigError.InvalidSecretKey }
+    assert parse_checkout_config(CheckoutRawEnv { base_price: Option.None, ..checkout_env() })
+        == Result.Err { error: CheckoutConfigError.MissingBasePrice }
+    assert parse_checkout_config(CheckoutRawEnv { base_price: Option.Some { value: "" }, ..checkout_env() })
+        == Result.Err { error: CheckoutConfigError.MissingBasePrice }
+    for bad_price in ["price_", "prod_base", "price_bad space", "price_brace_{"] {
+        assert parse_checkout_config(CheckoutRawEnv { base_price: Option.Some { value: bad_price.clone() }, ..checkout_env() })
+            == Result.Err { error: CheckoutConfigError.InvalidBasePrice }
+    }
+    assert parse_checkout_config(CheckoutRawEnv { extra_server_price: Option.Some { value: "prod_extra" }, ..checkout_env() })
+        == Result.Err { error: CheckoutConfigError.InvalidExtraPrice }
+    assert parse_checkout_config(CheckoutRawEnv { console_url: Option.None, ..checkout_env() })
+        == Result.Err { error: CheckoutConfigError.MissingConsoleUrl }
+    assert parse_checkout_config(CheckoutRawEnv { console_url: Option.Some { value: "" }, ..checkout_env() })
+        == Result.Err { error: CheckoutConfigError.MissingConsoleUrl }
+    for bad_console in ["/relative", "https://console.example/path?x=1", "https://console.example#frag", "ftp://console.example"] {
+        assert parse_checkout_config(CheckoutRawEnv { console_url: Option.Some { value: bad_console.clone() }, ..checkout_env() })
+            == Result.Err { error: CheckoutConfigError.InvalidConsoleUrl }
+    }
+    assert price_id_ok("price_1Nabc_XYZ-9")
+    assert !price_id_ok("price_")
+    assert !price_id_ok("sku_123")
+    assert !price_id_ok("price_has.dot")
+}
+
+test "origin policy accepts missing or same-origin and rejects mismatched/invalid origins" {
+    let cfg: CheckoutConfig = default_config()
+    assert origin_allowed(Option.None, cfg.clone())
+    assert origin_allowed(Option.Some { value: "https://console.example" }, cfg.clone())
+    assert origin_allowed(Option.Some { value: "https://console.example:443" }, cfg.clone())
+    assert origin_allowed(Option.Some { value: "HTTPS://CONSOLE.EXAMPLE" }, cfg.clone())
+    assert !origin_allowed(Option.Some { value: "http://console.example" }, cfg.clone())
+    assert !origin_allowed(Option.Some { value: "https://console.example:8443" }, cfg.clone())
+    assert !origin_allowed(Option.Some { value: "https://evil.example" }, cfg.clone())
+    assert !origin_allowed(Option.Some { value: "null" }, cfg.clone())
+    assert !origin_allowed(Option.Some { value: "https://console.example/" }, cfg.clone())
+    assert !origin_allowed(Option.Some { value: "https://console.example/path" }, cfg.clone())
+    assert !origin_allowed(Option.Some { value: "https://console.example@evil.example" }, cfg.clone())
+    assert !origin_allowed(Option.Some { value: "not-an-origin" }, cfg.clone())
+
+    let dev: CheckoutConfig = expect_checkout_config(parse_checkout_config(dev_checkout_env()))
+    assert origin_allowed(Option.Some { value: "http://127.0.0.1:8788" }, dev.clone())
+    assert !origin_allowed(Option.Some { value: "http://127.0.0.1:9999" }, dev.clone())
+    assert !origin_allowed(Option.Some { value: "https://127.0.0.1:8788" }, dev.clone())
+
+    assert json_content_type_ok(Option.Some { value: "application/json" })
+    assert json_content_type_ok(Option.Some { value: "application/json; charset=utf-8" })
+    assert json_content_type_ok(Option.Some { value: "Application/JSON ; charset=utf-8" })
+    assert !json_content_type_ok(Option.None)
+    for bad_ct in [
+        "", "text/plain", "application/x-www-form-urlencoded", "multipart/form-data",
+        "application/json-patch+json", "application/jsonx",
+    ] {
+        assert !json_content_type_ok(Option.Some { value: bad_ct.clone() })
+    }
+}
+
+test "parse_checkout_request defaults, bounds body and rejects invalid quantity" {
+    match parse_checkout_request(b"{}") {
+        Result.Ok { value: req } => assert req.server_quantity == 2u64,
+        Result.Err { error: _ } => assert false,
+    }
+    for (body, quantity) in [
+        ("{\"server_quantity\":2}", 2u64),
+        ("{\"server_quantity\":5}", 5u64),
+        ("{\"server_quantity\":100000}", 100000u64),
+    ] {
+        match parse_checkout_request(body) {
+            Result.Ok { value: req } => assert req.server_quantity == quantity,
+            Result.Err { error: _ } => assert false,
+        }
+    }
+    match parse_checkout_request(b"{\"server_quantity\":5,\"plan\":\"self_host\",\"price\":\"price_x\"}") {
+        Result.Ok { value: req } => assert req.server_quantity == 5u64,
+        Result.Err { error: _ } => assert false,
+    }
+    for bad_range in ["{\"server_quantity\":0}", "{\"server_quantity\":1}", "{\"server_quantity\":100001}"] {
+        assert parse_checkout_request(bad_range) == Result.Err { error: CheckoutBodyError.InvalidQuantity }
+    }
+    for bad_type in [
+        "{\"server_quantity\":\"2\"}",
+        "{\"server_quantity\":1.5}",
+        "{\"server_quantity\":-1}",
+        "{\"server_quantity\":true}",
+        "{\"server_quantity\":null}",
+    ] {
+        assert parse_checkout_request(bad_type) == Result.Err { error: CheckoutBodyError.Malformed }
+    }
+    for malformed in ["", "not json", "[]", "\"text\"", "{"] {
+        assert parse_checkout_request(malformed) == Result.Err { error: CheckoutBodyError.Malformed }
+    }
+    let huge: Vec<u8> = Vec.filled<u8>(MAX_CHECKOUT_BODY + 1u64, 32u8)
+    assert parse_checkout_request(huge.view_of()) == Result.Err { error: CheckoutBodyError.TooLarge }
+}
+
+test "evaluate_checkout enforces owner, hosted plan, existing subscription and extra price" {
+    let cfg: CheckoutConfig = default_config()
+    assert evaluate_checkout("member", "hosted", Option.None, Option.None, Option.None, 2u64, cfg)
+        == CheckoutGate.ForbiddenRole
+    assert evaluate_checkout("admin", "hosted", Option.None, Option.None, Option.None, 2u64, cfg)
+        == CheckoutGate.ForbiddenRole
+    assert evaluate_checkout("owner", "self_host", Option.None, Option.None, Option.None, 2u64, cfg)
+        == CheckoutGate.PlanNotHosted
+    assert evaluate_checkout("owner", "enterprise", Option.None, Option.None, Option.None, 2u64, cfg)
+        == CheckoutGate.PlanNotHosted
+    for status in ["active", "past_due"] {
+        assert evaluate_checkout(
+            "owner", "hosted", Option.Some { value: status.clone() },
+            Option.Some { value: "sub_existing" }, Option.Some { value: "cus_existing" },
+            2u64, cfg,
+        ) == CheckoutGate.AlreadySubscribed
+    }
+    assert evaluate_checkout(
+        "owner", "hosted", Option.Some { value: "active" }, Option.None,
+        Option.None, 2u64, cfg,
+    ) == CheckoutGate.Proceed { customer_id: Option.None }
+    assert evaluate_checkout(
+        "owner", "hosted", Option.Some { value: "canceled" },
+        Option.Some { value: "sub_old" }, Option.Some { value: "cus_reuse" },
+        2u64, cfg,
+    ) == CheckoutGate.Proceed { customer_id: Option.Some { value: "cus_reuse" } }
+    assert evaluate_checkout(
+        "owner", "hosted", Option.Some { value: "incomplete" }, Option.None,
+        Option.None, 2u64, cfg,
+    ) == CheckoutGate.Proceed { customer_id: Option.None }
+    assert evaluate_checkout(
+        "owner", "hosted", Option.None, Option.None, Option.None, 1u64, cfg,
+    ) == CheckoutGate.InvalidQuantity
+    assert evaluate_checkout(
+        "owner", "hosted", Option.None, Option.None, Option.None, 2u64, cfg,
+    ) == CheckoutGate.Proceed { customer_id: Option.None }
+
+    let no_extra_cfg: CheckoutConfig = expect_checkout_config(parse_checkout_config(CheckoutRawEnv {
+        extra_server_price: Option.None,
+        ..checkout_env()
+    }))
+    assert evaluate_checkout(
+        "owner", "hosted", Option.None, Option.None, Option.None, 2u64, no_extra_cfg,
+    ) == CheckoutGate.Proceed { customer_id: Option.None }
+    assert evaluate_checkout(
+        "owner", "hosted", Option.None, Option.None, Option.None, 3u64, no_extra_cfg,
+    ) == CheckoutGate.ConfigMissingExtraPrice
+    assert evaluate_checkout(
+        "owner", "hosted", Option.None, Option.None, Option.None, 3u64, cfg,
+    ) == CheckoutGate.Proceed { customer_id: Option.None }
+}
+
+test "checkout form body carries exact metadata, line items and safe URLs" {
+    let cfg: CheckoutConfig = default_config()
+    let req = CheckoutRequest { server_quantity: 2u64 }
+    let .Some { value: body2 } = checkout_form_body(cfg.clone(), "ws_checkout", Option.None, req) else {
+        assert false
+        return
+    }
+    assert field(body2.clone(), "mode") == Option.Some { value: "subscription" }
+    assert field(body2.clone(), "success_url")
+        == Option.Some { value: "https://console.example/billing/success?session_id={CHECKOUT_SESSION_ID}" }
+    assert field(body2.clone(), "cancel_url") == Option.Some { value: "https://console.example/billing/cancel" }
+    assert field(body2.clone(), "client_reference_id") == Option.Some { value: "ws_checkout" }
+    assert field(body2.clone(), "metadata[workspace_id]") == Option.Some { value: "ws_checkout" }
+    assert field(body2.clone(), "metadata[plan]") == Option.Some { value: "hosted" }
+    assert field(body2.clone(), "metadata[server_quantity]") == Option.Some { value: "2" }
+    assert field(body2.clone(), "subscription_data[metadata][workspace_id]") == Option.Some { value: "ws_checkout" }
+    assert field(body2.clone(), "subscription_data[metadata][plan]") == Option.Some { value: "hosted" }
+    assert field(body2.clone(), "subscription_data[metadata][server_quantity]") == Option.Some { value: "2" }
+    assert field(body2.clone(), "line_items[0][price]") == Option.Some { value: FIXTURE_BASE_PRICE }
+    assert field(body2.clone(), "line_items[0][quantity]") == Option.Some { value: "1" }
+    assert field(body2.clone(), "line_items[1][price]").is_none()
+    assert field(body2.clone(), "customer").is_none()
+    assert !body2.contains("email") && !body2.contains("card") && !body2.contains(FIXTURE_SECRET)
+
+    let .Some { value: body5 } = checkout_form_body(
+        cfg.clone(), "ws_checkout", Option.Some { value: "cus_existing" },
+        CheckoutRequest { server_quantity: 5u64 },
+    ) else {
+        assert false
+        return
+    }
+    assert field(body5.clone(), "metadata[server_quantity]") == Option.Some { value: "5" }
+    assert field(body5.clone(), "subscription_data[metadata][server_quantity]") == Option.Some { value: "5" }
+    assert field(body5.clone(), "line_items[0][price]") == Option.Some { value: FIXTURE_BASE_PRICE }
+    assert field(body5.clone(), "line_items[0][quantity]") == Option.Some { value: "1" }
+    assert field(body5.clone(), "line_items[1][price]") == Option.Some { value: FIXTURE_EXTRA_PRICE }
+    assert field(body5.clone(), "line_items[1][quantity]") == Option.Some { value: "3" }
+    assert field(body5.clone(), "customer") == Option.Some { value: "cus_existing" }
+
+    let dev: CheckoutConfig = expect_checkout_config(parse_checkout_config(dev_checkout_env()))
+    assert checkout_request_url(dev.clone()) == "http://127.0.0.1:9999/v1/checkout/sessions"
+    assert checkout_request_url(cfg.clone()) == "https://api.stripe.com/v1/checkout/sessions"
+    let .Some { value: dev_body } = checkout_form_body(
+        dev, "ws_dev", Option.None, CheckoutRequest { server_quantity: 2u64 },
+    ) else {
+        assert false
+        return
+    }
+    assert field(dev_body, "success_url")
+        == Option.Some { value: "http://127.0.0.1:8788/billing/success?session_id={CHECKOUT_SESSION_ID}" }
+
+    let no_extra_cfg: CheckoutConfig = expect_checkout_config(parse_checkout_config(CheckoutRawEnv {
+        extra_server_price: Option.None,
+        ..checkout_env()
+    }))
+    assert checkout_form_body(
+        no_extra_cfg, "ws_checkout", Option.None, CheckoutRequest { server_quantity: 3u64 },
+    ).is_none()
+    assert checkout_form_body(
+        cfg, "bad workspace", Option.None, CheckoutRequest { server_quantity: 2u64 },
+    ).is_none()
+}
+
+test "Stripe checkout response parsing is metadata-only and fails closed" {
+    let good: str = "{\"id\":\"cs_test_123\",\"url\":\"https://checkout.stripe.com/c/pay/cs_test_123\",\"expires_at\":1900000000,\"customer_email\":\"buyer@example.invalid\",\"client_secret\":\"cs_secret_marker\",\"card\":\"4242\"}"
+    let parsed = parse_checkout_session_response(good, false)
+    match parsed {
+        Option.Some { value: session } => {
+            assert session.id == "cs_test_123"
+            assert session.url == "https://checkout.stripe.com/c/pay/cs_test_123"
+            assert session.expires_at == Option.Some { value: 1900000000u64 }
+            let encoded: str = std.json.encode(session)
+            assert encoded.contains("\"id\":\"cs_test_123\"")
+            assert encoded.contains("\"expires_at\":1900000000")
+            assert !encoded.contains("buyer@example.invalid")
+            assert !encoded.contains("cs_secret_marker")
+            assert !encoded.contains("4242")
+        }
+        Option.None => assert false,
+    }
+    match parse_checkout_session_response(
+        "{\"id\":\"cs_test_123\",\"url\":\"https://checkout.stripe.com/c/pay/cs_test_123\"}", false,
+    ) {
+        Option.Some { value: session } => assert session.expires_at.is_none(),
+        Option.None => assert false,
+    }
+    assert parse_checkout_session_response("{}", false).is_none()
+    assert parse_checkout_session_response("not json", false).is_none()
+    assert parse_checkout_session_response("[]", false).is_none()
+    assert parse_checkout_session_response("", false).is_none()
+    assert parse_checkout_session_response("{\"id\":\"pi_123\",\"url\":\"https://checkout.stripe.com/pay\"}", false).is_none()
+    assert parse_checkout_session_response("{\"id\":\"cs_test_123\"}", false).is_none()
+    assert parse_checkout_session_response("{\"id\":\"cs_test_123\",\"url\":\"http://checkout.stripe.com/pay\"}", false).is_none()
+    assert parse_checkout_session_response("{\"id\":\"cs_test_123\",\"url\":\"javascript:alert(1)\"}", false).is_none()
+    assert parse_checkout_session_response("{\"id\":\"cs_test_123\",\"url\":\"https://checkout.stripe.com/pay\",\"expires_at\":0}", false).is_none()
+    assert parse_checkout_session_response("{\"id\":\"cs_test_123\",\"url\":\"https://checkout.stripe.com/pay\",\"expires_at\":9000000001}", false).is_none()
+    assert parse_checkout_session_response("{\"id\":\"cs_test_123\",\"url\":\"https://checkout.stripe.com/pay\",\"expires_at\":\"1900000000\"}", false).is_none()
+    assert parse_checkout_session_response(
+        "{\"id\":\"cs_test_123\",\"url\":\"http://127.0.0.1:9999/pay\",\"expires_at\":1900000000}", true,
+    ).is_some()
+    assert parse_checkout_session_response(
+        "{\"id\":\"cs_test_123\",\"url\":\"http://checkout.stripe.com/pay\"}", true,
+    ).is_none()
+    let huge: Vec<u8> = Vec.filled<u8>(MAX_STRIPE_RESPONSE + 1u64, 32u8)
+    assert parse_checkout_session_response(huge.view_of(), false).is_none()
+}

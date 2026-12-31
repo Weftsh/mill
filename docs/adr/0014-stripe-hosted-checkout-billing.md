@@ -21,9 +21,9 @@ raw payloads.
 ## Decision
 
 - **Checkout:** use Stripe Hosted Checkout for hosted subscriptions; Weft Factory never
-  handles card numbers or stores PII. Creating a Checkout Session (`POST /billing/checkout`
-  or similar) is pending a Stripe secret-key reference and a thin stateless SDK/HTTP bridge;
-  no Stripe SDK dependency is pinned in this slice. The control plane stores no card, email,
+  handles card numbers or stores PII. Checkout Session creation is implemented in `ADR-0016`
+  (`POST /api/workspaces/{workspace_id}/billing/checkout`) with a thin stateless Blood HTTPS
+  client and host-only `STRIPE_SECRET_KEY`; no Stripe SDK dependency is pinned. The control plane stores no card, email,
   customer name, raw payload or secret-value columns.
 - **Webhook route:** `POST /webhooks/stripe` in the control-plane HTTP service. Read the exact
   raw body (cap 256 KiB), require header `Stripe-Signature` and env
@@ -106,10 +106,10 @@ raw payloads.
   idempotency, ordering, cross-workspace mismatch, metadata-only storage/logs and HTTP +
   Postgres integration (`scripts/testing/postgres_stripe_webhook.py`). No new `.Proved` model
   is claimed; these are contract/integration tests (`INV-BILL-1`).
-- Pending work: checkout-session creation route and Stripe secret-key handling (thin
-  stateless bridge, no domain logic), provisioning/enforcement of hosted plan server limits
-  from `workspace_billing.server_quantity`/`plan`, cancellation/refund handling beyond the
-  listed events, tax/receipt flows and rate limiting. The local HTTP service still serves
+- Pending work: provisioning/enforcement of hosted plan server limits from
+  `workspace_billing.server_quantity`/`plan`, Customer Portal/cancellation/refund handling
+  beyond the listed events, pending-checkout reconciliation, tax/receipt flows and rate
+  limiting (checkout creation is covered by `ADR-0016`). The local HTTP service still serves
   plaintext loopback HTTP and uses test-only `tls.Disabled` only for its loopback Postgres
   connection; production HTTPS terminates at Caddy/nginx/Cloudflare and Postgres TLS/audited
   TLS or proxy remains pending.
