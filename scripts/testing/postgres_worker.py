@@ -11,7 +11,9 @@ capabilities, heartbeat, claim priority/slot weights/capability filters/two-work
 ack/start/renew/complete outcomes/errors/idempotence, stale epoch and wrong server/worker
 fencing, expiry requeue-once/timed-out/slot release, reconnect resume/lost, malformed/oversized
 close policy, connection cap, missing auth secret fail-closed, runtime-supported gating and a
-metadata-only DB/log scan, then drops only the temporary schema.
+metadata-only DB/log scan, and injected one-shot Postgres faults (store_unavailable during
+lease_ack/lease_start/lease_complete/lease_renew with real shim reconnect/reconcile), then drops
+only the temporary schema.
 
 No real credential is used: placeholder values and a test-only HMAC digest computed with the
 Python standard library live only in test code/child env and are redacted from output.
@@ -754,6 +756,119 @@ def main() -> int:
                 except Exception:  # noqa: BLE001
                     pass
             proxy.close()
+
+    def install_once_fault(label: str, table: str, condition: str) -> str:
+        seq = f"fault_seq_{label}"
+        fn = f"fault_fn_{label}"
+        trg = f"fault_trg_{label}"
+        run_sql(
+            f"CREATE SEQUENCE {seq};\n"
+            f"CREATE FUNCTION {fn}() RETURNS trigger LANGUAGE plpgsql AS $$\n"
+            f"BEGIN\n"
+            f"  IF nextval('\"{schema}\".{seq}'::regclass) = 1 THEN\n"
+            f"    RAISE EXCEPTION 'injected store fault {label}';\n"
+            f"  END IF;\n"
+            f"  RETURN NEW;\n"
+            f"END\n$$;\n"
+            f"CREATE TRIGGER {trg} BEFORE UPDATE ON {table} FOR EACH ROW "
+            f"WHEN ({condition}) EXECUTE FUNCTION {fn}();"
+        )
+        return seq
+
+    def run_shim_store_fault_case(case_label: str, shim_path: Path, gateway_port: int,
+                                  primary_job: str, next_job: str, worker_id: str,
+                                  fault_label: str, fault_table: str, fault_condition: str,
+                                  expected_prepares: int, expected_starts: int,
+                                  complete_after_secs: int = 1) -> None:
+        proc: subprocess.Popen[str] | None = None
+        fault_seq = install_once_fault(fault_label, fault_table, fault_condition)
+        try:
+            epoch_before = int(scalar("SELECT connection_epoch FROM server WHERE id = 'srv_resume';") or "0")
+            seed_job(primary_job, queued_offset=10, provider="stub-provider", model="stub-model")
+            seed_job(next_job, queued_offset=1, provider="stub-provider", model="stub-model")
+            env = os.environ.copy()
+            for key in list(env):
+                if key.startswith("WEFT_"):
+                    env.pop(key, None)
+            env.update({
+                "WEFT_WORKER_URL": f"ws://{HOST}:{gateway_port}/worker/ws",
+                "WEFT_WORKER_SERVER_ID": "srv_resume",
+                "WEFT_WORKER_CREDENTIAL": CRED_RESUME,
+                "WEFT_WORKER_ID": worker_id,
+                "WEFT_WORKER_VERSION": "0.1.0",
+                "WEFT_WORKER_OPENCODE_IMAGE": "ghcr.io/example/opencode@sha256:abc",
+                "WEFT_WORKER_RUNTIME_SUPPORTED": "1",
+                "WEFT_DEV_LOCAL": "1",
+                "WEFT_WORKER_HEARTBEAT_SECS": "1",
+                "WEFT_WORKER_RENEW_SECS": "1",
+                "WEFT_WORKER_STUB_COMPLETE_AFTER_SECS": str(complete_after_secs),
+            })
+            proc = subprocess.Popen([str(shim_path)], cwd=str(ROOT), env=env, text=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            completed_primary = False
+            completed_next = False
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline:
+                if scalar(f"SELECT state FROM job WHERE id = '{primary_job}';") == "succeeded":
+                    completed_primary = True
+                if scalar(f"SELECT state FROM job WHERE id = '{next_job}';") == "succeeded":
+                    completed_next = True
+                if completed_primary and completed_next:
+                    break
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.1)
+            time.sleep(0.2)
+            proc.kill()
+            out, err = proc.communicate(timeout=5)
+            log = (out or "") + (err or "")
+            child_logs.append(f"[shim-{case_label}]\n" + log)
+            epoch_after = int(scalar("SELECT connection_epoch FROM server WHERE id = 'srv_resume';") or "0")
+            primary_state = scalar(f"SELECT state FROM job WHERE id = '{primary_job}';")
+            next_state = scalar(f"SELECT state FROM job WHERE id = '{next_job}';")
+            fault_state = scalar(
+                f'SELECT is_called::text || \':\' || last_value::text FROM "{schema}".{fault_seq};')
+            fault_called = fault_state.startswith("true:")
+            fault_last = int(fault_state.split(":", 1)[1]) if ":" in fault_state else 0
+            record(
+                completed_primary and primary_state == "succeeded"
+                and scalar(f"SELECT state FROM lease WHERE job_id = '{primary_job}' AND attempt = 1;") == "released"
+                and scalar(f"SELECT count(*) FROM lease WHERE job_id = '{primary_job}';") == "1"
+                and scalar(f"SELECT state || ':' || attempt FROM job_attempt WHERE job_id = '{primary_job}';") == "succeeded:1"
+                and scalar(f"SELECT count(*) FROM outbox WHERE aggregate_id = '{primary_job}' AND event_type = 'job.succeeded';") == "1"
+                and scalar("SELECT leased_slots FROM server WHERE id = 'srv_resume';") == "0"
+                and fault_called and fault_last >= 2,
+                f"shim {case_label}: store_unavailable reconciled, primary completes without slot leak",
+                f"primary={completed_primary}/{primary_state} fault={fault_state}",
+            )
+            record(
+                completed_next and next_state == "succeeded"
+                and scalar(f"SELECT state FROM lease WHERE job_id = '{next_job}' AND attempt = 1;") == "released"
+                and scalar(f"SELECT count(*) FROM lease WHERE job_id = '{next_job}';") == "1"
+                and scalar("SELECT leased_slots FROM server WHERE id = 'srv_resume';") == "0"
+                and epoch_after > epoch_before,
+                f"shim {case_label}: after store_unavailable retry claims/completes next queued job",
+                f"next={completed_next}/{next_state} epoch={epoch_before}->{epoch_after}",
+            )
+            prep_count = log.count(f"event=runtime_prepare job={primary_job} result=ok")
+            start_count = log.count(f"event=runtime_start job={primary_job} result=ok")
+            record(
+                prep_count == expected_prepares and start_count == expected_starts
+                and "event=server_error result=store_unavailable" in log
+                and "event=disconnect" in log and "event=connect result=ok" in log,
+                f"shim {case_label}: reconnect retries step and expected prepare/start counts",
+                f"prepare={prep_count}/{expected_prepares} start={start_count}/{expected_starts}",
+            )
+        except Exception as exc:  # noqa: BLE001
+            record(False, f"shim {case_label}: store_unavailable regression", str(exc))
+        finally:
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                try:
+                    out_tail, err_tail = proc.communicate(timeout=3)
+                    child_logs.append(f"[shim-{case_label}-tail]\n" + (out_tail or "") + (err_tail or ""))
+                except Exception:  # noqa: BLE001
+                    pass
 
     try:
         psql = Psql(url)
@@ -1748,11 +1863,47 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 '"lease_started"', "before", 2, 1,
             )
             # Window B: first drop while running, then swallow the resume lease_acked reply and
-            # drop again; resume must still complete with a single prepare/start.
+            # drop again; resume must still complete with one prepare/start per connection segment.
             run_shim_drop_case(
                 "second_drop_before_lease_acked", shim_bin, port,
                 "job_shim_drop_acked", "job_shim_drop_acked_next", "worker-resume-b",
                 '"lease_acked"', "after_running", 2, 2,
+            )
+
+            # --- Injected store_unavailable (one failed DB transaction) ---
+            # A single transient store failure at lease_ack, lease_start, lease_complete or
+            # lease_renew must NOT wedge the shim: it drops and reconciles via hello_ack.resumed,
+            # retries the failed step (completion uses the stored pending outcome without
+            # re-running the job), completes the job, releases the slot and claims next work.
+            run_shim_store_fault_case(
+                "store_unavailable_ack", shim_bin, port,
+                "job_shim_fault_ack", "job_shim_fault_ack_next", "worker-fault-ack",
+                "ack", "lease",
+                "NEW.job_id = 'job_shim_fault_ack' AND NEW.attempt = 1 "
+                "AND OLD.acked_at IS NULL AND NEW.acked_at IS NOT NULL",
+                1, 1,
+            )
+            run_shim_store_fault_case(
+                "store_unavailable_start", shim_bin, port,
+                "job_shim_fault_start", "job_shim_fault_start_next", "worker-fault-start",
+                "start", "job",
+                "NEW.id = 'job_shim_fault_start' AND OLD.state = 'leased' AND NEW.state = 'running'",
+                2, 1,
+            )
+            run_shim_store_fault_case(
+                "store_unavailable_complete", shim_bin, port,
+                "job_shim_fault_complete", "job_shim_fault_complete_next", "worker-fault-complete",
+                "complete", "job",
+                "NEW.id = 'job_shim_fault_complete' AND OLD.state = 'running' AND NEW.state = 'succeeded'",
+                1, 1,
+            )
+            run_shim_store_fault_case(
+                "store_unavailable_renew", shim_bin, port,
+                "job_shim_fault_renew", "job_shim_fault_renew_next", "worker-fault-renew",
+                "renew", "lease",
+                "NEW.job_id = 'job_shim_fault_renew' AND NEW.attempt = 1 "
+                "AND NEW.expires_at IS DISTINCT FROM OLD.expires_at",
+                2, 2, complete_after_secs=3,
             )
 
             # --- Expiry vs lease_complete concurrency (server->job->lease; no deadlock) ---

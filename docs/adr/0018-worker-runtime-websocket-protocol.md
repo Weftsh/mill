@@ -117,16 +117,23 @@ adapter, credential broker or environment profile runner.
 - **Shim and runtime boundary:** `mill.worker_shim.main` (`src/worker_shim.blood`) uses
   `http.WsConn.connect`, sends hello (including active leases after reconnect), heartbeat,
   claim, ack, start, renew and complete; it never logs credential, headers or frame bodies. A
-  pure client state map tracks Granted -> Acked -> Prepared -> Started plus suspended/lost,
-  local deadline self-fence aborts work and loses leases, disconnect cancels runtime work and
-  reconnects with backoff; reconnect hello reports suspended leases and resumes/removes them
-  using `hello_ack.resumed/lost` (`hello_ack.resumed` carries `acked`/`job_state`). Resumed
-  leases return to `Granted` (pending a fresh `lease_ack`); only after the server `lease_acked`
-  reply does the shim call `prepare` once, then `lease_start` for a leased job or local
-  `Started`/`start` for a running job (no duplicate prepare and no redundant `lease_start`).
-  `resume_running` is never cleared across nested drops before `lease_acked`; `invalid_state`
-  lease errors drop the targeted lease and reconnect to reconcile server state rather than
-  renewing forever. `WorkerRuntime`
+  pure client state map tracks Granted -> Acked -> Prepared -> Started -> Completing plus
+  suspended/lost; local deadline self-fence aborts work and loses leases. Disconnect and a
+  transient `store_unavailable` error on any lease operation cancel runtime work and reconnect
+  with bounded backoff; reconnect hello reports suspended leases and reconciles through
+  server-authoritative `hello_ack.resumed/lost` (`acked`/`job_state`). Resumed leases return to
+  `Granted` pending a fresh `lease_ack`; after the server `lease_acked` reply the shim prepares
+  and starts the runtime once per connection segment, sending at most one `lease_start` per
+  attempt (a running server job is restarted locally without `lease_start`). A job interrupted
+  by a disconnect is cancelled and re-prepared/re-started on the next connection (regression
+  windows: lost `lease_started` prepare/start=2/1, second drop before `lease_acked`
+  prepare/start=2/2). Completion is stored as a pending outcome in phase `Completing`: if
+  `lease_complete` returns `store_unavailable` or its reply is lost, reconnect re-acknowledges
+  and resends the stored completion idempotently without re-preparing, re-starting or
+  re-running the job, until `lease_completed` or `lease_lost` arrives. `resume_running` is
+  never cleared across nested drops before `lease_acked`; `invalid_state` lease errors drop
+  the targeted lease and reconnect to reconcile server state rather than renewing forever.
+  `WorkerRuntime`
   is the adapter trait; the first-slice `SpyRuntime` records prepare/start/cancel events,
   refuses start before prepare, and exposes explicit completion settings only for the
   stub/test. The real sandbox/OpenCode adapter and durable state across process restart are
@@ -137,16 +144,17 @@ adapter, credential broker or environment profile runner.
 
 ## Verification
 
-Offline Blood tests (`./scripts/gates.sh`, 324 tests total): `src/worker_verify.blood` 5,
+Offline Blood tests (`./scripts/gates.sh`, 325 tests total): `src/worker_verify.blood` 5,
 `src/worker_store_verify.blood` 2, `src/worker_gateway_verify.blood` 3,
-`src/worker_shim_verify.blood` 5, `src/worker_it_verify.blood` 1 cover strict protocol parsing,
+`src/worker_shim_verify.blood` 6, `src/worker_it_verify.blood` 1 cover strict protocol parsing,
 digest/domain separation, config fail-closed/loopback rules, session lease phases/claim
-eligibility/deadline/reconnect, bounded WebSocket codec (masking, fragmentation, UTF-8,
+eligibility/deadline/reconnect, pending completion preservation and idempotent retry across
+`store_unavailable` reconnect, bounded WebSocket codec (masking, fragmentation, UTF-8,
 oversize/close codes), SpyRuntime prepare/start ordering and SQL scoping/locking. No new
 `.Proved` model is claimed (contract tests only). Live Postgres + WebSocket integration:
 `scripts/testing/postgres_worker.py` creates a temp schema applying `0001`-`0006`, builds and
 runs the gateway/shim/sweep driver on loopback with placeholder test-only HMAC digests, and
-passes 88 checks covering handshake/auth missing/malformed/wrong/revoked/unknown generic/no
+passes 100 checks covering handshake/auth missing/malformed/wrong/revoked/unknown generic/no
 leak, 101 accept-key, hello epoch/capacity/status/capabilities replacement/unsupported
 runtime/duplicate capability rejection, heartbeat freshness/revocation, claim
 priority/hold/weight/free-slot/provider+model capability filters, two-worker
@@ -155,9 +163,12 @@ elapsed-lease complete refusal (unswept and expired-match), stale epoch/wrong se
 worker/superseded-connection fencing, exact slot accounting, due expiry
 requeue-once/timed_out/slot release/no double decrement, reconnect resume/lost/old-epoch
 fence, hello/idle timeout closing silent connections and same-server supersede freeing cap,
-live shim TCP-drop resume/restart/complete + next-job claim with single prepare/start, lost
-`lease_started` and second drop before `lease_acked` windows, aborted pre-101 handshake slot
-reaping, expiry-vs-complete lock-order concurrency with separate processes, shim e2e with credential
+live shim TCP-drop resume/restart/complete + next-job claim with one prepare/start per
+connection segment (lost `lease_started` prepare/start=2/1, second drop before `lease_acked`
+prepare/start=2/2; at most one server `lease_start` per attempt), injected one-shot Postgres
+faults returning `store_unavailable` on `lease_ack`/`lease_start`/`lease_complete`/`lease_renew`
+with real shim reconnect/reconcile (pending completion resent without re-prepare/re-run, no
+slot leak, next job claimed), aborted pre-101 handshake slot reaping, expiry-vs-complete lock-order concurrency with separate processes, shim e2e with credential
 file and runtime-supported gating, malformed/oversized close codes 1002/1003/1008/1009,
 connection cap 503/release, fail-closed missing auth secret/non-loopback DB/production ws://
 shim, metadata-only logs/DB scan and cleanup. Added to the required CI `postgres` job.
