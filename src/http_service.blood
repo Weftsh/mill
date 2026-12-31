@@ -7,12 +7,16 @@ namespace mill.http_service
 // loopback (production HTTPS terminates at Caddy/nginx/Cloudflare per R-13). The root wires
 // audited `crypto.awslc.Sys`/`crypto.awslc.Live` for HMAC-SHA256 (Stripe webhook and auth
 // digests) and `tls.awslc.Sys`/`tls.awslc.Live` for TLS 1.3 (outbound GitHub OAuth HTTPS and
-// Postgres TLS); there is no `tls.Disabled` layer in this entrypoint. Local loopback Postgres
-// tests run against a server with SSL off so no TLS handshake is attempted, while a server
-// negotiating TLS uses the wired audited `tls.awslc` layer. Explicit `WEFT_DEV_LOCAL=1` only
-// permits loopback HTTP OAuth mock endpoints and non-Secure loopback dev cookies; production
-// uses HTTPS GitHub endpoints, `__Host-` cookies and non-loopback Postgres through audited TLS
-// or a TLS proxy. No hand-written crypto/TLS lives here.
+// Postgres TLS when negotiated); there is no `tls.Disabled` layer in this entrypoint. Local
+// loopback Postgres tests run against a server with SSL off so no TLS handshake is attempted,
+// while a server negotiating TLS uses the wired audited `tls.awslc` layer. Explicit
+// `WEFT_DEV_LOCAL=1` only permits loopback HTTP OAuth mock endpoints and non-Secure loopback dev
+// cookies; production uses HTTPS GitHub endpoints and `__Host-` cookies and terminates console
+// HTTPS at Caddy/nginx/Cloudflare. This local/dev service still rejects non-loopback database
+// hosts, so production non-loopback Postgres wiring remains pending and must require TLS
+// explicitly (`sslmode=require` or `verify-full`) or use a TLS proxy because pinned `pg`
+// defaults to `sslmode=prefer`, which can fall back to plaintext if the server declines TLS.
+// No hand-written crypto/TLS lives here.
 //
 // The service is bound to exactly one configured (workspace, project, repo) context from env,
 // authenticated with one bearer secret (`FACTORY_HOOK_TOKEN`). It never guesses a context from

@@ -11,9 +11,14 @@ namespace mill.http_api
 // configuration, never from the request payload or unauthenticated headers; the payload `repo`
 // must match the configured full name, and the store re-checks current project/repo ownership
 // before delivery lookup. Delivery dedupe is repo-scoped, so separate bindings in one workspace
-// do not leak job metadata or block each other. Only loopback database hosts are accepted
-// because the local entrypoint uses test-only crypto/TLS layers; multiple bindings need separate
-// processes/ports until a multi-tenant credential registry exists.
+// do not leak job metadata or block each other. This local/dev slice accepts only loopback
+// database hosts (production non-loopback Postgres wiring remains pending) and the local HTTP
+// server is plaintext loopback only. The root entrypoint wires audited `crypto.awslc` for HMAC
+// and audited `tls.awslc` for outbound GitHub OAuth HTTPS and for Postgres TLS when negotiated,
+// with no `tls.Disabled` layer; local loopback Postgres tests use SSL off, while standalone
+// store/ledger integration drivers use test-only `tls.Disabled` for plaintext loopback Postgres.
+// Multiple bindings need separate processes/ports until a multi-tenant credential registry
+// exists.
 
 pub const MAX_HOOK_BODY: u64 = 65536u64
 pub const MAX_HTTP_BODY: u64 = 262144u64
@@ -232,12 +237,15 @@ priv fn parse_database_url(url: str) -> Option<pg.Config> {
     parsed
 }
 
-/// Local-only service guard: the runnable entrypoint wires audited `crypto.awslc` for
-/// HMAC (Stripe webhook and auth digests) and audited `tls.awslc` for TLS 1.3 (outbound GitHub
-/// OAuth HTTPS and Postgres TLS), with no `tls.Disabled` layer, so only loopback database hosts
-/// are accepted by this local/dev service. Local loopback Postgres tests use a server with SSL
-/// off; production non-loopback Postgres uses audited TLS or a TLS proxy. Query-string
-/// connection overrides (for example `host=`) are rejected by `pg.Config.from_url`.
+/// Local-only service guard: this local/dev service accepts only loopback database hosts
+/// because production non-loopback Postgres wiring/sslmode enforcement remains pending. The
+/// runnable entrypoint wires audited `crypto.awslc` for HMAC (Stripe webhook and auth digests)
+/// and audited `tls.awslc` for TLS 1.3 (outbound GitHub OAuth HTTPS and Postgres TLS when
+/// negotiated), with no `tls.Disabled` layer; local loopback Postgres tests use a server with SSL
+/// off. Production non-loopback Postgres must require TLS explicitly (`sslmode=require` or
+/// `verify-full`) or use a TLS proxy because pinned `pg` defaults to `sslmode=prefer`, which can
+/// fall back to plaintext if the server declines TLS. Query-string connection overrides (for
+/// example `host=`) are rejected by `pg.Config.from_url`.
 pub fn loopback_db_host(host: str) -> bool {
     host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
