@@ -85,8 +85,11 @@ In a session where custom agent IDs are not selectable, launch `general` subagen
    unsigned, signed with a changed signature, or from an untrusted author; they block instead of
    falling back to an older PASS. QA pushing new commits clears the guarantee because the SHA
    changes.
-7. `main` branch protection requires the `blood`, `rules` and `postgres` checks, a pull request, and no force
-   pushes; changes land only through the guard. The merge guard requires `postgres` even before the repository ruleset adds it.
+7. The merge guard requires the `blood`, `rules` and `postgres` checks, plus a pull request, no
+   force pushes and the review/QA verdict rules; changes land only through the guard. The repository
+   ruleset `main-protection` currently requires the `blood` and `rules` status checks; an owner must
+   also add `postgres` to the ruleset's required status checks in repository settings (pending
+   external repo action).
 
 ## Labels
 
