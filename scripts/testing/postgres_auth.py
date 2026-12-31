@@ -248,6 +248,7 @@ class MockGitHub:
 class Browser:
     def __init__(self, port: int) -> None:
         self.port = port
+        self.origin = f"http://{HOST}:{port}"
         self.cookies: dict[str, str] = {}
 
     def raw(
@@ -746,8 +747,37 @@ def main() -> int:
             status == 200 and detail == {"id": ws_a, "name": "alice's workspace", "plan": "hosted", "role": "owner"},
             "GET /api/workspaces/{id} returns workspace metadata for its owner",
         )
+        ws_before = scalar(psql, "SELECT count(*) FROM workspace;")
+        csrf_body = json.dumps({"name": "CSRF attempt"}).encode()
+        status, set_cookies, _, _ = browser_a.raw("POST", "/api/workspaces", body=csrf_body)
+        record(
+            status == 403 and not set_cookies,
+            "POST /api/workspaces without Origin returns 403",
+        )
+        status, set_cookies, _, _ = browser_a.raw(
+            "POST", "/api/workspaces", body=csrf_body, headers={"Origin": "https://evil.example"},
+        )
+        record(
+            status == 403 and not set_cookies,
+            "POST /api/workspaces with mismatched Origin returns 403",
+        )
+        status, set_cookies, _, _ = browser_a.raw(
+            "POST", "/api/workspaces", body=csrf_body,
+            headers={"Origin": browser_a.origin, "Content-Type": "text/plain"},
+        )
+        record(
+            status == 415 and not set_cookies,
+            "POST /api/workspaces with non-JSON Content-Type returns 415",
+        )
+        record(
+            scalar(psql, "SELECT count(*) FROM workspace;") == ws_before,
+            "rejected cross-origin/content-type workspace creates do not mutate workspace rows",
+        )
         create_body = json.dumps({"name": "Second workspace", "plan": "enterprise", "role": "member"}).encode()
-        status, _, _, data = browser_a.raw("POST", "/api/workspaces", body=create_body)
+        status, _, _, data = browser_a.raw(
+            "POST", "/api/workspaces", body=create_body,
+            headers={"Origin": browser_a.origin},
+        )
         try:
             created_ws = json.loads(data.decode("utf-8"))
         except Exception:  # noqa: BLE001
@@ -771,11 +801,32 @@ def main() -> int:
             (b"not json", 400),
             (b'{"name":"' + b"a" * 9000 + b'"}', 413),
         ]:
-            status, _, _, _ = browser_a.raw("POST", "/api/workspaces", body=name_body)
+            status, _, _, _ = browser_a.raw(
+                "POST", "/api/workspaces", body=name_body,
+                headers={"Origin": browser_a.origin},
+            )
             record(status == expected, f"POST /api/workspaces rejects invalid/oversized body with {expected}")
         record(
             scalar(psql, "SELECT count(*) FROM workspace WHERE id = " + sql_literal(ws_a2) + ";") == "1",
             "invalid workspace create requests did not mutate workspace rows",
+        )
+        # Logout CSRF: cross-origin or missing Origin must not revoke/clear the active session.
+        status, set_cookies, _, _ = browser_a.raw(
+            "POST", "/auth/logout", headers={"Origin": "https://evil.example"},
+        )
+        record(
+            status == 403 and not set_cookies,
+            "POST /auth/logout with mismatched Origin returns 403 and does not clear the cookie",
+        )
+        status, set_cookies, _, _ = browser_a.raw("POST", "/auth/logout")
+        record(
+            status == 403 and not set_cookies,
+            "POST /auth/logout without Origin returns 403 and does not clear the cookie",
+        )
+        status_after_csrf_logout, _, me_after_csrf_logout = fetch_me(browser_a)
+        record(
+            status_after_csrf_logout == 200 and me_after_csrf_logout.get("login") == "alice",
+            "cross-origin/missing-Origin logout attempts leave the session active",
         )
 
         # User B full login and tenant isolation.
@@ -820,6 +871,17 @@ def main() -> int:
         record(status == 404, "GET missing workspace returns 404")
         status, _, _, _ = browser_a.raw("POST", "/api/workspaces", body=b'{"name":"No auth"}', use_cookies=False)
         record(status == 401, "POST /api/workspaces without session returns 401")
+        # Expired session row fails closed even though the cookie is syntactically valid.
+        psql.run(
+            "UPDATE console_login_session SET created_at = now() - interval '8 days', "
+            "expires_at = now() - interval '1 second' WHERE session_digest = "
+            f"{sql_literal(hmac_hex(SESSION_SECRET, 'weft-console-session-v1', session_b))};"
+        )
+        status_expired_session, _, _ = fetch_me(browser_b)
+        record(
+            status_expired_session == 401,
+            "expired session row fails /api/me with 401",
+        )
 
         # Second login rotates session, updates login idempotently without another default workspace.
         old_session_a = session_a
@@ -852,7 +914,9 @@ def main() -> int:
         )
 
         # Logout revokes current session and is idempotent.
-        status, set_cookies_logout, _, _ = browser_a.raw("POST", "/auth/logout")
+        status, set_cookies_logout, _, _ = browser_a.raw(
+            "POST", "/auth/logout", headers={"Origin": browser_a.origin},
+        )
         logout_clear = set_cookies_logout[0] if set_cookies_logout else ""
         record(
             status == 204 and logout_clear.startswith(SESSION_COOKIE + "=")
@@ -875,12 +939,16 @@ def main() -> int:
         )
         status, set_cookies_repeat, _, _ = revoked_browser.raw(
             "POST", "/auth/logout", extra_cookie=f"{SESSION_COOKIE}={session_a2}", use_cookies=False,
+            headers={"Origin": browser_a.origin},
         )
         record(
             status == 204 and len(set_cookies_repeat) == 1 and "Max-Age=0" in set_cookies_repeat[0],
             "POST /auth/logout is idempotent for already-revoked session",
         )
-        status, set_cookies_nocookie, _, _ = Browser(service_port).raw("POST", "/auth/logout", use_cookies=False)
+        requester = Browser(service_port)
+        status, set_cookies_nocookie, _, _ = requester.raw(
+            "POST", "/auth/logout", use_cookies=False, headers={"Origin": requester.origin},
+        )
         record(
             status == 204 and len(set_cookies_nocookie) == 1,
             "POST /auth/logout without session cookie returns 204 and clears cookie",
@@ -1045,6 +1113,59 @@ def main() -> int:
             "DB contains only digest metadata; raw session/state/code/access-token/secret/email values are absent",
         )
 
+        # Production configuration uses HTTPS GitHub endpoints and __Host- Secure cookies.
+        prod_ok_port = free_port()
+        prod_ok_log = tmp / "prod_ok.log"
+        log_paths["prod_ok"] = prod_ok_log
+        prod_ok_file = prod_ok_log.open("wb")
+        prod_ok_proc = subprocess.Popen(
+            [str(binary)], cwd=str(ROOT),
+            env=service_env(url, schema, prod_ok_port, auth_env={
+                "GITHUB_OAUTH_CLIENT_ID": CLIENT_ID,
+                "GITHUB_OAUTH_CLIENT_SECRET": CLIENT_SECRET,
+                "WEFT_OAUTH_REDIRECT_URI": "https://console.example/auth/github/callback",
+                "WEFT_SESSION_SECRET": SESSION_SECRET,
+                "WEFT_CONSOLE_URL": "/",
+            }),
+            stdout=subprocess.DEVNULL, stderr=prod_ok_file,
+        )
+        prod_ok_file.close()
+        procs.append(prod_ok_proc)
+        prod_ok_client = Browser(prod_ok_port)
+        wait_ready(prod_ok_client, prod_ok_proc, prod_ok_log, redact)
+        status, set_cookies_prod, headers_prod, raw_prod = prod_ok_client.raw(
+            "GET", "/auth/github/login", use_cookies=False,
+        )
+        prod_state = query_param(headers_prod.get("location", ""), "state")
+        prod_cookie_header = next((c for c in set_cookies_prod if c.startswith("__Host-")), "")
+        prod_cookie_val = parse_cookie(prod_cookie_header, "__Host-weft_oauth_state") or ""
+        hints.extend([prod_state, prod_cookie_val])
+        record(
+            status == 302
+            and headers_prod.get("location", "").startswith("https://github.com/login/oauth/authorize?")
+            and query_param(headers_prod.get("location", ""), "client_id") == CLIENT_ID
+            and query_param(headers_prod.get("location", ""), "scope") == "read:user"
+            and prod_cookie_val == prod_state
+            and prod_cookie_header.startswith(f"__Host-weft_oauth_state={prod_state};")
+            and "Secure" in prod_cookie_header
+            and "HttpOnly" in prod_cookie_header
+            and "SameSite=Lax" in prod_cookie_header
+            and "Path=/" in prod_cookie_header
+            and "Domain" not in prod_cookie_header,
+            "production login redirects to default HTTPS GitHub authorize with __Host- Secure cookie",
+        )
+        prod_ok_proc.terminate()
+        prod_ok_proc.wait(timeout=10)
+        procs.remove(prod_ok_proc)
+        prod_ok_log_text = prod_ok_log.read_text(encoding="utf-8", errors="replace")
+        record(
+            CLIENT_SECRET not in prod_ok_log_text
+            and SESSION_SECRET not in prod_ok_log_text
+            and prod_state not in prod_ok_log_text
+            and "weft-http route=4 status=302" in prod_ok_log_text,
+            "production-style service log is metadata-only and omits secrets/state",
+        )
+
         # Missing/invalid auth config fails closed on auth routes while existing routes still work.
         noauth_port = free_port()
         noauth_log = tmp / "noauth.log"
@@ -1117,6 +1238,9 @@ def main() -> int:
             and "weft-http route=5 status=401" in log_text
             and "weft-http route=5 status=502" in log_text
             and "weft-http route=6 status=204" in log_text
+            and "weft-http route=6 status=403" in log_text
+            and "weft-http route=9 status=403" in log_text
+            and "weft-http route=9 status=415" in log_text
             and "weft-http route=7 status=200" in log_text
             and "weft-http route=8 status=200" in log_text
             and "weft-http route=9 status=201" in log_text
@@ -1126,6 +1250,7 @@ def main() -> int:
             and "Bearer" not in log_text
             and "Cookie" not in log_text
             and "Set-Cookie" not in log_text
+            and "Origin" not in log_text
             and CLIENT_SECRET not in log_text
             and SESSION_SECRET not in log_text
             and "code-user-" not in log_text

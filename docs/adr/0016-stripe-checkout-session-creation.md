@@ -26,9 +26,12 @@ audited `crypto.awslc`/`tls.awslc` boundary (`R-13`).
   through the existing auth session lookup (`401` missing/invalid/expired/revoked) and the
   workspace membership role `owner`. A missing workspace or non-member returns non-enumerating
   `404`; a non-owner member (`admin`/`member`) returns `403`; cross-tenant checkout is denied.
-  The route uses the auth slice's session/cookie helpers and its SameSite=Lax + same-origin
-  `Origin`/JSON `Content-Type` CSRF policy for session-authenticated mutating routes; a missing
-  or mismatched `Origin`/unsafe `Content-Type` is rejected before any body/DB/Stripe work.
+  The route uses the auth slice's session/cookie helpers (production `__Host-weft_session`
+  Secure cookie, loopback-dev `weft_session` only under `WEFT_DEV_LOCAL=1`) and its
+  SameSite=Lax + same-origin `Origin` against the auth expected origin (derived from
+  `WEFT_OAUTH_REDIRECT_URI`, missing/mismatched -> `403 forbidden`) + `Content-Type:
+  application/json` (`415 unsupported_media_type`) CSRF policy for session-authenticated
+  mutating routes; both checks run before any body/DB/Stripe work.
 - **Configuration fails closed per route:** env-only `STRIPE_SECRET_KEY` (host-only secret,
   never logged/stored/returned, no `Show` derive; missing/empty/invalid -> `503
   {"error":"billing_config"}`, not `store_unavailable`), required recurring Price IDs
@@ -90,9 +93,9 @@ audited `crypto.awslc`/`tls.awslc` boundary (`R-13`).
   (`src/checkout_verify.blood`, 5 tests) and store SQL contract in
   `src/checkout_store.blood` (`src/checkout_store_verify.blood`, 1 test), HTTP policy/route
   tests in `src/http_api_verify.blood`/`src/http_service_verify.blood`, and live HTTP + Postgres
-  integration in `scripts/testing/postgres_checkout.py` (temporary schema, seeded sessions/
-  memberships/billing rows, loopback mock Stripe, config/network variants, metadata-only DB/log
-  scans and cleanup). No new `.Proved` model is claimed; these are contract/integration tests
+  integration in `scripts/testing/postgres_checkout.py` (58 local checks: temporary schema,
+  seeded sessions/memberships/billing rows, loopback mock Stripe, config/network variants,
+  metadata-only DB/log scans and cleanup). No new `.Proved` model is claimed; these are contract/integration tests
   (`INV-BILL-1`, `INV-META-1`).
 
 ## Consequences

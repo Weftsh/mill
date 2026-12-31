@@ -23,8 +23,8 @@ raw payloads.
 - **Checkout:** use Stripe Hosted Checkout for hosted subscriptions; Weft Factory never
   handles card numbers or stores PII. Checkout Session creation is implemented in `ADR-0016`
   (`POST /api/workspaces/{workspace_id}/billing/checkout`) with a thin stateless Blood HTTPS
-  client and host-only `STRIPE_SECRET_KEY`; no Stripe SDK dependency is pinned. The control plane stores no card, email,
-  customer name, raw payload or secret-value columns.
+  client and host-only `STRIPE_SECRET_KEY`; no Stripe SDK dependency is pinned. The control
+  plane stores no card, email, customer name, raw payload or secret-value columns.
 - **Webhook route:** `POST /webhooks/stripe` in the control-plane HTTP service. Read the exact
   raw body (cap 256 KiB), require header `Stripe-Signature` and env
   `STRIPE_WEBHOOK_SECRET`; missing/empty/whitespace-only configuration fails closed `503`
@@ -62,8 +62,8 @@ raw payloads.
   when identifiable) — never from top-level invoice `period_end` (Stripe documents that as the
   invoice-item attachment window, not the service period) or top-level `current_period_end`.
   Invoice events must resolve a subscription id (one-off subscription-less invoices are
-  rejected `400` malformed rather than changing billing status). Checkout-session creation,
-  when added, must pin this API version and send workspace metadata. Nested
+  rejected `400` malformed rather than changing billing status). Checkout-session creation
+  (`ADR-0016`) pins this API version and sends workspace metadata. Nested
   subscription-details metadata continues to supply workspace/plan/quantity hints.
 - **Event mapping:** `checkout.session.completed` -> `active`; `customer.subscription.created`/
   `updated` -> mapped Stripe status (`active`/`trialing` -> `active`, `past_due`/`unpaid`/
@@ -109,7 +109,9 @@ raw payloads.
 - Pending work: provisioning/enforcement of hosted plan server limits from
   `workspace_billing.server_quantity`/`plan`, Customer Portal/cancellation/refund handling
   beyond the listed events, pending-checkout reconciliation, tax/receipt flows and rate
-  limiting (checkout creation is covered by `ADR-0016`). The local HTTP service still serves
-  plaintext loopback HTTP and uses test-only `tls.Disabled` only for its loopback Postgres
-  connection; production HTTPS terminates at Caddy/nginx/Cloudflare and Postgres TLS/audited
-  TLS or proxy remains pending.
+  limiting (checkout creation is covered by `ADR-0016`). The local HTTP service serves
+  plaintext loopback HTTP only and its root entrypoint wires audited `crypto.awslc` (HMAC) and
+  audited `tls.awslc` (TLS 1.3 for outbound GitHub OAuth/Stripe Checkout HTTPS and Postgres
+  TLS), with no `tls.Disabled` layer; local loopback Postgres tests use a server with SSL off.
+  Production HTTPS terminates at Caddy/nginx/Cloudflare and non-loopback Postgres uses audited
+  TLS or a TLS proxy.

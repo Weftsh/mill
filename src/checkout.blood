@@ -47,7 +47,6 @@ pub struct CheckoutConfig {
     pub base_price: str,
     pub extra_server_price: Option<str>,
     pub console_url: str,
-    pub console_origin: str,
     pub api_base: str,
     pub dev_local: bool,
 }
@@ -129,80 +128,6 @@ priv fn loopback_url_ok(u: http.Url, dev_local: bool) -> bool {
         return dev_local && mill.auth.loopback_host(u.host.clone())
     }
     false
-}
-
-priv fn origin_of(u: http.Url) -> str {
-    let scheme: str = if u.scheme is http.Scheme.Https { "https" } else { "http" }
-    let default_port: u16 = if u.scheme is http.Scheme.Https { 443u16 } else { 80u16 }
-    if u.port == default_port {
-        "${scheme}://${u.host}"
-    } else {
-        "${scheme}://${u.host}:${u.port}"
-    }
-}
-
-priv fn parse_origin_ok(value: str) -> Option<http.Url> {
-    if value.len() == 0u64 || value.len() > 512u64 { return Option.None }
-    if value == "null" { return Option.None }
-    for i: u64 in 0u64..value.len() {
-        let b: u8 = value.byte(i)
-        if b <= 0x20u8 || b >= 0x7fu8 { return Option.None }
-    }
-    if value.contains("?") || value.contains("#") || value.contains("@") { return Option.None }
-    let idx: u64 = try {
-        std.text.find(value, "://")?
-    } catch {
-        std.NotFound { .. } => return Option.None,
-    }
-    if idx == 0u64 || idx + 3u64 >= value.len() { return Option.None }
-    let rest: str = value[idx + 3u64..]
-    for i: u64 in 0u64..rest.len() {
-        if rest.byte(i) == 47u8 { return Option.None }
-    }
-    parse_url_ok(value)
-}
-
-priv fn same_origin(a: http.Url, b: http.Url) -> bool {
-    let a_https: bool = a.scheme is http.Scheme.Https
-    let b_https: bool = b.scheme is http.Scheme.Https
-    a_https == b_https && a.host == b.host && a.port == b.port
-}
-
-/// Same-origin CSRF check for state-changing console POSTs alongside SameSite=Lax cookies.
-/// A missing Origin header (non-browser clients) is allowed; a present Origin must be a valid
-/// scheme://host[:port] origin exactly matching the configured `WEFT_CONSOLE_URL` origin.
-pub fn origin_allowed(origin: Option<str>, cfg: CheckoutConfig) -> bool {
-    match origin {
-        Option.None => true,
-        Option.Some { value: raw } => match parse_origin_ok(raw) {
-            Option.Some { value: got } => match parse_url_ok(cfg.console_origin) {
-                Option.Some { value: expected } => same_origin(got, expected),
-                Option.None => false,
-            },
-            Option.None => false,
-        },
-    }
-}
-
-/// CSRF content-type policy for the JSON checkout POST: only `application/json` (optionally with
-/// media-type parameters such as `; charset=utf-8`) is accepted. Form/multipart/text bodies are
-/// rejected so a simple cross-site form POST cannot target the route.
-pub fn json_content_type_ok(header: Option<str>) -> bool {
-    match header {
-        Option.None => false,
-        Option.Some { value } => {
-            if value.len() == 0u64 || value.len() > 256u64 { return false }
-            let end: u64 = value.len()
-            for i: u64 in 0u64..value.len() {
-                if value.byte(i) == 59u8 {
-                    end = i
-                    break
-                }
-            }
-            let media: str = value[0u64..end]
-            std.text.eq_ignore_ascii_case(media.trim(), "application/json")
-        }
-    }
 }
 
 priv fn secret_key_ok(value: str) -> bool {
@@ -290,14 +215,13 @@ pub fn parse_checkout_config(move env: CheckoutRawEnv) -> Result<CheckoutConfig,
         Option.None => return Result.Err { error: CheckoutConfigError.MissingConsoleUrl },
     }
     let parsed_console: Option<http.Url> = console_url_ok(raw_console.clone(), dev_local)
-    let .Some { value: console_u } = parsed_console else {
+    if parsed_console.is_none() {
         return Result.Err { error: CheckoutConfigError.InvalidConsoleUrl }
     }
     let console_url: str = trim_trailing_slashes(raw_console)
     if console_url.is_empty() {
         return Result.Err { error: CheckoutConfigError.InvalidConsoleUrl }
     }
-    let console_origin: str = origin_of(console_u)
     let api_base: str = match optional_nonempty(env.api_base) {
         Option.Some { value } => {
             if !api_base_shape_ok(value.clone(), dev_local) {
@@ -316,7 +240,6 @@ pub fn parse_checkout_config(move env: CheckoutRawEnv) -> Result<CheckoutConfig,
         base_price: base_price,
         extra_server_price: extra_server_price,
         console_url: console_url,
-        console_origin: console_origin,
         api_base: api_base,
         dev_local: dev_local,
     } }

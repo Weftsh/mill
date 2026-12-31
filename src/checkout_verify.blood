@@ -2,9 +2,10 @@
 namespace mill.checkout
 
 // Offline verification for the pure Stripe Checkout Session creation policy: env config
-// fail-closed shape rules, origin/CSRF policy, request-body validation, owner/plan/subscription
-// gate, exact form-urlencoded request fields/metadata propagation, response validation and
-// metadata-only handling. No real Stripe key is used; live HTTP + Postgres behavior is exercised
+// fail-closed shape rules, request-body validation, owner/plan/subscription gate, exact
+// form-urlencoded request fields/metadata propagation, response validation and metadata-only
+// handling. Origin/JSON Content-Type CSRF policy is tested with the shared auth helpers in
+// src/auth_verify.blood. No real Stripe key is used; live HTTP + Postgres behavior is exercised
 // by scripts/testing/postgres_checkout.py.
 
 priv const FIXTURE_SECRET: str = "local-stripe-secret-placeholder"
@@ -41,7 +42,6 @@ priv fn expect_checkout_config(move result: Result<CheckoutConfig, CheckoutConfi
                 base_price: "",
                 extra_server_price: Option.None,
                 console_url: "",
-                console_origin: "",
                 api_base: DEFAULT_API_BASE,
                 dev_local: false,
             }
@@ -64,7 +64,6 @@ test "parse_checkout_config defaults, prod/dev URL rules and fail-closed errors"
     assert prod.base_price == FIXTURE_BASE_PRICE
     assert prod.extra_server_price == Option.Some { value: FIXTURE_EXTRA_PRICE }
     assert prod.console_url == "https://console.example"
-    assert prod.console_origin == "https://console.example"
     assert prod.api_base == DEFAULT_API_BASE
     assert prod.api_base == "https://api.stripe.com"
     assert !prod.dev_local
@@ -79,7 +78,6 @@ test "parse_checkout_config defaults, prod/dev URL rules and fail-closed errors"
     let dev: CheckoutConfig = expect_checkout_config(parse_checkout_config(dev_checkout_env()))
     assert dev.dev_local
     assert dev.console_url == "http://127.0.0.1:8788"
-    assert dev.console_origin == "http://127.0.0.1:8788"
     assert dev.api_base == "http://127.0.0.1:9999"
 
     let production_http_console = CheckoutRawEnv {
@@ -143,38 +141,6 @@ test "parse_checkout_config defaults, prod/dev URL rules and fail-closed errors"
     assert !price_id_ok("price_")
     assert !price_id_ok("sku_123")
     assert !price_id_ok("price_has.dot")
-}
-
-test "origin policy accepts missing or same-origin and rejects mismatched/invalid origins" {
-    let cfg: CheckoutConfig = default_config()
-    assert origin_allowed(Option.None, cfg.clone())
-    assert origin_allowed(Option.Some { value: "https://console.example" }, cfg.clone())
-    assert origin_allowed(Option.Some { value: "https://console.example:443" }, cfg.clone())
-    assert origin_allowed(Option.Some { value: "HTTPS://CONSOLE.EXAMPLE" }, cfg.clone())
-    assert !origin_allowed(Option.Some { value: "http://console.example" }, cfg.clone())
-    assert !origin_allowed(Option.Some { value: "https://console.example:8443" }, cfg.clone())
-    assert !origin_allowed(Option.Some { value: "https://evil.example" }, cfg.clone())
-    assert !origin_allowed(Option.Some { value: "null" }, cfg.clone())
-    assert !origin_allowed(Option.Some { value: "https://console.example/" }, cfg.clone())
-    assert !origin_allowed(Option.Some { value: "https://console.example/path" }, cfg.clone())
-    assert !origin_allowed(Option.Some { value: "https://console.example@evil.example" }, cfg.clone())
-    assert !origin_allowed(Option.Some { value: "not-an-origin" }, cfg.clone())
-
-    let dev: CheckoutConfig = expect_checkout_config(parse_checkout_config(dev_checkout_env()))
-    assert origin_allowed(Option.Some { value: "http://127.0.0.1:8788" }, dev.clone())
-    assert !origin_allowed(Option.Some { value: "http://127.0.0.1:9999" }, dev.clone())
-    assert !origin_allowed(Option.Some { value: "https://127.0.0.1:8788" }, dev.clone())
-
-    assert json_content_type_ok(Option.Some { value: "application/json" })
-    assert json_content_type_ok(Option.Some { value: "application/json; charset=utf-8" })
-    assert json_content_type_ok(Option.Some { value: "Application/JSON ; charset=utf-8" })
-    assert !json_content_type_ok(Option.None)
-    for bad_ct in [
-        "", "text/plain", "application/x-www-form-urlencoded", "multipart/form-data",
-        "application/json-patch+json", "application/jsonx",
-    ] {
-        assert !json_content_type_ok(Option.Some { value: bad_ct.clone() })
-    }
 }
 
 test "parse_checkout_request defaults, bounds body and rejects invalid quantity" {

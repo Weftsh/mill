@@ -245,9 +245,11 @@ priv fn parse_database_url(url: str) -> Option<pg.Config> {
     parsed
 }
 
-/// Local-only service guard: the runnable entrypoint uses test-only plaintext `tls.Disabled`
-/// for a loopback Postgres connection (Stripe HMAC uses audited `crypto.awslc`), so only
-/// loopback database hosts are accepted. Query-string
+/// Local-only service guard: the runnable entrypoint wires audited `crypto.awslc` for
+/// HMAC (Stripe webhook and auth digests) and audited `tls.awslc` for TLS 1.3 (outbound GitHub
+/// OAuth HTTPS and Postgres TLS), with no `tls.Disabled` layer, so only loopback database hosts
+/// are accepted by this local/dev service. Local loopback Postgres tests use a server with SSL
+/// off; production non-loopback Postgres uses audited TLS or a TLS proxy. Query-string
 /// connection overrides (for example `host=`) are rejected by `pg.Config.from_url`.
 pub fn loopback_db_host(host: str) -> bool {
     host == "localhost" || host == "127.0.0.1" || host == "::1"
@@ -547,6 +549,7 @@ pub fn error_code(status: u16) -> str {
         404u16 => "not_found",
         409u16 => "conflict",
         413u16 => "payload_too_large",
+        415u16 => "unsupported_media_type",
         422u16 => "invalid_trigger",
         500u16 => "internal_error",
         502u16 => "bad_gateway",

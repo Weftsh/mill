@@ -59,7 +59,7 @@ CONSOLE_URL = "https://console.example.test"
 STRIPE_SECRET = "local-stripe-secret-placeholder-0123456789"
 BASE_PRICE = "price_test_hosted_base"
 EXTRA_PRICE = "price_test_hosted_extra"
-SESSION_COOKIE = "weft_session"
+SESSION_COOKIE = "__Host-weft_session"
 STRIPE_API_VERSION = "2025-03-31.basil"
 SESSION_DOMAIN = "weft-console-session-v1"
 MOCK_EMAIL_MARKER = "buyer@example.invalid"
@@ -653,34 +653,33 @@ def main() -> int:
         )
         record(
             status == 403 and headers.get("cache-control") == "no-store"
-            and json_obj(raw) == {"error": "cross_origin"} and mock.count() == 0,
+            and json_obj(raw) == {"error": "forbidden"} and mock.count() == 0,
             "checkout rejects mismatched Origin with 403 before Stripe call",
         )
-        status, _, raw = post_checkout(
-            client, "ws_checkout_hosted", owner_session, origin="null",
-        )
-        record(
-            status == 403 and json_obj(raw) == {"error": "cross_origin"} and mock.count() == 0,
-            "checkout rejects invalid/null Origin with 403 before Stripe call",
-        )
-        status, _, raw = post_checkout(
-            client, "ws_checkout_hosted", owner_session, origin=f"{CONSOLE_URL}/path",
-        )
-        record(
-            status == 403 and json_obj(raw) == {"error": "cross_origin"} and mock.count() == 0,
-            "checkout rejects non-origin Origin value with 403",
-        )
+        for bad_origin, label in [
+            (None, "missing Origin"),
+            ("null", "invalid/null Origin"),
+            (f"{CONSOLE_URL}/path", "non-origin Origin"),
+        ]:
+            status, _, raw = post_checkout(
+                client, "ws_checkout_hosted", owner_session, origin=bad_origin,
+            )
+            record(
+                status == 403 and json_obj(raw) == {"error": "forbidden"} and mock.count() == 0,
+                f"checkout rejects {label} with 403 before Stripe call",
+            )
         for bad_ct, label in [
             (None, "missing Content-Type"),
             ("application/x-www-form-urlencoded", "form Content-Type"),
             ("text/plain", "text Content-Type"),
         ]:
-            status, _, raw = post_checkout(
+            status, headers, raw = post_checkout(
                 client, "ws_checkout_hosted", owner_session, content_type=bad_ct,
             )
             record(
-                status == 403 and json_obj(raw) == {"error": "cross_origin"} and mock.count() == 0,
-                f"checkout rejects {label} with 403 before Stripe call",
+                status == 415 and headers.get("cache-control") == "no-store"
+                and json_obj(raw) == {"error": "unsupported_media_type"} and mock.count() == 0,
+                f"checkout rejects {label} with 415 before Stripe call",
             )
 
         # ------------------------------------------------------------------ authorization / tenant
@@ -1017,6 +1016,7 @@ def main() -> int:
             and "Bearer" not in log_text
             and "Cookie" not in log_text
             and "Set-Cookie" not in log_text
+            and "Origin" not in log_text
             and "Idempotency" not in log_text
             and STRIPE_SECRET not in log_text
             and CLIENT_SECRET not in log_text
