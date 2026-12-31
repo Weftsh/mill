@@ -12,12 +12,12 @@ priv fn route() -> BrokerRoute {
 }
 
 priv fn result(code: u64, out: str) -> mill.docker_runtime.CliResult {
-    mill.docker_runtime.CliResult { code: code, out: out.clone(), err: "", timed_out: false }
+    mill.docker_runtime.CliResult { code: code, out: out.clone(), timed_out: false, overflow: false }
 }
 
 priv layer mill.docker_runtime.DockerCli.Answer(move out: str): mill.docker_runtime.DockerCli {
     fn run(inv: mill.docker_runtime.Invocation) -> mill.docker_runtime.CliResult {
-        mill.docker_runtime.CliResult { code: 0u64, out: out.clone(), err: "", timed_out: false }
+        result(0u64, out.clone())
     }
 }
 
@@ -45,7 +45,8 @@ test "server start passes the broker token by name and generates the password in
             return
         }
     let line: str = argv(inv.clone())
-    assert line.contains("--env ${BROKER_TOKEN_ENV} ")
+    assert line.contains("--env WEFT_SECRET_0 ")
+    assert line.ends_with(" weft-step 1 ${BROKER_TOKEN_ENV}")
     assert line.contains("OPENCODE_DISABLE_PROJECT_CONFIG=1")
     assert !line.contains(TOKEN)
     assert !line.contains("--publish")
@@ -78,7 +79,8 @@ test "requests reject foreign ids and keep bodies out of argv" {
     let req: ApiRequest = prompt_request(SESSION, "say \"hi\" sentinel-prompt") ?? { assert false; return }
     assert req.body == "{\"text\":\"say \\\"hi\\\" sentinel-prompt\"}"
     let line: str = argv(api_invocation("weft-job-x-a1", req))
-    assert line.contains("--env ${BODY_ENV} ")
+    assert line.contains("--env WEFT_SECRET_0 ")
+    assert line.contains(" weft-step 1 ${BODY_ENV} ")
     assert !line.contains("sentinel-prompt")
 }
 

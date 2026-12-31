@@ -19,7 +19,7 @@ pub const BODY_ENV: str = "WEFT_BODY"
 
 pub const SERVE_SCRIPT: str = "set -eu; d=\"$$HOME/.weft\"; mkdir -p -m 700 \"$$d\"; pw=$$(od -An -N32 -tx1 /dev/urandom | tr -d ' \\n'); [ $${#pw} -eq 64 ]; (umask 077; printf 'user = \"opencode:%s\"\\n' \"$$pw\" >\"$$d/curlrc\"); OPENCODE_SERVER_PASSWORD=\"$$pw\" opencode serve --hostname 127.0.0.1 --port 4096 >\"$$d/serve.log\" 2>&1 </dev/null & p=$$!; i=0; while [ $$i -lt 150 ]; do kill -0 $$p 2>/dev/null || exit 1; curl -fsS -K \"$$d/curlrc\" -o /dev/null --max-time 2 http://127.0.0.1:4096/api/info 2>/dev/null && exit 0; i=$$((i+1)); sleep 0.2; done; exit 1"
 // $1 max seconds, $2 method, $3 path. The body comes from the environment, never argv.
-pub const API_SCRIPT: str = "printf '%s' \"$${WEFT_BODY:-}\" | curl -sS -N -K \"$$HOME/.weft/curlrc\" --max-time \"$$1\" -X \"$$2\" -H 'content-type: application/json' --data-binary @- -w '\\n%{http_code}' \"http://127.0.0.1:4096$$3\""
+pub const API_SCRIPT: str = "printf '%s' \"$${WEFT_BODY:-}\" | curl -sS -N -K \"$$HOME/.weft/curlrc\" --max-time \"$$1\" -X \"$$2\" -H 'content-type: application/json' --data-binary @- -w '\\n%{http_code}' \"http://127.0.0.1:4096$$3\" 2>/dev/null"
 
 @derive(Copy, Eq, Show)
 pub enum AgentError {
@@ -169,9 +169,13 @@ pub fn serve_invocation(name: str, job_env: Vec<mill.env.ResolvedEntry>,
 pub fn api_invocation(name: str, req: ApiRequest) -> mill.docker_runtime.Invocation {
     let env: Vec<mill.env.ResolvedEntry> = Vec.new<mill.env.ResolvedEntry>()
     if !req.body.is_empty() { env.push(by_name(BODY_ENV.clone(), req.body.clone())) }
-    mill.docker_runtime.exec_invocation(name, env, API_SCRIPT,
-        ["${req.max_secs}", req.method.clone(), req.path.clone()].to_vec(),
+    let inv: mill.docker_runtime.Invocation = mill.docker_runtime.exec_invocation(name, env,
+        API_SCRIPT, ["${req.max_secs}", req.method.clone(), req.path.clone()].to_vec(),
         req.max_secs + mill.docker_runtime.HOST_MARGIN_SECS)
+    mill.docker_runtime.Invocation {
+        args: inv.args.clone(), secrets: inv.secrets.clone(), limit_secs: inv.limit_secs,
+        max_bytes: mill.docker_runtime.MAX_API_OUTPUT_BYTES,
+    }
 }
 
 priv fn request(method: str, path: str, body: str, max_secs: u64) -> ApiRequest {
@@ -239,7 +243,9 @@ pub fn status_error(status: str) -> AgentError {
 pub fn response_body(result: mill.docker_runtime.CliResult,
     streaming: bool) -> Result<str, AgentError> {
     if result.timed_out { return Result.Err { error: AgentError.Timeout } }
-    if result.out.len() > MAX_RESPONSE_BYTES { return Result.Err { error: AgentError.Protocol } }
+    if result.overflow || result.out.len() > MAX_RESPONSE_BYTES {
+        return Result.Err { error: AgentError.Protocol }
+    }
     let window_end: bool = streaming && result.code == 28u64
     if result.code == 28u64 && !window_end { return Result.Err { error: AgentError.Timeout } }
     if result.code != 0u64 && !window_end { return Result.Err { error: AgentError.Unavailable } }

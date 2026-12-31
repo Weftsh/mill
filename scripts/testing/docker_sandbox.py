@@ -98,6 +98,21 @@ def main() -> None:
             check(done.returncode == 0, f"driver phase {phase} exits 0", text[-4000:])
             return text.splitlines()
 
+        def drive_measured(phase: str, job: str) -> tuple[list[str], int]:
+            """Peak RSS of the driver or any one of its docker CLI children, in bytes."""
+            jobs.append(job)
+            env = dict(os.environ, WEFT_SANDBOX_IT_PHASE=phase, WEFT_SANDBOX_IT_JOB=job,
+                       WEFT_SANDBOX_IT_IMAGE=image, WEFT_SANDBOX_IT_BROKER=broker,
+                       WEFT_SANDBOX_IT_SECRET=secret)
+            measure = ("import resource,subprocess,sys; rc=subprocess.run(sys.argv[1:]).returncode; "
+                       "print('peak_rss=%d' % resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss); sys.exit(rc)")
+            done = run([sys.executable, "-c", measure, driver], env=env)
+            text = done.stdout + done.stderr
+            check(secret not in text, f"driver output for {phase} carries no secret value")
+            check(done.returncode == 0, f"driver phase {phase} exits 0", text[-4000:])
+            unit = 1 if sys.platform == "darwin" else 1024
+            return text.splitlines(), int(values(text.splitlines(), "peak_rss")[0]) * unit
+
         def values(lines: list[str], key: str) -> list[str]:
             return [line[len(key) + 1:] for line in lines if line.startswith(key + "=")]
 
@@ -109,8 +124,9 @@ def main() -> None:
               "workspace, prepare, start and healthcheck reach ready", "\n".join(up))
         check("log=prepared with ***" in up, "secret reached prepare and is redacted in its log", "\n".join(up))
         argv = values(up, "argv")
-        check(any("--env DATABASE_URL " in a for a in argv) and not any(secret in a for a in argv),
-              "secret is passed by name only, never in docker argv")
+        check(any("--env WEFT_SECRET_0 " in a and " weft-step 1 DATABASE_URL " in a for a in argv)
+              and not any("--env DATABASE_URL" in a or secret in a for a in argv),
+              "secret is passed under an alias, never in docker argv")
 
         info = json.loads(docker("inspect", name))[0]
         host = info["HostConfig"]
@@ -201,6 +217,19 @@ def main() -> None:
         check(probe.returncode != 0 and "ConnectionRefused" in probe.stderr,
               "server listens on sandbox loopback only", probe.stderr[-500:])
 
+        again = drive("up", job)
+        check(values(again, "outcome") == ["failed:workspace"],
+              "a second run of a live job and attempt is refused", "\n".join(again))
+        check(docker("inspect", name, "--format", "{{.State.Running}}") == "true"
+              and inside(name, "test -f /workspace/agent-proof")[0] == 0
+              and docker("network", "inspect", net, "--format", "{{.Name}}") == net,
+              "the refused run leaves the live sandbox and network in place")
+        late = drive("late", job)
+        check(values(late, "exec_outcome") == ["StepOutcome.TimedOut"], "exec past its deadline times out",
+              "\n".join(late))
+        check(docker("inspect", name, "--format", "{{.State.Running}}") == "false",
+              "exec timeout kills the sandbox")
+
         down = drive("down", job)
         check(values(down, "cleanup_first") == ["true"] and values(down, "cleanup_second") == ["true"],
               "cleanup succeeds and is idempotent", "\n".join(down))
@@ -222,6 +251,23 @@ def main() -> None:
                 check(values(out_lines, "cleanup_ready") == ["true"], "ready environment is cleaned up once")
             if phase == "fail":
                 check("log=boom ***" in out_lines, "failure log is scrubbed", "\n".join(out_lines))
+            check(leftovers(run_id) == [], f"{label} leaves nothing behind", str(leftovers(run_id)))
+
+        for phase, expected, label in [
+            ("flood", "failed:prepare", "output written around the 32 KiB cap"),
+            ("noisy", "ready", "64 noisy prepare steps"),
+        ]:
+            noisy_job = f"{phase}-{run_id}"
+            out_lines, peak = drive_measured(phase, noisy_job)
+            check(values(out_lines, "outcome") == [expected], f"{label} ends as {expected}",
+                  "\n".join(out_lines)[-4000:])
+            retained = int(values(out_lines, "retained_bytes")[0])
+            check(retained <= 262144 + 128 * 1024, f"{label}: retained replay output is bounded", str(retained))
+            check(peak < 300 * 1024 * 1024, f"{label}: peak host RSS {peak // (1024 * 1024)} MB is bounded")
+            if phase == "flood":
+                check("log=output limit exceeded" in out_lines, "the host cap stopped the flood",
+                      "\n".join(out_lines)[-4000:])
+            drive("down", noisy_job)
             check(leftovers(run_id) == [], f"{label} leaves nothing behind", str(leftovers(run_id)))
 
         rootless = "name=rootless" in docker("info", "--format", "{{json .SecurityOptions}}")

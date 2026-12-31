@@ -13,7 +13,9 @@ namespace mill.docker_runtime
 //
 // `docker` is run with an argv vector, never through a host shell. Host bind mounts, volumes, the
 // Docker socket, published ports and privileged flags are never emitted. Secret values travel only
-// in the `docker` CLI process environment and are named by `--env NAME`.
+// in the `docker` CLI process environment, under `WEFT_SECRET_<n>` aliases that the in-sandbox
+// shell renames, so no job-chosen name reaches the CLI. Sandboxed code can write past any
+// in-sandbox limit, so the host bounds what it reads and what it keeps for replay.
 
 pub const SANDBOX_USER: str = "10001:10001"
 pub const WORKSPACE_DIR: str = "/workspace"
@@ -21,7 +23,17 @@ pub const HOME_DIR: str = "/home/weft"
 pub const BROKER_ALIAS: str = "weft-broker"
 pub const SANDBOX_LABEL: str = "sh.weft.mill.sandbox=1"
 pub const MAX_ID_LEN: u64 = 64u64
-pub const MAX_OUTPUT_BYTES: u64 = 1114112u64
+/// Host-side cap on one command's combined output. The CLI is killed beyond it.
+pub const MAX_OUTPUT_BYTES: u64 = 65536u64
+pub const MAX_API_OUTPUT_BYTES: u64 = 1048640u64
+/// Cap on step output kept across one replayed run; outputs up to `SMALL_OUTPUT_BYTES` are
+/// always kept.
+pub const MAX_RETAINED_BYTES: u64 = 262144u64
+pub const SMALL_OUTPUT_BYTES: u64 = 1024u64
+pub const MIN_DOCKER_MAJOR: u64 = 28u64
+pub const SECRET_ALIAS: str = "WEFT_SECRET_"
+// Renames the aliased secrets. $1 is their count, followed by their validated names.
+pub const ENV_PRELUDE: str = "WEFT_N=$$1; shift; WEFT_I=0; while [ \"$$WEFT_I\" -lt \"$$WEFT_N\" ]; do eval \"export $$1=\\\"\\$$WEFT_SECRET_$$WEFT_I\\\"\"; unset \"WEFT_SECRET_$$WEFT_I\"; shift; WEFT_I=$$((WEFT_I+1)); done; unset WEFT_N WEFT_I; "
 pub const HOST_MARGIN_SECS: u64 = 30u64
 
 // Runs one step inside the sandbox with its own deadline and returns at most the last 32 KiB of
@@ -162,32 +174,81 @@ pub struct Invocation {
     pub args: Vec<str>,
     pub secrets: Vec<mill.env.ResolvedEntry>,
     pub limit_secs: u64,
+    pub max_bytes: u64,
 }
 
 @derive(Eq)
 pub struct CliResult {
     pub code: u64,
+    /// stdout and stderr merged.
     pub out: str,
-    pub err: str,
     pub timed_out: bool,
+    pub overflow: bool,
 }
 
 priv fn cli_ok() -> CliResult {
-    CliResult { code: 0u64, out: "", err: "", timed_out: false }
+    CliResult { code: 0u64, out: "", timed_out: false, overflow: false }
 }
 
 priv fn plain(args: Vec<str>, limit_secs: u64) -> Invocation {
-    Invocation { args: args.clone(), secrets: Vec.new<mill.env.ResolvedEntry>(), limit_secs: limit_secs }
+    Invocation {
+        args: args.clone(), secrets: Vec.new<mill.env.ResolvedEntry>(), limit_secs: limit_secs,
+        max_bytes: MAX_OUTPUT_BYTES,
+    }
 }
 
 pub fn info_invocation() -> Invocation {
-    plain(["info", "--format", "{{.CgroupVersion}} {{json .SecurityOptions}}"].to_vec(), 60u64)
+    let format: str = "{\"ServerVersion\":{{json .ServerVersion}},\"CgroupVersion\":{{json .CgroupVersion}},\"CgroupDriver\":{{json .CgroupDriver}},\"MemoryLimit\":{{json .MemoryLimit}},\"SwapLimit\":{{json .SwapLimit}},\"CpuCfsPeriod\":{{json .CPUCfsPeriod}},\"CpuCfsQuota\":{{json .CPUCfsQuota}},\"PidsLimit\":{{json .PidsLimit}},\"SecurityOptions\":{{json .SecurityOptions}}}"
+    plain(["info", "--format", format].to_vec(), 60u64)
 }
 
-/// A worker host must run cgroup v2 and, unless explicitly waived for local development, a
-/// rootless daemon (TRD-04). Unsupported hosts get no sandbox.
+priv fn major_version(version: str) -> u64 {
+    let major: u64 = 0u64
+    for i: u64 in 0u64..version.len() {
+        let b: u8 = version.byte(i)
+        if b == 46u8 { return major }
+        if b < 48u8 || b > 57u8 || major > 100000u64 { return 0u64 }
+        major = major * 10u64 + (b - 48u8).to_u64()
+    }
+    0u64
+}
+
+priv fn info_supported(c: std.json.Cursor, require_rootless: bool) -> bool fails { std.json.Bad } {
+    if major_version(c.field("ServerVersion")?.as_str()?) < MIN_DOCKER_MAJOR { return false }
+    if c.field("CgroupVersion")?.as_str()? != "2" { return false }
+    let driver: str = c.field("CgroupDriver")?.as_str()?
+    if driver != "systemd" && driver != "cgroupfs" { return false }
+    for key: str in ["MemoryLimit", "SwapLimit", "CpuCfsPeriod", "CpuCfsQuota", "PidsLimit"] {
+        if !c.field(key)?.as_bool()? { return false }
+    }
+    let options: std.json.Cursor = c.field("SecurityOptions")?
+    let seccomp: bool = false
+    let rootless: bool = false
+    while true {
+        let .Some { value: item } = options.next_elem()? else { break }
+        let option: str = item.as_str()?
+        if option == "name=seccomp,profile=builtin" { seccomp = true }
+        if option == "name=rootless" { rootless = true }
+    }
+    seccomp && (rootless || !require_rootless)
+}
+
+/// A worker host must run Docker 28 or newer (older daemons ignore the isolated gateway mode),
+/// cgroup v2 with a real driver, working memory, swap, CPU and PID limits, the built-in seccomp
+/// profile and, unless explicitly waived for local development, a rootless daemon (TRD-04).
+/// Anything missing or unreadable is refused.
 pub fn host_supported(info: str, require_rootless: bool) -> bool {
-    info.trim().starts_with("2 ") && (!require_rootless || info.contains("name=rootless"))
+    // The CLI may print warnings around the formatted line.
+    let json: str = ""
+    for line in info.lines() {
+        if line.starts_with("{") { json = line.trim().clone() }
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(json)
+    try {
+        info_supported(std.json.Cursor.new(bytes.view_of()), require_rootless)?
+    } catch {
+        std.json.Bad { .. } => false,
+    }
 }
 
 /// Internal (no external route) with no host address on the bridge, so neither the Internet,
@@ -215,13 +276,14 @@ priv fn tmpfs(path: str, mb: u64, options: str) -> str {
     "${path}:rw,exec,nosuid,nodev,size=${mb}m,${options}"
 }
 
-/// The sandbox container: PID 1 is a sleep bounded by the job's wall clock, so every process in
-/// the sandbox dies when it expires.
-pub fn run_invocation(cfg: DockerConfig, name: str, network: str) -> Invocation {
+/// The sandbox container, created before it is started so that the name is claimed atomically:
+/// a second run of the same job and attempt fails here and removes nothing. PID 1 is a sleep
+/// bounded by the job's wall clock, so every process in the sandbox dies when it expires.
+pub fn create_invocation(cfg: DockerConfig, name: str, network: str) -> Invocation {
     let memory: str = "${cfg.memory_mb}m"
     let owned: str = "uid=10001,gid=10001,mode=0700"
     plain([
-        "run", "--detach", "--pull", "never", "--name", name.clone(), "--label", SANDBOX_LABEL,
+        "create", "--pull", "never", "--name", name.clone(), "--label", SANDBOX_LABEL,
         "--hostname", "sandbox", "--user", SANDBOX_USER, "--read-only", "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges", "--ipc", "private", "--init", "--restart", "no",
         "--log-driver", "none", "--memory", memory.clone(), "--memory-swap", memory,
@@ -235,41 +297,37 @@ pub fn run_invocation(cfg: DockerConfig, name: str, network: str) -> Invocation 
     ].to_vec(), 120u64)
 }
 
-/// Names that would reconfigure the host `docker` CLI if they were set in its environment.
-priv fn cli_reserved(key: str) -> bool {
-    let k: str = std.text.ascii_lower_str(key)
-    k == "path" || k == "home" || k == "tmpdir" || k == "user" || k == "godebug"
-        || k == "http_proxy" || k == "https_proxy" || k == "no_proxy" || k == "all_proxy"
-        || k.starts_with("docker_") || k.starts_with("buildkit_") || k.starts_with("compose_")
-        || k.starts_with("xdg_") || k.starts_with("ssh_") || k.starts_with("ld_")
-        || k.starts_with("dyld_") || k.starts_with("ssl_")
+pub fn start_invocation(name: str) -> Invocation {
+    plain(["start", name.clone()].to_vec(), 60u64)
 }
 
-/// Keys a job environment may not set: the OpenCode server's own settings, the adapter's
-/// `WEFT_` names, and for secrets anything that would steer the host CLI.
+/// Keys a job environment may not set: the OpenCode server's own settings and the adapter's
+/// `WEFT_` names.
 pub fn job_env_ok(env: Vec<mill.env.ResolvedEntry>) -> bool {
     for entry in env {
         if !mill.env_runner.env_key_ok(entry.key.clone()) { return false }
         let k: str = std.text.ascii_lower_str(entry.key.clone())
         if k.starts_with("opencode_") || k.starts_with("weft_") { return false }
-        if entry.secret && cli_reserved(entry.key.clone()) { return false }
     }
     true
 }
 
 /// `docker exec` of a constant script; variable text is only ever a positional parameter of the
-/// in-sandbox shell. Callers check job-supplied env with `job_env_ok` first.
+/// in-sandbox shell. Callers check job-supplied env with `job_env_ok` first; a key outside the
+/// env-name grammar is dropped.
 pub fn exec_invocation(name: str, env: Vec<mill.env.ResolvedEntry>, script: str,
     params: Vec<str>, limit_secs: u64) -> Invocation {
     let args: Vec<str> = ["exec"].to_vec()
     let secrets: Vec<mill.env.ResolvedEntry> = Vec.new<mill.env.ResolvedEntry>()
+    let names: Vec<str> = Vec.new<str>()
     for entry in env {
+        if !mill.env_runner.env_key_ok(entry.key.clone()) { continue }
         args.push("--env")
         if entry.secret {
-            args.push(entry.key.clone())
-            secrets.push(mill.env.ResolvedEntry {
-                key: entry.key.clone(), value: entry.value.clone(), secret: true,
-            })
+            let alias: str = "${SECRET_ALIAS}${names.len()}"
+            args.push(alias.clone())
+            secrets.push(mill.env.ResolvedEntry { key: alias, value: entry.value.clone(), secret: true })
+            names.push(entry.key.clone())
         } else {
             args.push("${entry.key}=${entry.value}")
         }
@@ -279,10 +337,12 @@ pub fn exec_invocation(name: str, env: Vec<mill.env.ResolvedEntry>, script: str,
     args.push(name.clone())
     args.push("sh")
     args.push("-c")
-    args.push(script.clone())
+    args.push("${ENV_PRELUDE}${script}")
     args.push("weft-step")
+    args.push("${names.len()}")
+    for n in names { args.push(n.clone()) }
     for p in params { args.push(p.clone()) }
-    Invocation { args: args, secrets: secrets, limit_secs: limit_secs }
+    Invocation { args: args, secrets: secrets, limit_secs: limit_secs, max_bytes: MAX_OUTPUT_BYTES }
 }
 
 pub fn kill_invocation(name: str) -> Invocation {
@@ -302,35 +362,69 @@ pub fn cleanup_invocations(cfg: DockerConfig, name: str, network: str) -> Vec<In
     out
 }
 
-/// Removing something that is already gone is success.
-pub fn removed(result: CliResult) -> bool {
-    if result.timed_out { return false }
-    result.code == 0u64 || result.err.contains("No such") || result.err.contains("not found")
-        || result.err.contains("is not connected")
+priv fn line_is(result: CliResult, suffix: str) -> bool {
+    for line in result.out.lines() {
+        if line.trim().ends_with(suffix) { return true }
+    }
+    false
+}
+
+/// Whether a cleanup command left nothing behind: it succeeded, or Docker says that exactly the
+/// object it names is already gone. Any other "not found" is a failure.
+pub fn removed(inv: Invocation, result: CliResult) -> bool {
+    if result.timed_out || result.overflow { return false }
+    if result.code == 0u64 { return true }
+    let n: u64 = inv.args.len()
+    if n < 2u64 { return false }
+    let last: str = inv.args[n - 1u64].clone()
+    if inv.args[0u64] == "rm" { return line_is(result, "No such container: ${last}") }
+    if inv.args[0u64] != "network" || n < 3u64 { return false }
+    if inv.args[1u64] == "rm" {
+        return line_is(result, "network ${last} not found") || line_is(result, "No such network: ${last}")
+    }
+    if inv.args[1u64] != "disconnect" || n < 5u64 { return false }
+    let network: str = inv.args[n - 2u64].clone()
+    line_is(result, "network ${network} not found") || line_is(result, "No such network: ${network}")
+        || line_is(result, "No such container: ${last}") || line_is(result, "endpoint ${last} not found")
+        || line_is(result, "is not connected to network ${network}")
+        || line_is(result, "is not connected to the network ${network}")
 }
 
 priv fn result_lines(result: CliResult) -> Vec<str> {
     let out: Vec<str> = Vec.new<str>()
-    if result.out.len() + result.err.len() > MAX_OUTPUT_BYTES {
-        out.push("output withheld: too large")
+    if result.overflow {
+        out.push("output limit exceeded")
         return out
     }
     for line in result.out.lines() { out.push(line.clone()) }
-    for line in result.err.lines() { out.push(line.clone()) }
     out
+}
+
+/// What replay keeps of one result. Output is withheld whole, never cut, so that a partial secret
+/// cannot slip past the scrubber.
+pub fn retain(result: CliResult, kept: u64) -> CliResult {
+    let n: u64 = result.out.len()
+    if !result.overflow && (n <= SMALL_OUTPUT_BYTES || kept + n <= MAX_RETAINED_BYTES) {
+        return result.clone()
+    }
+    CliResult {
+        code: result.code, out: if result.overflow { "" } else { "output withheld: total limit" },
+        timed_out: result.timed_out, overflow: result.overflow,
+    }
 }
 
 pub fn step_result(result: CliResult, step: str) -> mill.env_runner.StepResult {
     // 124 is the in-sandbox deadline; `timed_out` is the host-side one.
     let late: bool = result.timed_out || result.code == 124u64
+    let ok: bool = result.code == 0u64 && !late && !result.overflow
     let outcome: mill.env_runner.StepOutcome = if late {
         mill.env_runner.StepOutcome.TimedOut
-    } else if result.code == 0u64 {
+    } else if ok {
         mill.env_runner.StepOutcome.Ok
     } else {
         mill.env_runner.StepOutcome.Failed
     }
-    let class: str = if result.code == 0u64 && !result.timed_out { "" } else { step.clone() }
+    let class: str = if ok { "" } else { step.clone() }
     mill.env_runner.StepResult { outcome: outcome, failing_step_class: class, logs: result_lines(result) }
 }
 
@@ -356,12 +450,17 @@ pub struct DockerRuntime {
     pub cursor: u64,
     pub pending: Option<Invocation>,
     pub cleanup_failed: bool,
+    /// Set once `create_workspace` runs; cleanup then removes only what this run created.
+    pub in_run: bool,
+    pub owns_network: bool,
+    pub owns_container: bool,
 }
 
 pub fn docker_runtime_new(config: DockerConfig, results: Vec<CliResult>) -> DockerRuntime {
     DockerRuntime {
         config: config.clone(), results: results.clone(), cursor: 0u64,
-        pending: Option.None, cleanup_failed: false,
+        pending: Option.None, cleanup_failed: false, in_run: false, owns_network: false,
+        owns_container: false,
     }
 }
 
@@ -378,6 +477,7 @@ priv fn call(mut r: DockerRuntime, inv: Invocation) -> Option<CliResult> {
 
 priv fn workspace_step(mut r: DockerRuntime, job_id: str, attempt: u64,
     env: Vec<mill.env.ResolvedEntry>) -> mill.env_runner.StepResult {
+    r.in_run = true
     if config_check(r.config.clone()) is .Some(_) { return refused("workspace", "invalid configuration") }
     let .Some { value: name } = sandbox_name(job_id.clone(), attempt) else {
         return refused("workspace", "invalid job id or attempt")
@@ -397,7 +497,8 @@ priv fn workspace_step(mut r: DockerRuntime, job_id: str, attempt: u64,
             let .Some { value: made } = call(mut r, network_create_invocation(network.clone())) else {
                 return suspended()
             }
-            if made.code != 0u64 { return step_result(made, "workspace") }
+            if made.code != 0u64 || made.timed_out { return step_result(made, "workspace") }
+            r.owns_network = true
             let .Some { value: joined } = call(mut r, network_connect_invocation(network.clone(), container)) else {
                 return suspended()
             }
@@ -405,10 +506,15 @@ priv fn workspace_step(mut r: DockerRuntime, job_id: str, attempt: u64,
             network
         }
     }
-    let .Some { value: ran } = call(mut r, run_invocation(r.config.clone(), name, attach)) else {
+    let .Some { value: made } = call(mut r, create_invocation(r.config.clone(), name.clone(), attach)) else {
         return suspended()
     }
-    if ran.code != 0u64 || ran.timed_out { return step_result(ran, "workspace") }
+    // A create that hit the host deadline may have succeeded; it is ours only if this run's new
+    // network proves no other run of this job and attempt is live.
+    r.owns_container = (made.code == 0u64 && !made.timed_out) || (made.timed_out && r.owns_network)
+    if made.code != 0u64 || made.timed_out { return step_result(made, "workspace") }
+    let .Some { value: started } = call(mut r, start_invocation(name)) else { return suspended() }
+    if started.code != 0u64 || started.timed_out { return step_result(started, "workspace") }
     mill.env_runner.step_ok()
 }
 
@@ -476,9 +582,14 @@ impl mill.env_runner.Runtime for DockerRuntime {
         let .Some { value: name } = sandbox_name(req.job_id.clone(), req.attempt) else { return }
         let .Some { value: network } = network_name(req.job_id.clone(), req.attempt) else { return }
         if config_check(r.config.clone()) is .Some(_) { return }
+        // Outside a run only a ready environment's teardown removes anything, so a run that
+        // failed before creating a sandbox cannot delete another run's.
+        if !r.in_run && req.reason != "ready" { return }
         for inv in cleanup_invocations(r.config.clone(), name, network) {
+            let container: bool = inv.args[0u64] == "rm"
+            if r.in_run && (if container { !r.owns_container } else { !r.owns_network }) { continue }
             let .Some { value: result } = call(mut r, inv.clone()) else { return }
-            if !removed(result) { r.cleanup_failed = true }
+            if !removed(inv, result) { r.cleanup_failed = true }
         }
     }
 
@@ -489,7 +600,74 @@ impl mill.env_runner.Runtime for DockerRuntime {
 
     fn kill(mut r: Self, req: mill.env_runner.KillRequest) -> () {
         let .Some { value: name } = sandbox_name(req.job_id.clone(), req.attempt) else { return }
+        if !r.in_run || !r.owns_container { return }
         let _ = call(mut r, kill_invocation(name))
+    }
+}
+
+priv fn failure(code: u64, message: str, timed_out: bool, overflow: bool) -> CliResult {
+    CliResult { code: code, out: message.clone(), timed_out: timed_out, overflow: overflow }
+}
+
+priv fn exit_code(status: std.sys.Exit) -> u64 {
+    match status {
+        std.sys.Exit.Code { code } => code.to_u64(),
+        std.sys.Exit.Signal { number } => 128u64 + number.to_u64(),
+        std.sys.Exit.Unknown => 255u64,
+    }
+}
+
+/// Runs `cmd` reading at most `max_bytes` of its merged output, killing its process group on
+/// overflow or after `limit_secs`. Nothing beyond the cap (plus one read) is ever buffered.
+pub fn run_bounded(cmd: std.sys.Command, limit_secs: u64,
+    max_bytes: u64) -> CliResult needs { std.sys.Process, std.sys.Clock } {
+    let options: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.MergeStdout, own_group: true, reset_sigpipe: false,
+    }
+    let deadline: u64 = std.sys.Clock.now() + limit_secs * 1000000000u64
+    try {
+        let child: std.sys.IoChild = std.sys.spawn_io(cmd, options)?
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        loop {
+            if std.sys.Clock.now() >= deadline {
+                std.sys.IoChild.abort(move child)
+                return failure(137u64, "", true, false)
+            }
+            match try std.sys.IoChild.read_stdout_within(mut child, mut buf, 100000000u64) {
+                Result.Ok { value: n } => {
+                    if buf.len() > max_bytes {
+                        std.sys.IoChild.abort(move child)
+                        return failure(125u64, "", false, true)
+                    }
+                    if n == 0u64 { break }
+                }
+                Result.Err { error: std.sys.IoError { kind, path } } => {
+                    if kind != std.sys.IoKind.TimedOut {
+                        std.sys.IoChild.abort(move child)
+                        return failure(127u64, "docker CLI output could not be read", false, false)
+                    }
+                }
+            }
+        }
+        let status: Option<std.sys.Exit> = Option.None
+        while status is .None && std.sys.Clock.now() < deadline {
+            match try std.sys.IoChild.wait_within(mut child, 100000000u64) {
+                Result.Ok { value } => status = value,
+                Result.Err { error } => break,
+            }
+        }
+        std.sys.IoChild.abort(move child)
+        match status {
+            Option.Some { value } => CliResult {
+                code: exit_code(value), out: std.text.from_utf8_lossy(buf.view_of()),
+                timed_out: false, overflow: false,
+            },
+            Option.None => failure(137u64, "", true, false),
+        }
+    } catch {
+        std.sys.IoError { kind, path } => failure(127u64, "docker CLI did not complete",
+            kind == std.sys.IoKind.TimedOut, false),
     }
 }
 
@@ -500,10 +678,19 @@ pub service DockerCli {
 
 priv const HOST_ENV: [str; 6] = ["PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "XDG_RUNTIME_DIR"]
 
-pub layer DockerCli.Live: DockerCli needs { std.sys.Process, std.sys.Env } {
+/// The only names besides `HOST_ENV` allowed into the CLI process environment.
+pub fn secret_alias_ok(key: str) -> bool {
+    let start: u64 = SECRET_ALIAS.len()
+    let n: u64 = key.len()
+    if !key.starts_with(SECRET_ALIAS) || n <= start || n > start + 4u64 { return false }
+    for i: u64 in start..n {
+        if key.byte(i) < 48u8 || key.byte(i) > 57u8 { return false }
+    }
+    true
+}
+
+pub layer DockerCli.Live: DockerCli needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
     fn run(inv: Invocation) -> CliResult {
-        let cmd: std.sys.Command = std.sys.command("docker")
-        for a in inv.args.clone() { std.sys.arg(mut cmd, a.clone()) }
         let env: Vec<str> = Vec.new<str>()
         for key: str in HOST_ENV {
             match std.sys.Env.var(key) {
@@ -511,23 +698,16 @@ pub layer DockerCli.Live: DockerCli needs { std.sys.Process, std.sys.Env } {
                 Option.None => (),
             }
         }
-        for entry in inv.secrets.clone() { env.push("${entry.key}=${entry.value}") }
-        cmd.env = Option.Some { value: env }
-        std.sys.timeout(mut cmd, inv.limit_secs * 1000000000u64)
-        try {
-            let o: std.sys.Output = std.sys.Process.run_status(cmd)?
-            let code: u64 = match o.status {
-                std.sys.Exit.Code { code } => code.to_u64(),
-                std.sys.Exit.Signal { number } => 128u64 + number.to_u64(),
-                std.sys.Exit.Unknown => 255u64,
+        for entry in inv.secrets.clone() {
+            if !secret_alias_ok(entry.key.clone()) {
+                return failure(127u64, "refused CLI environment name", false, false)
             }
-            CliResult { code: code, out: o.stdout.clone(), err: o.stderr.clone(), timed_out: o.timed_out }
-        } catch {
-            std.sys.IoError { kind, path } => CliResult {
-                code: 127u64, out: "", err: "docker CLI did not complete",
-                timed_out: kind == std.sys.IoKind.TimedOut,
-            },
+            env.push("${entry.key}=${entry.value}")
         }
+        let cmd: std.sys.Command = std.sys.command("docker")
+        for a in inv.args.clone() { std.sys.arg(mut cmd, a.clone()) }
+        cmd.env = Option.Some { value: env }
+        run_bounded(cmd, inv.limit_secs, inv.max_bytes)
     }
 }
 
@@ -535,6 +715,7 @@ pub struct EnvRun {
     pub outcome: mill.env_runner.RunOutcome,
     pub executed: Vec<Invocation>,
     pub cleanup_failed: bool,
+    pub retained_bytes: u64,
 }
 
 /// `mill.env_runner.run_environment` against Docker.
@@ -542,17 +723,21 @@ pub fn run_environment(cfg: DockerConfig, plan: mill.env_runner.EnvPlan,
     values: Vec<mill.env.SecretValue>) -> EnvRun needs { DockerCli } {
     let results: Vec<CliResult> = Vec.new<CliResult>()
     let executed: Vec<Invocation> = Vec.new<Invocation>()
+    let kept: u64 = 0u64
     loop {
         let rt: DockerRuntime = docker_runtime_new(cfg, results)
         let outcome: mill.env_runner.RunOutcome =
             mill.env_runner.run_environment(mut rt, plan, values)
         match rt.pending.clone() {
             Option.Some { value: inv } => {
-                results.push(DockerCli.run(inv.clone()))
+                let result: CliResult = retain(DockerCli.run(inv.clone()), kept)
+                kept += result.out.len()
+                results.push(result)
                 executed.push(inv)
             }
             Option.None => return EnvRun {
                 outcome: outcome, executed: executed, cleanup_failed: rt.cleanup_failed,
+                retained_bytes: kept,
             },
         }
     }
@@ -566,7 +751,7 @@ pub fn cleanup(cfg: DockerConfig, job_id: str, attempt: u64) -> bool needs { Doc
     let ok: bool = true
     for inv in cleanup_invocations(cfg, name, network) {
         let result: CliResult = DockerCli.run(inv.clone())
-        if !removed(result) { ok = false }
+        if !removed(inv, result) { ok = false }
     }
     ok
 }
@@ -586,7 +771,8 @@ pub fn cleanup_ready(cfg: DockerConfig, job_id: str, attempt: u64,
     }
 }
 
-/// Runs one command in a ready sandbox. Secret values in `env` are scrubbed from the logs.
+/// Runs one command in a ready sandbox. Secret values in `env` are scrubbed from the logs. A
+/// command that times out or floods its output takes the whole sandbox with it: the job is over.
 pub fn exec(cfg: DockerConfig, job_id: str, attempt: u64, command: str,
     env: Vec<mill.env.ResolvedEntry>) -> mill.env_runner.StepResult needs { DockerCli } {
     let .Some { value: name } = sandbox_name(job_id, attempt) else {
@@ -595,6 +781,9 @@ pub fn exec(cfg: DockerConfig, job_id: str, attempt: u64, command: str,
     if config_check(cfg.clone()) is .Some(_) { return refused("exec", "invalid configuration") }
     if !job_env_ok(env.clone()) { return refused("exec", "reserved environment name") }
     let result: CliResult = DockerCli.run(step_invocation(cfg, name, env.clone(), command))
+    if result.timed_out || result.overflow || result.code == 124u64 {
+        let _ = DockerCli.run(kill_invocation(name))
+    }
     let done: mill.env_runner.StepResult = step_result(result, "exec")
     let values: Vec<mill.env.SecretValue> = Vec.new<mill.env.SecretValue>()
     for entry in env {

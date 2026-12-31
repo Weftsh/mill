@@ -34,9 +34,19 @@ pub fn config(image: str, broker: str, require_rootless: bool) -> mill.docker_ru
     }
 }
 
+// Writes past the step wrapper's 32 KiB cap, straight into the `docker exec` pipes it holds. The
+// bracket keeps this command from matching its own process.
+priv const FLOOD: str = "for d in /proc/[0-9]*; do grep -qa 'weft-st[e]p' \"$$d/cmdline\" 2>/dev/null || continue; for fd in \"$$d\"/fd/*; do case \"$$(readlink \"$$fd\")\" in pipe:*) head -c 1000000000 /dev/zero > \"$$fd\" 2>/dev/null;; esac; done; done; true"
+priv const NOISY: str = "head -c 100000 /dev/zero | tr '\\0' x; touch /workspace/prepared"
+
 pub fn plan(job: str, prepare: str) -> Result<mill.env_runner.EnvPlan, mill.env_runner.PlanError> {
+    plan_steps(job, [prepare.clone()].to_vec())
+}
+
+pub fn plan_steps(job: str,
+    prepare: Vec<str>) -> Result<mill.env_runner.EnvPlan, mill.env_runner.PlanError> {
     let profile: mill.env.Profile = mill.env.Profile {
-        prepare: [prepare.clone()].to_vec(),
+        prepare: prepare.clone(),
         start: ["sleep 300"].to_vec(),
         healthcheck: "test -f /workspace/prepared",
         env: [
@@ -70,6 +80,7 @@ fn report(run: mill.docker_runtime.EnvRun) -> Option<mill.env.Lifecycle> needs {
         say("argv=${std.text.join(inv.args.clone(), " ").replace("\n", " ")}")
     }
     say("cleanup_failed=${run.cleanup_failed}")
+    say("retained_bytes=${run.retained_bytes}")
     match run.outcome.clone() {
         mill.env_runner.RunOutcome.Ready { info } => {
             for line in info.logs.clone() { say("log=${line}") }
@@ -160,6 +171,17 @@ fn agent(job: str, secret: str) -> u8 needs { std.sys.Stdio, mill.docker_runtime
     }
 }
 
+fn with_step_timeout(cfg: mill.docker_runtime.DockerConfig,
+    secs: u64) -> mill.docker_runtime.DockerConfig {
+    mill.docker_runtime.DockerConfig {
+        image: cfg.image.clone(), network: cfg.network.clone(),
+        memory_mb: cfg.memory_mb, cpus_milli: cfg.cpus_milli, pids: cfg.pids,
+        workspace_mb: cfg.workspace_mb, home_mb: cfg.home_mb, tmp_mb: cfg.tmp_mb,
+        wall_secs: cfg.wall_secs, step_timeout_secs: secs,
+        health_attempts: cfg.health_attempts, require_rootless: cfg.require_rootless,
+    }
+}
+
 fn drive(s: Settings) -> u8 needs { std.sys.Stdio, mill.docker_runtime.DockerCli } {
     let cfg: mill.docker_runtime.DockerConfig =
         config(s.image.clone(), s.broker.clone(), s.require_rootless)
@@ -169,26 +191,32 @@ fn drive(s: Settings) -> u8 needs { std.sys.Stdio, mill.docker_runtime.DockerCli
         say("cleanup_second=${mill.docker_runtime.cleanup(cfg, s.job.clone(), 1u64)}")
         return 0u8
     }
+    if s.phase == "late" {
+        let short: mill.docker_runtime.DockerConfig = with_step_timeout(cfg.clone(), 3u64)
+        let ran: mill.env_runner.StepResult = mill.docker_runtime.exec(short, s.job.clone(), 1u64,
+            "sleep 120", Vec.new<mill.env.ResolvedEntry>())
+        say("exec_outcome=${ran.outcome}")
+        return 0u8
+    }
     // "up" leaves the sandbox running; the others end inside this process.
-    let prepare: str = if s.phase == "fail" {
+    let prepare: str = if s.phase == "flood" {
+        FLOOD.clone()
+    } else if s.phase == "fail" {
         "echo boom $$DATABASE_URL; exit 3"
     } else if s.phase == "timeout" {
         "sleep 120"
     } else {
         "git init -q /workspace && touch /workspace/prepared && echo prepared with $$DATABASE_URL"
     }
-    let cfg2: mill.docker_runtime.DockerConfig = if s.phase == "timeout" {
-        mill.docker_runtime.DockerConfig {
-            image: cfg.image.clone(), network: cfg.network.clone(),
-            memory_mb: cfg.memory_mb, cpus_milli: cfg.cpus_milli, pids: cfg.pids,
-            workspace_mb: cfg.workspace_mb, home_mb: cfg.home_mb, tmp_mb: cfg.tmp_mb,
-            wall_secs: cfg.wall_secs, step_timeout_secs: 3u64,
-            health_attempts: cfg.health_attempts, require_rootless: cfg.require_rootless,
-        }
+    let cfg2: mill.docker_runtime.DockerConfig =
+        if s.phase == "timeout" { with_step_timeout(cfg.clone(), 3u64) } else { cfg.clone() }
+    let steps: Vec<str> = Vec.new<str>()
+    if s.phase == "noisy" {
+        for i: u64 in 0u64..64u64 { steps.push(NOISY.clone()) }
     } else {
-        cfg.clone()
+        steps.push(prepare)
     }
-    match plan(s.job.clone(), prepare) {
+    match plan_steps(s.job.clone(), steps) {
         Result.Ok { value: p } => {
             let life: Option<mill.env.Lifecycle> =
                 report(mill.docker_runtime.run_environment(cfg2.clone(), p, values(s.secret.clone())))
