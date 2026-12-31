@@ -93,11 +93,16 @@ stored, returned or logged in the control plane.
   validation of self-host app IDs/slugs, app permission/installation event webhooks, bot
   identity mapping, self-host manifest conversion outside the control plane, member UI and
   rate limiting remain pending. No `.Proved` model is claimed; this is contract/integration
-  evidence for `INV-SEC-3`/`INV-META-1`.
+  evidence for `INV-SEC-3`/`INV-META-1`. Follow-up `ADR-0021` adds the pure metadata-only
+  credential-boundary contract (`src/github_app_credentials.blood`, 14 tests) that derives a
+  `GithubAppGrant` from this registry's stored role-app metadata and validates strict KMS/
+  secret-ref grammar, app JWT/installation-token TTL caps, active-lease binding and replay;
+  real audited KMS/HSM signing, installation-token minting and the worker credential-broker
+  process boundary remain pending.
 
 ## Verification
 
-Offline Blood tests (`./scripts/gates.sh`, 330 tests total): `src/github_apps_verify.blood` 4
+Offline Blood tests (`./scripts/gates.sh`, 344 tests total): `src/github_apps_verify.blood` 4
 tests (hosted env config/IDs/slugs/refs/URL rules, install state digest/cookie/URL/callback
 strict query parsing, deterministic per-role manifests with no secret fields, strict
 registration body allowlist and metadata views) and `src/github_apps_store_verify.blood` 2 tests
