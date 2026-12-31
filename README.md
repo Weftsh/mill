@@ -35,7 +35,7 @@ Run the local gates (Blood check/lint/test/build smoke plus rule and tooling che
 ./scripts/gates.sh
 ```
 
-CI runs the `blood`, `rules` and `postgres` jobs on every pull request and push to `main`; the repository ruleset `main-protection` requires all three checks and `scripts/agents/merge_pr.py` requires them too. The `postgres` job uses an ephemeral `postgres:16` service container with CI-only trust auth (no production secrets) and runs all ten integration suites against it:
+CI runs the `blood`, `rules` and `postgres` jobs on every pull request and push to `main`; the repository ruleset `main-protection` requires all three checks and `scripts/agents/merge_pr.py` requires them too. The `postgres` job uses an ephemeral `postgres:16` service container with CI-only trust auth (no production secrets) and runs all eleven integration suites against it:
 
 ```sh
 WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_schema.py
@@ -48,6 +48,7 @@ WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_c
 WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_billing_portal.py
 WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_console_read.py
 WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_worker.py
+WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_github_apps.py
 ```
 
 Each script creates and drops its own temporary schema; credentials stay in the environment and output is redacted.
@@ -88,6 +89,12 @@ WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_w
 ```
 
 The real sandbox/OpenCode adapter, credential broker, secret refs, environment profile runner, budget reservation payload, durable worker state/reconnect reconciliation, enrollment API and owner pause/remove flow remain pending.
+
+The metadata-only GitHub App onboarding registry slice adds migration `0007_github_apps.sql` (`github_role_app`, `github_app_install_state`), pure policy in `src/github_apps.blood`, transactional store in `src/github_apps_store.blood`, and five session-authenticated routes (`GET /api/workspaces/{id}/github/apps`, owner-only `POST .../github/apps/manifest`, `PUT .../github/apps/{role}`, `POST .../github/apps/{role}/install`, and `GET /api/github/apps/install/callback`) in `src/http_api.blood`/`src/http_service.blood`; see [`docs/adr/0019-github-app-onboarding-registry.md`](docs/adr/0019-github-app-onboarding-registry.md). Hosted config is env-only (`WEFT_GITHUB_APP_{BUILD,QA,REVIEW,MERGE,OPS}_ID`/`_SLUG`, optional `_SIGNING_KEY_REF`/`_WEBHOOK_SECRET_REF` names, `WEFT_GITHUB_MANIFEST_REDIRECT_URL`, optional `WEFT_GITHUB_WEB_BASE_URL` default `https://github.com`; loopback overrides only with `WEFT_DEV_LOCAL=1`). No app private key, PEM, client secret, webhook secret value, JWT or installation token is accepted/stored/returned; refs are KMS/secret names only, install state is stored only as a keyed HMAC digest, self-host manifests are deterministic pure JSON with the documented permission matrix, and callback binding runs one transaction with no partial writes. Token mint, KMS/RSA signing, webhook listeners, bot identity mapping and manifest conversion outside the control plane remain pending. Local integration test:
+
+```sh
+WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_github_apps.py
+```
 
 See [`docs/trd/03-control-plane.md`](docs/trd/03-control-plane.md) for the security boundary, routes, status mapping and pending production hardening. Protected gate files changed by the auth, checkout, billing portal and console read slices (`.github/workflows/ci.yml`, `scripts/ci/check_rules.py`, `scripts/ci/test_check_rules.py`) require human owner approval on the current head (`ADR-0008`/`INV-GATE-1`/`R-14`); the merge guard does not enforce that approval itself.
 

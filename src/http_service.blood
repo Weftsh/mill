@@ -42,6 +42,11 @@ pub const ROUTE_API_WORKSPACE_JOBS: u32 = 15u32
 pub const ROUTE_API_WORKSPACE_SERVERS: u32 = 16u32
 pub const ROUTE_API_WORKSPACE_USAGE: u32 = 17u32
 pub const ROUTE_API_WORKSPACE_OVERVIEW: u32 = 18u32
+pub const ROUTE_API_WORKSPACE_GITHUB_APPS: u32 = 19u32
+pub const ROUTE_API_WORKSPACE_GITHUB_MANIFEST: u32 = 20u32
+pub const ROUTE_API_WORKSPACE_GITHUB_APP: u32 = 21u32
+pub const ROUTE_API_WORKSPACE_GITHUB_APP_INSTALL: u32 = 22u32
+pub const ROUTE_GITHUB_APP_INSTALL_CALLBACK: u32 = 23u32
 
 /// Single metadata-only log line shape: no token, URL, headers, body or payload fields.
 pub fn log_line(route: u32, status: u16) -> str {
@@ -102,6 +107,11 @@ pub fn build_routes(mut b: http.RouterBuilder, hook_path: str) fails { http.Rout
     b.add(http.Method.Get, mill.console_read.SERVERS_PATTERN, ROUTE_API_WORKSPACE_SERVERS)?
     b.add(http.Method.Get, mill.console_read.USAGE_PATTERN, ROUTE_API_WORKSPACE_USAGE)?
     b.add(http.Method.Get, mill.console_read.OVERVIEW_PATTERN, ROUTE_API_WORKSPACE_OVERVIEW)?
+    b.add(http.Method.Get, mill.http_api.API_WORKSPACE_GITHUB_APPS_PATTERN, ROUTE_API_WORKSPACE_GITHUB_APPS)?
+    b.add(http.Method.Post, mill.http_api.API_WORKSPACE_GITHUB_MANIFEST_PATTERN, ROUTE_API_WORKSPACE_GITHUB_MANIFEST)?
+    b.add(http.Method.Put, mill.http_api.API_WORKSPACE_GITHUB_APP_PATTERN, ROUTE_API_WORKSPACE_GITHUB_APP)?
+    b.add(http.Method.Post, mill.http_api.API_WORKSPACE_GITHUB_APP_INSTALL_PATTERN, ROUTE_API_WORKSPACE_GITHUB_APP_INSTALL)?
+    b.add(http.Method.Get, mill.http_api.GITHUB_APP_INSTALL_CALLBACK_PATH, ROUTE_GITHUB_APP_INSTALL_CALLBACK)?
 }
 
 priv fn execute_trigger(cfg: mill.http_api.ServiceConfig, trigger: mill.store.TriggerRequest) -> http.Response needs {
@@ -1349,6 +1359,533 @@ priv fn handle_api_workspace_overview(
     }
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// Metadata-only GitHub App onboarding registry routes (ADR-0019).
+//
+// Session-authenticated workspace routes reuse the console session/role/CSRF helpers; the
+// callback uses the live session + state query/cookie fixed-work equality and consumes a
+// keyed-digest install state once. No PEM/private key/client secret/webhook secret value is
+// accepted, stored, returned or logged; only ref names and configured booleans are metadata.
+// ---------------------------------------------------------------------------------------------
+
+@derive(Eq, Show)
+struct GitHubCaller {
+    pub user: mill.auth_store.SessionUser,
+    pub context: mill.github_apps_store.WorkspaceContext,
+}
+
+priv fn json_text_response(status: u16, body: str) -> http.Response {
+    let response: http.Response = http.Response.text(status, body.clone())
+    metadata_response(response.with_content_type("application/json"))
+}
+
+priv fn store_github_workspace_context(
+    cfg: mill.http_api.ServiceConfig,
+    github_user_id: u64,
+    workspace_id: str,
+) -> Option<Option<mill.github_apps_store.WorkspaceContext>> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<Option<mill.github_apps_store.WorkspaceContext>> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let result: Option<mill.github_apps_store.WorkspaceContext> =
+            mill.github_apps_store.load_workspace_context(mut conn, github_user_id, workspace_id.clone())?
+        Option.Some { value: result }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
+priv fn store_github_list_apps(
+    cfg: mill.http_api.ServiceConfig,
+    workspace_id: str,
+) -> Option<Vec<mill.github_apps_store.RoleAppRow>> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<Vec<mill.github_apps_store.RoleAppRow>> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let rows: Vec<mill.github_apps_store.RoleAppRow> =
+            mill.github_apps_store.list_role_apps(mut conn, workspace_id.clone())?
+        Option.Some { value: rows }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
+priv fn store_github_get_role_app(
+    cfg: mill.http_api.ServiceConfig,
+    workspace_id: str,
+    role: str,
+) -> Option<Option<mill.github_apps_store.RoleAppRow>> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<Option<mill.github_apps_store.RoleAppRow>> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let result: Option<mill.github_apps_store.RoleAppRow> =
+            mill.github_apps_store.get_role_app(mut conn, workspace_id.clone(), role.clone())?
+        Option.Some { value: result }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
+priv fn store_github_register(
+    cfg: mill.http_api.ServiceConfig,
+    req: mill.github_apps_store.RegisterRequest,
+) -> Option<mill.github_apps_store.RegisterOutcome> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<mill.github_apps_store.RegisterOutcome> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let result: mill.github_apps_store.RegisterOutcome =
+            mill.github_apps_store.register_self_host_app(mut conn, req.clone())?
+        Option.Some { value: result }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
+priv fn store_github_insert_state(
+    cfg: mill.http_api.ServiceConfig,
+    state_digest: str,
+    workspace_id: str,
+    github_user_id: u64,
+    role: str,
+    source: str,
+) -> Option<Option<u64>> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<Option<u64>> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let expires: Option<u64> = mill.github_apps_store.insert_install_state(
+            mut conn,
+            state_digest.clone(),
+            workspace_id.clone(),
+            github_user_id,
+            role.clone(),
+            source.clone(),
+            mill.github_apps.STATE_TTL_SECS,
+        )?
+        Option.Some { value: expires }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
+priv fn store_github_load_live_state(
+    cfg: mill.http_api.ServiceConfig,
+    state_digest: str,
+) -> Option<Option<mill.github_apps_store.InstallState>> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<Option<mill.github_apps_store.InstallState>> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let result: Option<mill.github_apps_store.InstallState> =
+            mill.github_apps_store.load_live_install_state(mut conn, state_digest.clone())?
+        Option.Some { value: result }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
+priv fn store_github_bind(
+    cfg: mill.http_api.ServiceConfig,
+    req: mill.github_apps_store.BindRequest,
+) -> Option<mill.github_apps_store.BindOutcome> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<mill.github_apps_store.BindOutcome> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let result: mill.github_apps_store.BindOutcome =
+            mill.github_apps_store.bind_installation(mut conn, req.clone())?
+        Option.Some { value: result }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
+priv fn github_workspace_gate(
+    cfg: mill.http_api.ServiceConfig,
+    req: http.Request,
+) -> Result<GitHubCaller, u16> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let user: mill.auth_store.SessionUser = match authenticate_session(cfg.clone(), req) {
+        Result.Ok { value } => value,
+        Result.Err { error: status } => return Result.Err { error: status },
+    }
+    let .Some { value: workspace_id } = req.param(0u64) else {
+        return Result.Err { error: 404u16 }
+    }
+    if !mill.auth.workspace_id_ok(workspace_id.clone()) {
+        return Result.Err { error: 404u16 }
+    }
+    match store_github_workspace_context(cfg, user.github_user_id, workspace_id) {
+        Option.None => Result.Err { error: 503u16 },
+        Option.Some { value: Option.None } => Result.Err { error: 404u16 },
+        Option.Some { value: Option.Some { value: context } } => Result.Ok { value: GitHubCaller {
+            user: user,
+            context: context,
+        } },
+    }
+}
+
+priv fn handle_api_workspace_github_apps(
+    cfg: mill.http_api.ServiceConfig,
+    req: http.Request,
+) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let caller: GitHubCaller = match github_workspace_gate(cfg.clone(), req) {
+        Result.Ok { value } => value,
+        Result.Err { error: status } => return error_response(status),
+    }
+    let .Some { value: query } = request_query(req) else { return error_response(400u16) }
+    match mill.console_read.parse_no_query(query) {
+        Result.Ok { value: _ } => (),
+        Result.Err { error: _ } => return error_response(400u16),
+    }
+    match store_github_list_apps(cfg, caller.context.workspace_id.clone()) {
+        Option.None => error_response(503u16),
+        Option.Some { value: rows } => json_response(
+            200u16,
+            mill.http_api.role_apps_body(caller.context.workspace_id.clone(), rows),
+        ),
+    }
+}
+
+priv fn handle_api_workspace_github_manifest(
+    cfg: mill.http_api.ServiceConfig,
+    req: http.Request,
+) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let caller: GitHubCaller = match github_workspace_gate(cfg.clone(), req) {
+        Result.Ok { value } => value,
+        Result.Err { error: status } => return error_response(status),
+    }
+    if caller.context.role != "owner" { return error_response(403u16) }
+    let .Some { value: auth } = cfg.auth_config.clone() else { return error_response(503u16) }
+    if !mill.auth.origin_matches(auth.expected_origin.clone(), req.header("Origin")) {
+        return error_response(403u16)
+    }
+    if !mill.auth.content_type_is_json(req.header("Content-Type")) {
+        return error_response(415u16)
+    }
+    let body: [u8] = req.body_bytes()
+    if body.len() > mill.github_apps.MAX_APP_BODY { return error_response(413u16) }
+    let role: str = match mill.github_apps.parse_manifest_request(body) {
+        Option.Some { value } => value,
+        Option.None => return error_response(400u16),
+    }
+    if caller.context.plan == "hosted" {
+        return error_response_code(409u16, "hosted_apps_only")
+    }
+    let .Some { value: redirect } = cfg.github_manifest_redirect.clone() else {
+        return error_response_code(503u16, "github_apps_config")
+    }
+    if cfg.github_web_base.is_none() {
+        return error_response_code(503u16, "github_apps_config")
+    }
+    let manifest: str = match mill.github_apps.manifest_json(role, redirect, auth.dev_local) {
+        Option.Some { value } => value,
+        Option.None => return error_response_code(503u16, "github_apps_config"),
+    }
+    json_text_response(200u16, manifest)
+}
+
+priv fn handle_api_workspace_github_app_register(
+    cfg: mill.http_api.ServiceConfig,
+    req: http.Request,
+) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let caller: GitHubCaller = match github_workspace_gate(cfg.clone(), req) {
+        Result.Ok { value } => value,
+        Result.Err { error: status } => return error_response(status),
+    }
+    if caller.context.role != "owner" { return error_response(403u16) }
+    let .Some { value: auth } = cfg.auth_config.clone() else { return error_response(503u16) }
+    if !mill.auth.origin_matches(auth.expected_origin.clone(), req.header("Origin")) {
+        return error_response(403u16)
+    }
+    if !mill.auth.content_type_is_json(req.header("Content-Type")) {
+        return error_response(415u16)
+    }
+    let .Some { value: role } = req.param(1u64) else { return error_response(400u16) }
+    if !mill.github_apps.role_ok(role.clone()) { return error_response(400u16) }
+    let body: [u8] = req.body_bytes()
+    if body.len() > mill.github_apps.MAX_APP_BODY { return error_response(413u16) }
+    let parsed: mill.github_apps.RegisterAppRequest = match mill.github_apps.parse_register_body(body) {
+        Option.Some { value } => value,
+        Option.None => return error_response(400u16),
+    }
+    if caller.context.plan == "hosted" {
+        return error_response_code(409u16, "hosted_apps_only")
+    }
+    let req_data: mill.github_apps_store.RegisterRequest = mill.github_apps_store.RegisterRequest {
+        workspace_id: caller.context.workspace_id.clone(),
+        role: role,
+        app_id: parsed.app_id,
+        app_slug: parsed.app_slug,
+        signing_key_ref: parsed.signing_key_ref,
+        webhook_secret_ref: parsed.webhook_secret_ref,
+    }
+    match store_github_register(cfg, req_data) {
+        Option.None => error_response(503u16),
+        Option.Some { value: mill.github_apps_store.RegisterOutcome.Ok { app } } =>
+            json_response(200u16, mill.http_api.role_app_view(app)),
+        Option.Some { value: mill.github_apps_store.RegisterOutcome.AppNotDistinct } =>
+            error_response_code(409u16, "app_not_distinct"),
+        Option.Some { value: mill.github_apps_store.RegisterOutcome.AppInstalled } =>
+            error_response_code(409u16, "app_installed"),
+        Option.Some { value: mill.github_apps_store.RegisterOutcome.HostedWorkspace } =>
+            error_response_code(409u16, "hosted_apps_only"),
+        Option.Some { value: mill.github_apps_store.RegisterOutcome.Invalid } =>
+            error_response(400u16),
+    }
+}
+
+priv fn handle_api_workspace_github_app_install(
+    cfg: mill.http_api.ServiceConfig,
+    req: http.Request,
+) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let caller: GitHubCaller = match github_workspace_gate(cfg.clone(), req) {
+        Result.Ok { value } => value,
+        Result.Err { error: status } => return error_response(status),
+    }
+    if caller.context.role != "owner" { return error_response(403u16) }
+    let .Some { value: auth } = cfg.auth_config.clone() else { return error_response(503u16) }
+    if !mill.auth.origin_matches(auth.expected_origin.clone(), req.header("Origin")) {
+        return error_response(403u16)
+    }
+    if !mill.auth.content_type_is_json(req.header("Content-Type")) {
+        return error_response(415u16)
+    }
+    let .Some { value: role } = req.param(1u64) else { return error_response(400u16) }
+    if !mill.github_apps.role_ok(role.clone()) { return error_response(400u16) }
+    let body: [u8] = req.body_bytes()
+    if body.len() > mill.github_apps.MAX_INSTALL_BODY { return error_response(413u16) }
+    if !mill.github_apps.parse_install_body(body) { return error_response(400u16) }
+    let .Some { value: web_base } = cfg.github_web_base.clone() else {
+        return error_response_code(503u16, "github_apps_config")
+    }
+    let source: str = ""
+    let app_slug: str = ""
+    if caller.context.plan == "hosted" {
+        let .Some { value: hosted_cfg } = cfg.github_hosted_config.clone() else {
+            return error_response_code(503u16, "github_apps_config")
+        }
+        let .Some { value: hosted_app } = mill.github_apps.hosted_role_app(hosted_cfg, role.clone()) else {
+            return error_response_code(503u16, "github_apps_config")
+        }
+        source = "hosted"
+        app_slug = hosted_app.app_slug
+    } else {
+        match store_github_get_role_app(cfg.clone(), caller.context.workspace_id.clone(), role.clone()) {
+            Option.None => return error_response(503u16),
+            Option.Some { value: Option.None } => return error_response_code(409u16, "app_not_registered"),
+            Option.Some { value: Option.Some { value: row } } => {
+                if row.source != "self_host" {
+                    return error_response_code(409u16, "app_not_registered")
+                }
+                source = "self_host"
+                app_slug = row.app_slug
+            }
+        }
+    }
+    let state_hex: str = match random_token_hex(32u64) {
+        Option.Some { value } => value,
+        Option.None => return error_response(503u16),
+    }
+    let .Some { value: state_digest } = mill.github_apps.install_state_digest(
+        auth.session_secret.clone(),
+        state_hex.clone(),
+    ) else {
+        return error_response(503u16)
+    }
+    let .Some { value: url } = mill.github_apps.install_url(web_base, app_slug, state_hex.clone()) else {
+        return error_response_code(503u16, "github_apps_config")
+    }
+    let expires: u64 = match store_github_insert_state(
+        cfg,
+        state_digest,
+        caller.context.workspace_id.clone(),
+        caller.user.github_user_id,
+        role,
+        source,
+    ) {
+        Option.None => return error_response(503u16),
+        Option.Some { value: Option.None } => return error_response(503u16),
+        Option.Some { value: Option.Some { value: expires } } => expires,
+    }
+    let .Some { value: cookie } = mill.github_apps.state_cookie(auth.cookie_secure, state_hex) else {
+        return error_response(503u16)
+    }
+    let response = json_response(200u16, mill.github_apps.InstallStartResponse {
+        install_url: url,
+        expires_at: expires,
+    })
+    response.with_added_header("Set-Cookie", cookie)
+}
+
+priv fn handle_github_app_install_callback(
+    cfg: mill.http_api.ServiceConfig,
+    req: http.Request,
+) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let user: mill.auth_store.SessionUser = match authenticate_session(cfg.clone(), req) {
+        Result.Ok { value } => value,
+        Result.Err { error: status } => return error_response(status),
+    }
+    let .Some { value: auth } = cfg.auth_config.clone() else { return error_response(503u16) }
+    let .Some { value: query } = request_query(req) else { return error_response(400u16) }
+    let parsed: mill.github_apps.InstallCallbackQuery = match mill.github_apps.parse_install_callback_query(query) {
+        Option.Some { value } => value,
+        Option.None => return error_response(400u16),
+    }
+    let cookie_header: Option<str> = req.header("Cookie")
+    let cookie_name: str = mill.github_apps.state_cookie_name(auth.cookie_secure)
+    let .Some { value: cookie_state } = mill.auth.cookie_token(cookie_header, cookie_name) else {
+        return error_response(400u16)
+    }
+    if !mill.auth.fixed_eq(parsed.state.clone(), cookie_state) {
+        return error_response(400u16)
+    }
+    let .Some { value: state_digest } = mill.github_apps.install_state_digest(
+        auth.session_secret.clone(),
+        parsed.state.clone(),
+    ) else {
+        return error_response(503u16)
+    }
+    let state: mill.github_apps_store.InstallState = match store_github_load_live_state(cfg.clone(), state_digest.clone()) {
+        Option.None => return error_response(503u16),
+        Option.Some { value: Option.None } => return error_response(401u16),
+        Option.Some { value: Option.Some { value: state } } => state,
+    }
+    if state.github_user_id != user.github_user_id {
+        return error_response(403u16)
+    }
+    let hosted_opt: Option<mill.github_apps.HostedApp> = if state.source == "hosted" {
+        let .Some { value: hosted_cfg } = cfg.github_hosted_config.clone() else {
+            return error_response_code(503u16, "github_apps_config")
+        }
+        let .Some { value: hosted_app } = mill.github_apps.hosted_role_app(hosted_cfg, state.role.clone()) else {
+            return error_response_code(503u16, "github_apps_config")
+        }
+        Option.Some { value: hosted_app }
+    } else {
+        Option.None
+    }
+    let _action: str = parsed.setup_action.clone()
+    let bind_req: mill.github_apps_store.BindRequest = mill.github_apps_store.BindRequest {
+        state_digest: state_digest,
+        github_user_id: user.github_user_id,
+        installation_id: parsed.installation_id,
+        hosted_app: hosted_opt,
+    }
+    let outcome: mill.github_apps_store.BindOutcome = match store_github_bind(cfg, bind_req) {
+        Option.None => return error_response(503u16),
+        Option.Some { value: outcome } => outcome,
+    }
+    match outcome {
+        mill.github_apps_store.BindOutcome.Installed => {
+            let .Some { value: clear_cookie } = mill.github_apps.clear_state_cookie(auth.cookie_secure) else {
+                return error_response(503u16)
+            }
+            let response = http.Response.empty(303u16)
+                .with_header("Location", auth.console_url.clone())
+                .with_added_header("Set-Cookie", clear_cookie)
+            metadata_response(response)
+        }
+        mill.github_apps_store.BindOutcome.InvalidState => error_response(401u16),
+        mill.github_apps_store.BindOutcome.Forbidden => error_response(403u16),
+        mill.github_apps_store.BindOutcome.ConfigMissing => error_response_code(503u16, "github_apps_config"),
+        mill.github_apps_store.BindOutcome.AppNotRegistered => error_response_code(409u16, "app_not_registered"),
+        mill.github_apps_store.BindOutcome.InstallationInUse => error_response_code(409u16, "installation_in_use"),
+    }
+}
+
 layer ControlPlaneApp(move cfg: mill.http_api.ServiceConfig): http.App needs {
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
     std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls, http.Client,
@@ -1382,6 +1919,11 @@ layer ControlPlaneApp(move cfg: mill.http_api.ServiceConfig): http.App needs {
             ROUTE_API_WORKSPACE_SERVERS => handle_api_workspace_servers(cfg, req),
             ROUTE_API_WORKSPACE_USAGE => handle_api_workspace_usage(cfg, req),
             ROUTE_API_WORKSPACE_OVERVIEW => handle_api_workspace_overview(cfg, req),
+            ROUTE_API_WORKSPACE_GITHUB_APPS => handle_api_workspace_github_apps(cfg, req),
+            ROUTE_API_WORKSPACE_GITHUB_MANIFEST => handle_api_workspace_github_manifest(cfg, req),
+            ROUTE_API_WORKSPACE_GITHUB_APP => handle_api_workspace_github_app_register(cfg, req),
+            ROUTE_API_WORKSPACE_GITHUB_APP_INSTALL => handle_api_workspace_github_app_install(cfg, req),
+            ROUTE_GITHUB_APP_INSTALL_CALLBACK => handle_github_app_install_callback(cfg, req),
             _ => error_response(404u16),
         }
         std.sys.Stdio.eprintln(log_line(route, response.status))
@@ -1449,6 +1991,28 @@ pub fn main() -> u8 needs {
         stripe_price_hosted_base: std.sys.Env.var("STRIPE_PRICE_HOSTED_BASE"),
         stripe_price_hosted_extra_server: std.sys.Env.var("STRIPE_PRICE_HOSTED_EXTRA_SERVER"),
         stripe_api_base: std.sys.Env.var("STRIPE_API_BASE"),
+        weft_github_app_build_id: std.sys.Env.var("WEFT_GITHUB_APP_BUILD_ID"),
+        weft_github_app_qa_id: std.sys.Env.var("WEFT_GITHUB_APP_QA_ID"),
+        weft_github_app_review_id: std.sys.Env.var("WEFT_GITHUB_APP_REVIEW_ID"),
+        weft_github_app_merge_id: std.sys.Env.var("WEFT_GITHUB_APP_MERGE_ID"),
+        weft_github_app_ops_id: std.sys.Env.var("WEFT_GITHUB_APP_OPS_ID"),
+        weft_github_app_build_slug: std.sys.Env.var("WEFT_GITHUB_APP_BUILD_SLUG"),
+        weft_github_app_qa_slug: std.sys.Env.var("WEFT_GITHUB_APP_QA_SLUG"),
+        weft_github_app_review_slug: std.sys.Env.var("WEFT_GITHUB_APP_REVIEW_SLUG"),
+        weft_github_app_merge_slug: std.sys.Env.var("WEFT_GITHUB_APP_MERGE_SLUG"),
+        weft_github_app_ops_slug: std.sys.Env.var("WEFT_GITHUB_APP_OPS_SLUG"),
+        weft_github_app_build_signing_key_ref: std.sys.Env.var("WEFT_GITHUB_APP_BUILD_SIGNING_KEY_REF"),
+        weft_github_app_qa_signing_key_ref: std.sys.Env.var("WEFT_GITHUB_APP_QA_SIGNING_KEY_REF"),
+        weft_github_app_review_signing_key_ref: std.sys.Env.var("WEFT_GITHUB_APP_REVIEW_SIGNING_KEY_REF"),
+        weft_github_app_merge_signing_key_ref: std.sys.Env.var("WEFT_GITHUB_APP_MERGE_SIGNING_KEY_REF"),
+        weft_github_app_ops_signing_key_ref: std.sys.Env.var("WEFT_GITHUB_APP_OPS_SIGNING_KEY_REF"),
+        weft_github_app_build_webhook_secret_ref: std.sys.Env.var("WEFT_GITHUB_APP_BUILD_WEBHOOK_SECRET_REF"),
+        weft_github_app_qa_webhook_secret_ref: std.sys.Env.var("WEFT_GITHUB_APP_QA_WEBHOOK_SECRET_REF"),
+        weft_github_app_review_webhook_secret_ref: std.sys.Env.var("WEFT_GITHUB_APP_REVIEW_WEBHOOK_SECRET_REF"),
+        weft_github_app_merge_webhook_secret_ref: std.sys.Env.var("WEFT_GITHUB_APP_MERGE_WEBHOOK_SECRET_REF"),
+        weft_github_app_ops_webhook_secret_ref: std.sys.Env.var("WEFT_GITHUB_APP_OPS_WEBHOOK_SECRET_REF"),
+        weft_github_manifest_redirect_url: std.sys.Env.var("WEFT_GITHUB_MANIFEST_REDIRECT_URL"),
+        weft_github_web_base_url: std.sys.Env.var("WEFT_GITHUB_WEB_BASE_URL"),
     }
     let cfg: mill.http_api.ServiceConfig = match mill.http_api.parse_config(raw) {
         Result.Ok { value } => value,

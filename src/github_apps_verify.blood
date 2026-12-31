@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.github_apps
+
+// Offline verification for pure GitHub App onboarding policy: hosted env config, install state
+// digest/cookie/URL/query parsing, deterministic self-host manifests and strict registration
+// body parsing. Live Postgres/HTTP behavior is exercised by scripts/testing/postgres_github_apps.py.
+
+priv fn valid_raw() -> GithubAppsRawEnv {
+    GithubAppsRawEnv {
+        build_id: Option.Some { value: "101" },
+        qa_id: Option.Some { value: "102" },
+        review_id: Option.Some { value: "103" },
+        merge_id: Option.Some { value: "104" },
+        ops_id: Option.Some { value: "105" },
+        build_slug: Option.Some { value: "weft-factory-build" },
+        qa_slug: Option.Some { value: "weft-factory-qa" },
+        review_slug: Option.Some { value: "weft-factory-review" },
+        merge_slug: Option.Some { value: "weft-factory-merge" },
+        ops_slug: Option.Some { value: "weft-factory-ops" },
+    }
+}
+
+priv fn hex64() -> str {
+    let s: str = ""
+    for _i: u64 in 0u64..64u64 { s.push("a") }
+    s
+}
+
+test "hosted config validates five distinct role apps, slugs, refs and URL policy" {
+    let raw: GithubAppsRawEnv = GithubAppsRawEnv {
+        build_signing_key_ref: Option.Some { value: "kms://weft/build" },
+        qa_signing_key_ref: Option.Some { value: "secret-ref://qa" },
+        ops_webhook_secret_ref: Option.Some { value: "kms://weft/ops-webhook" },
+        ..valid_raw()
+    }
+    let cfg: HostedConfig = match parse_hosted_config(raw) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => { assert false; HostedConfig { build: empty_test_app("build"), qa: empty_test_app("qa"), review: empty_test_app("review"), merge: empty_test_app("merge"), ops: empty_test_app("ops") } }
+    }
+    assert cfg.build.app_id == 101u64 && cfg.build.app_slug == "weft-factory-build"
+    assert cfg.qa.app_id == 102u64 && cfg.ops.app_id == 105u64
+    assert cfg.build.signing_key_ref == Option.Some { value: "kms://weft/build" }
+    assert cfg.ops.webhook_secret_ref == Option.Some { value: "kms://weft/ops-webhook" }
+    assert hosted_role_app(cfg.clone(), "merge") is Option.Some
+    assert hosted_role_app(cfg, "bogus").is_none()
+    assert roles() == ["build", "qa", "review", "merge", "ops"].to_vec()
+    assert role_ok("ops") && !role_ok("admin")
+    assert source_ok("hosted") && source_ok("self_host") && !source_ok("other")
+    assert status_ok("not_installed") && status_ok("installed") && status_ok("suspended") && status_ok("removed")
+    assert setup_action_ok("install") && setup_action_ok("update") && !setup_action_ok("delete")
+
+    assert parse_hosted_config(GithubAppsRawEnv { build_id: Option.None, ..valid_raw() }) == Result.Err { error: ConfigError.MissingHostedValue }
+    assert parse_hosted_config(GithubAppsRawEnv { build_id: Option.Some { value: "0" }, ..valid_raw() }) == Result.Err { error: ConfigError.InvalidAppId }
+    assert parse_hosted_config(GithubAppsRawEnv { build_id: Option.Some { value: "abc" }, ..valid_raw() }) == Result.Err { error: ConfigError.InvalidAppId }
+    assert parse_hosted_config(GithubAppsRawEnv { qa_id: Option.Some { value: "101" }, ..valid_raw() }) == Result.Err { error: ConfigError.DuplicateAppId }
+    assert parse_hosted_config(GithubAppsRawEnv { build_slug: Option.Some { value: "Bad_Slug" }, ..valid_raw() }) == Result.Err { error: ConfigError.InvalidSlug }
+    assert parse_hosted_config(GithubAppsRawEnv { qa_slug: Option.Some { value: "weft-factory-build" }, ..valid_raw() }) == Result.Err { error: ConfigError.DuplicateSlug }
+    assert parse_hosted_config(GithubAppsRawEnv { build_signing_key_ref: Option.Some { value: fake_pem() }, ..valid_raw() }) == Result.Err { error: ConfigError.InvalidSigningRef }
+    assert parse_hosted_config(GithubAppsRawEnv { build_signing_key_ref: Option.Some { value: "kms://weft/build key" }, ..valid_raw() }) == Result.Err { error: ConfigError.InvalidSigningRef }
+    assert parse_hosted_config(GithubAppsRawEnv { build_webhook_secret_ref: Option.Some { value: "secret" }, ..valid_raw() }) == Result.Err { error: ConfigError.InvalidWebhookRef }
+
+    assert ref_ok("kms://weft/build") && ref_ok("secret-ref://workspace/review")
+    assert !ref_ok("kms://") && !ref_ok("https://example.test/key") && !ref_ok("secret-ref://a b")
+    assert slug_ok("weft-factory-build") && slug_ok("a") && !slug_ok("-bad") && !slug_ok("Bad")
+    assert app_id_distinct([("build", 1u64), ("qa", 2u64)].to_vec(), "review", 3u64)
+    assert app_id_distinct([("build", 1u64), ("qa", 2u64)].to_vec(), "qa", 2u64)
+    assert !app_id_distinct([("build", 1u64), ("qa", 2u64)].to_vec(), "build", 2u64)
+
+    assert parse_web_base(Option.None, false) == Result.Ok { value: DEFAULT_WEB_BASE }
+    assert parse_web_base(Option.Some { value: "https://github.example.test" }, false) == Result.Err { error: ConfigError.InvalidWebBase }
+    assert parse_web_base(Option.Some { value: "http://127.0.0.1:9000/" }, true) == Result.Ok { value: "http://127.0.0.1:9000" }
+    assert parse_web_base(Option.Some { value: "http://192.0.2.1:9000" }, true) == Result.Err { error: ConfigError.InvalidWebBase }
+    assert manifest_redirect_ok("https://console.example/github/apps/callback", false)
+    assert !manifest_redirect_ok("http://127.0.0.1:8787/github/apps/callback", false)
+    assert manifest_redirect_ok("http://127.0.0.1:8787/github/apps/callback", true)
+    assert parse_manifest_redirect(Option.None, false) == Result.Err { error: ConfigError.InvalidManifestRedirect }
+    assert parse_manifest_redirect(Option.Some { value: "https://console.example/cb?x=1" }, false) == Result.Err { error: ConfigError.InvalidManifestRedirect }
+}
+
+priv fn fake_pem() -> str {
+    let out: str = "-----BEGIN "
+    out.push("PRIVATE")
+    out.push(" KEY-----")
+    out
+}
+
+priv fn empty_test_app(role: str) -> HostedApp {
+    HostedApp {
+        role: role.clone(),
+        app_id: 0u64,
+        app_slug: "",
+        signing_key_ref: Option.None,
+        webhook_secret_ref: Option.None,
+    }
+}
+
+test "install state digest, cookie, URL and callback query parsing fail closed" {
+    assert INSTALL_STATE_DOMAIN == "weft-github-app-install-state-v1"
+    assert STATE_TTL_SECS == 600u64
+    assert STATE_COOKIE == "weft_github_app_state"
+    assert SECURE_STATE_COOKIE == "__Host-weft_github_app_state"
+    let secure_cookie: str = match state_cookie(true, hex64()) {
+        Option.Some { value } => value,
+        Option.None => { assert false; "" }
+    }
+    assert secure_cookie.starts_with("__Host-weft_github_app_state=${hex64()};")
+    assert secure_cookie.contains("HttpOnly") && secure_cookie.contains("SameSite=Lax")
+    assert secure_cookie.contains("Path=/") && secure_cookie.contains("Max-Age=600")
+    assert secure_cookie.contains("Secure") && !secure_cookie.contains("Domain")
+    let dev_cookie: str = match state_cookie(false, hex64()) {
+        Option.Some { value } => value,
+        Option.None => { assert false; "" }
+    }
+    assert dev_cookie.starts_with("weft_github_app_state=${hex64()};")
+    assert !dev_cookie.contains("Secure")
+    assert state_cookie(true, "bad").is_none()
+    let cleared: str = match clear_state_cookie(true) {
+        Option.Some { value } => value,
+        Option.None => { assert false; "" }
+    }
+    assert cleared.starts_with("__Host-weft_github_app_state=;") && cleared.contains("Max-Age=0")
+
+    let url: str = match install_url("https://github.com", "weft-factory-build", hex64()) {
+        Option.Some { value } => value,
+        Option.None => { assert false; "" }
+    }
+    assert url == "https://github.com/apps/weft-factory-build/installations/new?state=${hex64()}"
+    assert install_url("https://github.com", "Bad", hex64()).is_none()
+    assert install_url("https://github.com", "weft-factory-build", "bad").is_none()
+    assert install_url("github.com", "weft-factory-build", hex64()).is_none()
+
+    let query: str = "state=${hex64()}&installation_id=12345&setup_action=install"
+    match parse_install_callback_query(query) {
+        Option.Some { value: q } => {
+            assert q.state == hex64() && q.installation_id == 12345u64 && q.setup_action == "install"
+        }
+        Option.None => assert false,
+    }
+    for bad in [
+        "",
+        "state=${hex64()}&installation_id=12345",
+        "state=${hex64()}&installation_id=0&setup_action=install",
+        "state=${hex64()}&installation_id=-1&setup_action=install",
+        "state=${hex64()}&installation_id=abc&setup_action=install",
+        "state=${hex64()}&installation_id=123&setup_action=delete",
+        "state=bad&installation_id=123&setup_action=install",
+        "state=${hex64()}&installation_id=123&setup_action=install&unknown=1",
+        "state=${hex64()}&state=${hex64()}&installation_id=123&setup_action=install",
+        "state=${hex64()}&installation_id=123&installation_id=124&setup_action=install",
+    ] {
+        assert parse_install_callback_query(bad).is_none()
+    }
+
+    provide { crypto.Unaudited } {
+        let secret: str = "unit-test-session-secret-placeholder-0123456789"
+        let digest: str = match install_state_digest(secret, hex64()) {
+            Option.Some { value } => value,
+            Option.None => { assert false; "" }
+        }
+        assert mill.auth.token_hex_ok(digest.clone())
+        assert digest == match install_state_digest(secret, hex64()) {
+            Option.Some { value } => value,
+            Option.None => "",
+        }
+        let session: str = match mill.auth.session_digest(secret, hex64()) {
+            Option.Some { value } => value,
+            Option.None => "",
+        }
+        assert digest != session
+        let other_state: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        assert digest != match install_state_digest(secret, other_state) {
+            Option.Some { value } => value,
+            Option.None => "",
+        }
+        assert install_state_digest("short", hex64()).is_none()
+        assert install_state_digest(secret, "not-hex").is_none()
+    }
+}
+
+test "self-host manifests are deterministic per role and contain no secret fields" {
+    let redirect: str = "https://console.example/github/apps/callback"
+    for role in roles() {
+        let first: str = match manifest_json(role, redirect, false) {
+            Option.Some { value } => value,
+            Option.None => { assert false; "" }
+        }
+        let second: str = match manifest_json(role, redirect, false) {
+            Option.Some { value } => value,
+            Option.None => ""
+        }
+        assert first == second
+        assert first.contains("\"name\":\"weft-factory-${role}\"")
+        assert first.contains("\"url\":\"https://console.example\"")
+        assert first.contains("\"redirect_url\":\"${redirect}\"")
+        assert first.contains("\"public\":false")
+        assert first.contains("\"default_permissions\":{")
+        let lowered: str = first.lower()
+        for forbidden in ["webhook", "secret", "private_key", "pem", "token", "hook_attributes"] {
+            assert !lowered.contains(forbidden)
+        }
+    }
+    let build_manifest: str = match manifest_json("build", redirect.clone(), false) {
+        Option.Some { value } => value,
+        Option.None => ""
+    }
+    assert build_manifest.contains("\"contents\":\"write\"")
+    assert build_manifest.contains("\"pull_requests\":\"write\"")
+    assert build_manifest.contains("\"issues\":\"write\"")
+    let qa_manifest: str = match manifest_json("qa", redirect.clone(), false) {
+        Option.Some { value } => value,
+        Option.None => ""
+    }
+    assert qa_manifest.contains("\"contents\":\"read\"") && qa_manifest.contains("\"issues\":\"write\"")
+    let review_manifest: str = match manifest_json("review", redirect.clone(), false) {
+        Option.Some { value } => value,
+        Option.None => ""
+    }
+    assert review_manifest.contains("\"pull_requests\":\"write\"") && review_manifest.contains("\"contents\":\"read\"")
+    let ops_manifest: str = match manifest_json("ops", redirect.clone(), false) {
+        Option.Some { value } => value,
+        Option.None => ""
+    }
+    assert ops_manifest.contains("\"deployments\":\"write\"")
+    assert manifest_json("bogus", redirect.clone(), false).is_none()
+    assert manifest_json("build", "http://127.0.0.1:8787/cb", false).is_none()
+    assert manifest_json("build", "http://127.0.0.1:8787/cb", true) is Option.Some
+    assert manifest_json("build", "http://192.0.2.1/cb", true).is_none()
+}
+
+test "registration body allowlist rejects secret-bearing keys and metadata views omit refs" {
+    match parse_register_body(b"{\"app_id\":12345,\"app_slug\":\"weft-factory-build\",\"signing_key_ref\":\"kms://weft/build\"}") {
+        Option.Some { value: req } => {
+            assert req.app_id == 12345u64 && req.app_slug == "weft-factory-build"
+            assert req.signing_key_ref == "kms://weft/build" && req.webhook_secret_ref.is_none()
+        }
+        Option.None => assert false,
+    }
+    match parse_register_body(b"{\"app_id\":12345,\"app_slug\":\"weft-factory-build\",\"signing_key_ref\":\"secret-ref://build\",\"webhook_secret_ref\":\"kms://weft/webhook\"}") {
+        Option.Some { value: req } => assert req.webhook_secret_ref == Option.Some { value: "kms://weft/webhook" },
+        Option.None => assert false,
+    }
+    for bad in [
+        "{\"app_id\":12345,\"app_slug\":\"weft-factory-build\",\"signing_key_ref\":\"kms://weft/build\",\"private_key\":\"x\"}",
+        "{\"app_id\":12345,\"app_slug\":\"weft-factory-build\",\"signing_key_ref\":\"kms://weft/build\",\"pem\":\"x\"}",
+        "{\"app_id\":12345,\"app_slug\":\"weft-factory-build\",\"signing_key_ref\":\"kms://weft/build\",\"client_secret\":\"x\"}",
+        "{\"app_id\":12345,\"app_slug\":\"weft-factory-build\",\"signing_key_ref\":\"kms://weft/build\",\"webhook_secret\":\"x\"}",
+        "{\"app_id\":12345,\"app_slug\":\"weft-factory-build\",\"signing_key_ref\":\"kms://weft/build\",\"token\":\"x\"}",
+        "{\"app_id\":12345,\"app_slug\":\"weft-factory-build\",\"signing_key_ref\":\"kms://weft/build key\"}",
+        "{\"app_id\":0,\"app_slug\":\"weft-factory-build\",\"signing_key_ref\":\"kms://weft/build\"}",
+        "{\"app_id\":\"12345\",\"app_slug\":\"weft-factory-build\",\"signing_key_ref\":\"kms://weft/build\"}",
+        "{\"app_id\":12345,\"app_slug\":\"Bad Slug\",\"signing_key_ref\":\"kms://weft/build\"}",
+        "{\"app_id\":12345,\"app_slug\":\"weft-factory-build\"}",
+        "{\"app_id\":12345,\"app_slug\":\"weft-factory-build\",\"signing_key_ref\":\"kms://weft/build\",\"app_id\":12346}",
+        "[]",
+        "",
+    ] {
+        assert parse_register_body(bad) is Option.None
+    }
+    let pem_body: str = "{\"app_id\":12345,\"app_slug\":\"weft-factory-build\",\"signing_key_ref\":\"${fake_pem()}\"}"
+    assert parse_register_body(pem_body) is Option.None
+
+    match parse_manifest_request(b"{\"role\":\"merge\"}") {
+        Option.Some { value: role } => assert role == "merge",
+        Option.None => assert false,
+    }
+    for bad in ["{}", "{\"role\":\"merge\",\"role\":\"qa\"}", "{\"role\":\"bogus\"}", "{\"role\":\"merge\",\"extra\":1}", "not json"] {
+        assert parse_manifest_request(bad) is Option.None
+    }
+    assert parse_install_body(b"{}") && parse_install_body(b"")
+    assert !parse_install_body(b"{\"x\":1}") && !parse_install_body(b"not json")
+
+    let views: Vec<RoleAppView> = role_views([
+        configured_view("merge", "self_host", 104u64, "weft-factory-merge", Option.Some { value: 555u64 }, "installed", true, false),
+        configured_view("build", "hosted", 101u64, "weft-factory-build", Option.None, "not_installed", true, true),
+    ].to_vec())
+    assert views.len() == 5u64
+    assert views[0].role == "build" && views[1].role == "qa" && views[2].role == "review"
+    assert views[3].role == "merge" && views[4].role == "ops"
+    assert views[0].configured && views[0].source == "hosted"
+    assert views[1].configured == false && views[1].source == "none" && views[1].installation_status == "not_installed"
+    assert views[3].installation_id == Option.Some { value: 555u64 }
+    let json_text: str = std.json.encode(views)
+    assert json_text.contains("\"role\":\"build\"")
+    assert !json_text.contains("signing_key_ref")
+    assert !json_text.contains("webhook_secret_ref")
+    assert !json_text.contains("kms://")
+}

@@ -35,6 +35,11 @@ pub const API_WORKSPACE_PATTERN: str = "/api/workspaces/{id}"
 pub const API_WORKSPACE_BILLING_PATTERN: str = "/api/workspaces/{id}/billing"
 pub const API_WORKSPACE_CHECKOUT_PATTERN: str = "/api/workspaces/{id}/billing/checkout"
 pub const API_WORKSPACE_BILLING_PORTAL_PATTERN: str = "/api/workspaces/{id}/billing/portal"
+pub const API_WORKSPACE_GITHUB_APPS_PATTERN: str = "/api/workspaces/{id}/github/apps"
+pub const API_WORKSPACE_GITHUB_MANIFEST_PATTERN: str = "/api/workspaces/{id}/github/apps/manifest"
+pub const API_WORKSPACE_GITHUB_APP_PATTERN: str = "/api/workspaces/{id}/github/apps/{role}"
+pub const API_WORKSPACE_GITHUB_APP_INSTALL_PATTERN: str = "/api/workspaces/{id}/github/apps/{role}/install"
+pub const GITHUB_APP_INSTALL_CALLBACK_PATH: str = "/api/github/apps/install/callback"
 
 @derive(Eq)
 pub struct RawEnv {
@@ -63,6 +68,28 @@ pub struct RawEnv {
     pub stripe_price_hosted_base: Option<str> = Option.None,
     pub stripe_price_hosted_extra_server: Option<str> = Option.None,
     pub stripe_api_base: Option<str> = Option.None,
+    pub weft_github_app_build_id: Option<str> = Option.None,
+    pub weft_github_app_qa_id: Option<str> = Option.None,
+    pub weft_github_app_review_id: Option<str> = Option.None,
+    pub weft_github_app_merge_id: Option<str> = Option.None,
+    pub weft_github_app_ops_id: Option<str> = Option.None,
+    pub weft_github_app_build_slug: Option<str> = Option.None,
+    pub weft_github_app_qa_slug: Option<str> = Option.None,
+    pub weft_github_app_review_slug: Option<str> = Option.None,
+    pub weft_github_app_merge_slug: Option<str> = Option.None,
+    pub weft_github_app_ops_slug: Option<str> = Option.None,
+    pub weft_github_app_build_signing_key_ref: Option<str> = Option.None,
+    pub weft_github_app_qa_signing_key_ref: Option<str> = Option.None,
+    pub weft_github_app_review_signing_key_ref: Option<str> = Option.None,
+    pub weft_github_app_merge_signing_key_ref: Option<str> = Option.None,
+    pub weft_github_app_ops_signing_key_ref: Option<str> = Option.None,
+    pub weft_github_app_build_webhook_secret_ref: Option<str> = Option.None,
+    pub weft_github_app_qa_webhook_secret_ref: Option<str> = Option.None,
+    pub weft_github_app_review_webhook_secret_ref: Option<str> = Option.None,
+    pub weft_github_app_merge_webhook_secret_ref: Option<str> = Option.None,
+    pub weft_github_app_ops_webhook_secret_ref: Option<str> = Option.None,
+    pub weft_github_manifest_redirect_url: Option<str> = Option.None,
+    pub weft_github_web_base_url: Option<str> = Option.None,
 }
 
 // Secret fields deliberately have no `Show` derive: logs and error paths must never format a
@@ -83,6 +110,9 @@ pub struct ServiceConfig {
     pub stripe_webhook_secret: Option<str>,
     pub auth_config: Option<mill.auth.AuthConfig> = Option.None,
     pub checkout_config: Option<mill.checkout.CheckoutConfig> = Option.None,
+    pub github_hosted_config: Option<mill.github_apps.HostedConfig> = Option.None,
+    pub github_web_base: Option<str> = Option.None,
+    pub github_manifest_redirect: Option<str> = Option.None,
 }
 
 @derive(Copy, Eq, Show)
@@ -243,6 +273,7 @@ pub fn hook_path_ok(path: str) -> bool {
     if path == "/" || path == "/healthz" || path == "/api/jobs" || path == STRIPE_WEBHOOK_PATH
         || path.starts_with("/auth/") || path == AUTH_LOGOUT_PATH
         || path == API_ME_PATH || path == API_WORKSPACES_PATH || path.starts_with("/api/workspaces")
+        || path.starts_with("/api/github/")
         || path == AUTH_LOGIN_PATH || path == AUTH_CALLBACK_PATH { return false }
     for i: u64 in 0u64..n {
         let b: u8 = path.byte(i)
@@ -328,6 +359,47 @@ pub fn parse_config(move env: RawEnv) -> Result<ServiceConfig, ConfigError> {
         Result.Ok { value } => Option.Some { value: value },
         Result.Err { error: _ } => Option.None,
     }
+    let dev_local: bool = match env.weft_dev_local.clone() {
+        Option.Some { value } => value == "1",
+        Option.None => false,
+    }
+    let github_hosted_config: Option<mill.github_apps.HostedConfig> = match mill.github_apps.parse_hosted_config(mill.github_apps.GithubAppsRawEnv {
+        build_id: env.weft_github_app_build_id.clone(),
+        qa_id: env.weft_github_app_qa_id.clone(),
+        review_id: env.weft_github_app_review_id.clone(),
+        merge_id: env.weft_github_app_merge_id.clone(),
+        ops_id: env.weft_github_app_ops_id.clone(),
+        build_slug: env.weft_github_app_build_slug.clone(),
+        qa_slug: env.weft_github_app_qa_slug.clone(),
+        review_slug: env.weft_github_app_review_slug.clone(),
+        merge_slug: env.weft_github_app_merge_slug.clone(),
+        ops_slug: env.weft_github_app_ops_slug.clone(),
+        build_signing_key_ref: env.weft_github_app_build_signing_key_ref.clone(),
+        qa_signing_key_ref: env.weft_github_app_qa_signing_key_ref.clone(),
+        review_signing_key_ref: env.weft_github_app_review_signing_key_ref.clone(),
+        merge_signing_key_ref: env.weft_github_app_merge_signing_key_ref.clone(),
+        ops_signing_key_ref: env.weft_github_app_ops_signing_key_ref.clone(),
+        build_webhook_secret_ref: env.weft_github_app_build_webhook_secret_ref.clone(),
+        qa_webhook_secret_ref: env.weft_github_app_qa_webhook_secret_ref.clone(),
+        review_webhook_secret_ref: env.weft_github_app_review_webhook_secret_ref.clone(),
+        merge_webhook_secret_ref: env.weft_github_app_merge_webhook_secret_ref.clone(),
+        ops_webhook_secret_ref: env.weft_github_app_ops_webhook_secret_ref.clone(),
+        manifest_redirect_url: env.weft_github_manifest_redirect_url.clone(),
+        web_base_url: env.weft_github_web_base_url.clone(),
+        dev_local: env.weft_dev_local.clone(),
+    }) {
+        Result.Ok { value } => Option.Some { value: value },
+        Result.Err { error: _ } => Option.None,
+    }
+    let github_web_base: Option<str> = match mill.github_apps.parse_web_base(env.weft_github_web_base_url.clone(), dev_local) {
+        Result.Ok { value } => Option.Some { value: value },
+        Result.Err { error: _ } => Option.None,
+    }
+    let github_manifest_redirect: Option<str> = match mill.github_apps.parse_manifest_redirect(env.weft_github_manifest_redirect_url.clone(), dev_local) {
+        Result.Ok { value } => Option.Some { value: value },
+        Result.Err { error: _ } => Option.None,
+    }
+
     let workspace_id: str = match env.workspace_id {
         Option.Some { value } => value,
         Option.None => return Result.Err { error: ConfigError.MissingWorkspace },
@@ -410,6 +482,9 @@ pub fn parse_config(move env: RawEnv) -> Result<ServiceConfig, ConfigError> {
         stripe_webhook_secret: normalize_token(env.stripe_webhook_secret),
         auth_config: auth_config,
         checkout_config: checkout_config,
+        github_hosted_config: github_hosted_config,
+        github_web_base: github_web_base,
+        github_manifest_redirect: github_manifest_redirect,
     } }
 }
 
@@ -658,4 +733,28 @@ pub fn billing_status_body(move row: mill.billing_portal_store.BillingStatus) ->
 
 pub fn billing_portal_body(move session: mill.billing_portal.PortalSession) -> BillingPortalBody {
     BillingPortalBody { url: session.url }
+}
+
+pub fn role_app_view(row: mill.github_apps_store.RoleAppRow) -> mill.github_apps.RoleAppView {
+    mill.github_apps.configured_view(
+        row.role,
+        row.source,
+        row.app_id,
+        row.app_slug,
+        row.installation_id,
+        row.installation_status,
+        row.signing_key_configured,
+        row.webhook_secret_configured,
+    )
+}
+
+pub fn role_apps_body(workspace_id: str, move rows: Vec<mill.github_apps_store.RoleAppRow>) -> mill.github_apps.RoleAppsResponse {
+    let views: Vec<mill.github_apps.RoleAppView> = Vec.new<mill.github_apps.RoleAppView>()
+    for row in move rows {
+        views.push(role_app_view(row))
+    }
+    mill.github_apps.RoleAppsResponse {
+        workspace_id: workspace_id.clone(),
+        apps: mill.github_apps.role_views(views),
+    }
 }

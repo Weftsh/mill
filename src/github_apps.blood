@@ -1,0 +1,818 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.github_apps
+
+// Pure metadata-only GitHub App onboarding policy (ADR-0019, TRD-03, TRD-08, PRD-1, PRD-12).
+//
+// No sockets, Postgres or environment reads live here; the effectful HTTP handlers are in
+// `src/http_service.blood`, persistence in `src/github_apps_store.blood` and offline tests in
+// `src/github_apps_verify.blood`.
+//
+// Security contract:
+// - No GitHub App private key, PEM, client secret, webhook secret value, JWT or installation
+//   token is accepted, stored, returned or logged in this slice. KMS/secret-store references are
+//   names only (`kms://...` / `secret-ref://...`).
+// - Hosted configuration comes only from env: five distinct role app IDs and slugs (validated by
+//   `mill.broker.role_apps_valid`) plus optional per-role signing/webhook reference names.
+//   Missing or invalid hosted config fails hosted install/callback closed with 503.
+// - Install state is a 256-bit random hex value that lives only in the browser state cookie and
+//   the install URL; Postgres stores only its domain-separated keyed HMAC-SHA256 digest.
+// - Self-host manifests contain only name/url/redirect_url/public/default_permissions and never
+//   webhook, secret or private-key fields.
+
+pub const ROLE_BUILD: str = "build"
+pub const ROLE_QA: str = "qa"
+pub const ROLE_REVIEW: str = "review"
+pub const ROLE_MERGE: str = "merge"
+pub const ROLE_OPS: str = "ops"
+
+pub const SOURCE_HOSTED: str = "hosted"
+pub const SOURCE_SELF_HOST: str = "self_host"
+
+pub const STATUS_NOT_INSTALLED: str = "not_installed"
+pub const STATUS_INSTALLED: str = "installed"
+pub const STATUS_SUSPENDED: str = "suspended"
+pub const STATUS_REMOVED: str = "removed"
+
+pub const SETUP_INSTALL: str = "install"
+pub const SETUP_UPDATE: str = "update"
+
+pub const DEFAULT_WEB_BASE: str = "https://github.com"
+pub const INSTALL_STATE_DOMAIN: str = "weft-github-app-install-state-v1"
+pub const STATE_TTL_SECS: u64 = 600u64
+pub const STATE_COOKIE: str = "weft_github_app_state"
+pub const SECURE_STATE_COOKIE: str = "__Host-weft_github_app_state"
+pub const MAX_APP_BODY: u64 = 8192u64
+pub const MAX_INSTALL_BODY: u64 = 1024u64
+pub const MAX_QUERY_BYTES: u64 = 2048u64
+pub const MAX_APP_ID: u64 = 9223372036854775807u64
+pub const MAX_SLUG_LEN: u64 = 100u64
+pub const MAX_REF_LEN: u64 = 256u64
+pub const MAX_URL_LEN: u64 = 1024u64
+
+@derive(Eq)
+pub struct GithubAppsRawEnv {
+    pub build_id: Option<str> = Option.None,
+    pub qa_id: Option<str> = Option.None,
+    pub review_id: Option<str> = Option.None,
+    pub merge_id: Option<str> = Option.None,
+    pub ops_id: Option<str> = Option.None,
+    pub build_slug: Option<str> = Option.None,
+    pub qa_slug: Option<str> = Option.None,
+    pub review_slug: Option<str> = Option.None,
+    pub merge_slug: Option<str> = Option.None,
+    pub ops_slug: Option<str> = Option.None,
+    pub build_signing_key_ref: Option<str> = Option.None,
+    pub qa_signing_key_ref: Option<str> = Option.None,
+    pub review_signing_key_ref: Option<str> = Option.None,
+    pub merge_signing_key_ref: Option<str> = Option.None,
+    pub ops_signing_key_ref: Option<str> = Option.None,
+    pub build_webhook_secret_ref: Option<str> = Option.None,
+    pub qa_webhook_secret_ref: Option<str> = Option.None,
+    pub review_webhook_secret_ref: Option<str> = Option.None,
+    pub merge_webhook_secret_ref: Option<str> = Option.None,
+    pub ops_webhook_secret_ref: Option<str> = Option.None,
+    pub manifest_redirect_url: Option<str> = Option.None,
+    pub web_base_url: Option<str> = Option.None,
+    pub dev_local: Option<str> = Option.None,
+}
+
+@derive(Eq, Show)
+pub struct HostedApp {
+    pub role: str,
+    pub app_id: u64,
+    pub app_slug: str,
+    pub signing_key_ref: Option<str>,
+    pub webhook_secret_ref: Option<str>,
+}
+
+@derive(Eq)
+pub struct HostedConfig {
+    pub build: HostedApp,
+    pub qa: HostedApp,
+    pub review: HostedApp,
+    pub merge: HostedApp,
+    pub ops: HostedApp,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConfigError {
+    MissingHostedValue,
+    InvalidAppId,
+    InvalidSlug,
+    DuplicateAppId,
+    DuplicateSlug,
+    InvalidSigningRef,
+    InvalidWebhookRef,
+    InvalidWebBase,
+    InvalidManifestRedirect,
+}
+
+@derive(Eq, Show)
+pub struct InstallCallbackQuery {
+    pub state: str,
+    pub installation_id: u64,
+    pub setup_action: str,
+}
+
+@derive(Eq, Show)
+pub struct RegisterAppRequest {
+    pub app_id: u64,
+    pub app_slug: str,
+    pub signing_key_ref: str,
+    pub webhook_secret_ref: Option<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RoleAppView {
+    pub role: str,
+    pub configured: bool,
+    pub source: str,
+    pub app_id: Option<u64>,
+    pub app_slug: Option<str>,
+    pub installation_id: Option<u64>,
+    pub installation_status: str,
+    pub signing_key_configured: bool,
+    pub webhook_secret_configured: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RoleAppsResponse {
+    pub workspace_id: str,
+    pub apps: Vec<RoleAppView>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InstallStartResponse {
+    pub install_url: str,
+    pub expires_at: u64,
+}
+
+pub fn roles() -> Vec<str> {
+    [ROLE_BUILD, ROLE_QA, ROLE_REVIEW, ROLE_MERGE, ROLE_OPS].to_vec()
+}
+
+pub fn role_ok(value: str) -> bool {
+    value == ROLE_BUILD || value == ROLE_QA || value == ROLE_REVIEW
+        || value == ROLE_MERGE || value == ROLE_OPS
+}
+
+
+pub fn source_ok(value: str) -> bool {
+    value == SOURCE_HOSTED || value == SOURCE_SELF_HOST
+}
+
+pub fn status_ok(value: str) -> bool {
+    value == STATUS_NOT_INSTALLED || value == STATUS_INSTALLED
+        || value == STATUS_SUSPENDED || value == STATUS_REMOVED
+}
+
+pub fn setup_action_ok(value: str) -> bool {
+    value == SETUP_INSTALL || value == SETUP_UPDATE
+}
+
+pub fn slug_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > MAX_SLUG_LEN { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        let alnum: bool = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 122u8)
+        if i == 0u64 || i == n - 1u64 {
+            if !alnum { return false }
+        } else if !(alnum || b == 45u8) {
+            return false
+        }
+    }
+    true
+}
+
+/// Secret-store/KMS reference names only (`kms://...` or `secret-ref://...`), never values.
+pub fn ref_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > MAX_REF_LEN { return false }
+    if !(value.starts_with("kms://") || value.starts_with("secret-ref://")) { return false }
+    let prefix: u64 = if value.starts_with("kms://") { 6u64 } else { 13u64 }
+    if n <= prefix { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b <= 0x20u8 || b >= 0x7fu8 { return false }
+    }
+    true
+}
+
+priv fn optional_nonempty(value: Option<str>) -> Option<str> {
+    match value {
+        Option.Some { value } => if value.is_empty() { Option.None } else { Option.Some { value: value.clone() } },
+        Option.None => Option.None,
+    }
+}
+
+priv fn required_env(value: Option<str>) -> Option<str> {
+    match optional_nonempty(value) {
+        Option.Some { value } => Option.Some { value: value },
+        Option.None => Option.None,
+    }
+}
+
+priv fn optional_ref(value: Option<str>, invalid: ConfigError) -> Result<Option<str>, ConfigError> {
+    match optional_nonempty(value) {
+        Option.Some { value } => {
+            if !ref_ok(value.clone()) {
+                Result.Err { error: invalid }
+            } else {
+                Result.Ok { value: Option.Some { value: value } }
+            }
+        }
+        Option.None => Result.Ok { value: Option.None },
+    }
+}
+
+priv fn positive_id(value: str) -> Option<u64> {
+    let n: u64 = value.len()
+    if n == 0u64 || n > 19u64 { return Option.None }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b < 48u8 || b > 57u8 { return Option.None }
+    }
+    let parsed: Option<u64> = try {
+        Option.Some { value: std.num.parse_u64(value)? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    match parsed {
+        Option.Some { value: n } => if n > 0u64 && n <= MAX_APP_ID { Option.Some { value: n } } else { Option.None },
+        Option.None => Option.None,
+    }
+}
+
+priv fn hosted_app(
+    role: str,
+    app_id_value: Option<str>,
+    slug_value: Option<str>,
+    signing_value: Option<str>,
+    webhook_value: Option<str>,
+) -> Result<HostedApp, ConfigError> {
+    let app_id_text: str = match required_env(app_id_value) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: ConfigError.MissingHostedValue },
+    }
+    let app_id: u64 = match positive_id(app_id_text) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: ConfigError.InvalidAppId },
+    }
+    let slug: str = match required_env(slug_value) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: ConfigError.MissingHostedValue },
+    }
+    if !slug_ok(slug.clone()) { return Result.Err { error: ConfigError.InvalidSlug } }
+    let signing: Option<str> = match optional_ref(signing_value, ConfigError.InvalidSigningRef) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: error },
+    }
+    let webhook: Option<str> = match optional_ref(webhook_value, ConfigError.InvalidWebhookRef) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: error },
+    }
+    Result.Ok { value: HostedApp {
+        role: role.clone(),
+        app_id: app_id,
+        app_slug: slug,
+        signing_key_ref: signing,
+        webhook_secret_ref: webhook,
+    } }
+}
+
+/// Parses and validates hosted role app env metadata. Five distinct non-zero app IDs are checked
+/// through `mill.broker.role_apps_valid`; slugs and reference names are validated strictly.
+pub fn parse_hosted_config(raw: GithubAppsRawEnv) -> Result<HostedConfig, ConfigError> {
+    let build: HostedApp = match hosted_app(
+        ROLE_BUILD,
+        raw.build_id.clone(),
+        raw.build_slug.clone(),
+        raw.build_signing_key_ref.clone(),
+        raw.build_webhook_secret_ref.clone(),
+    ) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: error },
+    }
+    let qa: HostedApp = match hosted_app(
+        ROLE_QA,
+        raw.qa_id.clone(),
+        raw.qa_slug.clone(),
+        raw.qa_signing_key_ref.clone(),
+        raw.qa_webhook_secret_ref.clone(),
+    ) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: error },
+    }
+    let review: HostedApp = match hosted_app(
+        ROLE_REVIEW,
+        raw.review_id.clone(),
+        raw.review_slug.clone(),
+        raw.review_signing_key_ref.clone(),
+        raw.review_webhook_secret_ref.clone(),
+    ) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: error },
+    }
+    let merge: HostedApp = match hosted_app(
+        ROLE_MERGE,
+        raw.merge_id.clone(),
+        raw.merge_slug.clone(),
+        raw.merge_signing_key_ref.clone(),
+        raw.merge_webhook_secret_ref.clone(),
+    ) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: error },
+    }
+    let ops: HostedApp = match hosted_app(
+        ROLE_OPS,
+        raw.ops_id.clone(),
+        raw.ops_slug.clone(),
+        raw.ops_signing_key_ref.clone(),
+        raw.ops_webhook_secret_ref.clone(),
+    ) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: error },
+    }
+    let ids: mill.broker.RoleApps = mill.broker.RoleApps {
+        build: build.app_id,
+        qa: qa.app_id,
+        review: review.app_id,
+        merge: merge.app_id,
+        ops: ops.app_id,
+    }
+    if !mill.broker.role_apps_valid(ids) {
+        return Result.Err { error: ConfigError.DuplicateAppId }
+    }
+    let slugs: Vec<str> = [
+        build.app_slug.clone(), qa.app_slug.clone(), review.app_slug.clone(),
+        merge.app_slug.clone(), ops.app_slug.clone(),
+    ].to_vec()
+    if !all_distinct(slugs) {
+        return Result.Err { error: ConfigError.DuplicateSlug }
+    }
+    Result.Ok { value: HostedConfig {
+        build: build,
+        qa: qa,
+        review: review,
+        merge: merge,
+        ops: ops,
+    } }
+}
+
+priv fn empty_app(role: str) -> HostedApp {
+    HostedApp {
+        role: role.clone(),
+        app_id: 0u64,
+        app_slug: "",
+        signing_key_ref: Option.None,
+        webhook_secret_ref: Option.None,
+    }
+}
+
+
+priv fn all_distinct(values: Vec<str>) -> bool {
+    let n: u64 = values.len()
+    for i: u64 in 0u64..n {
+        for j: u64 in (i + 1u64)..n {
+            if values[i] == values[j] { return false }
+        }
+    }
+    true
+}
+
+pub fn hosted_role_app(cfg: HostedConfig, role: str) -> Option<HostedApp> {
+    match role {
+        "build" => Option.Some { value: cfg.build.clone() },
+        "qa" => Option.Some { value: cfg.qa.clone() },
+        "review" => Option.Some { value: cfg.review.clone() },
+        "merge" => Option.Some { value: cfg.merge.clone() },
+        "ops" => Option.Some { value: cfg.ops.clone() },
+        _ => Option.None,
+    }
+}
+
+/// Validation helper for role app rows: no other role in the same workspace may share `app_id`.
+pub fn app_id_distinct(existing: Vec<(str, u64)>, role: str, app_id: u64) -> bool {
+    for (existing_role, existing_id) in existing {
+        if existing_role != role && existing_id == app_id { return false }
+    }
+    true
+}
+
+priv fn url_bytes_ok(value: str, allow_query: bool) -> bool {
+    if value.len() == 0u64 || value.len() > MAX_URL_LEN { return false }
+    for i: u64 in 0u64..value.len() {
+        let b: u8 = value.byte(i)
+        if b <= 0x20u8 || b >= 0x7fu8 { return false }
+        if b == 34u8 || b == 92u8 || b == 60u8 || b == 62u8 { return false }
+        if !allow_query && (b == 63u8 || b == 35u8) { return false }
+        if allow_query && b == 35u8 { return false }
+    }
+    true
+}
+
+pub fn parse_url_ok(value: str, allow_query: bool) -> Option<http.Url> {
+    if !url_bytes_ok(value.clone(), allow_query) { return Option.None }
+    let parsed: Option<http.Url> = try {
+        Option.Some { value: http.parse_url(value)? }
+    } catch {
+        http.BadUrl { .. } => Option.None,
+    }
+    parsed
+}
+
+priv fn trim_trailing_slashes(value: str) -> str {
+    let end: u64 = value.len()
+    while end > 0u64 && value.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    value[..end].clone()
+}
+
+/// Web base defaults to `https://github.com`; overrides are accepted only for loopback hosts
+/// with explicit `WEFT_DEV_LOCAL=1`.
+pub fn parse_web_base(raw: Option<str>, dev_local: bool) -> Result<str, ConfigError> {
+    let value: str = match optional_nonempty(raw) {
+        Option.Some { value } => value,
+        Option.None => DEFAULT_WEB_BASE.clone(),
+    }
+    if value == DEFAULT_WEB_BASE { return Result.Ok { value: DEFAULT_WEB_BASE.clone() } }
+    if !dev_local { return Result.Err { error: ConfigError.InvalidWebBase } }
+    match parse_url_ok(value.clone(), false) {
+        Option.Some { value: u } => {
+            let scheme_ok: bool = (u.scheme is http.Scheme.Https)
+                || ((u.scheme is http.Scheme.Http) && mill.auth.loopback_host(u.host))
+            if !scheme_ok { return Result.Err { error: ConfigError.InvalidWebBase } }
+            let trimmed: str = trim_trailing_slashes(value)
+            if trimmed.is_empty() { return Result.Err { error: ConfigError.InvalidWebBase } }
+            Result.Ok { value: trimmed }
+        }
+        Option.None => Result.Err { error: ConfigError.InvalidWebBase },
+    }
+}
+
+/// Manifest redirect URL: HTTPS in production, loopback HTTP only with `WEFT_DEV_LOCAL=1`.
+pub fn manifest_redirect_ok(value: str, dev_local: bool) -> bool {
+    match parse_url_ok(value.clone(), false) {
+        Option.Some { value: u } => (u.scheme is http.Scheme.Https)
+            || (dev_local && (u.scheme is http.Scheme.Http) && mill.auth.loopback_host(u.host)),
+        Option.None => false,
+    }
+}
+
+pub fn parse_manifest_redirect(raw: Option<str>, dev_local: bool) -> Result<str, ConfigError> {
+    let value: str = match required_env(raw) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: ConfigError.InvalidManifestRedirect },
+    }
+    if !manifest_redirect_ok(value.clone(), dev_local) {
+        return Result.Err { error: ConfigError.InvalidManifestRedirect }
+    }
+    Result.Ok { value: value }
+}
+
+pub fn install_state_digest(secret: str, state_hex: str) -> Option<str> needs { crypto.Crypto } {
+    mill.auth.hmac_digest(secret, INSTALL_STATE_DOMAIN, state_hex)
+}
+
+pub fn state_cookie_name(cookie_secure: bool) -> str {
+    if cookie_secure { SECURE_STATE_COOKIE.clone() } else { STATE_COOKIE.clone() }
+}
+
+pub fn state_cookie(cookie_secure: bool, value: str) -> Option<str> {
+    if !mill.auth.token_hex_ok(value.clone()) { return Option.None }
+    http.Cookie.format(state_cookie_name(cookie_secure), value, http.CookieOptions {
+        http_only: true,
+        secure: cookie_secure,
+        same_site: http.SameSite.Lax,
+        path: "/",
+        max_age: Option.Some { value: STATE_TTL_SECS },
+    })
+}
+
+pub fn clear_state_cookie(cookie_secure: bool) -> Option<str> {
+    http.Cookie.format(state_cookie_name(cookie_secure), "", http.CookieOptions {
+        http_only: true,
+        secure: cookie_secure,
+        same_site: http.SameSite.Lax,
+        path: "/",
+        max_age: Option.Some { value: 0u64 },
+    })
+}
+
+pub fn install_url(web_base: str, app_slug: str, state_hex: str) -> Option<str> {
+    if !slug_ok(app_slug.clone()) || !mill.auth.token_hex_ok(state_hex.clone()) { return Option.None }
+    if !url_bytes_ok(web_base.clone(), false) || web_base.starts_with("http://") || web_base.starts_with("https://") {
+        if !(web_base.starts_with("http://") || web_base.starts_with("https://")) { return Option.None }
+    } else {
+        return Option.None
+    }
+    let trimmed: str = trim_trailing_slashes(web_base)
+    if trimmed.is_empty() { return Option.None }
+    Option.Some { value: "${trimmed}/apps/${app_slug}/installations/new?state=${state_hex}" }
+}
+
+/// Strict callback query parser: exactly one `state` (64-hex), one positive decimal
+/// `installation_id` and one `setup_action` (`install`/`update`); unknown/duplicate/malformed
+/// parameters are rejected.
+pub fn parse_install_callback_query(raw: str) -> Option<InstallCallbackQuery> {
+    if raw.len() == 0u64 || raw.len() > MAX_QUERY_BYTES { return Option.None }
+    let pairs: Vec<(str, str)> = parse_pairs(raw)?
+    let state: str = ""
+    let installation_text: str = ""
+    let setup_action: str = ""
+    let state_seen: bool = false
+    let installation_seen: bool = false
+    let setup_seen: bool = false
+    for (key, value) in pairs {
+        if key == "state" {
+            if state_seen { return Option.None }
+            state_seen = true
+            if !mill.auth.token_hex_ok(value.clone()) { return Option.None }
+            state = value.clone()
+        } else if key == "installation_id" {
+            if installation_seen { return Option.None }
+            installation_seen = true
+            if !decimal_digits_ok(value.clone()) { return Option.None }
+            installation_text = value.clone()
+        } else if key == "setup_action" {
+            if setup_seen { return Option.None }
+            setup_seen = true
+            if !setup_action_ok(value.clone()) { return Option.None }
+            setup_action = value.clone()
+        } else {
+            return Option.None
+        }
+    }
+    if !state_seen || !installation_seen || !setup_seen { return Option.None }
+    let installation_id: u64 = match positive_id(installation_text) {
+        Option.Some { value } => value,
+        Option.None => return Option.None,
+    }
+    Option.Some { value: InstallCallbackQuery {
+        state: state,
+        installation_id: installation_id,
+        setup_action: setup_action,
+    } }
+}
+
+priv fn decimal_digits_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > 19u64 { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+priv fn parse_pairs(raw: str) -> Option<Vec<(str, str)>> {
+    if raw.len() == 0u64 || raw.len() > MAX_QUERY_BYTES { return Option.None }
+    let out: Vec<(str, str)> = Vec.new()
+    let bs: [u8] = raw
+    let n: u64 = bs.len()
+    let at: u64 = 0u64
+    loop {
+        let amp: u64 = std.bytes.find_byte(bs, at, n, 38u8)
+        if amp == at { return Option.None }
+        let eq: u64 = std.bytes.find_byte(bs, at, amp, 61u8)
+        if eq >= amp || eq == at { return Option.None }
+        let key: str = ""
+        let val: str = ""
+        let decoded: bool = try {
+            std.url.decode_component(raw[at..eq], mut key)?
+            std.url.decode_component(raw[eq + 1u64..amp], mut val)?
+            true
+        } catch {
+            std.Malformed { .. } => false,
+        }
+        if !decoded { return Option.None }
+        if key.len() == 0u64 || key.len() > 64u64 { return Option.None }
+        if val.len() == 0u64 || val.len() > 512u64 { return Option.None }
+        for i: u64 in 0u64..val.len() {
+            let b: u8 = val.byte(i)
+            if b < 0x20u8 || b == 0x7fu8 { return Option.None }
+        }
+        out.push((key, val))
+        if amp >= n { break }
+        at = amp + 1u64
+        if at >= n { return Option.None }
+    }
+    Option.Some { value: out }
+}
+
+/// Route body `{ "role": "<role>" }` only: exactly one allowlisted key and a valid role.
+pub fn parse_manifest_request(body: [u8]) -> Option<str> {
+    if body.len() == 0u64 || body.len() > MAX_APP_BODY { return Option.None }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => return Option.None,
+    }
+    let root = doc.root()
+    if !root.is_object() { return Option.None }
+    let fields = root.fields()
+    let count: u64 = 0u64
+    let role: Option<str> = Option.None
+    loop {
+        match fields.next(root) {
+            Option.Some { value: f } => {
+                let key: str = f.key_str()
+                if key != "role" { return Option.None }
+                count += 1u64
+                if count > 1u64 { return Option.None }
+                match f.value.as_str() {
+                    Option.Some { value: name } => {
+                        if !role_ok(name.clone()) { return Option.None }
+                        role = Option.Some { value: name }
+                    }
+                    Option.None => return Option.None,
+                }
+            },
+            Option.None => break,
+        }
+    }
+    if count != 1u64 { return Option.None }
+    role
+}
+
+/// Strict self-host registration body allowlist. Unknown/secret-bearing keys, duplicate keys,
+/// PEM/whitespace/control values in reference fields and invalid ids/slugs are rejected.
+pub fn parse_register_body(body: [u8]) -> Option<RegisterAppRequest> {
+    if body.len() == 0u64 || body.len() > MAX_APP_BODY { return Option.None }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => return Option.None,
+    }
+    let root = doc.root()
+    if !root.is_object() { return Option.None }
+    let fields = root.fields()
+    let app_id: Option<u64> = Option.None
+    let app_slug: Option<str> = Option.None
+    let signing_key_ref: Option<str> = Option.None
+    let webhook_secret_ref: Option<str> = Option.None
+    let webhook_seen: bool = false
+    let seen_id: bool = false
+    let seen_slug: bool = false
+    let seen_signing: bool = false
+    let seen_webhook: bool = false
+    loop {
+        match fields.next(root) {
+            Option.Some { value: f } => {
+                let key: str = f.key_str()
+                if key == "app_id" {
+                    if seen_id { return Option.None }
+                    seen_id = true
+                    match f.value.as_u64() {
+                        Option.Some { value: id } => {
+                            if id == 0u64 || id > MAX_APP_ID { return Option.None }
+                            app_id = Option.Some { value: id }
+                        }
+                        Option.None => return Option.None,
+                    }
+                } else if key == "app_slug" {
+                    if seen_slug { return Option.None }
+                    seen_slug = true
+                    match f.value.as_str() {
+                        Option.Some { value: slug } => {
+                            if !slug_ok(slug.clone()) { return Option.None }
+                            app_slug = Option.Some { value: slug }
+                        }
+                        Option.None => return Option.None,
+                    }
+                } else if key == "signing_key_ref" {
+                    if seen_signing { return Option.None }
+                    seen_signing = true
+                    match f.value.as_str() {
+                        Option.Some { value: ref_name } => {
+                            if !ref_ok(ref_name.clone()) { return Option.None }
+                            signing_key_ref = Option.Some { value: ref_name }
+                        }
+                        Option.None => return Option.None,
+                    }
+                } else if key == "webhook_secret_ref" {
+                    if seen_webhook { return Option.None }
+                    seen_webhook = true
+                    webhook_seen = true
+                    if f.value.is_null() {
+                        webhook_secret_ref = Option.None
+                    } else {
+                        match f.value.as_str() {
+                            Option.Some { value: ref_name } => {
+                                if !ref_ok(ref_name.clone()) { return Option.None }
+                                webhook_secret_ref = Option.Some { value: ref_name }
+                            }
+                            Option.None => return Option.None,
+                        }
+                    }
+                } else {
+                    return Option.None
+                }
+            },
+            Option.None => break,
+        }
+    }
+    let _ = webhook_seen
+    if !seen_id || !seen_slug || !seen_signing { return Option.None }
+    match (app_id, app_slug, signing_key_ref) {
+        (Option.Some { value: id }, Option.Some { value: slug }, Option.Some { value: signing }) => {
+            Option.Some { value: RegisterAppRequest {
+                app_id: id,
+                app_slug: slug,
+                signing_key_ref: signing,
+                webhook_secret_ref: webhook_secret_ref,
+            } }
+        }
+        _ => Option.None,
+    }
+}
+
+/// Start body is empty or an empty JSON object; anything else is rejected.
+pub fn parse_install_body(body: [u8]) -> bool {
+    if body.len() == 0u64 { return true }
+    if body.len() > MAX_INSTALL_BODY { return false }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    let root = doc.root()
+    root.is_object() && root.len() == 0u64
+}
+
+priv fn permissions_json(role: str) -> Option<str> {
+    match role {
+        "build" => Option.Some { value: "{\"metadata\":\"read\",\"contents\":\"write\",\"pull_requests\":\"write\",\"issues\":\"write\"}" },
+        "qa" => Option.Some { value: "{\"metadata\":\"read\",\"contents\":\"read\",\"pull_requests\":\"read\",\"issues\":\"write\"}" },
+        "review" => Option.Some { value: "{\"metadata\":\"read\",\"contents\":\"read\",\"pull_requests\":\"write\",\"issues\":\"write\"}" },
+        "merge" => Option.Some { value: "{\"metadata\":\"read\",\"contents\":\"write\",\"pull_requests\":\"write\",\"issues\":\"write\"}" },
+        "ops" => Option.Some { value: "{\"metadata\":\"read\",\"contents\":\"write\",\"pull_requests\":\"read\",\"issues\":\"write\",\"deployments\":\"write\"}" },
+        _ => Option.None,
+    }
+}
+
+/// Deterministic self-host GitHub App Manifest JSON per role. Contains only name, url,
+/// redirect_url, public=false and the documented role permission matrix; no webhook, secret,
+/// private-key or PEM fields.
+pub fn manifest_json(role: str, redirect_url: str, dev_local: bool) -> Option<str> {
+    if !role_ok(role) { return Option.None }
+    if !manifest_redirect_ok(redirect_url.clone(), dev_local) { return Option.None }
+    let origin: str = mill.auth.origin_from_url(redirect_url.clone())?
+    if !url_bytes_ok(origin.clone(), false) { return Option.None }
+    let perms: str = permissions_json(role)?
+    Option.Some { value: "{\"name\":\"weft-factory-${role}\",\"url\":\"${origin}\",\"redirect_url\":\"${redirect_url}\",\"public\":false,\"default_permissions\":${perms}}" }
+}
+
+pub fn unconfigured_view(role: str) -> RoleAppView {
+    RoleAppView {
+        role: role.clone(),
+        configured: false,
+        source: "none",
+        app_id: Option.None,
+        app_slug: Option.None,
+        installation_id: Option.None,
+        installation_status: STATUS_NOT_INSTALLED.clone(),
+        signing_key_configured: false,
+        webhook_secret_configured: false,
+    }
+}
+
+pub fn configured_view(
+    role: str,
+    source: str,
+    app_id: u64,
+    app_slug: str,
+    installation_id: Option<u64>,
+    installation_status: str,
+    signing_key_configured: bool,
+    webhook_secret_configured: bool,
+) -> RoleAppView {
+    RoleAppView {
+        role: role.clone(),
+        configured: true,
+        source: source.clone(),
+        app_id: Option.Some { value: app_id },
+        app_slug: Option.Some { value: app_slug.clone() },
+        installation_id: installation_id,
+        installation_status: installation_status.clone(),
+        signing_key_configured: signing_key_configured,
+        webhook_secret_configured: webhook_secret_configured,
+    }
+}
+
+/// Builds the fixed five-role response in build, qa, review, merge, ops order from stored rows.
+pub fn role_views(rows: Vec<RoleAppView>) -> Vec<RoleAppView> {
+    let out: Vec<RoleAppView> = Vec.new()
+    for role in roles() {
+        let found: RoleAppView = unconfigured_view(role.clone())
+        for i: u64 in 0u64..rows.len() {
+            let row: RoleAppView = rows[i].clone()
+            if row.role == role { found = row }
+        }
+        out.push(found)
+    }
+    out
+}

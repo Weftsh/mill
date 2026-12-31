@@ -59,6 +59,8 @@ REQUIRED_TABLES = {
     "console_login_nonce",
     "console_login_session",
     "workspace_member",
+    "github_role_app",
+    "github_app_install_state",
 }
 
 REQUIRED_COLUMNS = {
@@ -186,6 +188,15 @@ REQUIRED_COLUMNS = {
     },
     "workspace_member": {
         "workspace_id", "github_user_id", "role", "created_at",
+    },
+    "github_role_app": {
+        "workspace_id", "role", "source", "app_id", "app_slug", "installation_id",
+        "installation_status", "signing_key_ref", "webhook_secret_ref", "configured_at",
+        "installed_at", "updated_at",
+    },
+    "github_app_install_state": {
+        "state_digest", "workspace_id", "github_user_id", "role", "source", "created_at",
+        "expires_at", "consumed_at",
     },
 }
 
@@ -706,6 +717,11 @@ def run_checks(psql: Psql) -> int:
             table="server_release",
             fragments=("workspace_id", "server_id", "active"),
         )
+        require_unique_partial(
+            "github_role_app_installation_unique_idx",
+            table="github_role_app",
+            fragments=("installation_id", "not null"),
+        )
 
         constraints = psql.rows(
             "SELECT conrelid::regclass || ' :: ' || conname || ' :: ' || pg_get_constraintdef(oid) "
@@ -1072,7 +1088,7 @@ INSERT INTO stripe_webhook_event (
         )
         if summary != "1:1":
             raise CheckFailure(f"billing metadata rows not stored idempotently: {summary}")
-        return "28-table metadata schema; hosted billing columns enforced with no card/PII/raw-payload fields"
+        return "31-table metadata schema; hosted billing columns enforced with no card/PII/raw-payload fields"
 
     checks.record("billing metadata and webhook idempotency constraints", billing_metadata_constraints)
 
@@ -1183,9 +1199,213 @@ VALUES ('ws_console', 4242, 'owner');
         )
         if summary != "1:1:1:1":
             raise CheckFailure(f"console auth metadata rows not stored as expected: {summary}")
-        return "28-table metadata schema; console auth digest/session/membership constraints enforced with no email/avatar/OAuth-token/cookie columns"
+        return "31-table metadata schema; console auth digest/session/membership constraints enforced with no email/avatar/OAuth-token/cookie columns"
 
     checks.record("console auth metadata and membership constraints", console_auth_constraints)
+
+    def github_apps_constraints() -> str:
+        expected = {
+            "github_role_app": (
+                "app_id,app_slug,configured_at,installation_id,installation_status,installed_at,"
+                "role,signing_key_ref,source,updated_at,webhook_secret_ref,workspace_id"
+            ),
+            "github_app_install_state": (
+                "consumed_at,created_at,expires_at,github_user_id,role,source,state_digest,workspace_id"
+            ),
+        }
+        for table, columns in sorted(expected.items()):
+            actual = psql.scalar(
+                "SELECT string_agg(column_name, ',' ORDER BY column_name) "
+                "FROM information_schema.columns "
+                f"WHERE table_schema = current_schema() AND table_name = '{table}';"
+            )
+            if actual != columns:
+                raise CheckFailure(f"{table} columns are not metadata-only: {actual}")
+        psql.run(
+            """
+INSERT INTO github_role_app (
+    workspace_id, role, source, app_id, app_slug, installation_id,
+    installation_status, signing_key_ref, webhook_secret_ref, installed_at
+) VALUES (
+    'ws_console', 'build', 'hosted', 101, 'weft-factory-build', 777,
+    'installed', 'kms://weft/build', 'secret-ref://weft/webhook', now()
+);
+INSERT INTO github_role_app (
+    workspace_id, role, source, app_id, app_slug, signing_key_ref
+) VALUES (
+    'ws_console', 'qa', 'self_host', 102, 'weft-factory-qa', 'secret-ref://weft/qa'
+);
+"""
+        )
+        psql.run(expect_failure_block(
+            "INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug) "
+            "VALUES ('ws_console', 'review', 'self_host', 103, 'weft-factory-review')",
+            "check_violation",
+            "self-host role app without signing_key_ref accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, signing_key_ref) "
+            "VALUES ('ws_console', 'bogus', 'self_host', 103, 'weft-factory-review', 'kms://weft/review')",
+            "check_violation",
+            "invalid GitHub app role accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, signing_key_ref) "
+            "VALUES ('ws_console', 'review', 'other', 103, 'weft-factory-review', 'kms://weft/review')",
+            "check_violation",
+            "invalid GitHub app source accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, signing_key_ref) "
+            "VALUES ('ws_console', 'review', 'self_host', 0, 'weft-factory-review', 'kms://weft/review')",
+            "check_violation",
+            "zero GitHub app id accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, signing_key_ref) "
+            "VALUES ('ws_console', 'review', 'self_host', 103, 'Bad/Slug', 'kms://weft/review')",
+            "check_violation",
+            "invalid GitHub app slug accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, signing_key_ref) "
+            "VALUES ('ws_console', 'review', 'self_host', 103, 'weft-factory-review', 'https://example.test/key')",
+            "check_violation",
+            "non-secret-ref signing_key_ref accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, signing_key_ref) "
+            "VALUES ('ws_console', 'review', 'self_host', 103, 'weft-factory-review', 'kms://weft/review key')",
+            "check_violation",
+            "whitespace signing_key_ref accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, signing_key_ref, webhook_secret_ref) "
+            "VALUES ('ws_console', 'review', 'self_host', 103, 'weft-factory-review', 'kms://weft/review', 'plain-secret')",
+            "check_violation",
+            "non-ref webhook_secret_ref accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, installation_id, installation_status, signing_key_ref) "
+            "VALUES ('ws_console', 'review', 'self_host', 103, 'weft-factory-review', 0, 'installed', 'kms://weft/review')",
+            "check_violation",
+            "zero installation_id accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, installation_status, signing_key_ref) "
+            "VALUES ('ws_console', 'review', 'self_host', 103, 'weft-factory-review', 'bogus', 'kms://weft/review')",
+            "check_violation",
+            "invalid installation_status accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, installation_id, signing_key_ref) "
+            "VALUES ('ws_console', 'review', 'self_host', 103, 'weft-factory-review', 777, 'kms://weft/review')",
+            "unique_violation",
+            "duplicate installation_id accepted across roles/workspaces",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, signing_key_ref) "
+            "VALUES ('ws_console', 'build', 'hosted', 104, 'weft-factory-build-2', 'kms://weft/build')",
+            "unique_violation",
+            "duplicate (workspace_id, role) role app accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, signing_key_ref) "
+            "VALUES ('ws_missing', 'build', 'self_host', 105, 'weft-factory-build', 'kms://weft/build')",
+            "foreign_key_violation",
+            "GitHub role app for missing workspace accepted",
+        ))
+        psql.run(
+            """
+INSERT INTO github_app_install_state (
+    state_digest, workspace_id, github_user_id, role, source, expires_at
+) VALUES (
+    repeat('c', 64), 'ws_console', 4242, 'build', 'hosted', now() + interval '10 minutes'
+);
+"""
+        )
+        psql.run(expect_failure_block(
+            "INSERT INTO github_app_install_state (state_digest, workspace_id, github_user_id, role, source, expires_at) "
+            "VALUES (repeat('c', 64), 'ws_console', 4242, 'qa', 'self_host', now() + interval '10 minutes')",
+            "unique_violation",
+            "duplicate install state digest accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO github_app_install_state (state_digest, workspace_id, github_user_id, role, source, expires_at) "
+            "VALUES (repeat('C', 64), 'ws_console', 4242, 'qa', 'self_host', now() + interval '10 minutes')",
+            "check_violation",
+            "uppercase install state digest accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO github_app_install_state (state_digest, workspace_id, github_user_id, role, source, expires_at) "
+            "VALUES (repeat('d', 63), 'ws_console', 4242, 'qa', 'self_host', now() + interval '10 minutes')",
+            "check_violation",
+            "short install state digest accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO github_app_install_state (state_digest, workspace_id, github_user_id, role, source, created_at, expires_at) "
+            "VALUES (repeat('d', 64), 'ws_console', 4242, 'qa', 'self_host', now(), now())",
+            "check_violation",
+            "install state with non-positive expiry accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO github_app_install_state (state_digest, workspace_id, github_user_id, role, source, expires_at) "
+            "VALUES (repeat('d', 64), 'ws_missing', 4242, 'qa', 'self_host', now() + interval '10 minutes')",
+            "foreign_key_violation",
+            "install state for missing workspace accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO github_app_install_state (state_digest, workspace_id, github_user_id, role, source, expires_at) "
+            "VALUES (repeat('d', 64), 'ws_console', 9999, 'qa', 'self_host', now() + interval '10 minutes')",
+            "foreign_key_violation",
+            "install state for missing console_user accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO github_app_install_state (state_digest, workspace_id, github_user_id, role, source, expires_at) "
+            "VALUES (repeat('d', 64), 'ws_console', 4242, 'bogus', 'self_host', now() + interval '10 minutes')",
+            "check_violation",
+            "install state with invalid role accepted",
+        ))
+        psql.run(expect_failure_block(
+            "INSERT INTO github_app_install_state (state_digest, workspace_id, github_user_id, role, source, expires_at) "
+            "VALUES (repeat('d', 64), 'ws_console', 4242, 'qa', 'other', now() + interval '10 minutes')",
+            "check_violation",
+            "install state with invalid source accepted",
+        ))
+        psql.run(
+            """
+INSERT INTO workspace (id, name, plan) VALUES ('ws_github_cascade', 'Cascade Workspace', 'self_host');
+INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, signing_key_ref)
+VALUES ('ws_github_cascade', 'ops', 'self_host', 201, 'weft-factory-ops', 'kms://weft/ops');
+INSERT INTO github_app_install_state (state_digest, workspace_id, github_user_id, role, source, expires_at)
+VALUES (repeat('e', 64), 'ws_github_cascade', 4242, 'ops', 'self_host', now() + interval '10 minutes');
+DELETE FROM workspace WHERE id = 'ws_github_cascade';
+INSERT INTO console_user (github_user_id, login) VALUES (4999, 'cascade-user');
+INSERT INTO workspace (id, name, plan) VALUES ('ws_github_cascade2', 'Cascade User Workspace', 'hosted');
+INSERT INTO github_app_install_state (state_digest, workspace_id, github_user_id, role, source, expires_at)
+VALUES (repeat('f', 64), 'ws_github_cascade2', 4999, 'ops', 'hosted', now() + interval '10 minutes');
+DELETE FROM console_user WHERE github_user_id = 4999;
+"""
+        )
+        summary = psql.scalar(
+            "SELECT "
+            "(SELECT count(*) FROM github_role_app WHERE workspace_id = 'ws_console' AND role = 'build' "
+            " AND app_id = 101 AND app_slug = 'weft-factory-build' AND installation_id = 777 "
+            " AND installation_status = 'installed' AND signing_key_ref = 'kms://weft/build' "
+            " AND webhook_secret_ref = 'secret-ref://weft/webhook') || ':' || "
+            "(SELECT count(*) FROM github_role_app WHERE workspace_id = 'ws_console' AND role = 'qa' "
+            " AND source = 'self_host' AND installation_id IS NULL AND signing_key_ref = 'secret-ref://weft/qa') || ':' || "
+            "(SELECT count(*) FROM github_app_install_state WHERE state_digest = repeat('c', 64) "
+            " AND workspace_id = 'ws_console' AND github_user_id = 4242 AND consumed_at IS NULL) || ':' || "
+            "(SELECT count(*) FROM github_role_app WHERE workspace_id = 'ws_github_cascade') || ':' || "
+            "(SELECT count(*) FROM github_app_install_state WHERE state_digest IN (repeat('e', 64), repeat('f', 64)));"
+        )
+        if summary != "1:1:1:0:0":
+            raise CheckFailure(f"GitHub app registry/install state rows wrong: {summary}")
+        return "31-table metadata schema; GitHub app registry/install state refs, unique installation id and cascades enforced"
+
+
+    checks.record("GitHub app registry and install state metadata constraints", github_apps_constraints)
 
     def lease_constraints() -> str:
         psql.run(

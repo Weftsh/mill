@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.github_apps_store
+
+// Offline verification for the GitHub App registry/install-state store SQL contract: compile-time
+// parameterized constants, workspace scoping, digest-only install state, metadata-only ref
+// projections and transactional lock/consume/conflict ordering. Live Postgres behavior is
+// exercised by scripts/testing/postgres_github_apps.py.
+
+priv fn all_sql() -> Vec<str> {
+    [
+        SQL_WORKSPACE_CONTEXT,
+        SQL_WORKSPACE_PLAN,
+        SQL_LIST_ROLE_APPS,
+        SQL_GET_ROLE_APP,
+        SQL_LOCK_ROLE_APP,
+        SQL_CHECK_APP_ID_CONFLICT,
+        SQL_LIST_WORKSPACE_APP_IDS,
+        SQL_ADVISORY_ROLE_LOCK,
+        SQL_UPSERT_SELF_HOST_APP,
+        SQL_INSERT_INSTALL_STATE,
+        SQL_LOAD_LIVE_INSTALL_STATE,
+        SQL_LOCK_INSTALL_STATE,
+        SQL_CONSUME_INSTALL_STATE,
+        SQL_LOCK_MEMBERSHIP,
+        SQL_ADVISORY_INSTALLATION_LOCK,
+        SQL_FIND_INSTALLATION_OWNER,
+        SQL_UPDATE_SELF_HOST_INSTALL,
+        SQL_UPSERT_HOSTED_INSTALL,
+    ].to_vec()
+}
+
+test "github apps store SQL is parameterized, workspace-scoped and metadata-only" {
+    for sql in all_sql() {
+        assert sql.contains("$1")
+        assert !sql.contains("$${")
+        assert !sql.contains("ws_a") && !sql.contains("ws_b")
+        let lowered: str = sql.lower()
+        assert !lowered.contains("drop table")
+        for forbidden in [
+            "private_key", "pem", "password", "authorization", "bearer", "cookie",
+            "access_token", "installation_token", "raw_state", "client_secret",
+        ] {
+            assert !lowered.contains(forbidden)
+        }
+        assert !lowered.contains("select signing_key_ref")
+        assert !lowered.contains("select webhook_secret_ref")
+    }
+    assert SQL_LIST_ROLE_APPS.contains("WHERE workspace_id = $1")
+    assert SQL_LIST_ROLE_APPS.contains("ORDER BY CASE role")
+    assert SQL_LIST_ROLE_APPS.contains("(signing_key_ref IS NOT NULL)")
+    assert SQL_LIST_ROLE_APPS.contains("(webhook_secret_ref IS NOT NULL)")
+    assert !SQL_LIST_ROLE_APPS.contains("signing_key_ref,")
+    assert SQL_GET_ROLE_APP.contains("workspace_id = $1") && SQL_GET_ROLE_APP.contains("role = $2")
+    assert SQL_LOCK_ROLE_APP.contains("FOR UPDATE") && SQL_LOCK_ROLE_APP.contains("workspace_id = $1")
+    assert SQL_WORKSPACE_CONTEXT.contains("workspace_member") && SQL_WORKSPACE_CONTEXT.contains("github_user_id = $2::bigint")
+    assert SQL_WORKSPACE_CONTEXT.contains("w.id = $1")
+    assert SQL_WORKSPACE_PLAN.contains("WHERE id = $1")
+}
+
+test "github apps store SQL enforces atomic state consume, distinct apps and install conflicts" {
+    assert SQL_UPSERT_SELF_HOST_APP.contains("'self_host'")
+    assert SQL_UPSERT_SELF_HOST_APP.contains("ON CONFLICT (workspace_id, role) DO UPDATE")
+    assert !SQL_UPSERT_SELF_HOST_APP.contains("installation_id =")
+    assert SQL_LIST_WORKSPACE_APP_IDS.contains("workspace_id = $1")
+    assert SQL_CHECK_APP_ID_CONFLICT.contains("workspace_id = $1")
+    assert SQL_CHECK_APP_ID_CONFLICT.contains("app_id = $2::bigint")
+    assert SQL_CHECK_APP_ID_CONFLICT.contains("role <> $3")
+    assert SQL_ADVISORY_ROLE_LOCK.contains("pg_advisory_xact_lock")
+
+    assert SQL_INSERT_INSTALL_STATE.contains("state_digest")
+    assert SQL_INSERT_INSTALL_STATE.contains("make_interval")
+    assert SQL_INSERT_INSTALL_STATE.contains("expires_at")
+    assert SQL_INSERT_INSTALL_STATE.contains("workspace_id")
+    assert SQL_INSERT_INSTALL_STATE.contains("github_user_id")
+    assert !SQL_INSERT_INSTALL_STATE.contains("state =")
+    assert SQL_LOAD_LIVE_INSTALL_STATE.contains("consumed_at IS NULL")
+    assert SQL_LOAD_LIVE_INSTALL_STATE.contains("expires_at > now()")
+    assert SQL_LOCK_INSTALL_STATE.contains("FOR UPDATE")
+    assert SQL_LOCK_INSTALL_STATE.contains("consumed_at IS NOT NULL")
+    assert SQL_LOCK_INSTALL_STATE.contains("expires_at <= now()")
+    assert SQL_CONSUME_INSTALL_STATE.contains("SET consumed_at = now()")
+    assert SQL_CONSUME_INSTALL_STATE.contains("consumed_at IS NULL")
+    assert SQL_CONSUME_INSTALL_STATE.contains("expires_at > now()")
+    assert SQL_CONSUME_INSTALL_STATE.contains("RETURNING state_digest")
+    assert SQL_LOCK_MEMBERSHIP.contains("workspace_member")
+    assert SQL_LOCK_MEMBERSHIP.contains("github_user_id = $2::bigint")
+    assert SQL_LOCK_MEMBERSHIP.contains("FOR UPDATE")
+    assert SQL_ADVISORY_INSTALLATION_LOCK.contains("pg_advisory_xact_lock")
+    assert SQL_FIND_INSTALLATION_OWNER.contains("installation_id = $1::bigint")
+    assert SQL_FIND_INSTALLATION_OWNER.contains("workspace_id = $2 AND role = $3")
+    assert SQL_UPDATE_SELF_HOST_INSTALL.contains("source = 'self_host'")
+    assert SQL_UPDATE_SELF_HOST_INSTALL.contains("installation_status = 'installed'")
+    assert SQL_UPSERT_HOSTED_INSTALL.contains("'hosted'")
+    assert SQL_UPSERT_HOSTED_INSTALL.contains("ON CONFLICT (workspace_id, role) DO UPDATE")
+    assert SQL_UPSERT_HOSTED_INSTALL.contains("installation_status = 'installed'")
+
+    // Role row decoding accepts metadata and rejects malformed/secret-shaped data.
+    let valid_row: Vec<Option<Vec<u8>>> = [
+        Option.Some { value: b"build".to_vec() },
+        Option.Some { value: b"self_host".to_vec() },
+        Option.Some { value: b"101".to_vec() },
+        Option.Some { value: b"weft-factory-build".to_vec() },
+        Option.Some { value: b"555".to_vec() },
+        Option.Some { value: b"installed".to_vec() },
+        Option.Some { value: b"t".to_vec() },
+        Option.Some { value: b"f".to_vec() },
+    ].to_vec()
+    match decode_role_row(valid_row) {
+        Option.Some { value: row } => {
+            assert row.role == "build" && row.source == "self_host" && row.app_id == 101u64
+            assert row.app_slug == "weft-factory-build"
+            assert row.installation_id == Option.Some { value: 555u64 }
+            assert row.installation_status == "installed"
+            assert row.signing_key_configured && !row.webhook_secret_configured
+        }
+        Option.None => assert false,
+    }
+    let bad_role: Vec<Option<Vec<u8>>> = [
+        Option.Some { value: b"admin".to_vec() },
+        Option.Some { value: b"hosted".to_vec() },
+        Option.Some { value: b"101".to_vec() },
+        Option.Some { value: b"weft-factory-build".to_vec() },
+        Option.None,
+        Option.Some { value: b"not_installed".to_vec() },
+        Option.Some { value: b"f".to_vec() },
+        Option.Some { value: b"f".to_vec() },
+    ].to_vec()
+    assert decode_role_row(bad_role).is_none()
+    let no_rows: pg.QueryResult = pg.QueryResult {
+        fields: Vec.new(),
+        rows: Vec.new(),
+        rows_affected: 0i64,
+        command_tag: "",
+    }
+    assert decode_role_app_row(no_rows).is_none()
+    assert RegisterOutcome.AppNotDistinct == RegisterOutcome.AppNotDistinct
+    assert BindOutcome.Installed == BindOutcome.Installed
+    assert BindOutcome.InstallationInUse != BindOutcome.AppNotRegistered
+}
