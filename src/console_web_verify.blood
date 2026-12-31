@@ -521,13 +521,14 @@ test "UTC date formatting is pure integer math and handles extremes" {
 }
 
 test "hostile metadata is escaped and neutralized through html.strict" {
-    let hostile: str = "<script>alert('x')</script>&\"'\u{0}\n\u{1b}[31m\u{202e}evil\u{200b}name"
+    let hostile: str = "<script>alert('x')</script>&\"'\u{0}\n\u{1b}[31m\u{202e}evil\u{200b}name\u{061c}\u{2028}\u{2029}"
     let ws: mill.auth_store.WorkspaceRow = workspace_row("ws_a", hostile.clone(), "hosted", "owner")
     let rows: Vec<mill.auth_store.WorkspaceRow> = [ws.clone()].to_vec()
     let list_page: str = workspaces_page(rows).as_str().to_owned()
     assert list_page.contains("&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;&amp;&quot;&#39;")
     assert !list_page.contains("<script>alert")
     assert !list_page.contains("\u{0}") && !list_page.contains("\u{1b}") && !list_page.contains("\u{202e}") && !list_page.contains("\u{200b}")
+    assert !list_page.contains("\u{061c}") && !list_page.contains("\u{2028}") && !list_page.contains("\u{2029}")
     let overview = mill.console_read.OverviewResponse {
         workspace_id: "ws_a",
         projects: 0u64,
@@ -579,6 +580,24 @@ test "display_text bounds long and multibyte metadata and invalid UTF-8 safely" 
     assert display_text("").len() == 0u64
 }
 
+test "display_text normalizes line separators and strips covered hidden bidi/format controls" {
+    for cp in [
+        0x00adu32, 0x061cu32, 0x180eu32, 0x200bu32, 0x200fu32,
+        0x2028u32, 0x2029u32, 0x202au32, 0x202eu32,
+        0x2060u32, 0x2066u32, 0x2069u32, 0x206au32, 0x206fu32,
+        0xfeffu32, 0xfff9u32, 0xe0000u32, 0xe007fu32,
+    ] {
+        assert is_format_scalar(cp)
+    }
+    assert !is_format_scalar(0x0041u32) && !is_format_scalar(0x00e9u32)
+    assert !is_format_scalar(0x200au32) && !is_format_scalar(0x2027u32)
+    assert display_text("a\u{2028}b\u{2029}c\u{85}d\u{0b}e\u{0c}f") == "a b c d e f"
+    assert display_text("a\u{061c}b\u{00ad}c\u{180e}d\u{202e}e\u{2066}f\u{206a}g") == "abcdefg"
+    assert display_text("\u{200b}\u{feff}\u{e0000}") == ""
+    assert !display_text("x\u{061c}\u{2028}y\u{2029}z").contains("\u{061c}")
+    assert display_text("x\u{2028}y").contains("x y")
+}
+
 test "local URLs, path encoding and query omission are safe" {
     assert local_path_ok("/w/ws_a/jobs")
     assert !local_path_ok("//evil.example/x")
@@ -627,6 +646,12 @@ test "console JS asset contains required fetch, redirect, error and logout glue 
     assert js.contains("already_subscribed") && js.contains("plan_not_hosted")
     assert js.contains("no_customer") && js.contains("checkout_failed") && js.contains("portal_failed")
     assert js.contains("billing_config") && js.contains("store_unavailable")
+    let billing_code_pos: u64 = js.find("if (code === 'billing_config')") ?? 0u64
+    let store_code_pos: u64 = js.find("if (code === 'store_unavailable')") ?? 0u64
+    let unavailable_pos: u64 = js.find("if (status === 503)") ?? 0u64
+    assert billing_code_pos > 0u64 && store_code_pos > billing_code_pos && unavailable_pos > store_code_pos
+    assert js.contains("if (code === 'billing_config') { return 'Billing is not configured right now.'; }")
+    assert js.contains("if (status === 503) { return 'The service is temporarily unavailable.'; }")
     assert js.contains("data-billing-action")
     assert js.contains("data-create-workspace")
     assert js.contains("data-filter-form")
