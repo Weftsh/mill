@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.billing_portal_store
+
+// Offline verification for the read-only billing status SQL contract: compile-time constant with
+// positional parameters, workspace + authenticated user scoping, billing left join and metadata
+// only (no customer/subscription id values, writes or secrets). Live Postgres behavior is
+// exercised by scripts/testing/postgres_billing_portal.py.
+
+test "billing status store SQL is parameterized, tenant-scoped and metadata-only" {
+    let sql: str = SQL_BILLING_STATUS
+    assert sql.contains("$1")
+    assert sql.contains("$2::bigint")
+    assert !sql.contains("$${")
+    assert !sql.contains("ws_a") && !sql.contains("ws_b")
+    let lowered: str = sql.lower()
+    assert !lowered.contains("drop table")
+    assert !lowered.contains("insert ") && !lowered.contains("update ") && !lowered.contains("delete ")
+    for forbidden in [
+        "email", "card", "raw_body", "payload", "secret", "password", "token", "cookie",
+        "bearer", "customer_name", "signature",
+    ] {
+        assert !lowered.contains(forbidden)
+    }
+    assert sql.contains("workspace_member") && sql.contains("wm.github_user_id = $2::bigint")
+    assert sql.contains("workspace_billing") && sql.contains("b.workspace_id = w.id")
+    assert sql.contains("LEFT JOIN")
+    assert sql.contains("WHERE w.id = $1")
+    assert !sql.contains("stripe_customer_id")
+    assert sql.contains("stripe_subscription_id IS NOT NULL")
+    assert !sql.contains("SELECT b.stripe_subscription_id")
+    assert sql.contains("w.plan") && sql.contains("b.plan") && sql.contains("b.status")
+    assert sql.contains("b.server_quantity") && sql.contains("b.current_period_end")
+    assert sql.contains("b.cancel_at_period_end")
+}

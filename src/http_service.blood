@@ -35,6 +35,8 @@ pub const ROUTE_API_WORKSPACES: u32 = 8u32
 pub const ROUTE_API_WORKSPACES_CREATE: u32 = 9u32
 pub const ROUTE_API_WORKSPACE: u32 = 10u32
 pub const ROUTE_API_WORKSPACE_CHECKOUT: u32 = 11u32
+pub const ROUTE_API_WORKSPACE_BILLING: u32 = 12u32
+pub const ROUTE_API_WORKSPACE_BILLING_PORTAL: u32 = 13u32
 
 /// Single metadata-only log line shape: no token, URL, headers, body or payload fields.
 pub fn log_line(route: u32, status: u16) -> str {
@@ -79,10 +81,16 @@ pub fn build_routes(mut b: http.RouterBuilder, hook_path: str) fails { http.Rout
         max_body: Option.Some { value: mill.auth.MAX_WORKSPACE_BODY },
     })?
     b.add(http.Method.Get, mill.http_api.API_WORKSPACE_PATTERN, ROUTE_API_WORKSPACE)?
+    b.add(http.Method.Get, mill.http_api.API_WORKSPACE_BILLING_PATTERN, ROUTE_API_WORKSPACE_BILLING)?
     b.add(
         http.Method.Post,
         mill.http_api.API_WORKSPACE_CHECKOUT_PATTERN,
         ROUTE_API_WORKSPACE_CHECKOUT,
+    )?
+    b.add(
+        http.Method.Post,
+        mill.http_api.API_WORKSPACE_BILLING_PORTAL_PATTERN,
+        ROUTE_API_WORKSPACE_BILLING_PORTAL,
     )?
 }
 
@@ -459,6 +467,33 @@ priv fn store_checkout_context(
     outcome
 }
 
+priv fn store_billing_status(
+    cfg: mill.http_api.ServiceConfig,
+    github_user_id: u64,
+    workspace_id: str,
+) -> Option<Option<mill.billing_portal_store.BillingStatus>> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    if !mill.http_api.database_url_loopback(cfg.database_url) { return Option.None }
+    let outcome: Option<Option<mill.billing_portal_store.BillingStatus>> = try {
+        let conn: pg.Conn = mill.store.connect(cfg.database_url)?
+        defer conn.close()
+        match cfg.database_schema.clone() {
+            Option.Some { value: schema } => mill.store.use_schema(mut conn, schema)?,
+            Option.None => (),
+        }
+        let row: Option<mill.billing_portal_store.BillingStatus> =
+            mill.billing_portal_store.load_billing_status(mut conn, github_user_id, workspace_id.clone())?
+        Option.Some { value: row }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    outcome
+}
+
 priv fn checkout_timeout() -> http.ClientTimeout {
     http.ClientTimeout {
         connect_ms: 5000u64,
@@ -510,6 +545,41 @@ priv fn stripe_create_checkout_session(
     let .Some { value: response } = response_opt else { return Option.None }
     if response.status != 200u16 { return Option.None }
     mill.checkout.parse_checkout_session_response(response.bytes(), cfg.dev_local)
+}
+
+priv fn stripe_create_portal_session(
+    cfg: mill.checkout.CheckoutConfig,
+    customer_id: str,
+) -> Option<mill.billing_portal.PortalSession> needs { http.Client } {
+    let .Some { value: form } = mill.billing_portal.portal_form_body(cfg.clone(), customer_id) else {
+        return Option.None
+    }
+    defer std.text.zeroize(mut form)
+    let endpoint: str = mill.billing_portal.portal_request_url(cfg.clone())
+    let built: Option<http.ClientRequest> = try {
+        let request = http.ClientRequest.post(endpoint)
+            .with_header("Accept", "application/json")?
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+            .with_header("User-Agent", "weft-factory")?
+            .with_header("Stripe-Version", mill.checkout.STRIPE_API_VERSION)?
+            .with_timeout(checkout_timeout())
+            .with_max_response_bytes(mill.checkout.MAX_STRIPE_RESPONSE)
+            .with_bearer(cfg.secret_key.clone())?
+            .with_text_body(form.clone())
+        Option.Some { value: request }
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => Option.None,
+    }
+    let .Some { value: request } = built else { return Option.None }
+    let response_opt: Option<http.ClientResponse> = try {
+        Option.Some { value: http.Client.execute(request)? }
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => Option.None,
+    }
+    let .Some { value: response } = response_opt else { return Option.None }
+    if response.status != 200u16 { return Option.None }
+    mill.billing_portal.parse_portal_session_response(response.bytes(), cfg.dev_local)
 }
 
 priv fn github_timeout() -> http.ClientTimeout {
@@ -897,6 +967,74 @@ priv fn handle_api_workspace_checkout(
     }
 }
 
+priv fn handle_api_workspace_billing(
+    cfg: mill.http_api.ServiceConfig,
+    req: http.Request,
+) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    let user: mill.auth_store.SessionUser = match authenticate_session(cfg.clone(), req) {
+        Result.Ok { value } => value,
+        Result.Err { error: status } => return error_response(status),
+    }
+    let workspace_opt: Option<str> = req.param(0u64)
+    let .Some { value: workspace_id } = workspace_opt else { return error_response(404u16) }
+    if !mill.auth.workspace_id_ok(workspace_id.clone()) { return error_response(404u16) }
+    match store_billing_status(cfg, user.github_user_id, workspace_id) {
+        Option.None => error_response(503u16),
+        Option.Some { value: Option.None } => error_response(404u16),
+        Option.Some { value: Option.Some { value: row } } =>
+            json_response(200u16, mill.http_api.billing_status_body(row)),
+    }
+}
+
+priv fn handle_api_workspace_billing_portal(
+    cfg: mill.http_api.ServiceConfig,
+    req: http.Request,
+) -> http.Response needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, crypto.Crypto, tls.Tls, http.Client,
+} {
+    let user: mill.auth_store.SessionUser = match authenticate_session(cfg.clone(), req) {
+        Result.Ok { value } => value,
+        Result.Err { error: status } => return error_response(status),
+    }
+    let .Some { value: auth } = cfg.auth_config.clone() else { return error_response(503u16) }
+    if !mill.auth.origin_matches(auth.expected_origin, req.header("Origin")) {
+        return error_response(403u16)
+    }
+    if !mill.auth.content_type_is_json(req.header("Content-Type")) {
+        return error_response(415u16)
+    }
+    let .Some { value: checkout_cfg } = cfg.checkout_config.clone() else {
+        return error_response_code(503u16, "billing_config")
+    }
+    let workspace_opt: Option<str> = req.param(0u64)
+    let .Some { value: workspace_id } = workspace_opt else { return error_response(404u16) }
+    if !mill.auth.workspace_id_ok(workspace_id.clone()) { return error_response(404u16) }
+    let context_opt: Option<Option<mill.checkout_store.CheckoutContext>> =
+        store_checkout_context(cfg.clone(), user.github_user_id, workspace_id.clone())
+    let context: mill.checkout_store.CheckoutContext = match context_opt {
+        Option.None => return error_response(503u16),
+        Option.Some { value: Option.None } => return error_response(404u16),
+        Option.Some { value: Option.Some { value: row } } => row,
+    }
+    let gate: mill.billing_portal.PortalGate =
+        mill.billing_portal.evaluate_portal(context.role.clone(), context.stripe_customer_id.clone())
+    let customer_id: str = match gate {
+        mill.billing_portal.PortalGate.Proceed { customer_id } => customer_id,
+        mill.billing_portal.PortalGate.ForbiddenRole => return error_response(403u16),
+        mill.billing_portal.PortalGate.NoCustomer => return error_response_code(409u16, "no_customer"),
+    }
+    let session_opt: Option<mill.billing_portal.PortalSession> =
+        stripe_create_portal_session(checkout_cfg, customer_id)
+    match session_opt {
+        Option.Some { value: session } => json_response(200u16, mill.http_api.billing_portal_body(session)),
+        Option.None => error_response_code(502u16, "portal_failed"),
+    }
+}
+
 layer ControlPlaneApp(move cfg: mill.http_api.ServiceConfig): http.App needs {
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
     std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls, http.Client,
@@ -922,7 +1060,9 @@ layer ControlPlaneApp(move cfg: mill.http_api.ServiceConfig): http.App needs {
             ROUTE_API_WORKSPACES => handle_api_workspaces_list(cfg, req),
             ROUTE_API_WORKSPACES_CREATE => handle_api_workspaces_create(cfg, req),
             ROUTE_API_WORKSPACE => handle_api_workspace_get(cfg, req),
+            ROUTE_API_WORKSPACE_BILLING => handle_api_workspace_billing(cfg, req),
             ROUTE_API_WORKSPACE_CHECKOUT => handle_api_workspace_checkout(cfg, req),
+            ROUTE_API_WORKSPACE_BILLING_PORTAL => handle_api_workspace_billing_portal(cfg, req),
             _ => error_response(404u16),
         }
         std.sys.Stdio.eprintln(log_line(route, response.status))

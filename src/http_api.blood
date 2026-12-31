@@ -32,7 +32,9 @@ pub const AUTH_LOGOUT_PATH: str = "/auth/logout"
 pub const API_ME_PATH: str = "/api/me"
 pub const API_WORKSPACES_PATH: str = "/api/workspaces"
 pub const API_WORKSPACE_PATTERN: str = "/api/workspaces/{id}"
+pub const API_WORKSPACE_BILLING_PATTERN: str = "/api/workspaces/{id}/billing"
 pub const API_WORKSPACE_CHECKOUT_PATTERN: str = "/api/workspaces/{id}/billing/checkout"
+pub const API_WORKSPACE_BILLING_PORTAL_PATTERN: str = "/api/workspaces/{id}/billing/portal"
 
 @derive(Eq)
 pub struct RawEnv {
@@ -173,6 +175,27 @@ pub struct CheckoutSessionBody {
     pub id: str,
     pub url: str,
     pub expires_at: Option<u64>,
+}
+
+// Metadata-only billing status: workspace plan plus `workspace_billing` subscription state.
+// No Stripe customer/subscription ids, secrets, card/PII or raw provider payloads are exposed.
+// A missing `workspace_billing` row is represented as billing_plan/status "none", null
+// quantity/period, false cancel_at_period_end and has_subscription false.
+@derive(Eq, Show, std.Json)
+pub struct BillingStatusBody {
+    pub workspace_id: str,
+    pub plan: str,
+    pub billing_plan: str,
+    pub status: str,
+    pub server_quantity: Option<u64>,
+    pub current_period_end: Option<u64>,
+    pub cancel_at_period_end: bool,
+    pub has_subscription: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BillingPortalBody {
+    pub url: str,
 }
 
 @derive(Eq, Show)
@@ -618,4 +641,21 @@ pub fn checkout_session_body(move session: mill.checkout.CheckoutSession) -> Che
         url: session.url,
         expires_at: session.expires_at,
     }
+}
+
+pub fn billing_status_body(move row: mill.billing_portal_store.BillingStatus) -> BillingStatusBody {
+    BillingStatusBody {
+        workspace_id: row.workspace_id,
+        plan: row.plan,
+        billing_plan: row.billing_plan,
+        status: row.status,
+        server_quantity: row.server_quantity,
+        current_period_end: row.current_period_end,
+        cancel_at_period_end: row.cancel_at_period_end,
+        has_subscription: row.has_subscription,
+    }
+}
+
+pub fn billing_portal_body(move session: mill.billing_portal.PortalSession) -> BillingPortalBody {
+    BillingPortalBody { url: session.url }
 }

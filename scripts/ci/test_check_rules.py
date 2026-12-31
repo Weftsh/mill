@@ -739,6 +739,7 @@ class CheckRulesTests(unittest.TestCase):
             "postgres_stripe_webhook.py",
             "postgres_auth.py",
             "postgres_checkout.py",
+            "postgres_billing_portal.py",
         ):
             self.assertIn(f"python3 scripts/testing/{suite}", WORKFLOW)
 

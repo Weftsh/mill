@@ -2,9 +2,9 @@
 id: ADR-0014
 status: Accepted
 date: 2026-12-30
-requirements: [PRD-6, PRD-29, PRD-37]
+requirements: [PRD-6, PRD-29, PRD-37, PRD-39]
 invariants: [INV-BILL-1, INV-META-1]
-depends_on: [ADR-0001, ADR-0005, ADR-0009, TRD-03, TRD-11, TRD-13]
+depends_on: [ADR-0001, ADR-0005, ADR-0009, ADR-0016, ADR-0017, TRD-03, TRD-11, TRD-13]
 ---
 
 # ADR-0014: Stripe Hosted Checkout and metadata-only billing webhook
@@ -23,8 +23,9 @@ raw payloads.
 - **Checkout:** use Stripe Hosted Checkout for hosted subscriptions; Weft Factory never
   handles card numbers or stores PII. Checkout Session creation is implemented in `ADR-0016`
   (`POST /api/workspaces/{workspace_id}/billing/checkout`) with a thin stateless Blood HTTPS
-  client and host-only `STRIPE_SECRET_KEY`; no Stripe SDK dependency is pinned. The control
-  plane stores no card, email, customer name, raw payload or secret-value columns.
+  client and host-only `STRIPE_SECRET_KEY`. Read-only billing status and owner-only Stripe
+  Billing Portal sessions are implemented in `ADR-0017`. No Stripe SDK dependency is pinned.
+  The control plane stores no card, email, customer name, raw payload or secret-value columns.
 - **Webhook route:** `POST /webhooks/stripe` in the control-plane HTTP service. Read the exact
   raw body (cap 256 KiB), require header `Stripe-Signature` and env
   `STRIPE_WEBHOOK_SECRET`; missing/empty/whitespace-only configuration fails closed `503`
@@ -63,8 +64,9 @@ raw payloads.
   invoice-item attachment window, not the service period) or top-level `current_period_end`.
   Invoice events must resolve a subscription id (one-off subscription-less invoices are
   rejected `400` malformed rather than changing billing status). Checkout-session creation
-  (`ADR-0016`) pins this API version and sends workspace metadata. Nested
-  subscription-details metadata continues to supply workspace/plan/quantity hints.
+  (`ADR-0016`) and Billing Portal sessions (`ADR-0017`) pin this API version and send only
+  workspace/billing metadata. Nested subscription-details metadata continues to supply
+  workspace/plan/quantity hints.
 - **Event mapping:** `checkout.session.completed` -> `active`; `customer.subscription.created`/
   `updated` -> mapped Stripe status (`active`/`trialing` -> `active`, `past_due`/`unpaid`/
   `paused` -> `past_due`, `canceled`/`incomplete_expired` -> `canceled`, `incomplete` ->
@@ -107,14 +109,14 @@ raw payloads.
   Postgres integration (`scripts/testing/postgres_stripe_webhook.py`). No new `.Proved` model
   is claimed; these are contract/integration tests (`INV-BILL-1`).
 - Pending work: provisioning/enforcement of hosted plan server limits from
-  `workspace_billing.server_quantity`/`plan`, Customer Portal/cancellation/refund handling
-  beyond the listed events, pending-checkout reconciliation, tax/receipt flows and rate
-  limiting (checkout creation is covered by `ADR-0016`). The local HTTP service serves
-  plaintext loopback HTTP only and its root entrypoint wires audited `crypto.awslc` (HMAC) and
-  audited `tls.awslc` (TLS 1.3 for outbound GitHub OAuth/Stripe Checkout HTTPS and Postgres
-  TLS when negotiated), with
-  no `tls.Disabled` layer; local loopback Postgres tests use a server with SSL off. Production
-  HTTPS terminates at Caddy/nginx/Cloudflare. This local/dev service rejects non-loopback database
-  hosts; production non-loopback Postgres wiring remains pending and must require TLS explicitly
-  (`sslmode=require` or `verify-full`) or use a TLS proxy because pinned `pg` defaults to
-  `sslmode=prefer`, which can fall back to plaintext if the server declines TLS.
+  `workspace_billing.server_quantity`/`plan`, cancellation/refund handling beyond the listed
+  events and the Stripe Customer Portal, tax/receipt flows, checkout/portal configuration, rate
+  limiting and pending-checkout reconciliation. The local HTTP service serves plaintext
+  loopback HTTP only and its root entrypoint wires audited `crypto.awslc` (HMAC) and audited
+  `tls.awslc` (TLS 1.3 for outbound GitHub OAuth/Stripe HTTPS and Postgres TLS when
+  negotiated), with no `tls.Disabled` layer; local loopback Postgres tests use a server with SSL
+  off. Production HTTPS terminates at Caddy/nginx/Cloudflare. This local/dev service rejects
+  non-loopback database hosts; production non-loopback Postgres wiring remains pending and must
+  require TLS explicitly (`sslmode=require` or `verify-full`) or use a TLS proxy because pinned
+  `pg` defaults to `sslmode=prefer`, which can fall back to plaintext if the server declines
+  TLS.

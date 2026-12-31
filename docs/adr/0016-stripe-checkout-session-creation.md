@@ -2,7 +2,7 @@
 id: ADR-0016
 status: Accepted
 date: 2026-12-30
-requirements: [PRD-6, PRD-29, PRD-37, PRD-38]
+requirements: [PRD-6, PRD-29, PRD-37, PRD-38, PRD-39]
 invariants: [INV-BILL-1, INV-META-1]
 depends_on: [ADR-0001, ADR-0009, ADR-0014, ADR-0015, TRD-03, TRD-08, TRD-11]
 ---
@@ -108,10 +108,11 @@ audited `crypto.awslc`/`tls.awslc` boundary (`R-13`).
   requires explicit human owner approval on the final head under `ADR-0008`, `INV-GATE-1` and
   `R-14`; the repository ruleset already requires the `blood`, `rules` and `postgres` checks and
   the merge guard does not enforce gate-file owner approval itself.
-- Pending work: checkout/route rate limiting and abuse controls, Stripe Customer Portal and
-  subscription update/cancel UI/API, enforcing the hosted plan server limit from
+- Pending work: checkout/portal/status rate limiting and abuse controls, subscription
+  update/cancel beyond Stripe's Customer Portal (`ADR-0017` implements read-only billing status
+  and owner-only portal sessions), enforcing the hosted plan server limit from
   `workspace_billing.server_quantity`/`plan` at server registration, persisting or reconciling
   pending Checkout Sessions and abandoned checkouts, end-to-end checkout-to-webhook integration
-  testing beyond the local mock, tax/receipt flows and production HTTPS termination. Config
-  validation errors are intentionally collapsed to the fixed `billing_config` code; structured
-  operability metrics remain pending.
+  testing beyond the local mock, tax/receipt flows, portal dashboard configuration and
+  production HTTPS termination. Config validation errors are intentionally collapsed to the
+  fixed `billing_config` code; structured operability metrics remain pending.
