@@ -212,6 +212,9 @@ decision uses the next free number, ADR-0020.
   `postgres_console_read.py` checks (202 in total: 83 read-API, 71 hosted UI, 35 members, 13
   server form). Blood total is 442 tests (405 main-module, 27 broker, 10 console). Tests, not
   proofs. The script is checked by text assertions; no browser runs in CI.
+- Intake page verification (`ADR-0028`): 3 more renderer/script tests (`console_web_verify` 44)
+  and 19 more `postgres_console_read.py` checks (221 in total). Blood total is 454 tests
+  (417 main-module, 27 broker, 10 console); 49 routes. Tests, not proofs.
 - Pending: member invites, checkout/portal multi-step polish and rate limiting,
   logout UX polish, budget reservation detail/PostHog/needs-a-person/
   environment-profile views once backed by APIs, release approval/rollback actions and live

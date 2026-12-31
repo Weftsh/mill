@@ -1275,3 +1275,91 @@ test "rendered pages never contain source, card, transcript or secret content" {
         assert !page.contains("javascript:")
     }
 }
+
+priv fn sample_intake(model_stage_models: bool) -> mill.intake_config_store.IntakeView {
+    let models: Vec<mill.job_intake.ModelRow> = []
+    if model_stage_models {
+        models.push(mill.job_intake.ModelRow { tier: "build", provider: "openai", model: "model-a", image_input: true })
+        models.push(mill.job_intake.ModelRow { tier: "build", provider: "codex_cli", model: "model-b", image_input: false })
+    }
+    mill.intake_config_store.IntakeView {
+        repos: [mill.intake_config_store.RepoConfig {
+            project_id: "proj_a",
+            project_name: "Project A",
+            repo_id: "repo_a",
+            full_name: "Weftsh/mill",
+            stages: [mill.intake_config_store.StageRow {
+                stage: "builder",
+                config: mill.job_intake.StageConfig {
+                    budget_reserve_micro_usd: 2500000u64,
+                    max_tokens: 100000u64,
+                    max_time_seconds: 3600u64,
+                    environment_name: Option.Some { value: "web" },
+                    codex_first: true,
+                },
+            }].to_vec(),
+            models: models,
+        }].to_vec(),
+        truncated: false,
+    }
+}
+
+test "intake page gives owner and admin prefilled forms and members a read-only view" {
+    for role in ["owner", "admin"] {
+        let page: str = intake_page(workspace_row("ws_a", "Workspace A", "hosted", role), sample_intake(true)).as_str().to_owned()
+        assert page.contains("data-endpoint=\"/api/workspaces/ws_a/intake/stage\"")
+        assert page.contains("data-endpoint=\"/api/workspaces/ws_a/intake/models\"")
+        assert page.contains("data-project-id=\"proj_a\"") && page.contains("data-repo-id=\"repo_a\"")
+        assert page.contains("data-tier=\"ops\"") && page.contains("data-tier=\"build\"") && page.contains("data-tier=\"judgment\"")
+        assert page.contains("Edit builder") && page.contains("value=\"2500000\"") && page.contains("value=\"web\"")
+        assert page.contains("selected=\"selected\">openai</option>") && page.contains("selected=\"selected\">codex_cli</option>")
+        assert page.contains("name=\"codex_first\" type=\"checkbox\" checked=\"checked\"")
+        assert page.contains("value=\"model-a\"") && page.contains("<ul id=\"intake-model-row\" hidden")
+        assert page.contains("$2.500000") && page.contains(">Complete</span>")
+        assert page.contains(MSG_INTAKE_MODELS_NOTE) && !page.contains(MSG_INTAKE_READ_ONLY)
+    }
+    for role in ["member", "bogus"] {
+        let page: str = intake_page(workspace_row("ws_a", "Workspace A", "hosted", role), sample_intake(true)).as_str().to_owned()
+        assert page.contains(MSG_INTAKE_READ_ONLY) && page.contains("model-a") && page.contains("Weftsh/mill")
+        assert !page.contains("<form") && !page.contains("<input") && !page.contains("<select")
+        assert !page.contains("intake-model-row") && !page.contains("data-endpoint")
+    }
+}
+
+test "intake page marks unusable stages, escapes hostile values and shows empty states" {
+    let missing: str = intake_page(sample_workspace(), sample_intake(false)).as_str().to_owned()
+    assert missing.contains(">Incomplete</span>") && !missing.contains(">Complete</span>")
+
+    let hostile: str = "\"><script>x()</script>"
+    let view = sample_intake(true)
+    view.repos[0u64].full_name = hostile.clone()
+    view.repos[0u64].stages[0u64].config.environment_name = Option.Some { value: hostile.clone() }
+    view.repos[0u64].models[0u64].model = hostile.clone()
+    view.truncated = true
+    let page: str = intake_page(sample_workspace(), view).as_str().to_owned()
+    assert !page.contains("<script>x") && page.contains("&lt;script&gt;")
+    assert page.contains(MSG_INTAKE_TRUNCATED)
+
+    let empty = mill.intake_config_store.IntakeView { repos: [], truncated: false }
+    let none: str = intake_page(sample_workspace(), empty).as_str().to_owned()
+    assert none.contains("No repositories are linked to a project yet.")
+    let servers: str = servers_page(sample_workspace(), sample_servers()).as_str().to_owned()
+    assert servers.contains("href=\"/w/ws_a/intake\">Intake</a>")
+}
+
+test "console JS intake save uses PUT, string amounts and fixed messages" {
+    let js: str = console_js_asset()
+    assert js.contains("form.hasAttribute('data-intake-stage')") && js.contains("saveIntake(form);")
+    assert js.contains("method: 'PUT'") && js.contains("blank.firstElementChild.cloneNode(true)")
+    assert js.contains("body.max_tokens = fieldValue(form, 'max_tokens').trim();")
+    assert js.contains("fieldValue(form, 'environment_name') || null")
+    for code in [
+        mill.intake_config.INVALID_REQUEST, mill.intake_config.INVALID_STAGE, mill.intake_config.INVALID_BUDGET,
+        mill.intake_config.INVALID_MAX_TOKENS, mill.intake_config.INVALID_MAX_TIME,
+        mill.intake_config.INVALID_ENVIRONMENT, mill.intake_config.INVALID_TIER,
+        mill.intake_config.INVALID_PROVIDER, mill.intake_config.INVALID_MODEL,
+        mill.intake_config.DUPLICATE_MODEL, mill.intake_config.TOO_MANY_MODELS,
+    ] {
+        assert js.contains("  ${code}: '")
+    }
+}

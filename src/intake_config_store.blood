@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.intake_config_store
+
+// Tenant-scoped Postgres store for the console intake configuration page (ADR-0028). It reads
+// and writes only `job_intake_config`/`job_intake_model` metadata. Writes lock the workspace row
+// (which serializes them with each other and with role changes), require an owner/admin
+// membership and require the exact (workspace, project, repo) mapping.
+
+pub const MAX_REPOS: u64 = 100u64
+pub const MAX_STAGE_ROWS: u64 = 1600u64
+pub const MAX_MODEL_ROWS: u64 = 19200u64
+
+pub const SQL_LOCK_WORKSPACE: str = "SELECT id FROM workspace WHERE id = $1 FOR NO KEY UPDATE"
+pub const SQL_ACTOR_ROLE: str = "SELECT role FROM workspace_member WHERE workspace_id = $1 AND github_user_id = $2::bigint"
+pub const SQL_LOCK_MAPPING: str = "SELECT 1 FROM project_repo WHERE workspace_id = $1 AND project_id = $2 AND repo_id = $3 FOR SHARE"
+pub const SQL_UPSERT_STAGE: str = "INSERT INTO job_intake_config (workspace_id, project_id, repo_id, stage, budget_reserve_micro_usd, max_tokens, max_time_seconds, environment_name, codex_first) VALUES ($1, $2, $3, $4, $5::bigint, $6::int, $7::int, $8, $9::boolean) ON CONFLICT (workspace_id, project_id, repo_id, stage) DO UPDATE SET budget_reserve_micro_usd = EXCLUDED.budget_reserve_micro_usd, max_tokens = EXCLUDED.max_tokens, max_time_seconds = EXCLUDED.max_time_seconds, environment_name = EXCLUDED.environment_name, codex_first = EXCLUDED.codex_first, updated_at = now()"
+pub const SQL_DELETE_TIER: str = "DELETE FROM job_intake_model WHERE workspace_id = $1 AND project_id = $2 AND repo_id = $3 AND tier = $4"
+pub const SQL_INSERT_MODEL: str = "INSERT INTO job_intake_model (workspace_id, project_id, repo_id, tier, position, provider, model, image_input) VALUES ($1, $2, $3, $4, $5::smallint, $6, $7, $8::boolean)"
+
+pub const SQL_LIST_REPOS: str = "SELECT pr.project_id, p.name, pr.repo_id, r.full_name FROM project_repo pr JOIN project p ON p.workspace_id = pr.workspace_id AND p.id = pr.project_id JOIN repository r ON r.workspace_id = pr.workspace_id AND r.id = pr.repo_id WHERE pr.workspace_id = $1 ORDER BY p.name, pr.project_id, r.full_name, pr.repo_id LIMIT 101"
+pub const SQL_LIST_STAGES: str = "SELECT c.project_id, c.repo_id, c.stage, c.budget_reserve_micro_usd::text, c.max_tokens::text, c.max_time_seconds::text, c.environment_name, c.codex_first FROM job_intake_config c JOIN (SELECT pr.project_id, pr.repo_id FROM project_repo pr JOIN project p ON p.workspace_id = pr.workspace_id AND p.id = pr.project_id JOIN repository r ON r.workspace_id = pr.workspace_id AND r.id = pr.repo_id WHERE pr.workspace_id = $1 ORDER BY p.name, pr.project_id, r.full_name, pr.repo_id LIMIT 100) t ON t.project_id = c.project_id AND t.repo_id = c.repo_id WHERE c.workspace_id = $1 ORDER BY c.project_id, c.repo_id, c.stage LIMIT 1601"
+pub const SQL_LIST_MODELS: str = "SELECT m.project_id, m.repo_id, m.tier, m.provider, m.model, m.image_input FROM job_intake_model m JOIN (SELECT pr.project_id, pr.repo_id FROM project_repo pr JOIN project p ON p.workspace_id = pr.workspace_id AND p.id = pr.project_id JOIN repository r ON r.workspace_id = pr.workspace_id AND r.id = pr.repo_id WHERE pr.workspace_id = $1 ORDER BY p.name, pr.project_id, r.full_name, pr.repo_id LIMIT 100) t ON t.project_id = m.project_id AND t.repo_id = m.repo_id WHERE m.workspace_id = $1 ORDER BY m.project_id, m.repo_id, m.tier, m.position LIMIT 19201"
+
+@derive(Eq)
+pub enum SaveOutcome {
+    Saved,
+    NotFound,
+    ForbiddenRole,
+}
+
+@derive(Eq)
+pub struct StageRow {
+    pub stage: str,
+    pub config: mill.job_intake.StageConfig,
+}
+
+@derive(Eq)
+pub struct RepoConfig {
+    pub project_id: str,
+    pub project_name: str,
+    pub repo_id: str,
+    pub full_name: str,
+    pub stages: Vec<StageRow>,
+    pub models: Vec<mill.job_intake.ModelRow>,
+}
+
+@derive(Eq)
+pub struct IntakeView {
+    pub repos: Vec<RepoConfig>,
+    pub truncated: bool,
+}
+
+priv fn text_cell(cell: Option<Vec<u8>>) -> Option<str> {
+    match cell {
+        Option.Some { value } => mill.console_read.bytes_to_text(value.view_of()),
+        Option.None => Option.None,
+    }
+}
+
+priv fn text_or_empty(cell: Option<Vec<u8>>) -> str {
+    text_cell(cell) ?? ""
+}
+
+// The columns are positive and in range by schema constraint.
+priv fn number_cell(cell: Option<Vec<u8>>) -> u64 {
+    mill.intake_config.parse_positive(text_or_empty(cell)) ?? 0u64
+}
+
+priv fn flag_cell(cell: Option<Vec<u8>>) -> bool {
+    text_or_empty(cell) == "t"
+}
+
+/// Every mapped repository of one workspace with its stage limits and tier model lists. The
+/// caller authorizes workspace membership first.
+pub fn load(
+    mut conn: pg.Conn,
+    workspace_id: str,
+) -> IntakeView needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let repo_res: pg.QueryResult = conn.query(SQL_LIST_REPOS, [
+        pg.Param.text(workspace_id.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    let stage_res: pg.QueryResult = conn.query(SQL_LIST_STAGES, [
+        pg.Param.text(workspace_id.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    let model_res: pg.QueryResult = conn.query(SQL_LIST_MODELS, [
+        pg.Param.text(workspace_id.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    let repos: Vec<RepoConfig> = []
+    for row in repo_res.rows {
+        if repos.len() == MAX_REPOS { break }
+        let project_id: str = text_or_empty(row[0u64].clone())
+        let repo_id: str = text_or_empty(row[2u64].clone())
+        let stages: Vec<StageRow> = []
+        for stage_row in stage_res.rows {
+            if text_or_empty(stage_row[0u64].clone()) != project_id
+                || text_or_empty(stage_row[1u64].clone()) != repo_id {
+                continue
+            }
+            stages.push(StageRow {
+                stage: text_or_empty(stage_row[2u64].clone()),
+                config: mill.job_intake.StageConfig {
+                    budget_reserve_micro_usd: number_cell(stage_row[3u64].clone()),
+                    max_tokens: number_cell(stage_row[4u64].clone()),
+                    max_time_seconds: number_cell(stage_row[5u64].clone()),
+                    environment_name: text_cell(stage_row[6u64].clone()),
+                    codex_first: flag_cell(stage_row[7u64].clone()),
+                },
+            })
+        }
+        let models: Vec<mill.job_intake.ModelRow> = []
+        for model_row in model_res.rows {
+            if text_or_empty(model_row[0u64].clone()) != project_id
+                || text_or_empty(model_row[1u64].clone()) != repo_id {
+                continue
+            }
+            models.push(mill.job_intake.ModelRow {
+                tier: text_or_empty(model_row[2u64].clone()),
+                provider: text_or_empty(model_row[3u64].clone()),
+                model: text_or_empty(model_row[4u64].clone()),
+                image_input: flag_cell(model_row[5u64].clone()),
+            })
+        }
+        repos.push(RepoConfig {
+            project_id: project_id,
+            project_name: text_or_empty(row[1u64].clone()),
+            repo_id: repo_id,
+            full_name: text_or_empty(row[3u64].clone()),
+            stages: stages,
+            models: models,
+        })
+    }
+    let truncated: bool = repo_res.rows.len() > MAX_REPOS
+        || stage_res.rows.len() > MAX_STAGE_ROWS
+        || model_res.rows.len() > MAX_MODEL_ROWS
+    IntakeView { repos: repos, truncated: truncated }
+}
+
+// Runs inside the caller's transaction and returns `Saved` when the write may proceed.
+priv fn authorize_write(
+    mut conn: pg.Conn,
+    workspace_id: str,
+    github_user_id: u64,
+    project_id: str,
+    repo_id: str,
+) -> SaveOutcome needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let locked: pg.QueryResult = conn.query(SQL_LOCK_WORKSPACE, [
+        pg.Param.text(workspace_id.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    if locked.rows.len() == 0u64 { return SaveOutcome.NotFound }
+    let actor: pg.QueryResult = conn.query(SQL_ACTOR_ROLE, [
+        pg.Param.text(workspace_id.clone()),
+        pg.Param.text("${github_user_id}"),
+    ], 0u64, pg.PrepareMode.None)?
+    if actor.rows.len() == 0u64 { return SaveOutcome.NotFound }
+    if !mill.auth.role_at_least(text_or_empty(actor.rows[0u64][0u64].clone()), "admin") {
+        return SaveOutcome.ForbiddenRole
+    }
+    let mapping: pg.QueryResult = conn.query(SQL_LOCK_MAPPING, [
+        pg.Param.text(workspace_id),
+        pg.Param.text(project_id),
+        pg.Param.text(repo_id),
+    ], 0u64, pg.PrepareMode.None)?
+    if mapping.rows.len() == 0u64 { return SaveOutcome.NotFound }
+    SaveOutcome.Saved
+}
+
+/// Creates or replaces one repo/stage row.
+pub fn save_stage(
+    mut conn: pg.Conn,
+    workspace_id: str,
+    github_user_id: u64,
+    input: mill.intake_config.StageInput,
+) -> SaveOutcome needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    conn.tx<SaveOutcome>(|mut c: pg.Conn| -> SaveOutcome {
+        let gate: SaveOutcome = authorize_write(
+            mut c, workspace_id.clone(), github_user_id, input.project_id.clone(), input.repo_id.clone())?
+        if gate != SaveOutcome.Saved { return gate }
+        let environment: pg.Param = match input.config.environment_name.clone() {
+            Option.Some { value } => pg.Param.text(value),
+            Option.None => pg.Param.null(),
+        }
+        let _ = c.exec(SQL_UPSERT_STAGE, [
+            pg.Param.text(workspace_id.clone()),
+            pg.Param.text(input.project_id.clone()),
+            pg.Param.text(input.repo_id.clone()),
+            pg.Param.text(input.stage.clone()),
+            pg.Param.text("${input.config.budget_reserve_micro_usd}"),
+            pg.Param.text("${input.config.max_tokens}"),
+            pg.Param.text("${input.config.max_time_seconds}"),
+            environment,
+            pg.Param.text("${input.config.codex_first}"),
+        ], 0u64, pg.PrepareMode.None)?
+        SaveOutcome.Saved
+    })?
+}
+
+/// Replaces one tier's ordered model list in a single transaction, so intake never sees a
+/// partial list.
+pub fn save_models(
+    mut conn: pg.Conn,
+    workspace_id: str,
+    github_user_id: u64,
+    input: mill.intake_config.ModelsInput,
+) -> SaveOutcome needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    conn.tx<SaveOutcome>(|mut c: pg.Conn| -> SaveOutcome {
+        let gate: SaveOutcome = authorize_write(
+            mut c, workspace_id.clone(), github_user_id, input.project_id.clone(), input.repo_id.clone())?
+        if gate != SaveOutcome.Saved { return gate }
+        let _ = c.exec(SQL_DELETE_TIER, [
+            pg.Param.text(workspace_id.clone()),
+            pg.Param.text(input.project_id.clone()),
+            pg.Param.text(input.repo_id.clone()),
+            pg.Param.text(input.tier.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        for position: u64 in 0u64..input.models.len() {
+            let _ = c.exec(SQL_INSERT_MODEL, [
+                pg.Param.text(workspace_id.clone()),
+                pg.Param.text(input.project_id.clone()),
+                pg.Param.text(input.repo_id.clone()),
+                pg.Param.text(input.tier.clone()),
+                pg.Param.text("${position}"),
+                pg.Param.text(input.models[position].provider.clone()),
+                pg.Param.text(input.models[position].model.clone()),
+                pg.Param.text("${input.models[position].image_input}"),
+            ], 0u64, pg.PrepareMode.None)?
+        }
+        SaveOutcome.Saved
+    })?
+}

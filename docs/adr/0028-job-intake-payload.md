@@ -47,9 +47,25 @@ classes) and `src/job_intake_store_verify.blood` (1 SQL plan test); no new `.Pro
 `scripts/testing/postgres_worker.py` drives hook -> claim -> `lease_granted`, rollback on a
 failed chain insert, replay, ignored payload values, PR intake and the head-of-line case.
 
+## Console editing (follow-up)
+
+- `GET /w/{id}/intake` shows each mapped repository's stage rows and tier model lists to any
+  member; owners and admins also get forms. No migration.
+- `PUT /api/workspaces/{id}/intake/stage` upserts one repo/stage row;
+  `PUT /api/workspaces/{id}/intake/models` replaces one repo/tier's whole ordered list in one
+  transaction (empty clears it). Both need a session, same-origin `Origin`, JSON, owner/admin
+  membership (`404` non-member, `403` member) and an existing workspace/project/repo mapping
+  (`404` otherwise). Writes lock the workspace row.
+- Bodies are strict (`src/intake_config.blood`): exactly the documented keys, amounts as decimal
+  strings, claim-validator bounds, no C0/C1 controls, no duplicate provider/model in a tier.
+  Rejections are fixed codes.
+- The page lists at most 100 repositories. Its `Complete` status runs `mill.job_intake.plan`; it
+  says nothing about server readiness.
+- Position orders models only within a provider kind; `mill.routing` ranks the kinds.
+
 ## Pending
 
-- Configuration has no API or console page; an operator writes the rows with SQL.
+- Configuration rows cannot be deleted from the console (a tier list can be emptied).
 - Per-stage overrides and escalation targets (`TRD-06` step 8) are not stored.
 - A budget-blocked head job, or a configured job whose environment profile refs are invalid,
   still blocks the jobs behind it.
