@@ -1559,7 +1559,7 @@ priv fn handle_workspace_jobs_page(
         Result.Err { error: status } => return html_error_response(status),
     }
     let .Some { value: query } = request_query(req) else { return html_error_response(400u16) }
-    let parsed: mill.console_read.JobsQuery = match mill.console_read.parse_jobs_query(query) {
+    let parsed: mill.console_read.JobsQuery = match mill.console_read.parse_jobs_page_query(query) {
         Result.Ok { value } => value,
         Result.Err { error: _ } => return html_error_response(400u16),
     }
@@ -1621,7 +1621,7 @@ priv fn handle_workspace_usage_page(
         Result.Err { error: status } => return html_error_response(status),
     }
     let .Some { value: query } = request_query(req) else { return html_error_response(400u16) }
-    let parsed: mill.console_read.UsageQuery = match mill.console_read.parse_usage_query(query) {
+    let parsed: mill.console_read.UsageQuery = match mill.console_read.parse_usage_page_query(query) {
         Result.Ok { value } => value,
         Result.Err { error: _ } => return html_error_response(400u16),
     }

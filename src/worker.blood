@@ -65,6 +65,16 @@ pub struct ActiveLeaseRef {
     pub attempt: u64,
 }
 
+/// Server-authoritative resumed lease entry in `hello_ack`: the shim uses `acked` and
+/// `job_state` to reconcile after connection loss without guessing from client phases.
+@derive(Eq, Show, std.Json)
+pub struct ResumedLease {
+    pub job_id: str,
+    pub attempt: u64,
+    pub acked: bool,
+    pub job_state: str,
+}
+
 @derive(Eq, Show, std.Json)
 pub struct Hello {
     pub v: u64,
@@ -180,7 +190,7 @@ pub struct HelloAck {
     pub r#type: str,
     pub connection_epoch: u64,
     pub server_status: str,
-    pub resumed: Vec<ActiveLeaseRef>,
+    pub resumed: Vec<ResumedLease>,
     pub lost: Vec<ActiveLeaseRef>,
 }
 
@@ -260,13 +270,20 @@ pub struct ErrorFrame {
     pub v: u64,
     pub r#type: str,
     pub code: str,
+    pub job_id: str,
+    pub attempt: u64,
 }
 
 pub fn error_frame(code: str) -> ErrorFrame {
-    ErrorFrame { v: PROTOCOL_VERSION, r#type: "error", code: code.clone() }
+    ErrorFrame { v: PROTOCOL_VERSION, r#type: "error", code: code.clone(), job_id: "", attempt: 0u64 }
 }
 
-pub fn hello_ack(epoch: u64, status: str, resumed: Vec<ActiveLeaseRef>, lost: Vec<ActiveLeaseRef>) -> HelloAck {
+pub fn error_frame_for(code: str, job_id: str, attempt: u64) -> ErrorFrame {
+    ErrorFrame { v: PROTOCOL_VERSION, r#type: "error", code: code.clone(),
+        job_id: job_id.clone(), attempt: attempt }
+}
+
+pub fn hello_ack(epoch: u64, status: str, resumed: Vec<ResumedLease>, lost: Vec<ActiveLeaseRef>) -> HelloAck {
     HelloAck { v: PROTOCOL_VERSION, r#type: "hello_ack", connection_epoch: epoch,
         server_status: status.clone(), resumed: resumed.clone(), lost: lost.clone() }
 }
@@ -387,6 +404,11 @@ pub fn lease_refs_ok(items: Vec<ActiveLeaseRef>) -> bool {
         if !lease_ref_ok(item) { return false }
     }
     true
+}
+
+pub fn resumed_lease_ok(item: ResumedLease) -> bool {
+    id_ok(item.job_id) && item.attempt >= 1u64
+        && (item.job_state == "leased" || item.job_state == "running")
 }
 
 pub fn hardware_ok(cores: u64, mem_gb: u64, disk_gb: u64) -> bool {
@@ -1282,7 +1304,7 @@ priv fn session_stale_epoch(mut s: WorkerSession, epoch: u64) -> bool {
 
 /// Reconnect validation: local active leases not reported as resumed by the server at the new
 /// epoch are lost; resumed leases must match job id + attempt exactly. Returns the lost list.
-priv fn reconnect_validate(local: Vec<ActiveLeaseRef>, server_resumed: Vec<ActiveLeaseRef>,
+priv fn reconnect_validate(local: Vec<ActiveLeaseRef>, server_resumed: Vec<ResumedLease>,
     epoch: u64) -> (Vec<ActiveLeaseRef>, Vec<ActiveLeaseRef>) {
     let kept: Vec<ActiveLeaseRef> = Vec.new<ActiveLeaseRef>()
     let lost: Vec<ActiveLeaseRef> = Vec.new<ActiveLeaseRef>()

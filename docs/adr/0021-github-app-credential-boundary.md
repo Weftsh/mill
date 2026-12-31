@@ -77,7 +77,7 @@ handling, a migration or a second crypto implementation.
 
 ## Verification
 
-Offline Blood tests (`./scripts/gates.sh`, 344 tests total: 307 main-module + 27 broker + 10
+Offline Blood tests (`./scripts/gates.sh`, 347 tests total: 310 main-module + 27 broker + 10
 console): `src/github_app_credentials_verify.blood` adds 14 tests covering valid grant and
 metadata-only DTO/log, ref grammar accept/reject (PEM/JWT/GitHub tokens/live-key prefixes/
 whitespace/control/unicode/oversize/traversal), repo grammar bounds and hostile shapes, grant
