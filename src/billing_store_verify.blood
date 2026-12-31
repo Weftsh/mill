@@ -26,6 +26,7 @@ test "billing store SQL is parameterized, workspace-scoped and idempotent" {
         assert !sql.lower().contains("drop table")
     }
     assert SQL_LOCK_WORKSPACE.contains("id = $1")
+    assert SQL_LOCK_WORKSPACE.contains("FOR NO KEY UPDATE")
     assert SQL_FIND_CUSTOMER_OWNER.contains("workspace_id <> $2")
     assert SQL_FIND_SUBSCRIPTION_OWNER.contains("workspace_id <> $2")
     assert SQL_SELECT_BILLING.contains("workspace_id = $1")

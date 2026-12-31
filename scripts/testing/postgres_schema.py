@@ -40,6 +40,8 @@ REQUIRED_TABLES = {
     "job",
     "job_attempt",
     "job_usage",
+    "budget_period",
+    "budget_reservation",
     "delivery",
     "lease",
     "outbox",
@@ -66,6 +68,7 @@ REQUIRED_COLUMNS = {
         "monthly_soft_micro_usd", "monthly_hard_micro_usd", "timezone", "model_credential_refs",
         "hard_cap_backstop_mode", "hard_cap_backstop_ref", "slack_channel",
         "posthog_connection_id", "scoreboard_daily", "scoreboard_weekly", "created_at", "updated_at",
+        "budget_margin_micro_usd", "hard_cap_backstop_cap_micro_usd",
     },
     "project_repo": {"workspace_id", "project_id", "repo_id", "created_at"},
     "repository": {"id", "workspace_id", "github_repo_id", "full_name", "default_branch", "installation_id"},
@@ -97,7 +100,17 @@ REQUIRED_COLUMNS = {
     "job_usage": {
         "id", "run_id", "attempt", "workspace_id", "project_id", "repo_id", "stage", "model",
         "input_tokens", "cached_tokens", "output_tokens", "est_cost_micro_usd", "billing_kind",
-        "price_table_version", "estimated", "recorded_at",
+        "price_table_version", "estimated", "recorded_at", "report_seq",
+        "input_rate_per_million", "cached_rate_per_million", "output_rate_per_million",
+    },
+    "budget_period": {
+        "workspace_id", "project_id", "window_kind", "period_start", "soft_cap_micro_usd",
+        "hard_cap_micro_usd", "reserved_micro_usd", "spent_micro_usd", "overrun_micro_usd",
+        "has_estimated", "hard_stop", "gate", "created_at", "updated_at",
+    },
+    "budget_reservation": {
+        "id", "workspace_id", "project_id", "job_id", "amount_micro_usd", "remaining_micro_usd",
+        "recorded_micro_usd", "state", "estimated", "closed_at", "created_at", "updated_at",
     },
     "delivery": {
         "delivery_id", "workspace_id", "project_id", "repository_id", "source", "event_kind",
@@ -159,7 +172,15 @@ MONEY_COLUMNS = {
         "monthly_soft_micro_usd",
         "monthly_hard_micro_usd",
     ),
-    "job_usage": ("est_cost_micro_usd",),
+    "job_usage": (
+        "est_cost_micro_usd", "input_rate_per_million", "cached_rate_per_million",
+        "output_rate_per_million",
+    ),
+    "budget_period": (
+        "soft_cap_micro_usd", "hard_cap_micro_usd", "reserved_micro_usd",
+        "spent_micro_usd", "overrun_micro_usd",
+    ),
+    "budget_reservation": ("amount_micro_usd", "remaining_micro_usd", "recorded_micro_usd"),
 }
 
 FORBIDDEN_CONTENT_COLUMN = re.compile(
@@ -854,18 +875,22 @@ VALUES ('delivery_1', 'ws_test', 'proj_test', 'repo_test', 'github')
 INSERT INTO job_usage (
     run_id, attempt, workspace_id, project_id, repo_id, stage, model,
     input_tokens, cached_tokens, output_tokens, est_cost_micro_usd,
-    billing_kind, price_table_version, estimated
+    billing_kind, price_table_version, estimated, report_seq,
+    input_rate_per_million, cached_rate_per_million, output_rate_per_million
 ) VALUES (
     'job_1', 1, 'ws_test', 'proj_test', 'repo_test', 'build', 'model-a',
-    100, 25, 40, 1234567, 'api', 'price-v1', false
+    100, 25, 40, 1234567, 'api', 'price-v1', false, 1,
+    1000000, 100000, 2000000
 );
 INSERT INTO job_usage (
     run_id, attempt, workspace_id, project_id, repo_id, stage, model,
     input_tokens, cached_tokens, output_tokens, est_cost_micro_usd,
-    billing_kind, price_table_version, estimated
+    billing_kind, price_table_version, estimated, report_seq,
+    input_rate_per_million, cached_rate_per_million, output_rate_per_million
 ) VALUES (
     'job_1', 1, 'ws_test', 'proj_test', 'repo_test', 'build', 'model-a',
-    100, 25, 40, 1234567, 'api', 'price-v1', false
+    100, 25, 40, 1234567, 'api', 'price-v1', false, 1,
+    1000000, 100000, 2000000
 ) ON CONFLICT (run_id, attempt, model) DO NOTHING;
 """
         )
@@ -873,10 +898,10 @@ INSERT INTO job_usage (
             """
 INSERT INTO job_usage (
     run_id, attempt, workspace_id, project_id, repo_id, stage, model,
-    est_cost_micro_usd, billing_kind, price_table_version
+    est_cost_micro_usd, billing_kind, price_table_version, report_seq, estimated
 ) VALUES (
     'job_1', 1, 'ws_test', 'proj_test', 'repo_test', 'build', 'model-a',
-    1, 'api', 'price-v1'
+    1, 'api', 'price-v1', 1, false
 )
 """,
             "unique_violation",
@@ -887,12 +912,14 @@ INSERT INTO job_usage (
 INSERT INTO job_usage (
     run_id, attempt, workspace_id, project_id, repo_id, stage, model,
     input_tokens, cached_tokens, output_tokens, est_cost_micro_usd,
-    billing_kind, price_table_version, estimated
+    billing_kind, price_table_version, estimated, report_seq,
+    input_rate_per_million, cached_rate_per_million, output_rate_per_million
 ) VALUES
     ('job_1', 1, 'ws_test', 'proj_test', 'repo_test', 'build', 'model-b',
-     10, 0, 5, 800, 'api', 'price-v1', false),
+     10, 0, 5, 800, 'api', 'price-v1', false, 1,
+     1000000, 0, 2000000),
     ('job_1', 2, 'ws_test', 'proj_test', 'repo_test', 'build', 'model-a',
-     0, 0, 0, 500, 'estimated', 'price-v1', true);
+     0, 0, 0, 500, 'estimated', 'price-v1', true, 0, 0, 0, 0);
 """
         )
         summary = psql.scalar(
@@ -1021,7 +1048,7 @@ INSERT INTO stripe_webhook_event (
         )
         if summary != "1:1":
             raise CheckFailure(f"billing metadata rows not stored idempotently: {summary}")
-        return "22-table metadata schema; hosted billing columns enforced with no card/PII/raw-payload fields"
+        return "24-table metadata schema; hosted billing columns enforced with no card/PII/raw-payload fields"
 
     checks.record("billing metadata and webhook idempotency constraints", billing_metadata_constraints)
 
@@ -1272,10 +1299,10 @@ VALUES ('ws_other', 'proj_other', 'job_other', 1, 'srv_test', now() + interval '
                 """
 INSERT INTO job_usage (
     run_id, attempt, workspace_id, project_id, repo_id, stage, model,
-    est_cost_micro_usd, billing_kind, price_table_version
+    est_cost_micro_usd, billing_kind, price_table_version, report_seq
 ) VALUES (
     'job_2', 7, 'ws_other', 'proj_other', 'repo_other', 'build', 'model-a',
-    5, 'api', 'price-v1'
+    5, 'api', 'price-v1', 1
 )
 """,
             ),
@@ -1487,6 +1514,183 @@ VALUES ('job_move_old', 'ws_test', 'proj_test', 'repo_test',
         return "move updates future mapping only; stale project rejected; job-bound rows keep old project; history/meta retained"
 
     checks.record("repo move preserves historical attribution (INV-USAGE-2)", repo_move_preserves_history)
+
+    def budget_tables_and_constraints() -> str:
+        psql.run(
+            """
+INSERT INTO budget_period (
+    workspace_id, project_id, window_kind, period_start, soft_cap_micro_usd, hard_cap_micro_usd,
+    reserved_micro_usd, spent_micro_usd, overrun_micro_usd, has_estimated, hard_stop, gate
+) VALUES
+    ('ws_test', 'proj_test2', 'daily', '2026-12-30', 100, 200, 50, 10, 0, false, false, 'paused'),
+    ('ws_test', 'proj_test2', 'monthly', '2026-12-01', 300, 400, 50, 10, 0, true, true, 'acked');
+INSERT INTO budget_reservation (
+    workspace_id, project_id, job_id, amount_micro_usd, remaining_micro_usd,
+    recorded_micro_usd, state, estimated
+) VALUES (
+    'ws_test', 'proj_test2', NULL, 100, 50, 50, 'open', false
+);
+"""
+        )
+        for label, statement, code in [
+            (
+                "budget_period soft above hard",
+                """
+INSERT INTO budget_period (workspace_id, project_id, window_kind, period_start, soft_cap_micro_usd, hard_cap_micro_usd)
+VALUES ('ws_test', 'proj_test2', 'daily', '2026-12-29', 300, 200)
+""",
+                "check_violation",
+            ),
+            (
+                "budget_period overrun above spent",
+                """
+INSERT INTO budget_period (workspace_id, project_id, window_kind, period_start, spent_micro_usd, overrun_micro_usd)
+VALUES ('ws_test', 'proj_test2', 'daily', '2026-12-28', 10, 11)
+""",
+                "check_violation",
+            ),
+            (
+                "budget_period cross-tenant project",
+                """
+INSERT INTO budget_period (workspace_id, project_id, window_kind, period_start)
+VALUES ('ws_other', 'proj_test2', 'daily', '2026-12-30')
+""",
+                "foreign_key_violation",
+            ),
+            (
+                "budget_reservation closed without closed_at",
+                """
+INSERT INTO budget_reservation (
+    workspace_id, project_id, amount_micro_usd, remaining_micro_usd, recorded_micro_usd, state
+) VALUES ('ws_test', 'proj_test2', 100, 0, 100, 'closed')
+""",
+                "check_violation",
+            ),
+            (
+                "budget_reservation remaining above amount",
+                """
+INSERT INTO budget_reservation (workspace_id, project_id, amount_micro_usd, remaining_micro_usd)
+VALUES ('ws_test', 'proj_test2', 100, 101)
+""",
+                "check_violation",
+            ),
+            (
+                "budget_reservation zero amount",
+                """
+INSERT INTO budget_reservation (workspace_id, project_id, amount_micro_usd, remaining_micro_usd)
+VALUES ('ws_test', 'proj_test2', 0, 0)
+""",
+                "check_violation",
+            ),
+            (
+                "budget_reservation cross-tenant job ownership",
+                """
+INSERT INTO budget_reservation (workspace_id, project_id, job_id, amount_micro_usd, remaining_micro_usd)
+VALUES ('ws_test', 'proj_test', 'job_other', 100, 100)
+""",
+                "foreign_key_violation",
+            ),
+            (
+                "budget_reservation job in another project",
+                """
+INSERT INTO budget_reservation (workspace_id, project_id, job_id, amount_micro_usd, remaining_micro_usd)
+VALUES ('ws_test', 'proj_test2', 'job_2', 100, 100)
+""",
+                "foreign_key_violation",
+            ),
+        ]:
+            psql.run(expect_failure_block(statement, code, f"{label} was accepted"))
+        summary = psql.scalar(
+            "SELECT "
+            "(SELECT count(*) FROM budget_period WHERE workspace_id = 'ws_test' AND project_id = 'proj_test2') || ':' || "
+            "(SELECT count(*) FROM budget_reservation WHERE workspace_id = 'ws_test' AND project_id = 'proj_test2') || ':' || "
+            "(SELECT gate FROM budget_period WHERE workspace_id = 'ws_test' AND project_id = 'proj_test2' AND window_kind = 'daily');"
+        )
+        if summary != "2:1:paused":
+            raise CheckFailure(f"budget period/reservation state wrong: {summary}")
+        return "budget periods/reservations stored; check/FK constraints reject invalid caps, states and cross-project jobs"
+
+    checks.record("budget period and reservation constraints", budget_tables_and_constraints)
+
+    def usage_ledger_constraints() -> str:
+        psql.run(
+            """
+UPDATE job_usage
+SET report_seq = 2, input_tokens = 120, est_cost_micro_usd = 1300000,
+    input_rate_per_million = 1000000, cached_rate_per_million = 100000,
+    output_rate_per_million = 2000000
+WHERE run_id = 'job_1' AND attempt = 1 AND model = 'model-a';
+"""
+        )
+        for label, statement, code in [
+            (
+                "job_usage attribution update",
+                """
+UPDATE job_usage SET stage = 'other'
+WHERE run_id = 'job_1' AND attempt = 1 AND model = 'model-a'
+""",
+                "check_violation",
+            ),
+            (
+                "job_usage project attribution update",
+                """
+UPDATE job_usage SET project_id = 'proj_test2'
+WHERE run_id = 'job_1' AND attempt = 1 AND model = 'model-a'
+""",
+                "check_violation",
+            ),
+            (
+                "job_usage placeholder shape without estimated",
+                """
+INSERT INTO job_usage (
+    run_id, attempt, workspace_id, project_id, repo_id, stage, model,
+    est_cost_micro_usd, billing_kind, price_table_version, report_seq, estimated
+) VALUES (
+    'job_1', 3, 'ws_test', 'proj_test', 'repo_test', 'build', 'model-a',
+    10, 'api', 'price-v1', 0, false
+)
+""",
+                "check_violation",
+            ),
+            (
+                "job_usage placeholder with tokens",
+                """
+INSERT INTO job_usage (
+    run_id, attempt, workspace_id, project_id, repo_id, stage, model,
+    input_tokens, est_cost_micro_usd, billing_kind, price_table_version,
+    report_seq, estimated
+) VALUES (
+    'job_1', 3, 'ws_test', 'proj_test', 'repo_test', 'build', 'model-a',
+    1, 10, 'api', 'price-v1', 0, true
+)
+""",
+                "check_violation",
+            ),
+            (
+                "job_usage cross-tenant run attribution",
+                """
+INSERT INTO job_usage (
+    run_id, attempt, workspace_id, project_id, repo_id, stage, model,
+    est_cost_micro_usd, billing_kind, price_table_version, report_seq
+) VALUES (
+    'job_1', 4, 'ws_other', 'proj_other', 'repo_other', 'build', 'model-a',
+    10, 'api', 'price-v1', 1
+)
+""",
+                "foreign_key_violation",
+            ),
+        ]:
+            psql.run(expect_failure_block(statement, code, f"{label} was accepted"))
+        row = psql.scalar(
+            "SELECT report_seq || ':' || input_tokens || ':' || est_cost_micro_usd || ':' || "
+            "price_table_version || ':' || input_rate_per_million || ':' || project_id "
+            "FROM job_usage WHERE run_id = 'job_1' AND attempt = 1 AND model = 'model-a';"
+        )
+        if row != "2:120:1300000:price-v1:1000000:proj_test":
+            raise CheckFailure(f"usage update did not keep attribution/price: {row}")
+        return "report_seq/price/rates stored; placeholder shape and immutable attribution enforced"
+
+    checks.record("usage ledger sequence, price and immutable attribution constraints", usage_ledger_constraints)
 
     print(f"SUMMARY: {checks.passed} passed, {checks.failed} failed")
     return 0 if checks.failed == 0 else 1

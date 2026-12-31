@@ -161,6 +161,9 @@ test "verify_signature checks crypto HMAC, multiple v1, tolerance and fail-close
         assert verify_signature(
             Option.Some { value: "" }, Option.Some { value: good_header.clone() }, body, 1700000100u64,
         ) == VerifyOutcome.ConfigMissing
+        assert verify_signature(
+            Option.Some { value: "   " }, Option.Some { value: good_header.clone() }, body, 1700000100u64,
+        ) == VerifyOutcome.ConfigMissing
 
         // Tolerance boundary: exactly 300s past/future accepted; 301s rejected both ways.
         assert verify_signature(
@@ -409,4 +412,240 @@ test "normalize_event ignores unknown events and validate_update enforces metada
     let bad_object = valid.clone()
     bad_object.object_id = "in bad"
     assert !validate_update(bad_object)
+}
+
+
+test "billing transition enforces subscription replacement, terminal cancel and tie rules" {
+    let old_state: BillingState = BillingState {
+        stripe_customer_id: Option.Some { value: "cus_a" },
+        stripe_subscription_id: Option.Some { value: "sub_old" },
+        plan: "hosted", server_quantity: 3u64, status: "active",
+        current_period_end: Option.Some { value: 1000u64 }, cancel_at_period_end: false,
+        last_event_created: 100u64,
+    }
+    let checkout_new: BillingUpdate = empty_update()
+    checkout_new.event_type = "checkout.session.completed"
+    checkout_new.stripe_subscription_id = Option.Some { value: "sub_new" }
+    checkout_new.event_created = 200u64
+    checkout_new.plan = Option.Some { value: "hosted" }
+    checkout_new.server_quantity = Option.Some { value: 4u64 }
+    checkout_new.current_period_end = Option.Some { value: 1800u64 }
+    checkout_new.cancel_at_period_end = Option.Some { value: false }
+    let after_checkout: BillingState = match transition_billing(
+        Option.Some { value: old_state.clone() }, checkout_new,
+    ) {
+        TransitionDecision.Apply { state } => state,
+        TransitionDecision.Ignore => {
+            assert false
+            old_state.clone()
+        }
+    }
+    assert after_checkout.stripe_subscription_id == Option.Some { value: "sub_new" }
+    assert after_checkout.plan == "hosted" && after_checkout.server_quantity == 4u64
+    assert after_checkout.status == "active" && after_checkout.last_event_created == 200u64
+
+    // A deletion/invoice for the superseded old subscription cannot overwrite the new binding.
+    let delete_old: BillingUpdate = empty_update()
+    delete_old.event_type = "customer.subscription.deleted"
+    delete_old.stripe_subscription_id = Option.Some { value: "sub_old" }
+    delete_old.status = "canceled"
+    delete_old.event_created = 300u64
+    assert transition_billing(Option.Some { value: after_checkout.clone() }, delete_old)
+        == TransitionDecision.Ignore
+    let invoice_old: BillingUpdate = empty_update()
+    invoice_old.event_type = "invoice.paid"
+    invoice_old.stripe_subscription_id = Option.Some { value: "sub_old" }
+    invoice_old.event_created = 301u64
+    assert transition_billing(Option.Some { value: after_checkout.clone() }, invoice_old)
+        == TransitionDecision.Ignore
+
+    // Canceled is terminal for the same subscription id.
+    let delete_new: BillingUpdate = empty_update()
+    delete_new.event_type = "customer.subscription.deleted"
+    delete_new.stripe_subscription_id = Option.Some { value: "sub_new" }
+    delete_new.status = "canceled"
+    delete_new.event_created = 500u64
+    let canceled_state: BillingState = match transition_billing(
+        Option.Some { value: after_checkout.clone() }, delete_new,
+    ) {
+        TransitionDecision.Apply { state } => state,
+        TransitionDecision.Ignore => {
+            assert false
+            after_checkout.clone()
+        }
+    }
+    assert canceled_state.status == "canceled" && canceled_state.last_event_created == 500u64
+    let paid_after_cancel: BillingUpdate = empty_update()
+    paid_after_cancel.event_type = "invoice.paid"
+    paid_after_cancel.stripe_subscription_id = Option.Some { value: "sub_new" }
+    paid_after_cancel.status = "active"
+    paid_after_cancel.event_created = 501u64
+    assert transition_billing(Option.Some { value: canceled_state.clone() }, paid_after_cancel)
+        == TransitionDecision.Ignore
+    let updated_after_cancel: BillingUpdate = empty_update()
+    updated_after_cancel.event_type = "customer.subscription.updated"
+    updated_after_cancel.stripe_subscription_id = Option.Some { value: "sub_new" }
+    updated_after_cancel.status = "active"
+    updated_after_cancel.event_created = 502u64
+    assert transition_billing(Option.Some { value: canceled_state.clone() }, updated_after_cancel)
+        == TransitionDecision.Ignore
+    // Only a new subscription id via allowed replacement can reactivate.
+    let checkout_third: BillingUpdate = empty_update()
+    checkout_third.event_type = "customer.subscription.created"
+    checkout_third.stripe_subscription_id = Option.Some { value: "sub_third" }
+    checkout_third.status = "incomplete"
+    checkout_third.event_created = 600u64
+    checkout_third.plan = Option.None
+    checkout_third.server_quantity = Option.None
+    match transition_billing(Option.Some { value: canceled_state.clone() }, checkout_third) {
+        TransitionDecision.Apply { state } => {
+            assert state.stripe_subscription_id == Option.Some { value: "sub_third" }
+            assert state.status == "incomplete" && state.plan == "hosted"
+            assert state.server_quantity == 1u64 && state.current_period_end.is_none()
+            assert !state.cancel_at_period_end
+        }
+        TransitionDecision.Ignore => assert false,
+    }
+
+    // Equal-timestamp incomplete never downgrades a non-incomplete state.
+    let active_state: BillingState = BillingState {
+        stripe_customer_id: Option.Some { value: "cus_a" },
+        stripe_subscription_id: Option.Some { value: "sub_t" },
+        plan: "hosted", server_quantity: 2u64, status: "active",
+        current_period_end: Option.Some { value: 2000u64 }, cancel_at_period_end: false,
+        last_event_created: 700u64,
+    }
+    let tie_created: BillingUpdate = empty_update()
+    tie_created.event_type = "customer.subscription.created"
+    tie_created.stripe_subscription_id = Option.Some { value: "sub_t" }
+    tie_created.status = "incomplete"
+    tie_created.event_created = 700u64
+    assert transition_billing(Option.Some { value: active_state.clone() }, tie_created)
+        == TransitionDecision.Ignore
+    let incomplete_state: BillingState = BillingState {
+        status: "incomplete", last_event_created: 700u64, ..active_state.clone()
+    }
+    let tie_update: BillingUpdate = empty_update()
+    tie_update.event_type = "customer.subscription.updated"
+    tie_update.stripe_subscription_id = Option.Some { value: "sub_t" }
+    tie_update.status = "active"
+    tie_update.event_created = 700u64
+    match transition_billing(Option.Some { value: incomplete_state }, tie_update) {
+        TransitionDecision.Apply { state } => assert state.status == "active",
+        TransitionDecision.Ignore => assert false,
+    }
+
+    // Same-subscription update preserves omitted plan/quantity/period/cancel.
+    let merge_update: BillingUpdate = empty_update()
+    merge_update.event_type = "customer.subscription.updated"
+    merge_update.stripe_subscription_id = Option.Some { value: "sub_new" }
+    merge_update.status = "past_due"
+    merge_update.event_created = 700u64
+    merge_update.plan = Option.None
+    merge_update.server_quantity = Option.None
+    merge_update.current_period_end = Option.None
+    merge_update.cancel_at_period_end = Option.None
+    match transition_billing(Option.Some { value: after_checkout.clone() }, merge_update) {
+        TransitionDecision.Apply { state } => {
+            assert state.status == "past_due" && state.plan == "hosted"
+            assert state.server_quantity == 4u64
+            assert state.current_period_end == Option.Some { value: 1800u64 }
+            assert !state.cancel_at_period_end && state.last_event_created == 700u64
+        }
+        TransitionDecision.Ignore => assert false,
+    }
+    // No existing subscription binds from the first event; missing subscription id is ignored.
+    let first_update: BillingUpdate = empty_update()
+    first_update.stripe_subscription_id = Option.Some { value: "sub_first" }
+    first_update.event_created = 10u64
+    first_update.plan = Option.Some { value: "hosted" }
+    first_update.server_quantity = Option.Some { value: 2u64 }
+    match transition_billing(Option.None, first_update) {
+        TransitionDecision.Apply { state } => {
+            assert state.stripe_subscription_id == Option.Some { value: "sub_first" }
+            assert state.status == "active" && state.last_event_created == 10u64
+        }
+        TransitionDecision.Ignore => assert false,
+    }
+    let no_sub: BillingUpdate = empty_update()
+    no_sub.stripe_subscription_id = Option.None
+    assert transition_billing(Option.Some { value: old_state }, no_sub) == TransitionDecision.Ignore
+}
+
+test "normalize_event supports nested Stripe 2025-03-31 shapes and rejects out-of-range values" {
+    let nested_sub: str = r#"{
+        "id":"evt_nested_sub","type":"customer.subscription.updated","created":1700000000,
+        "data":{"object":{
+            "id":"sub_n","customer":"cus_n","status":"active",
+            "items":{"data":[
+                {"quantity":4,"current_period_end":1900000000},
+                {"quantity":4,"current_period_end":1900000500}
+            ]},
+            "metadata":{"workspace_id":"ws_a","plan":"hosted"}
+        }}
+    }"#
+    let ns: BillingUpdate = expect_apply(nested_sub)
+    assert ns.current_period_end == Option.Some { value: 1900000500u64 }
+    assert ns.server_quantity == Option.Some { value: 4u64 }
+
+    let nested_invoice: str = r#"{
+        "id":"evt_nested_invoice","type":"invoice.paid","created":1700000000,
+        "data":{"object":{
+            "id":"in_n","customer":"cus_n",
+            "parent":{"subscription_details":{
+                "subscription":"sub_n",
+                "metadata":{"workspace_id":"ws_a","plan":"hosted"}
+            }},
+            "lines":{"data":[{"period":{"end":1900000600}}]}
+        }}
+    }"#
+    let ni: BillingUpdate = expect_apply(nested_invoice)
+    assert ni.stripe_subscription_id == Option.Some { value: "sub_n" }
+    assert ni.current_period_end == Option.Some { value: 1900000600u64 }
+    assert ni.workspace_id == "ws_a" && ni.plan == Option.Some { value: "hosted" }
+
+    let top_period_end: str = r#"{
+        "id":"evt_inv_period_end","type":"invoice.payment_failed","created":1700000000,
+        "data":{"object":{
+            "id":"in_p","customer":"cus_n","subscription":"sub_n",
+            "period_end":1900000700,
+            "metadata":{"workspace_id":"ws_a"}
+        }}
+    }"#
+    let tp: BillingUpdate = expect_apply(top_period_end)
+    assert tp.current_period_end == Option.Some { value: 1900000700u64 }
+    assert tp.status == "past_due"
+
+    let invoice_no_sub: str = r#"{
+        "id":"evt_inv_no_sub","type":"invoice.paid","created":1700000000,
+        "data":{"object":{"id":"in_x","customer":"cus_n","metadata":{"workspace_id":"ws_a"}}}
+    }"#
+    assert expect_err(invoice_no_sub) == PayloadError.Malformed
+    let invoice_conflict: str = r#"{
+        "id":"evt_inv_conflict","type":"invoice.paid","created":1700000000,
+        "data":{"object":{
+            "id":"in_c","customer":"cus_n","subscription":"sub_a",
+            "parent":{"subscription_details":{"subscription":"sub_b","metadata":{"workspace_id":"ws_a"}}}
+        }}
+    }"#
+    assert expect_err(invoice_conflict) == PayloadError.Malformed
+    let bad_created: str = "{\"id\":\"evt_bad_time\",\"type\":\"customer.subscription.updated\",\"created\":9000000001,\"data\":{\"object\":{\"id\":\"sub_t\",\"customer\":\"cus_t\",\"status\":\"active\",\"metadata\":{\"workspace_id\":\"ws_a\"}}}}"
+    assert expect_err(bad_created) == PayloadError.Malformed
+    let bad_period: str = r#"{
+        "id":"evt_bad_period","type":"customer.subscription.updated","created":1700000000,
+        "data":{"object":{
+            "id":"sub_t","customer":"cus_t","status":"active",
+            "items":{"data":[{"quantity":1,"current_period_end":9000000001}]},
+            "metadata":{"workspace_id":"ws_a"}
+        }}
+    }"#
+    assert expect_err(bad_period) == PayloadError.Malformed
+    let bad_invoice_period: str = r#"{
+        "id":"evt_bad_inv_period","type":"invoice.paid","created":1700000000,
+        "data":{"object":{
+            "id":"in_b","customer":"cus_t","subscription":"sub_t",
+            "period_end":9000000001,"metadata":{"workspace_id":"ws_a"}
+        }}
+    }"#
+    assert expect_err(bad_invoice_period) == PayloadError.Malformed
 }

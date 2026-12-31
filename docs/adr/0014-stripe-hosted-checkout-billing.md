@@ -27,10 +27,13 @@ raw payloads.
   customer name, raw payload or secret-value columns.
 - **Webhook route:** `POST /webhooks/stripe` in the control-plane HTTP service. Read the exact
   raw body (cap 256 KiB), require header `Stripe-Signature` and env
-  `STRIPE_WEBHOOK_SECRET`; missing configuration fails closed `503` without logging the
-  secret. Verify signature and timestamp tolerance (default 300 seconds, past or future)
-  before JSON parsing or any DB mutation; bad/missing/stale signature is `401`, malformed or
-  cross-workspace-mismatched payload is `400`, oversized body is `413`, DB failure is `503`.
+  `STRIPE_WEBHOOK_SECRET`; missing/empty/whitespace-only configuration fails closed `503`
+  without logging the secret. Verify signature and timestamp tolerance (default 300 seconds,
+  past or future) before JSON parsing or any DB mutation; bad/missing/stale signature is
+  `401`, malformed/cross-workspace-mismatched/out-of-range payload is `400`, oversized body
+  is `413`, DB failure is `503`. Event `created` and `current_period_end` values must be
+  `<= 9_000_000_000` seconds (out-of-range returns `400` malformed instead of a retryable DB
+  error).
 - **Signature crypto:** parse `Stripe-Signature` (`t=`, one or more `v1=`, ignore unknown
   keys), sign `${t}.${raw_body_bytes}`, and compute HMAC-SHA256 through the pinned `crypto`
   package (`crypto.hmac.sha256` over the swappable `crypto.Crypto` service). The root HTTP
@@ -43,12 +46,23 @@ raw payloads.
   Blood bindings/shim early pre-alpha and unaudited (upstream AWS-LC and reference Argon2
   are maintained separately; no FIPS claim). `crypto.Unaudited` is test-only and appears only
   in verification files.
-- **State and idempotency:** migration `0003_billing.sql` adds metadata-only
+- **State and idempotency:** migration `0004_billing.sql` adds metadata-only
   `workspace_billing` (`workspace_id` PK/FK, unique nullable `stripe_customer_id`/
   `stripe_subscription_id`, `plan`, `server_quantity`, `status`, `current_period_end`,
   `cancel_at_period_end`, `last_event_created`, `updated_at`) and `stripe_webhook_event`
   (`event_id` PK, `type`, `workspace_id`, customer/subscription/object ids, `status`,
   `event_created`, `processed_at`). No raw body, email, card or secret fields exist.
+- **Supported Stripe shapes:** baseline webhook shape is Stripe API `2025-03-31.basil` (and
+  later). Subscription period end is read from top-level `current_period_end` and/or
+  `items.data[].current_period_end` (maximum; quantity from `items.data[0].quantity` with
+  metadata fallback). Invoice subscription id is read from top-level `subscription`,
+  `subscription_details.subscription` and `parent.subscription_details.subscription`
+  (conflicting ids fail `400`); invoice period end is read from top-level
+  `current_period_end`, `period_end`, then maximum `lines.data[].period.end`. Invoice events
+  must resolve a subscription id (one-off subscription-less invoices are rejected `400`
+  malformed rather than changing billing status). Checkout-session creation, when added, must
+  pin this API version and send workspace metadata. Nested subscription-details metadata
+  continues to supply workspace/plan/quantity hints.
 - **Event mapping:** `checkout.session.completed` -> `active`; `customer.subscription.created`/
   `updated` -> mapped Stripe status (`active`/`trialing` -> `active`, `past_due`/`unpaid`/
   `paused` -> `past_due`, `canceled`/`incomplete_expired` -> `canceled`, `incomplete` ->
@@ -56,12 +70,21 @@ raw payloads.
   `invoice.payment_failed` -> `past_due`. Workspace id comes from validated Stripe metadata
   (and checkout `client_reference_id`); conflicting hints fail closed `400`. Unknown event
   types return `200 ignored` with no mutation.
-- **Transaction and ordering:** one Postgres transaction per event. Lock the workspace row,
-  reject/ignore a customer or subscription id already bound to another workspace, insert the
-  event id `ON CONFLICT (event_id) DO NOTHING` (conflict returns `200 duplicate` no-op), then
-  upsert `workspace_billing` only when `event_created >= last_event_created`; a strictly older
-  event is recorded for idempotency and returns `200 ignored` without overwriting newer state.
-  Equal timestamps are allowed (event-id dedupe prevents replay double-effects).
+- **Transaction and ordering:** one Postgres transaction per event. Lock the workspace row
+  with `FOR NO KEY UPDATE` (serializes billing writes without blocking job foreign-key
+  checks), reject/ignore a customer or subscription id already bound to another workspace,
+  and insert the event id `ON CONFLICT (event_id) DO NOTHING` (conflict returns `200
+  duplicate` no-op). State transitions live in pure `mill.billing.transition_billing`: with
+  no stored subscription the event binds it; a different subscription id may replace the
+  binding only for `checkout.session.completed` or `customer.subscription.created` (new
+  purchase/resubscribe, resetting plan/quantity/period/cancel from the new event), while
+  update/delete/invoice events for a superseded subscription are recorded for idempotency and
+  ignored without changing binding/status/plan/quantity/period; for the same subscription id
+  a stored `canceled` status is terminal (only a new subscription id via allowed replacement
+  can activate again), strictly older `event_created` is stale/ignored, and at equal
+  `event_created` an `incomplete` status never downgrades a non-incomplete status. Unknown or
+  unmatched-workspace events/binding conflicts are still dropped without a dedicated outcome
+  log line (pending observability).
 - **Logs:** metadata-only per-route line (`weft-http route=N status=CODE`); never log the
   secret, signature header, event payload, email or card data.
 

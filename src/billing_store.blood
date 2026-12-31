@@ -2,7 +2,7 @@
 namespace mill.billing_store
 
 // Transactional Postgres persistence for Stripe hosted-checkout billing metadata
-// (ADR-0014, TRD-11, PRD-37, migration 0003_billing.sql).
+// (ADR-0014, TRD-11, PRD-37, migration 0004_billing.sql).
 //
 // Every SQL string is a compile-time constant with positional parameters ($1...). All writes
 // are workspace-scoped and run in one transaction with the Stripe event id as the idempotency
@@ -10,7 +10,7 @@ namespace mill.billing_store
 // value is stored; only metadata ids/plan/quantity/status/timestamps from
 // `mill.billing.BillingUpdate`.
 
-pub const SQL_LOCK_WORKSPACE: str = "SELECT id FROM workspace WHERE id = $1 FOR UPDATE"
+pub const SQL_LOCK_WORKSPACE: str = "SELECT id FROM workspace WHERE id = $1 FOR NO KEY UPDATE"
 pub const SQL_FIND_CUSTOMER_OWNER: str = "SELECT workspace_id FROM workspace_billing WHERE stripe_customer_id = $1 AND workspace_id <> $2 LIMIT 1"
 pub const SQL_FIND_SUBSCRIPTION_OWNER: str = "SELECT workspace_id FROM workspace_billing WHERE stripe_subscription_id = $1 AND workspace_id <> $2 LIMIT 1"
 pub const SQL_SELECT_BILLING: str = "SELECT stripe_customer_id, stripe_subscription_id, plan, server_quantity::text, status, COALESCE(extract(epoch from current_period_end)::bigint::text, ''), cancel_at_period_end, last_event_created::text FROM workspace_billing WHERE workspace_id = $1 FOR UPDATE"
@@ -93,10 +93,12 @@ priv fn has_row(result: pg.QueryResult) -> bool {
 }
 
 /// Applies one validated Stripe event update inside the caller's transaction. Locks the
-/// workspace row to serialize billing writes, verifies the workspace exists and that an
-/// incoming customer/subscription id is not already bound to another workspace, inserts the
-/// event idempotently (`ON CONFLICT DO NOTHING`), ignores older `event_created` updates without
-/// touching billing state, and otherwise upserts workspace_billing.
+/// workspace row (`FOR NO KEY UPDATE`, which serializes billing writes without blocking job
+/// inserts' foreign-key checks), verifies the workspace exists and that an incoming
+/// customer/subscription id is not already bound to another workspace, inserts the event id
+/// idempotently (`ON CONFLICT DO NOTHING`), and delegates state replacement/terminal/tie rules
+/// to `mill.billing.transition_billing`. Ignored/stale events are recorded but do not mutate
+/// workspace_billing.
 pub fn apply_webhook_event_in_tx(
     mut conn: pg.Conn,
     update: mill.billing.BillingUpdate,
@@ -147,74 +149,60 @@ pub fn apply_webhook_event_in_tx(
         pg.Param.text(workspace_id.clone()),
     ], 0u64, pg.PrepareMode.None)?
     let exists: bool = has_row(existing)
-    let existing_customer: Option<str> = if exists { text_cell(existing.rows[0u64][0u64].clone()) } else { Option.None }
-    let existing_subscription: Option<str> = if exists { text_cell(existing.rows[0u64][1u64].clone()) } else { Option.None }
-    let existing_plan: Option<str> = if exists { text_cell(existing.rows[0u64][2u64].clone()) } else { Option.None }
-    let existing_quantity: Option<u64> = if exists {
-        parse_u64_text(text_or_empty(existing.rows[0u64][3u64].clone()))
-    } else {
-        Option.None
-    }
-    let existing_period: Option<u64> = if exists {
-        let text: str = text_or_empty(existing.rows[0u64][5u64].clone())
-        if text.is_empty() { Option.None } else { parse_u64_text(text) }
-    } else {
-        Option.None
-    }
-    let existing_cancel: bool = if exists { bool_cell(existing.rows[0u64][6u64].clone()) } else { false }
-    let existing_last: u64 = if exists {
-        match parse_u64_text(text_or_empty(existing.rows[0u64][7u64].clone())) {
+    let existing_state: Option<mill.billing.BillingState> = if exists {
+        let existing_customer: Option<str> = text_cell(existing.rows[0u64][0u64].clone())
+        let existing_subscription: Option<str> = text_cell(existing.rows[0u64][1u64].clone())
+        let existing_plan: str = text_or_empty(existing.rows[0u64][2u64].clone())
+        let existing_quantity: u64 = match parse_u64_text(text_or_empty(existing.rows[0u64][3u64].clone())) {
+            Option.Some { value: q } => q,
+            Option.None => fail pg.Error.Protocol("workspace_billing server_quantity is invalid"),
+        }
+        let existing_status: str = text_or_empty(existing.rows[0u64][4u64].clone())
+        let existing_period: Option<u64> = {
+            let text: str = text_or_empty(existing.rows[0u64][5u64].clone())
+            if text.is_empty() { Option.None } else {
+                match parse_u64_text(text) {
+                    Option.Some { value: p } => Option.Some { value: p },
+                    Option.None => fail pg.Error.Protocol("workspace_billing current_period_end is invalid"),
+                }
+            }
+        }
+        let existing_cancel: bool = bool_cell(existing.rows[0u64][6u64].clone())
+        let existing_last: u64 = match parse_u64_text(text_or_empty(existing.rows[0u64][7u64].clone())) {
             Option.Some { value: last } => last,
             Option.None => fail pg.Error.Protocol("workspace_billing last_event_created is invalid"),
         }
+        Option.Some { value: mill.billing.BillingState {
+            stripe_customer_id: existing_customer,
+            stripe_subscription_id: existing_subscription,
+            plan: existing_plan,
+            server_quantity: existing_quantity,
+            status: existing_status,
+            current_period_end: existing_period,
+            cancel_at_period_end: existing_cancel,
+            last_event_created: existing_last,
+        } }
     } else {
-        0u64
-    }
-    if exists && update.event_created < existing_last {
-        return BillingOutcome.Stale
+        Option.None
     }
 
-    let customer_final: Option<str> = match update.stripe_customer_id.clone() {
-        Option.Some { value: id } => Option.Some { value: id },
-        Option.None => existing_customer,
-    }
-    let subscription_final: Option<str> = match update.stripe_subscription_id.clone() {
-        Option.Some { value: id } => Option.Some { value: id },
-        Option.None => existing_subscription,
-    }
-    let plan_final: str = match update.plan.clone() {
-        Option.Some { value: p } => p,
-        Option.None => match existing_plan {
-            Option.Some { value: p } => p,
-            Option.None => mill.billing.DEFAULT_PLAN,
-        },
-    }
-    let quantity_final: u64 = match update.server_quantity {
-        Option.Some { value: q } => q,
-        Option.None => match existing_quantity {
-            Option.Some { value: q } => q,
-            Option.None => mill.billing.DEFAULT_SERVER_QUANTITY,
-        },
-    }
-    let period_final: Option<u64> = match update.current_period_end {
-        Option.Some { value: p } => Option.Some { value: p },
-        Option.None => existing_period,
-    }
-    let cancel_final: bool = match update.cancel_at_period_end {
-        Option.Some { value: c } => c,
-        Option.None => existing_cancel,
+    let decision: mill.billing.TransitionDecision =
+        mill.billing.transition_billing(existing_state, update.clone())
+    let next: mill.billing.BillingState = match decision {
+        mill.billing.TransitionDecision.Ignore => return BillingOutcome.Ignored,
+        mill.billing.TransitionDecision.Apply { state } => state,
     }
 
     let written: i64 = conn.exec(SQL_UPSERT_BILLING, [
         pg.Param.text(workspace_id),
-        nullable_param(customer_final),
-        nullable_param(subscription_final),
-        pg.Param.text(plan_final),
-        pg.Param.text("${quantity_final}"),
-        pg.Param.text(update.status),
-        pg.Param.text(period_param(period_final)),
-        pg.Param.text(bool_text(cancel_final)),
-        pg.Param.text("${update.event_created}"),
+        nullable_param(next.stripe_customer_id),
+        nullable_param(next.stripe_subscription_id),
+        pg.Param.text(next.plan),
+        pg.Param.text("${next.server_quantity}"),
+        pg.Param.text(next.status),
+        pg.Param.text(period_param(next.current_period_end)),
+        pg.Param.text(bool_text(next.cancel_at_period_end)),
+        pg.Param.text("${next.last_event_created}"),
     ], 0u64, pg.PrepareMode.None)?
     if written < 1i64 {
         fail pg.Error.Protocol("workspace_billing upsert affected no row")

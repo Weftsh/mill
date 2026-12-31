@@ -33,6 +33,7 @@ pub const SIGNATURE_TOLERANCE_SECS: u64 = 300u64
 pub const DEFAULT_PLAN: str = "hosted"
 pub const DEFAULT_SERVER_QUANTITY: u64 = 1u64
 pub const MAX_SERVER_QUANTITY: u64 = 100000u64
+pub const MAX_TIMESTAMP_SECS: u64 = 9_000_000_000u64
 
 @derive(Eq)
 pub struct ParsedSignature {
@@ -71,6 +72,24 @@ pub struct BillingUpdate {
 pub enum WebhookDecision {
     Ignored { event_id: str, event_type: str },
     Apply { update: BillingUpdate },
+}
+
+@derive(Eq, Show)
+pub struct BillingState {
+    pub stripe_customer_id: Option<str>,
+    pub stripe_subscription_id: Option<str>,
+    pub plan: str,
+    pub server_quantity: u64,
+    pub status: str,
+    pub current_period_end: Option<u64>,
+    pub cancel_at_period_end: bool,
+    pub last_event_created: u64,
+}
+
+@derive(Eq, Show)
+pub enum TransitionDecision {
+    Apply { state: BillingState },
+    Ignore,
 }
 
 @derive(Copy, Eq, Show)
@@ -205,6 +224,133 @@ pub fn signature_hex_eq(candidate: str, expected: str) -> bool {
     diff == 0u8
 }
 
+/// Pure billing state transition contract. Existing rows are matched by subscription id:
+/// - no stored subscription: bind from the event;
+/// - different subscription id: allowed replacement only for `checkout.session.completed`
+///   and `customer.subscription.created` (new subscription/resubscribe, resetting
+///   plan/quantity/period/cancel from the new event); all other event types for an old
+///   subscription are ignored without touching the current binding/state;
+/// - same subscription id: strictly older events are stale; a stored `canceled` status is
+///   terminal for that subscription id (only a new subscription replacement can reactivate);
+///   at equal `event_created`, an `incomplete` status never downgrades a non-incomplete status.
+pub fn transition_billing(existing: Option<BillingState>, update: BillingUpdate) -> TransitionDecision {
+    let .Some { value: incoming_sub } = update.stripe_subscription_id.clone() else {
+        return TransitionDecision.Ignore
+    }
+    match existing {
+        Option.None => TransitionDecision.Apply { state: BillingState {
+            stripe_customer_id: update.stripe_customer_id.clone(),
+            stripe_subscription_id: Option.Some { value: incoming_sub },
+            plan: match update.plan.clone() { Option.Some { value: p } => p, Option.None => DEFAULT_PLAN },
+            server_quantity: match update.server_quantity { Option.Some { value: q } => q, Option.None => DEFAULT_SERVER_QUANTITY },
+            status: update.status.clone(),
+            current_period_end: update.current_period_end,
+            cancel_at_period_end: match update.cancel_at_period_end { Option.Some { value: c } => c, Option.None => false },
+            last_event_created: update.event_created,
+        } },
+        Option.Some { value: state } => {
+            if update.event_created < state.last_event_created {
+                return TransitionDecision.Ignore
+            }
+            match state.stripe_subscription_id.clone() {
+                Option.Some { value: stored_sub } => {
+                    if incoming_sub != stored_sub {
+                        let replacement_allowed: bool =
+                            update.event_type == "checkout.session.completed"
+                            || update.event_type == "customer.subscription.created"
+                        if !replacement_allowed { return TransitionDecision.Ignore }
+                        let customer: Option<str> = match update.stripe_customer_id.clone() {
+                            Option.Some { value: c } => Option.Some { value: c },
+                            Option.None => state.stripe_customer_id.clone(),
+                        }
+                        return TransitionDecision.Apply { state: BillingState {
+                            stripe_customer_id: customer,
+                            stripe_subscription_id: Option.Some { value: incoming_sub },
+                            plan: match update.plan.clone() { Option.Some { value: p } => p, Option.None => DEFAULT_PLAN },
+                            server_quantity: match update.server_quantity { Option.Some { value: q } => q, Option.None => DEFAULT_SERVER_QUANTITY },
+                            status: update.status.clone(),
+                            current_period_end: update.current_period_end,
+                            cancel_at_period_end: match update.cancel_at_period_end { Option.Some { value: c } => c, Option.None => false },
+                            last_event_created: update.event_created,
+                        } }
+                    }
+                    if state.status == "canceled" {
+                        return TransitionDecision.Ignore
+                    }
+                    if update.event_created == state.last_event_created
+                        && update.status == "incomplete"
+                        && state.status != "incomplete" {
+                        return TransitionDecision.Ignore
+                    }
+                    let customer: Option<str> = match update.stripe_customer_id.clone() {
+                        Option.Some { value: c } => Option.Some { value: c },
+                        Option.None => state.stripe_customer_id.clone(),
+                    }
+                    let plan: str = match update.plan.clone() {
+                        Option.Some { value: p } => p,
+                        Option.None => state.plan.clone(),
+                    }
+                    let quantity: u64 = match update.server_quantity {
+                        Option.Some { value: q } => q,
+                        Option.None => state.server_quantity,
+                    }
+                    let period: Option<u64> = match update.current_period_end {
+                        Option.Some { value: p } => Option.Some { value: p },
+                        Option.None => state.current_period_end,
+                    }
+                    let cancel: bool = match update.cancel_at_period_end {
+                        Option.Some { value: c } => c,
+                        Option.None => state.cancel_at_period_end,
+                    }
+                    TransitionDecision.Apply { state: BillingState {
+                        stripe_customer_id: customer,
+                        stripe_subscription_id: Option.Some { value: incoming_sub },
+                        plan: plan,
+                        server_quantity: quantity,
+                        status: update.status.clone(),
+                        current_period_end: period,
+                        cancel_at_period_end: cancel,
+                        last_event_created: update.event_created,
+                    } }
+                }
+                Option.None => {
+                    // No subscription previously bound: bind this event's subscription.
+                    let customer: Option<str> = match update.stripe_customer_id.clone() {
+                        Option.Some { value: c } => Option.Some { value: c },
+                        Option.None => state.stripe_customer_id.clone(),
+                    }
+                    let plan: str = match update.plan.clone() {
+                        Option.Some { value: p } => p,
+                        Option.None => state.plan.clone(),
+                    }
+                    let quantity: u64 = match update.server_quantity {
+                        Option.Some { value: q } => q,
+                        Option.None => state.server_quantity,
+                    }
+                    let period: Option<u64> = match update.current_period_end {
+                        Option.Some { value: p } => Option.Some { value: p },
+                        Option.None => state.current_period_end,
+                    }
+                    let cancel: bool = match update.cancel_at_period_end {
+                        Option.Some { value: c } => c,
+                        Option.None => state.cancel_at_period_end,
+                    }
+                    TransitionDecision.Apply { state: BillingState {
+                        stripe_customer_id: customer,
+                        stripe_subscription_id: Option.Some { value: incoming_sub },
+                        plan: plan,
+                        server_quantity: quantity,
+                        status: update.status.clone(),
+                        current_period_end: period,
+                        cancel_at_period_end: cancel,
+                        last_event_created: update.event_created,
+                    } }
+                }
+            }
+        }
+    }
+}
+
 /// Verifies the Stripe signature over the exact raw body through the pinned `crypto` package.
 /// Missing configuration, missing/malformed header, stale timestamp and wrong HMAC all fail
 /// closed without exposing secret or signature material in the result.
@@ -215,7 +361,7 @@ pub fn verify_signature(
     now_secs: u64,
 ) -> VerifyOutcome needs { crypto.Crypto } {
     let .Some { value: key } = secret else { return VerifyOutcome.ConfigMissing }
-    if key.is_empty() { return VerifyOutcome.ConfigMissing }
+    if key.trim().is_empty() { return VerifyOutcome.ConfigMissing }
     if body.len() > MAX_WEBHOOK_BODY { return VerifyOutcome.TooLarge }
     let .Some { value: raw_header } = header else { return VerifyOutcome.MissingSignature }
     if raw_header.trim().is_empty() { return VerifyOutcome.MissingSignature }
@@ -298,6 +444,11 @@ pub fn validate_update(u: BillingUpdate) -> bool {
     if !event_id_ok(u.event_id) || !event_type_ok(u.event_type) { return false }
     if !workspace_id_ok(u.workspace_id) || !stripe_id_ok(u.object_id) { return false }
     if !status_ok(u.status) { return false }
+    if u.event_created > MAX_TIMESTAMP_SECS { return false }
+    match u.current_period_end {
+        Option.Some { value: end } => if end > MAX_TIMESTAMP_SECS { return false },
+        Option.None => (),
+    }
     match u.plan {
         Option.Some { value: p } => if !plan_ok(p) { return false },
         Option.None => (),
@@ -344,6 +495,16 @@ priv fn opt_u64(node: std.json.DocNode, key: str) -> Result<Option<u64>, Payload
                 Option.None => Result.Err { error: PayloadError.Malformed },
             }
         }
+    }
+}
+
+priv fn opt_period(node: std.json.DocNode, key: str) -> Result<Option<u64>, PayloadError> {
+    match opt_u64(node, key) {
+        Result.Ok { value: Option.Some { value: v } } => {
+            if v > MAX_TIMESTAMP_SECS { return Result.Err { error: PayloadError.Malformed } }
+            Result.Ok { value: Option.Some { value: v } }
+        }
+        other => other,
     }
 }
 
@@ -570,6 +731,40 @@ priv fn subscription_quantity(obj: std.json.DocNode) -> Result<Option<u64>, Payl
     }
 }
 
+priv fn subscription_period_end(obj: std.json.DocNode) -> Result<Option<u64>, PayloadError> {
+    let top: Option<u64> = match opt_period(obj, "current_period_end") {
+        Result.Ok { value: v } => v,
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    let items = match opt_obj(obj, "items") {
+        Result.Ok { value: Option.Some { value: v } } => v,
+        Result.Ok { value: Option.None } => return Result.Ok { value: top },
+        Result.Err { error: e } => return Result.Err { error: e },
+    };
+    let data = match items.get("data") {
+        Option.Some { value: d } => d,
+        Option.None => return Result.Ok { value: top },
+    };
+    if !data.is_array() { return Result.Err { error: PayloadError.Malformed } }
+    let best: Option<u64> = top
+    let count: u64 = data.len()
+    for i: u64 in 0u64..count {
+        let .Some { value: item } = data.at(i) else { return Result.Err { error: PayloadError.Malformed } }
+        if !item.is_object() { return Result.Err { error: PayloadError.Malformed } }
+        match opt_period(item, "current_period_end") {
+            Result.Ok { value: Option.Some { value: v } } => {
+                match best {
+                    Option.None => best = Option.Some { value: v },
+                    Option.Some { value: existing } => if v > existing { best = Option.Some { value: v } },
+                }
+            }
+            Result.Ok { value: Option.None } => (),
+            Result.Err { error: e } => return Result.Err { error: e },
+        }
+    }
+    Result.Ok { value: best }
+}
+
 priv fn map_subscription_status(status: str) -> Option<str> {
     if status == "active" || status == "trialing" { return Option.Some { value: "active" } }
     if status == "past_due" || status == "unpaid" || status == "paused" {
@@ -627,7 +822,7 @@ priv fn normalize_checkout(
         Option.Some { value: p } => Option.Some { value: p },
         Option.None => Option.Some { value: DEFAULT_PLAN },
     }
-    let period_end: Option<u64> = match opt_u64(obj, "current_period_end") {
+    let period_end: Option<u64> = match opt_period(obj, "current_period_end") {
         Result.Ok { value: v } => v,
         Result.Err { error: e } => return Result.Err { error: e },
     }
@@ -700,7 +895,7 @@ priv fn normalize_subscription(
             Result.Err { error: e } => return Result.Err { error: e },
         }
     }
-    let period_end: Option<u64> = match opt_u64(obj, "current_period_end") {
+    let period_end: Option<u64> = match subscription_period_end(obj) {
         Result.Ok { value: v } => v,
         Result.Err { error: e } => return Result.Err { error: e },
     }
@@ -728,31 +923,106 @@ priv fn normalize_subscription(
 }
 
 priv fn invoice_period_end(obj: std.json.DocNode) -> Result<Option<u64>, PayloadError> {
-    match opt_u64(obj, "current_period_end") {
+    match opt_period(obj, "current_period_end") {
         Result.Ok { value: Option.Some { value: v } } => return Result.Ok { value: Option.Some { value: v } },
         Result.Ok { value: Option.None } => (),
         Result.Err { error: e } => return Result.Err { error: e },
     }
-    match opt_obj(obj, "lines") {
-        Result.Ok { value: Option.None } => Result.Ok { value: Option.None },
-        Result.Err { error: e } => Result.Err { error: e },
-        Result.Ok { value: Option.Some { value: lines } } => {
-            let data = match lines.get("data") {
-                Option.Some { value: d } => d,
-                Option.None => return Result.Ok { value: Option.None },
-            };
-            let first = match data.at(0u64) {
-                Option.Some { value: f } => f,
-                Option.None => return Result.Ok { value: Option.None },
-            };
-            if !first.is_object() { return Result.Ok { value: Option.None } }
-            match opt_obj(first, "period") {
-                Result.Ok { value: Option.None } => Result.Ok { value: Option.None },
-                Result.Err { error: e } => Result.Err { error: e },
-                Result.Ok { value: Option.Some { value: period } } => opt_u64(period, "end"),
+    match opt_period(obj, "period_end") {
+        Result.Ok { value: Option.Some { value: v } } => return Result.Ok { value: Option.Some { value: v } },
+        Result.Ok { value: Option.None } => (),
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    let lines = match opt_obj(obj, "lines") {
+        Result.Ok { value: Option.Some { value: v } } => v,
+        Result.Ok { value: Option.None } => return Result.Ok { value: Option.None },
+        Result.Err { error: e } => return Result.Err { error: e },
+    };
+    let data = match lines.get("data") {
+        Option.Some { value: d } => d,
+        Option.None => return Result.Ok { value: Option.None },
+    };
+    if !data.is_array() { return Result.Err { error: PayloadError.Malformed } }
+    let best: Option<u64> = Option.None
+    let count: u64 = data.len()
+    for i: u64 in 0u64..count {
+        let .Some { value: line } = data.at(i) else { return Result.Err { error: PayloadError.Malformed } }
+        if !line.is_object() { return Result.Err { error: PayloadError.Malformed } }
+        let period = match opt_obj(line, "period") {
+            Result.Ok { value: Option.Some { value: v } } => v,
+            Result.Ok { value: Option.None } => continue,
+            Result.Err { error: e } => return Result.Err { error: e },
+        };
+        match opt_period(period, "end") {
+            Result.Ok { value: Option.Some { value: v } } => {
+                match best {
+                    Option.None => best = Option.Some { value: v },
+                    Option.Some { value: existing } => if v > existing { best = Option.Some { value: v } },
+                }
+            }
+            Result.Ok { value: Option.None } => (),
+            Result.Err { error: e } => return Result.Err { error: e },
+        }
+    }
+    Result.Ok { value: best }
+}
+
+priv fn merge_subscription_id(
+    current: Option<str>,
+    candidate: Option<str>,
+) -> Result<Option<str>, PayloadError> {
+    match candidate.clone() {
+        Option.None => Result.Ok { value: current.clone() },
+        Option.Some { value: id } => match current.clone() {
+            Option.None => Result.Ok { value: Option.Some { value: id } },
+            Option.Some { value: existing } => {
+                if existing != id { return Result.Err { error: PayloadError.Malformed } }
+                Result.Ok { value: Option.Some { value: existing } }
             }
         }
     }
+}
+
+priv fn invoice_subscription(obj: std.json.DocNode) -> Result<Option<str>, PayloadError> {
+    let subs_state: Option<str> = match opt_stripe_id(obj, "subscription") {
+        Result.Ok { value: v } => v,
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    match opt_obj(obj, "subscription_details") {
+        Result.Ok { value: Option.Some { value: details } } => {
+            let nested = match opt_stripe_id(details, "subscription") {
+                Result.Ok { value: v } => v,
+                Result.Err { error: e } => return Result.Err { error: e },
+            };
+            match merge_subscription_id(subs_state.clone(), nested) {
+                Result.Ok { value: v } => subs_state = v,
+                Result.Err { error: e } => return Result.Err { error: e },
+            }
+        }
+        Result.Ok { value: Option.None } => (),
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    match opt_obj(obj, "parent") {
+        Result.Ok { value: Option.Some { value: parent } } => {
+            match opt_obj(parent, "subscription_details") {
+                Result.Ok { value: Option.Some { value: details } } => {
+                    let nested = match opt_stripe_id(details, "subscription") {
+                        Result.Ok { value: v } => v,
+                        Result.Err { error: e } => return Result.Err { error: e },
+                    };
+                    match merge_subscription_id(subs_state.clone(), nested) {
+                        Result.Ok { value: v } => subs_state = v,
+                        Result.Err { error: e } => return Result.Err { error: e },
+                    }
+                }
+                Result.Ok { value: Option.None } => (),
+                Result.Err { error: e } => return Result.Err { error: e },
+            }
+        }
+        Result.Ok { value: Option.None } => (),
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    Result.Ok { value: subs_state }
 }
 
 priv fn normalize_invoice(
@@ -770,10 +1040,13 @@ priv fn normalize_invoice(
         Result.Ok { value: v } => v,
         Result.Err { error: e } => return Result.Err { error: e },
     }
-    let subscription: Option<str> = match opt_stripe_id(obj, "subscription") {
+    let subscription_opt: Option<str> = match invoice_subscription(obj) {
         Result.Ok { value: v } => v,
         Result.Err { error: e } => return Result.Err { error: e },
     }
+    let .Some { value: subscription_id } = subscription_opt else {
+        return Result.Err { error: PayloadError.Malformed }
+    };
     let hints: MetaHints = MetaHints {
         workspace: Option.None, plan: Option.None, quantity: Option.None,
     };
@@ -826,7 +1099,7 @@ priv fn normalize_invoice(
         },
         object_id: object_id,
         stripe_customer_id: Option.Some { value: customer },
-        stripe_subscription_id: subscription,
+        stripe_subscription_id: Option.Some { value: subscription_id },
         plan: hints.plan,
         server_quantity: hints.quantity,
         status: status,
@@ -859,6 +1132,7 @@ pub fn normalize_event(body: [u8]) -> Result<WebhookDecision, PayloadError> {
         Result.Ok { value: Option.None } => return Result.Err { error: PayloadError.InvalidCreated },
         Result.Err { error: e } => return Result.Err { error: e },
     }
+    if created > MAX_TIMESTAMP_SECS { return Result.Err { error: PayloadError.Malformed } }
 
     let known: bool = event_type == "checkout.session.completed"
         || event_type == "customer.subscription.created"

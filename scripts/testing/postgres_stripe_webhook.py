@@ -3,15 +3,16 @@
 """HTTP + Postgres integration test for Stripe hosted-checkout billing webhooks.
 
 Requires WEFT_TEST_DATABASE_URL to point at a disposable local Postgres. The script creates a
-unique temporary schema, applies db/migrations (including 0003_billing.sql), seeds two
+unique temporary schema, applies db/migrations (including 0004_billing.sql), seeds three
 workspaces, builds `mill.http_service.main`, starts it on a loopback port with a non-secret
 placeholder `STRIPE_WEBHOOK_SECRET` in the child env only, and drives signed Stripe webhook
 fixtures using Python stdlib hmac for test fixture signatures only. It verifies signature and
 timestamp rejection before mutation, valid checkout/subscription/invoice state changes,
-idempotent replay, stale out-of-order protection, unknown-event ignore, cross-workspace
-metadata/binding rejection, missing-config fail-closed 503, oversized body refusal,
-metadata-only storage/logs and temporary-schema cleanup. No real Stripe keys or live secrets
-are used.
+idempotent replay, stale out-of-order protection, subscription replacement/old-subscription
+ignore, canceled terminality, equal-second tie rules, nested API 2025-03-31.basil payload
+shapes, unknown-event ignore, cross-workspace metadata/binding rejection, missing-config
+fail-closed 503, observed oversized 413 refusal, metadata-only storage/logs and
+temporary-schema cleanup. No real Stripe keys or live secrets are used.
 
 Usage:
   WEFT_TEST_DATABASE_URL='<local Postgres connection URL>' \
@@ -53,7 +54,8 @@ TEST_WEBHOOK_SECRET = "local-billing-placeholder"
 SEED_SQL = """
 INSERT INTO workspace (id, name) VALUES
     ('ws_a', 'Workspace A'),
-    ('ws_b', 'Workspace B');
+    ('ws_b', 'Workspace B'),
+    ('ws_c', 'Workspace C');
 """
 RAW_PAYLOAD_MARKER = "RAW_PAYLOAD_SHOULD_NOT_STORE"
 FIXTURE_EMAIL = "fixture-person@example.invalid"
@@ -641,21 +643,22 @@ def main() -> int:
                 "missing workspace metadata returns 400 with no mutation",
             )
 
-            # Oversized body (> 256 KiB) refused before mutation.
+            # Oversized body (> 256 KiB) refused before mutation. Must actually observe 413;
+            # repeated connection failures do not count as a pass.
             huge = b"{" + b" " * 270000 + b"}"
             huge_sig = sign_header(huge, now)
-            try:
-                huge_status, _ = post(huge, signature=huge_sig)
-            except (http.client.HTTPException, ConnectionError, OSError):
+            huge_status = 0
+            for _attempt in range(2):
                 try:
                     huge_status, _ = post(huge, signature=huge_sig)
-                except Exception:  # noqa: BLE001
-                    huge_status = 413
+                    break
+                except (http.client.HTTPException, ConnectionError, OSError):
+                    continue
             record(
                 huge_status == 413
                 and event_count(psql) == before_events
                 and billing_row(psql, "ws_a") == before_a,
-                "oversized webhook body (> 256 KiB) returns 413 with no mutation",
+                "oversized webhook body (> 256 KiB) returns observed 413 with no mutation",
             )
 
             # Missing STRIPE_WEBHOOK_SECRET fails closed 503 with no secret and no mutation.
@@ -679,7 +682,7 @@ def main() -> int:
                 stripe_signature=sign_header(valid_checkout, int(time.time())),
             )
             record(
-                status2 in (500, 503)
+                status2 == 503
                 and event_count(psql) == before_events
                 and billing_row(psql, "ws_a") == before_a,
                 "missing STRIPE_WEBHOOK_SECRET fails closed 503 with no mutation",
@@ -701,6 +704,194 @@ def main() -> int:
                 and RAW_PAYLOAD_MARKER not in log_text2
                 and "weft-http listening" in log_text2,
                 "missing-config service stops cleanly and logs contain no secret or payload",
+            )
+
+            # Regression 1: a new subscription purchase replaces the old binding; late events
+            # for the superseded old subscription cannot overwrite the new active state.
+            resub_checkout = event_bytes(
+                "evt_ws_a_resub_1",
+                "checkout.session.completed",
+                1700001000,
+                {
+                    "id": "cs_resub_1",
+                    "customer": "cus_billing_a",
+                    "subscription": "sub_billing_new",
+                    "client_reference_id": "ws_a",
+                    "metadata": {"workspace_id": "ws_a", "plan": "hosted", "server_quantity": "2"},
+                },
+            )
+            status, body = post(resub_checkout)
+            record(
+                status == 200
+                and body.get("status") == "processed"
+                and billing_row(psql, "ws_a")
+                == "cus_billing_a|sub_billing_new|hosted|2|active||false|1700001000",
+                "checkout for a new subscription replaces the old binding",
+            )
+            old_deleted = event_bytes(
+                "evt_ws_a_old_deleted_1",
+                "customer.subscription.deleted",
+                1700001100,
+                {
+                    "id": "sub_billing_a",
+                    "customer": "cus_billing_a",
+                    "status": "active",
+                    "metadata": {"workspace_id": "ws_a"},
+                },
+            )
+            status, body = post(old_deleted)
+            record(
+                status == 200
+                and body.get("status") == "ignored"
+                and billing_row(psql, "ws_a")
+                == "cus_billing_a|sub_billing_new|hosted|2|active||false|1700001000"
+                and scalar(
+                    psql,
+                    "SELECT count(*) FROM stripe_webhook_event "
+                    "WHERE event_id = 'evt_ws_a_old_deleted_1';",
+                ) == "1",
+                "deletion of the superseded subscription is recorded but ignored",
+            )
+            old_invoice = event_bytes(
+                "evt_ws_a_old_invoice_1",
+                "invoice.paid",
+                1700001200,
+                {
+                    "id": "in_old_1",
+                    "customer": "cus_billing_a",
+                    "subscription": "sub_billing_a",
+                    "lines": {"data": [{"period": {"end": 1800001200}}]},
+                    "metadata": {"workspace_id": "ws_a"},
+                },
+            )
+            status, body = post(old_invoice)
+            record(
+                status == 200
+                and body.get("status") == "ignored"
+                and billing_row(psql, "ws_a")
+                == "cus_billing_a|sub_billing_new|hosted|2|active||false|1700001000",
+                "invoice.paid for the superseded subscription is ignored",
+            )
+
+            # Regression 2: canceled is terminal for the same subscription id.
+            new_deleted = event_bytes(
+                "evt_ws_a_new_deleted_1",
+                "customer.subscription.deleted",
+                1700001300,
+                {
+                    "id": "sub_billing_new",
+                    "customer": "cus_billing_a",
+                    "status": "active",
+                    "metadata": {"workspace_id": "ws_a"},
+                },
+            )
+            status, body = post(new_deleted)
+            record(
+                status == 200
+                and body.get("status") == "processed"
+                and billing_row(psql, "ws_a")
+                == "cus_billing_a|sub_billing_new|hosted|2|canceled||false|1700001300",
+                "current subscription deletion sets canceled",
+            )
+            canceled_invoice = event_bytes(
+                "evt_ws_a_new_invoice_after_cancel_1",
+                "invoice.paid",
+                1700001400,
+                {
+                    "id": "in_after_cancel_1",
+                    "customer": "cus_billing_a",
+                    "subscription": "sub_billing_new",
+                    "lines": {"data": [{"period": {"end": 1800001400}}]},
+                    "metadata": {"workspace_id": "ws_a"},
+                },
+            )
+            status, body = post(canceled_invoice)
+            record(
+                status == 200
+                and body.get("status") == "ignored"
+                and billing_row(psql, "ws_a")
+                == "cus_billing_a|sub_billing_new|hosted|2|canceled||false|1700001300",
+                "invoice.paid cannot reactivate a canceled subscription id",
+            )
+
+            # Regression 3: Stripe API 2025-03-31.basil nested shapes and equal-second tie rule.
+            ws_c_checkout = event_bytes(
+                "evt_ws_c_checkout_1",
+                "checkout.session.completed",
+                1700002000,
+                {
+                    "id": "cs_c_1",
+                    "customer": "cus_c",
+                    "subscription": "sub_c_1",
+                    "client_reference_id": "ws_c",
+                    "metadata": {"workspace_id": "ws_c", "plan": "hosted", "server_quantity": "1"},
+                },
+            )
+            status, body = post(ws_c_checkout)
+            nested_sub = event_bytes(
+                "evt_ws_c_nested_sub_1",
+                "customer.subscription.updated",
+                1700002100,
+                {
+                    "id": "sub_c_1",
+                    "customer": "cus_c",
+                    "status": "active",
+                    "items": {"data": [
+                        {"quantity": 3, "current_period_end": 1800002100},
+                    ]},
+                    "metadata": {"workspace_id": "ws_c", "plan": "hosted"},
+                },
+            )
+            status_sub, body_sub = post(nested_sub)
+            record(
+                status == 200
+                and status_sub == 200
+                and body_sub.get("status") == "processed"
+                and billing_row(psql, "ws_c")
+                == "cus_c|sub_c_1|hosted|3|active|1800002100|false|1700002100",
+                "nested items current_period_end and quantity are read for subscriptions",
+            )
+            nested_invoice = event_bytes(
+                "evt_ws_c_nested_invoice_1",
+                "invoice.paid",
+                1700002200,
+                {
+                    "id": "in_c_1",
+                    "customer": "cus_c",
+                    "parent": {"subscription_details": {
+                        "subscription": "sub_c_1",
+                        "metadata": {"workspace_id": "ws_c", "plan": "hosted"},
+                    }},
+                    "lines": {"data": [{"period": {"end": 1800002200}}]},
+                },
+            )
+            status, body = post(nested_invoice)
+            record(
+                status == 200
+                and body.get("status") == "processed"
+                and billing_row(psql, "ws_c")
+                == "cus_c|sub_c_1|hosted|3|active|1800002200|false|1700002200",
+                "nested parent.subscription_details.subscription is read for invoices",
+            )
+            tie_incomplete = event_bytes(
+                "evt_ws_c_tie_incomplete_1",
+                "customer.subscription.created",
+                1700002200,
+                {
+                    "id": "sub_c_1",
+                    "customer": "cus_c",
+                    "status": "incomplete",
+                    "items": {"data": [{"quantity": 3}]},
+                    "metadata": {"workspace_id": "ws_c", "plan": "hosted"},
+                },
+            )
+            status, body = post(tie_incomplete)
+            record(
+                status == 200
+                and body.get("status") == "ignored"
+                and billing_row(psql, "ws_c")
+                == "cus_c|sub_c_1|hosted|3|active|1800002200|false|1700002200",
+                "equal-second incomplete subscription.created cannot downgrade active state",
             )
 
             # Stop main service and verify metadata-only logs.

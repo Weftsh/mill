@@ -1,0 +1,977 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.ledger_store_it
+
+// Local Postgres integration driver for the budget/usage store slice. The Python wrapper
+// scripts/testing/postgres_budget_usage.py creates a disposable schema, applies migrations,
+// seeds fixtures, runs this binary and orchestrates separate-process concurrency scenarios. This
+// binary is never started by `blood test` or the normal server binary; it uses the test-only
+// unaudited crypto/plaintext TLS layers for local Postgres only, matching the existing store
+// integration driver.
+
+@derive(Eq, Show)
+struct Report {
+    pub passed: u64,
+    pub failed: u64,
+}
+
+priv fn check(mut report: Report, ok: bool, name: str) needs { std.sys.Stdio } {
+    if ok {
+        report.passed += 1u64
+        std.sys.Stdio.eprintln("PASS ${name}")
+    } else {
+        report.failed += 1u64
+        std.sys.Stdio.eprintln("FAIL ${name}")
+    }
+}
+
+priv fn cell_text(cell: Option<Vec<u8>>) -> str {
+    match cell {
+        Option.Some { value } => {
+            let parsed: Option<str> = try {
+                Option.Some { value: std.bytes.to_str(value.view_of())? }
+            } catch {
+                std.Malformed { .. } => Option.None,
+            }
+            parsed ?? ""
+        }
+        Option.None => "",
+    }
+}
+
+priv fn scalar_text(mut conn: pg.Conn, sql: str, params: [pg.Param]) -> str needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    let res: pg.QueryResult = conn.query(sql, params, 0u64, pg.PrepareMode.None)?
+    if res.rows.len() == 0u64 { return "" }
+    cell_text(res.rows[0u64][0u64].clone())
+}
+
+priv fn scalar_int(mut conn: pg.Conn, sql: str, params: [pg.Param]) -> i64 needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    let text: str = scalar_text(mut conn, sql, params)?
+    if text.is_empty() { return 0i64 }
+    try {
+        std.num.parse_i64(text)?
+    } catch {
+        std.Malformed { .. } => -1i64,
+        std.Overflow { .. } => -1i64,
+    }
+}
+
+priv fn count_where(
+    mut conn: pg.Conn,
+    table: str,
+    where_sql: str,
+    params: [pg.Param],
+) -> i64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    // Table/where fragments are compile-time constants supplied only by this test driver.
+    scalar_int(mut conn, "SELECT count(*) FROM ${table} WHERE ${where_sql}", params)?
+}
+
+priv fn wait_stdin() -> bool needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    let res: Result<u64, std.sys.IoError> = try std.sys.Stdio.read_in(mut buf)
+    match res {
+        Result.Ok { .. } => true,
+        Result.Err { .. } => false,
+    }
+}
+
+priv fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        Option.Some { value: text } => {
+            let parsed: Option<u64> = try {
+                Option.Some { value: std.num.parse_u64(text)? }
+            } catch {
+                std.Malformed { .. } => Option.None,
+                std.Overflow { .. } => Option.None,
+            }
+            parsed ?? fallback
+        }
+        Option.None => fallback,
+    }
+}
+
+priv fn price_v1() -> mill.ledger_store.UsagePrice {
+    mill.ledger_store.UsagePrice {
+        model: "model-a",
+        version: "price-v1",
+        effective_from: 0u64,
+        effective_until: Option.Some { value: 100u64 },
+        input_rate: 1_000_000u64,
+        cached_rate: 100_000u64,
+        output_rate: 2_000_000u64,
+    }
+}
+
+priv fn price_v2() -> mill.ledger_store.UsagePrice {
+    mill.ledger_store.UsagePrice {
+        model: "model-a",
+        version: "price-v2",
+        effective_from: 0u64,
+        effective_until: Option.None,
+        input_rate: 4_000_000u64,
+        cached_rate: 200_000u64,
+        output_rate: 8_000_000u64,
+    }
+}
+
+priv fn usage_rec(
+    run_id: str,
+    attempt: u64,
+    model: str,
+    ws: str,
+    proj: str,
+    repo: str,
+    stage: str,
+    seq: u64,
+    input: u64,
+    cached: u64,
+    output: u64,
+    estimated: bool,
+    use_v2: bool,
+    at_secs: u64,
+) -> mill.ledger_store.UsageRecordRequest {
+    let price: mill.ledger_store.UsagePrice = if use_v2 { price_v2() } else { price_v1() }
+    price.model = model.clone()
+    mill.ledger_store.UsageRecordRequest {
+        run_id: run_id.clone(),
+        attempt: attempt,
+        model: model.clone(),
+        context: mill.ledger_store.UsageRunContext {
+            workspace_id: ws.clone(),
+            project_id: proj.clone(),
+            repo_id: repo.clone(),
+            stage: stage.clone(),
+        },
+        report: mill.ledger_store.UsageReport {
+            seq: seq,
+            input_tokens: input,
+            cached_tokens: cached,
+            output_tokens: output,
+            billing: mill.ledger_store.BillingKind.Api,
+            estimated: estimated,
+        },
+        price: price,
+        at_secs: at_secs,
+    }
+}
+
+priv fn usage_close(
+    run_id: str,
+    attempt: u64,
+    model: str,
+    ws: str,
+    proj: str,
+    repo: str,
+    stage: str,
+    reserved: u64,
+    price_version: str,
+    at_secs: u64,
+) -> mill.ledger_store.UsageCloseRequest {
+    mill.ledger_store.UsageCloseRequest {
+        run_id: run_id.clone(),
+        attempt: attempt,
+        model: model.clone(),
+        context: mill.ledger_store.UsageRunContext {
+            workspace_id: ws.clone(),
+            project_id: proj.clone(),
+            repo_id: repo.clone(),
+            stage: stage.clone(),
+        },
+        reserved_micro_usd: reserved,
+        billing: mill.ledger_store.BillingKind.Unknown,
+        price_version: price_version.clone(),
+        at_secs: at_secs,
+    }
+}
+
+priv fn reserve_req(
+    ws: str,
+    proj: str,
+    amount: u64,
+    job_id: Option<str>,
+    max_tokens: Option<u64>,
+    max_time: Option<u64>,
+) -> mill.ledger_store.BudgetReserveRequest {
+    mill.ledger_store.BudgetReserveRequest {
+        workspace_id: ws.clone(),
+        project_id: proj.clone(),
+        job_id: job_id.clone(),
+        max_tokens: max_tokens,
+        max_time_secs: max_time,
+        amount_micro_usd: amount,
+    }
+}
+
+priv fn charge_req(ws: str, proj: str, id: i64, cost: u64) -> mill.ledger_store.BudgetChargeRequest {
+    mill.ledger_store.BudgetChargeRequest {
+        workspace_id: ws.clone(),
+        project_id: proj.clone(),
+        reservation_id: id,
+        cost_micro_usd: cost,
+    }
+}
+
+priv fn res_ref(ws: str, proj: str, id: i64) -> mill.ledger_store.BudgetReservationRef {
+    mill.ledger_store.BudgetReservationRef {
+        workspace_id: ws.clone(),
+        project_id: proj.clone(),
+        reservation_id: id,
+    }
+}
+
+priv fn project_reserved(mut conn: pg.Conn, ws: str, proj: str, window_name: str) -> str needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    scalar_text(
+        mut conn,
+        "SELECT reserved_micro_usd || ':' || spent_micro_usd || ':' || overrun_micro_usd || ':' || has_estimated || ':' || hard_stop || ':' || gate || ':' || soft_cap_micro_usd || ':' || hard_cap_micro_usd || ':' || period_start::text FROM budget_period WHERE workspace_id = $1 AND project_id = $2 AND window_kind = $3",
+        [pg.Param.text(ws), pg.Param.text(proj), pg.Param.text(window_name)],
+    )?
+}
+
+priv fn reservation_row(mut conn: pg.Conn, ws: str, proj: str, id: i64) -> str needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    scalar_text(
+        mut conn,
+        "SELECT amount_micro_usd || ':' || remaining_micro_usd || ':' || recorded_micro_usd || ':' || state || ':' || estimated FROM budget_reservation WHERE workspace_id = $1 AND project_id = $2 AND id = $3",
+        [pg.Param.text(ws), pg.Param.text(proj), pg.Param.text("${id}")],
+    )?
+}
+
+priv fn occupied(value: Option<mill.ledger_store.BudgetReservation>) -> bool {
+    match value {
+        Option.Some { .. } => true,
+        Option.None => false,
+    }
+}
+
+priv fn exercise_budget(mut conn: pg.Conn, mut report: Report) -> () needs {
+    std.sys.Stdio, std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    let ws: str = "ws_budget"
+    let proj_soft: str = "proj_soft"
+    let caps_tokens: Option<u64> = Option.Some { value: 100_000u64 }
+    let caps_time: Option<u64> = Option.Some { value: 600u64 }
+
+    // 1. Reserve against daily + monthly caps atomically and reject over-cap/blocked requests.
+    let before = mill.ledger_store.budget_project(mut conn, ws, proj_soft)?
+    let before_ok: bool = match before {
+        Option.Some { value: p } => mill.budget.can_dispatch(p) && p.daily.reserved == 0u64 && p.daily.spent == 0u64 && p.monthly.reserved == 0u64,
+        Option.None => false,
+    }
+    let r1 = mill.ledger_store.budget_reserve(mut conn, reserve_req(ws, proj_soft, 600u64, Option.None, caps_tokens, caps_time))?
+    let r1_id: i64 = 0i64
+    let r1_ok: bool = match r1 {
+        Option.Some { value: r } => {
+            r1_id = r.id
+            r.id > 0i64 && r.amount_micro_usd == 600u64 && r.remaining_micro_usd == 600u64
+                && r.recorded_micro_usd == 0u64 && r.open && !r.estimated
+        }
+        Option.None => false,
+    }
+    let daily_after_reserve: str = project_reserved(mut conn, ws, proj_soft, "daily")?
+    let monthly_after_reserve: str = project_reserved(mut conn, ws, proj_soft, "monthly")?
+    let period_rows = count_where(mut conn, "budget_period", "workspace_id = $1 AND project_id = $2", [
+        pg.Param.text(ws), pg.Param.text(proj_soft),
+    ])?
+    let res_after_reserve = reservation_row(mut conn, ws, proj_soft, r1_id)?
+    let tz_reserve = mill.ledger_store.budget_reserve(mut conn, reserve_req(ws, "proj_tz", 10u64, Option.None, caps_tokens, caps_time))?
+    let tz_expected_daily: str = scalar_text(mut conn, "SELECT (now() AT TIME ZONE $1)::date::text", [
+        pg.Param.text("Pacific/Kiritimati"),
+    ])?
+    let tz_expected_monthly: str = scalar_text(mut conn, "SELECT date_trunc('month', now() AT TIME ZONE $1)::date::text", [
+        pg.Param.text("Pacific/Kiritimati"),
+    ])?
+    let tz_daily: str = scalar_text(mut conn, "SELECT period_start::text FROM budget_period WHERE workspace_id = $1 AND project_id = $2 AND window_kind = 'daily'", [
+        pg.Param.text(ws), pg.Param.text("proj_tz"),
+    ])?
+    let tz_monthly: str = scalar_text(mut conn, "SELECT period_start::text FROM budget_period WHERE workspace_id = $1 AND project_id = $2 AND window_kind = 'monthly'", [
+        pg.Param.text(ws), pg.Param.text("proj_tz"),
+    ])?
+    let tz_ok: bool = occupied(tz_reserve) && tz_daily == tz_expected_daily && tz_monthly == tz_expected_monthly
+    check(
+        mut report,
+        before_ok && r1_ok && daily_after_reserve.starts_with("600:0:0:false:false:clear:1000:2000:")
+            && monthly_after_reserve.starts_with("600:0:0:false:false:clear:3000:4000:")
+            && period_rows == 2i64
+            && res_after_reserve == "600:600:0:open:false" && tz_ok,
+        "budget reserve atomically initializes periods and reserves daily+monthly",
+    )
+
+    let overcap = mill.ledger_store.budget_reserve(mut conn, reserve_req(ws, proj_soft, 1500u64, Option.None, caps_tokens, caps_time))?
+    let daily_after_over = project_reserved(mut conn, ws, proj_soft, "daily")?
+    let job_cross = mill.ledger_store.budget_reserve(mut conn, reserve_req(ws, proj_soft, 10u64, Option.Some { value: "job_cap" }, caps_tokens, caps_time))?
+    let no_backstop = mill.ledger_store.budget_reserve(mut conn, reserve_req("ws_budget", "proj_nobackstop", 100u64, Option.None, caps_tokens, caps_time))?
+    let no_token_cap = mill.ledger_store.budget_reserve(mut conn, reserve_req("ws_budget", "proj_cap", 100u64, Option.None, Option.None, caps_time))?
+    let no_time_cap = mill.ledger_store.budget_reserve(mut conn, reserve_req("ws_budget", "proj_cap", 100u64, Option.None, caps_tokens, Option.None))?
+    let zero_amount = mill.ledger_store.budget_reserve(mut conn, reserve_req(ws, proj_soft, 0u64, Option.None, caps_tokens, caps_time))?
+    let wrong_ws = mill.ledger_store.budget_reserve(mut conn, reserve_req("ws_other", proj_soft, 10u64, Option.None, caps_tokens, caps_time))?
+    check(
+        mut report,
+        !occupied(overcap) && !occupied(job_cross) && !occupied(no_backstop)
+            && !occupied(no_token_cap) && !occupied(no_time_cap) && !occupied(zero_amount)
+            && !occupied(wrong_ws)
+            && daily_after_over == daily_after_reserve,
+        "budget reserve rejects over-cap, cross-project job, missing backstop/caps, zero and wrong-tenant",
+    )
+
+    // 2. Charge usage against the reservation, trigger soft pause, close remainder exactly once.
+    let c1 = mill.ledger_store.budget_record(mut conn, charge_req(ws, proj_soft, r1_id, 300u64))?
+    let c1_ok: bool = match c1 {
+        Option.Some { value: r } => r.remaining_micro_usd == 300u64 && r.recorded_micro_usd == 300u64 && r.open,
+        Option.None => false,
+    }
+    let c2 = mill.ledger_store.budget_record(mut conn, charge_req(ws, proj_soft, r1_id, 800u64))?
+    let c2_ok: bool = match c2 {
+        Option.Some { value: r } => r.remaining_micro_usd == 0u64 && r.recorded_micro_usd == 1100u64 && r.open,
+        Option.None => false,
+    }
+    let after_charge = mill.ledger_store.budget_project(mut conn, ws, proj_soft)?
+    let paused_ok: bool = match after_charge {
+        Option.Some { value: p } => !mill.budget.can_dispatch(p) && p.daily.gate is mill.budget.SoftGate.Paused
+            && p.daily.spent == 1100u64 && p.daily.reserved == 0u64 && p.daily.overrun == 500u64
+            && p.monthly.spent == 1100u64 && p.monthly.reserved == 0u64,
+        Option.None => false,
+    }
+    let interrupt_closed: bool = mill.ledger_store.budget_should_interrupt(mut conn, res_ref(ws, proj_soft, r1_id))?
+    let closed = mill.ledger_store.budget_close(mut conn, res_ref(ws, proj_soft, r1_id))?
+    let closed_again = mill.ledger_store.budget_close(mut conn, res_ref(ws, proj_soft, r1_id))?
+    let charged_after_close = mill.ledger_store.budget_record(mut conn, charge_req(ws, proj_soft, r1_id, 5u64))?
+    check(
+        mut report,
+        c1_ok && c2_ok && paused_ok && !interrupt_closed && occupied(closed) && !occupied(closed_again)
+            && !occupied(charged_after_close)
+            && reservation_row(mut conn, ws, proj_soft, r1_id)? == "600:0:1100:closed:false",
+        "budget record charges overrun, soft-pauses, and close releases exactly once",
+    )
+    let resumed = mill.ledger_store.budget_resume(mut conn, ws, proj_soft)?
+    let resumed_ok: bool = match resumed {
+        Option.Some { value: p } => mill.budget.can_dispatch(p) && p.daily.gate is mill.budget.SoftGate.Acked,
+        Option.None => false,
+    }
+    let resumed_again = mill.ledger_store.budget_resume(mut conn, ws, proj_soft)?
+    let persisted_pause = project_reserved(mut conn, ws, proj_soft, "daily")?
+    check(
+        mut report,
+        resumed_ok && resumed_again.is_none() && persisted_pause.starts_with("0:1100:500:false:false:acked:1000:2000:"),
+        "budget resume acknowledges soft pause and persists the gate",
+    )
+
+    // 3. Hard stop interrupts an open reservation; resume cannot lift it; raising hard cap does.
+    let hard_r = mill.ledger_store.budget_reserve(mut conn, reserve_req("ws_budget", "proj_hard", 1800u64, Option.None, caps_tokens, caps_time))?
+    let hard_id: i64 = 0i64
+    let hard_r_ok: bool = match hard_r {
+        Option.Some { value: r } => {
+            hard_id = r.id
+            r.id > 0i64
+        }
+        Option.None => false,
+    }
+    let hard_charge = mill.ledger_store.budget_record(mut conn, charge_req("ws_budget", "proj_hard", hard_id, 1800u64))?
+    let hard_project = mill.ledger_store.budget_project(mut conn, "ws_budget", "proj_hard")?
+    let hard_stop_ok: bool = match hard_project {
+        Option.Some { value: p } => mill.budget.hard_stopped(p) && !mill.budget.can_dispatch(p)
+            && p.daily.hard_stop && p.daily.gate is mill.budget.SoftGate.Paused,
+        Option.None => false,
+    }
+    let should_interrupt = mill.ledger_store.budget_should_interrupt(mut conn, res_ref("ws_budget", "proj_hard", hard_id))?
+    let blocked_reserve = mill.ledger_store.budget_reserve(mut conn, reserve_req("ws_budget", "proj_hard", 100u64, Option.None, caps_tokens, caps_time))?
+    let resumed_hard = mill.ledger_store.budget_resume(mut conn, "ws_budget", "proj_hard")?
+    let resumed_cannot_dispatch: bool = match resumed_hard {
+        Option.Some { value: p } => mill.budget.hard_stopped(p) && !mill.budget.can_dispatch(p),
+        Option.None => false,
+    }
+    let raised = mill.ledger_store.budget_raise_hard(mut conn, mill.ledger_store.BudgetRaiseRequest {
+        workspace_id: "ws_budget",
+        project_id: "proj_hard",
+        window: mill.budget.Window.Daily,
+        new_hard_micro_usd: 5000u64,
+    })?
+    let raised_ok: bool = match raised {
+        Option.Some { value: p } => !mill.budget.hard_stopped(p) && mill.budget.can_dispatch(p)
+            && p.daily.hard == Option.Some { value: 5000u64 },
+        Option.None => false,
+    }
+    let raised_again = mill.ledger_store.budget_raise_hard(mut conn, mill.ledger_store.BudgetRaiseRequest {
+        workspace_id: "ws_budget",
+        project_id: "proj_hard",
+        window: mill.budget.Window.Daily,
+        new_hard_micro_usd: 5000u64,
+    })?
+    let raised_lower = mill.ledger_store.budget_raise_hard(mut conn, mill.ledger_store.BudgetRaiseRequest {
+        workspace_id: "ws_budget",
+        project_id: "proj_hard",
+        window: mill.budget.Window.Daily,
+        new_hard_micro_usd: 4000u64,
+    })?
+    let raised_row = scalar_text(mut conn, "SELECT daily_hard_micro_usd::text FROM project WHERE workspace_id = $1 AND id = $2", [
+        pg.Param.text("ws_budget"), pg.Param.text("proj_hard"),
+    ])?
+    let raised_period = project_reserved(mut conn, "ws_budget", "proj_hard", "daily")?
+    let hard_close = mill.ledger_store.budget_close(mut conn, res_ref("ws_budget", "proj_hard", hard_id))?
+    check(
+        mut report,
+        hard_r_ok && occupied(hard_charge) && hard_stop_ok && should_interrupt
+            && !occupied(blocked_reserve) && resumed_cannot_dispatch && raised_ok
+            && raised_again.is_none() && raised_lower.is_none()
+            && raised_row == "5000" && occupied(hard_close),
+        "budget hard stop interrupts, resume lifts only soft pause, raise hard cap lifts hard stop",
+    )
+    check(
+        mut report,
+        raised_period.contains(":acked:1500:5000:"),
+        "budget raise updates project and current period hard cap",
+    )
+
+    // 4. settle_estimated charges the unused remainder and marks both periods estimated.
+    let settle_r = mill.ledger_store.budget_reserve(mut conn, reserve_req("ws_budget", "proj_settle", 300u64, Option.None, caps_tokens, caps_time))?
+    let settle_id: i64 = 0i64
+    let settle_ok: bool = match settle_r {
+        Option.Some { value: r } => {
+            settle_id = r.id
+            r.id > 0i64
+        }
+        Option.None => false,
+    }
+    let settle_charge = mill.ledger_store.budget_record(mut conn, charge_req("ws_budget", "proj_settle", settle_id, 50u64))?
+    let settled = mill.ledger_store.budget_settle_estimated(mut conn, res_ref("ws_budget", "proj_settle", settle_id))?
+    let settled_ok: bool = match settled {
+        Option.Some { value: r } => r.recorded_micro_usd == 300u64 && r.remaining_micro_usd == 0u64
+            && !r.open && r.estimated,
+        Option.None => false,
+    }
+    let settled_again = mill.ledger_store.budget_settle_estimated(mut conn, res_ref("ws_budget", "proj_settle", settle_id))?
+    let closed_settled = mill.ledger_store.budget_close(mut conn, res_ref("ws_budget", "proj_settle", settle_id))?
+    let settle_daily = project_reserved(mut conn, "ws_budget", "proj_settle", "daily")?
+    let settle_monthly = project_reserved(mut conn, "ws_budget", "proj_settle", "monthly")?
+    check(
+        mut report,
+        settle_ok && occupied(settle_charge) && settled_ok && !occupied(settled_again)
+            && !occupied(closed_settled)
+            && settle_daily.starts_with("0:300:0:true:") && settle_monthly.starts_with("0:300:0:true:")
+            && reservation_row(mut conn, "ws_budget", "proj_settle", settle_id)? == "300:0:300:settled:true",
+        "budget settle_estimated charges remainder once and marks estimated periods",
+    )
+
+    // 5. Reset carries open reservations, clears spend, keeps a paused gate for owner resume.
+    let reset_r1 = mill.ledger_store.budget_reserve(mut conn, reserve_req("ws_budget", "proj_reset", 150u64, Option.None, caps_tokens, caps_time))?
+    let reset_r2 = mill.ledger_store.budget_reserve(mut conn, reserve_req("ws_budget", "proj_reset", 200u64, Option.None, caps_tokens, caps_time))?
+    let rr1: i64 = 0i64
+    let rr2: i64 = 0i64
+    let reset_ids_ok: bool = match (reset_r1, reset_r2) {
+        (Option.Some { value: a }, Option.Some { value: b }) => {
+            rr1 = a.id
+            rr2 = b.id
+            a.id > 0i64 && b.id > 0i64
+        }
+        _ => false,
+    }
+    let reset_charge1 = mill.ledger_store.budget_record(mut conn, charge_req("ws_budget", "proj_reset", rr1, 150u64))?
+    let reset_close1 = mill.ledger_store.budget_close(mut conn, res_ref("ws_budget", "proj_reset", rr1))?
+    let reset_daily_start_before: str = scalar_text(mut conn, "SELECT period_start::text FROM budget_period WHERE workspace_id = $1 AND project_id = $2 AND window_kind = 'daily'", [
+        pg.Param.text("ws_budget"), pg.Param.text("proj_reset"),
+    ])?
+    let reset_monthly_start_before: str = scalar_text(mut conn, "SELECT period_start::text FROM budget_period WHERE workspace_id = $1 AND project_id = $2 AND window_kind = 'monthly'", [
+        pg.Param.text("ws_budget"), pg.Param.text("proj_reset"),
+    ])?
+    let reset_daily = mill.ledger_store.budget_reset(mut conn, mill.ledger_store.BudgetResetRequest {
+        workspace_id: "ws_budget",
+        project_id: "proj_reset",
+        window: mill.budget.Window.Daily,
+    })?
+    let reset_daily_ok: bool = match reset_daily {
+        Option.Some { value: p } => p.daily.spent == 0u64 && p.daily.overrun == 0u64
+            && p.daily.reserved == 200u64 && !p.daily.has_estimated
+            && p.daily.gate is mill.budget.SoftGate.Paused && p.monthly.spent == 150u64,
+        Option.None => false,
+    }
+    let reset_daily_row = project_reserved(mut conn, "ws_budget", "proj_reset", "daily")?
+    let reset_daily_start_after: str = scalar_text(mut conn, "SELECT period_start::text FROM budget_period WHERE workspace_id = $1 AND project_id = $2 AND window_kind = 'daily'", [
+        pg.Param.text("ws_budget"), pg.Param.text("proj_reset"),
+    ])?
+    let reset_daily_date_moved: bool = reset_daily_start_after != reset_daily_start_before
+    let reset_record2 = mill.ledger_store.budget_record(mut conn, charge_req("ws_budget", "proj_reset", rr2, 100u64))?
+    let reset_monthly = mill.ledger_store.budget_reset(mut conn, mill.ledger_store.BudgetResetRequest {
+        workspace_id: "ws_budget",
+        project_id: "proj_reset",
+        window: mill.budget.Window.Monthly,
+    })?
+    let reset_monthly_row_before_resume = project_reserved(mut conn, "ws_budget", "proj_reset", "monthly")?
+    let reset_close2 = mill.ledger_store.budget_close(mut conn, res_ref("ws_budget", "proj_reset", rr2))?
+    let reset_resume = mill.ledger_store.budget_resume(mut conn, "ws_budget", "proj_reset")?
+    let reset_resume_ok: bool = match reset_resume {
+        Option.Some { value: p } => mill.budget.can_dispatch(p) && p.daily.reserved == 0u64
+            && p.monthly.reserved == 0u64 && p.monthly.spent == 0u64
+            && p.daily.gate is mill.budget.SoftGate.Clear,
+        Option.None => false,
+    }
+    let reset_monthly_start_after: str = scalar_text(mut conn, "SELECT period_start::text FROM budget_period WHERE workspace_id = $1 AND project_id = $2 AND window_kind = 'monthly'", [
+        pg.Param.text("ws_budget"), pg.Param.text("proj_reset"),
+    ])?
+    let reset_monthly_date_moved: bool = reset_monthly_start_after != reset_monthly_start_before
+    check(
+        mut report,
+        reset_ids_ok && occupied(reset_charge1) && occupied(reset_close1) && reset_daily_ok
+            && reset_daily_row.starts_with("200:0:0:false:false:paused:150:100000:")
+            && reset_daily_date_moved && occupied(reset_record2) && reset_monthly.is_some()
+            && reset_monthly_row_before_resume.starts_with("100:0:0:false:false:paused:200:100000:")
+            && occupied(reset_close2) && reset_resume_ok && reset_monthly_date_moved,
+        "budget reset carries reservations, clears spend, keeps soft pause until owner resume",
+    )
+
+    // 6. Over-cap rejection leaves no reservation; reserve/record transaction rollback works.
+    let over = mill.ledger_store.budget_reserve(mut conn, reserve_req("ws_budget", "proj_over", 600u64, Option.None, caps_tokens, caps_time))?
+    let over_rows = count_where(mut conn, "budget_reservation", "workspace_id = $1 AND project_id = $2", [
+        pg.Param.text("ws_budget"), pg.Param.text("proj_over"),
+    ])?
+    let over_daily = project_reserved(mut conn, "ws_budget", "proj_over", "daily")?
+    check(
+        mut report,
+        !occupied(over) && over_rows == 0i64 && over_daily.starts_with("0:0:0:false:false:clear:300:500:"),
+        "budget reserve over hard cap is rejected without mutating periods or reservations",
+    )
+
+    let rollback_req = reserve_req(ws, proj_soft, 100u64, Option.None, caps_tokens, caps_time)
+    let rollback_try: Result<u64, pg.Error> = try conn.tx<u64>(|mut c: pg.Conn| -> u64 {
+        let _ = mill.ledger_store.budget_reserve_in_tx(mut c, rollback_req.clone())?
+        fail pg.Error.Config("budget rollback probe")
+    })
+    let rollback_err: bool = rollback_try is Result.Err { .. }
+    let after_rollback_daily = project_reserved(mut conn, ws, proj_soft, "daily")?
+    let after_rollback_res = count_where(mut conn, "budget_reservation", "workspace_id = $1 AND project_id = $2 AND state = 'open'", [
+        pg.Param.text(ws), pg.Param.text(proj_soft),
+    ])?
+    let committed_req = reserve_req(ws, proj_soft, 100u64, Option.None, caps_tokens, caps_time)
+    let committed: mill.ledger_store.BudgetReservation = conn.tx<mill.ledger_store.BudgetReservation>(|mut c: pg.Conn| -> mill.ledger_store.BudgetReservation {
+        let .Some { value: r } = mill.ledger_store.budget_reserve_in_tx(mut c, committed_req.clone())? else {
+            fail pg.Error.Protocol("budget reserve commit probe rejected")
+        }
+        r
+    })?
+    let commit_daily = project_reserved(mut conn, ws, proj_soft, "daily")?
+    let commit_close = mill.ledger_store.budget_close(mut conn, res_ref(ws, proj_soft, committed.id))?
+    check(
+        mut report,
+        rollback_err && after_rollback_res == 0i64
+            && after_rollback_daily.starts_with("0:1100:")
+            && committed.id > 0i64 && commit_daily.starts_with("100:1100:500:")
+            && occupied(commit_close),
+        "budget reserve/close rollback reverts and commit persists periods + reservation",
+    )
+}
+
+priv fn exercise_usage(mut conn: pg.Conn, mut report: Report) -> () needs {
+    std.sys.Stdio, std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    let ws: str = "ws_usage"
+    let proj: str = "proj_usage"
+    let proj2: str = "proj_usage2"
+    let repo: str = "repo_usage"
+    let run1: str = "run_u1"
+    let run2: str = "run_u2"
+
+    // 1. Initial record pins price v1 and original attribution.
+    let d1 = mill.ledger_store.usage_record(mut conn, usage_rec(run1, 1u64, "model-a", ws, proj, repo, "builder", 1u64, 1000u64, 200u64, 500u64, false, false, 50u64))?
+    let row1 = mill.ledger_store.usage_row(mut conn, ws, proj, run1, 1u64, "model-a")?
+    let row1_ok: bool = match row1 {
+        Option.Some { value: r } => r.report_seq == 1u64 && r.input_tokens == 1000u64
+            && r.cached_tokens == 200u64 && r.output_tokens == 500u64 && r.cost_micro_usd == 2020u64
+            && r.billing is mill.ledger_store.BillingKind.Api
+            && r.price_table_version == "price-v1" && r.input_rate == 1_000_000u64
+            && r.cached_rate == 100_000u64 && r.output_rate == 2_000_000u64
+            && !r.estimated && r.workspace_id == ws && r.project_id == proj
+            && r.repo_id == repo && r.stage == "builder" && r.recorded_at_secs == 50u64,
+        Option.None => false,
+    }
+    check(
+        mut report,
+        d1.kind is mill.ledger_store.UsageWriteKind.Recorded && d1.cost_micro_usd == 2020u64 && row1_ok,
+        "usage record inserts row with pinned price table, rates and cost",
+    )
+
+    // 2. Exact retry is idempotent and keeps the stored price even with a new price table.
+    let dup = mill.ledger_store.usage_record(mut conn, usage_rec(run1, 1u64, "model-a", ws, proj, repo, "builder", 1u64, 1000u64, 200u64, 500u64, false, true, 60u64))?
+    let row_dup = mill.ledger_store.usage_row(mut conn, ws, proj, run1, 1u64, "model-a")?
+    let dup_ok: bool = match row_dup {
+        Option.Some { value: r } => r.price_table_version == "price-v1" && r.cost_micro_usd == 2020u64
+            && r.recorded_at_secs == 50u64 && r.report_seq == 1u64,
+        Option.None => false,
+    }
+    let rows_count = count_where(mut conn, "job_usage", "workspace_id = $1 AND run_id = $2 AND attempt = $3 AND model = $4", [
+        pg.Param.text(ws), pg.Param.text(run1), pg.Param.text("1"), pg.Param.text("model-a"),
+    ])?
+    check(
+        mut report,
+        dup.kind is mill.ledger_store.UsageWriteKind.Duplicate && dup.cost_micro_usd == 2020u64
+            && rows_count == 1i64 && dup_ok,
+        "usage duplicate retry is idempotent and does not reprice",
+    )
+
+    // 3. Higher sequence uses pinned v1 rates, not the supplied v2 table.
+    let d2 = mill.ledger_store.usage_record(mut conn, usage_rec(run1, 1u64, "model-a", ws, proj, repo, "builder", 2u64, 2000u64, 400u64, 1000u64, false, true, 70u64))?
+    let row2 = mill.ledger_store.usage_row(mut conn, ws, proj, run1, 1u64, "model-a")?
+    let d2_ok: bool = match row2 {
+        Option.Some { value: r } => r.report_seq == 2u64 && r.cost_micro_usd == 4040u64
+            && r.price_table_version == "price-v1" && r.input_rate == 1_000_000u64
+            && r.input_tokens == 2000u64 && r.recorded_at_secs == 70u64,
+        Option.None => false,
+    }
+    check(
+        mut report,
+        d2.kind is mill.ledger_store.UsageWriteKind.Recorded && d2.cost_micro_usd == 4040u64 && d2_ok,
+        "usage cumulative report uses pinned rates and replaces cumulative totals",
+    )
+
+    // 4. Stale sequences/conflicting same sequence/estimate over real are ignored.
+    let stale_low = mill.ledger_store.usage_record(mut conn, usage_rec(run1, 1u64, "model-a", ws, proj, repo, "builder", 1u64, 5u64, 0u64, 0u64, false, true, 75u64))?
+    let stale_same = mill.ledger_store.usage_record(mut conn, usage_rec(run1, 1u64, "model-a", ws, proj, repo, "builder", 2u64, 2000u64, 400u64, 999u64, false, true, 76u64))?
+    let stale_est = mill.ledger_store.usage_record(mut conn, usage_rec(run1, 1u64, "model-a", ws, proj, repo, "builder", 3u64, 3000u64, 0u64, 0u64, true, true, 77u64))?
+    let row_after_stale = mill.ledger_store.usage_row(mut conn, ws, proj, run1, 1u64, "model-a")?
+    let stale_ok: bool = match row_after_stale {
+        Option.Some { value: r } => r.report_seq == 2u64 && r.cost_micro_usd == 4040u64
+            && r.output_tokens == 1000u64 && r.price_table_version == "price-v1",
+        Option.None => false,
+    }
+    check(
+        mut report,
+        stale_low.kind is mill.ledger_store.UsageWriteKind.Stale
+            && stale_low.cost_micro_usd == 4040u64
+            && stale_same.kind is mill.ledger_store.UsageWriteKind.Stale
+            && stale_same.cost_micro_usd == 4040u64
+            && stale_est.kind is mill.ledger_store.UsageWriteKind.Stale
+            && stale_est.cost_micro_usd == 4040u64 && stale_ok,
+        "usage stale sequence, conflicting reuse and estimate-over-real are ignored",
+    )
+
+    // 5. Higher sequence with unchanged totals advances report_seq and keeps pinned price/cost.
+    let advance = mill.ledger_store.usage_record(mut conn, usage_rec(run1, 1u64, "model-a", ws, proj, repo, "builder", 3u64, 2000u64, 400u64, 1000u64, false, true, 80u64))?
+    let row3 = mill.ledger_store.usage_row(mut conn, ws, proj, run1, 1u64, "model-a")?
+    let advance_ok: bool = match row3 {
+        Option.Some { value: r } => r.report_seq == 3u64 && r.cost_micro_usd == 4040u64
+            && r.price_table_version == "price-v1" && r.recorded_at_secs == 80u64,
+        Option.None => false,
+    }
+    check(
+        mut report,
+        advance.kind is mill.ledger_store.UsageWriteKind.Duplicate && advance.cost_micro_usd == 4040u64 && advance_ok,
+        "usage newer sequence with unchanged totals advances sequence without repricing",
+    )
+
+    // 6. Placeholder estimate, idempotent close, estimate protection and real replacement.
+    let ph = mill.ledger_store.usage_close_attempt(mut conn, usage_close(run1, 2u64, "model-b", ws, proj, repo, "builder", 5000u64, "reserved-v1", 90u64))?
+    let ph_again = mill.ledger_store.usage_close_attempt(mut conn, usage_close(run1, 2u64, "model-b", ws, proj, repo, "builder", 5000u64, "reserved-v1", 91u64))?
+    let ph_row = mill.ledger_store.usage_row(mut conn, ws, proj, run1, 2u64, "model-b")?
+    let ph_ok: bool = match ph_row {
+        Option.Some { value: r } => r.report_seq == 0u64 && r.estimated && r.cost_micro_usd == 5000u64
+            && r.billing is mill.ledger_store.BillingKind.Unknown
+            && r.price_table_version == "reserved-v1" && r.input_rate == 0u64
+            && r.stage == "builder" && r.recorded_at_secs == 90u64,
+        Option.None => false,
+    }
+    let est_over_ph = mill.ledger_store.usage_record(mut conn, usage_rec(run1, 2u64, "model-b", ws, proj, repo, "builder", 1u64, 100u64, 0u64, 0u64, true, true, 95u64))?
+    let real_replace = mill.ledger_store.usage_record(mut conn, usage_rec(run1, 2u64, "model-b", ws, proj, repo, "reviewer", 1u64, 1000u64, 0u64, 500u64, false, true, 100u64))?
+    let repl_row = mill.ledger_store.usage_row(mut conn, ws, proj, run1, 2u64, "model-b")?
+    let repl_ok: bool = match repl_row {
+        Option.Some { value: r } => r.report_seq == 1u64 && !r.estimated && r.cost_micro_usd == 8000u64
+            && r.price_table_version == "price-v2" && r.input_rate == 4_000_000u64
+            && r.cached_rate == 200_000u64 && r.output_rate == 8_000_000u64
+            && r.stage == "builder" && r.repo_id == repo && r.project_id == proj
+            && r.recorded_at_secs == 100u64,
+        Option.None => false,
+    }
+    check(
+        mut report,
+        ph.kind is mill.ledger_store.UsageWriteKind.Recorded && ph.cost_micro_usd == 5000u64
+            && ph_again.kind is mill.ledger_store.UsageWriteKind.Duplicate
+            && ph_again.cost_micro_usd == 5000u64 && ph_ok
+            && est_over_ph.kind is mill.ledger_store.UsageWriteKind.Stale
+            && est_over_ph.cost_micro_usd == 5000u64
+            && real_replace.kind is mill.ledger_store.UsageWriteKind.Recorded
+            && real_replace.cost_micro_usd == 8000u64 && repl_ok,
+        "usage placeholder estimate is idempotent, protected from estimates and replaced preserving attribution",
+    )
+
+    // 7. Zero-token estimates are ignored; closing writes placeholder; multiple models per attempt.
+    let zero_est = mill.ledger_store.usage_record(mut conn, usage_rec(run2, 1u64, "model-a", ws, proj, repo, "reviewer", 1u64, 0u64, 0u64, 0u64, true, true, 110u64))?
+    let zero_absent = mill.ledger_store.usage_row(mut conn, ws, proj, run2, 1u64, "model-a")?
+    let close2 = mill.ledger_store.usage_close_attempt(mut conn, usage_close(run2, 1u64, "model-a", ws, proj, repo, "reviewer", 700u64, "reserved-v1", 111u64))?
+    let real2 = mill.ledger_store.usage_record(mut conn, usage_rec(run2, 1u64, "model-a", ws, proj, repo, "reviewer", 1u64, 1000u64, 0u64, 0u64, false, true, 120u64))?
+    let model_b = mill.ledger_store.usage_record(mut conn, usage_rec(run2, 1u64, "model-b", ws, proj, repo, "reviewer", 1u64, 1000u64, 0u64, 0u64, false, true, 121u64))?
+    let close_model_c = mill.ledger_store.usage_close_attempt(mut conn, usage_close(run2, 1u64, "model-c", ws, proj, repo, "reviewer", 700u64, "reserved-v1", 122u64))?
+    let model_c_row = mill.ledger_store.usage_row(mut conn, ws, proj, run2, 1u64, "model-c")?
+    let real2_row = mill.ledger_store.usage_row(mut conn, ws, proj, run2, 1u64, "model-a")?
+    let real2_ok: bool = match real2_row {
+        Option.Some { value: r } => r.cost_micro_usd == 4000u64 && !r.estimated && r.report_seq == 1u64
+            && r.price_table_version == "price-v2" && r.stage == "reviewer",
+        Option.None => false,
+    }
+    check(
+        mut report,
+        zero_est.kind is mill.ledger_store.UsageWriteKind.Stale && zero_est.cost_micro_usd == 0u64
+            && zero_absent.is_none()
+            && close2.kind is mill.ledger_store.UsageWriteKind.Recorded && close2.cost_micro_usd == 700u64
+            && real2.kind is mill.ledger_store.UsageWriteKind.Recorded && real2.cost_micro_usd == 4000u64
+            && model_b.kind is mill.ledger_store.UsageWriteKind.Recorded && model_b_ok(mut conn, ws, proj, run2)?
+            && close_model_c.kind is mill.ledger_store.UsageWriteKind.Duplicate
+            && close_model_c.cost_micro_usd == 0u64 && model_c_row.is_none() && real2_ok,
+        "usage zero-token estimate ignored, close placeholder per attempt, multiple models attributed",
+    )
+
+    // 8. Invalid reports/prices/requests are rejected without writes.
+    let bad_seq = mill.ledger_store.usage_record(mut conn, usage_rec(run2, 2u64, "model-x", ws, proj, repo, "reviewer", 0u64, 10u64, 0u64, 0u64, false, true, 130u64))?
+    let bad_window = mill.ledger_store.usage_record(mut conn, usage_rec(run2, 2u64, "model-x", ws, proj, repo, "reviewer", 1u64, 10u64, 0u64, 0u64, false, false, 100u64))?
+    let bad_tokens = mill.ledger_store.usage_record(mut conn, usage_rec(run2, 2u64, "model-x", ws, proj, repo, "reviewer", 1u64, mill.ledger_store.MAX_TOKENS + 1u64, 0u64, 0u64, false, true, 130u64))?
+    let bad_model_req = usage_rec(run2, 2u64, "model-other", ws, proj, repo, "reviewer", 1u64, 10u64, 0u64, 0u64, false, true, 130u64)
+    bad_model_req.price.model = "model-a"
+    let bad_model = mill.ledger_store.usage_record(mut conn, bad_model_req)?
+    let bad_ctx = mill.ledger_store.usage_record(mut conn, usage_rec(run2, 2u64, "model-x", ws, proj, repo, "bad\nstage", 1u64, 10u64, 0u64, 0u64, false, true, 130u64))?
+    let bad_row = mill.ledger_store.usage_row(mut conn, ws, proj, run2, 2u64, "model-x")?
+    check(
+        mut report,
+        bad_seq.kind is mill.ledger_store.UsageWriteKind.Rejected
+            && bad_window.kind is mill.ledger_store.UsageWriteKind.Rejected
+            && bad_tokens.kind is mill.ledger_store.UsageWriteKind.Rejected
+            && bad_model.kind is mill.ledger_store.UsageWriteKind.Rejected
+            && bad_ctx.kind is mill.ledger_store.UsageWriteKind.Rejected
+            && bad_row.is_none(),
+        "usage rejects out-of-window price, invalid sequence/tokens/context without writes",
+    )
+
+    // 9. Cross-tenant/project writes fail closed and reads are workspace/project isolated.
+    let cross_tenant: Result<mill.ledger_store.UsageWriteOutcome, pg.Error> = try mill.ledger_store.usage_record(mut conn, usage_rec(run1, 1u64, "model-a", "ws_other", "proj_other", "repo_other", "builder", 4u64, 1000u64, 0u64, 0u64, false, true, 140u64))
+    let cross_project: Result<mill.ledger_store.UsageWriteOutcome, pg.Error> = try mill.ledger_store.usage_record(mut conn, usage_rec(run1, 1u64, "model-a", ws, proj2, repo, "builder", 4u64, 1000u64, 0u64, 0u64, false, true, 141u64))
+    let cross_tenant_err: bool = cross_tenant is Result.Err { .. }
+    let cross_project_err: bool = cross_project is Result.Err { .. }
+    let wrong_read = mill.ledger_store.usage_row(mut conn, "ws_other", "proj_other", run1, 1u64, "model-a")?
+    let cross_count = count_where(mut conn, "job_usage", "workspace_id = $1 AND project_id = $2 AND run_id = $3 AND attempt = $4 AND model = $5", [
+        pg.Param.text(ws), pg.Param.text(proj2), pg.Param.text(run1), pg.Param.text("1"), pg.Param.text("model-a"),
+    ])?
+    let original_intact = mill.ledger_store.usage_row(mut conn, ws, proj, run1, 1u64, "model-a")?
+    let original_ok: bool = match original_intact {
+        Option.Some { value: r } => r.report_seq == 3u64 && r.cost_micro_usd == 4040u64,
+        Option.None => false,
+    }
+    let wrong_budget = mill.ledger_store.budget_project(mut conn, "ws_other", proj)?
+    check(
+        mut report,
+        cross_tenant_err && cross_project_err && wrong_read.is_none() && cross_count == 0i64
+            && original_ok && wrong_budget.is_none(),
+        "usage writes deny cross-tenant/cross-project run ownership and reads are scoped",
+    )
+
+    // 10. Repo move changes future attribution only; historical rows keep original project/stage.
+    let _ = conn.exec("UPDATE project_repo SET project_id = $3 WHERE workspace_id = $1 AND repo_id = $2", [
+        pg.Param.text(ws), pg.Param.text(repo), pg.Param.text(proj2),
+    ], 0u64, pg.PrepareMode.None)?
+    let _ = conn.exec("INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage) VALUES ($1, $2, $3, $4, $5, 'issue', $6, $7)", [
+        pg.Param.text("run_u_moved"), pg.Param.text(ws), pg.Param.text(proj2), pg.Param.text(repo),
+        pg.Param.text("Weftsh/usage:issue:4:builder:moved"), pg.Param.text("4"), pg.Param.text("builder"),
+    ], 0u64, pg.PrepareMode.None)?
+    let old_after_move = mill.ledger_store.usage_record(mut conn, usage_rec(run1, 1u64, "model-a", ws, proj, repo, "builder", 4u64, 4000u64, 0u64, 0u64, false, true, 150u64))?
+    let old_row = mill.ledger_store.usage_row(mut conn, ws, proj, run1, 1u64, "model-a")?
+    let old_ok: bool = match old_row {
+        Option.Some { value: r } => r.report_seq == 4u64 && r.cost_micro_usd == 4000u64
+            && r.project_id == proj && r.stage == "builder" && r.price_table_version == "price-v1",
+        Option.None => false,
+    }
+    let new_row_out = mill.ledger_store.usage_record(mut conn, usage_rec("run_u_moved", 1u64, "model-a", ws, proj2, repo, "builder", 1u64, 1000u64, 0u64, 0u64, false, true, 151u64))?
+    let new_row = mill.ledger_store.usage_row(mut conn, ws, proj2, "run_u_moved", 1u64, "model-a")?
+    let new_ok: bool = match new_row {
+        Option.Some { value: r } => r.cost_micro_usd == 4000u64 && r.project_id == proj2,
+        Option.None => false,
+    }
+    let old_still_old = mill.ledger_store.usage_row(mut conn, ws, proj, run1, 1u64, "model-a")?
+    let old_still_ok: bool = match old_still_old {
+        Option.Some { value: r } => r.project_id == proj && r.stage == "builder",
+        Option.None => false,
+    }
+    let replacement_after_move = mill.ledger_store.usage_record(mut conn, usage_rec(run1, 2u64, "model-b", ws, proj, repo, "builder", 2u64, 1000u64, 0u64, 0u64, false, true, 152u64))?
+    let replacement_row = mill.ledger_store.usage_row(mut conn, ws, proj, run1, 2u64, "model-b")?
+    let replacement_ok: bool = match replacement_row {
+        Option.Some { value: r } => r.report_seq == 2u64 && r.project_id == proj && r.stage == "builder",
+        Option.None => false,
+    }
+    let cross_after_move: Result<mill.ledger_store.UsageWriteOutcome, pg.Error> = try mill.ledger_store.usage_record(mut conn, usage_rec(run1, 2u64, "model-b", ws, proj2, repo, "builder", 3u64, 1000u64, 0u64, 0u64, false, true, 153u64))
+    check(
+        mut report,
+        old_after_move.kind is mill.ledger_store.UsageWriteKind.Recorded && old_ok
+            && new_row_out.kind is mill.ledger_store.UsageWriteKind.Recorded && new_ok
+            && old_still_ok
+            && replacement_after_move.kind is mill.ledger_store.UsageWriteKind.Recorded && replacement_ok
+            && (cross_after_move is Result.Err { .. }),
+        "repo move preserves historical usage attribution and blocks wrong-project replacement",
+    )
+
+    // 11. Usage record transaction rollback and commit.
+    let rb_req = usage_rec(run2, 3u64, "model-r", ws, proj, repo, "reviewer", 1u64, 1000u64, 0u64, 0u64, false, true, 160u64)
+    let rb_try: Result<u64, pg.Error> = try conn.tx<u64>(|mut c: pg.Conn| -> u64 {
+        let _ = mill.ledger_store.usage_record_in_tx(mut c, rb_req.clone())?
+        fail pg.Error.Config("usage rollback probe")
+    })
+    let rb_err: bool = rb_try is Result.Err { .. }
+    let rb_absent = mill.ledger_store.usage_row(mut conn, ws, proj, run2, 3u64, "model-r")?
+    let cm_req = usage_rec(run2, 4u64, "model-r", ws, proj, repo, "reviewer", 1u64, 1000u64, 0u64, 0u64, false, true, 161u64)
+    let cm_out: mill.ledger_store.UsageWriteOutcome = conn.tx<mill.ledger_store.UsageWriteOutcome>(|mut c: pg.Conn| -> mill.ledger_store.UsageWriteOutcome {
+        mill.ledger_store.usage_record_in_tx(mut c, cm_req.clone())?
+    })?
+    let cm_row = mill.ledger_store.usage_row(mut conn, ws, proj, run2, 4u64, "model-r")?
+    let cm_ok: bool = match cm_row {
+        Option.Some { value: r } => r.cost_micro_usd == 4000u64 && r.report_seq == 1u64,
+        Option.None => false,
+    }
+    check(
+        mut report,
+        rb_err && rb_absent.is_none()
+            && cm_out.kind is mill.ledger_store.UsageWriteKind.Recorded
+            && cm_out.cost_micro_usd == 4000u64 && cm_ok,
+        "usage record transaction rollback reverts and commit persists",
+    )
+}
+
+priv fn model_b_ok(mut conn: pg.Conn, ws: str, proj: str, run: str) -> bool needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    match mill.ledger_store.usage_row(mut conn, ws, proj, run, 1u64, "model-b")? {
+        Option.Some { value: r } => r.cost_micro_usd == 4000u64 && r.report_seq == 1u64,
+        Option.None => false,
+    }
+}
+
+priv fn exercise(mut conn: pg.Conn, mut report: Report) -> () needs {
+    std.sys.Stdio, std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    exercise_budget(mut conn, mut report)?
+    exercise_usage(mut conn, mut report)?
+}
+
+priv fn run_scenario(mut conn: pg.Conn, scenario: str) -> u8 needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    let caps_tokens: Option<u64> = Option.Some { value: 100_000u64 }
+    let caps_time: Option<u64> = Option.Some { value: 600u64 }
+    if scenario == "reserve_hold" {
+        let amount: u64 = env_u64("WEFT_RESERVE_AMOUNT", 600u64)
+        let reserved: Option<mill.ledger_store.BudgetReservation> = conn.tx<Option<mill.ledger_store.BudgetReservation>>(|mut c: pg.Conn| -> Option<mill.ledger_store.BudgetReservation> {
+            let out = mill.ledger_store.budget_reserve_in_tx(
+                mut c,
+                reserve_req("ws_budget", "proj_cap", amount, Option.None, caps_tokens, caps_time),
+            )?
+            let label: str = match out {
+                Option.Some { value: r } => "${r.id}",
+                Option.None => "none",
+            }
+            std.sys.Stdio.eprintln("RESERVE_HOLD_READY id=${label}")
+            let _ = wait_stdin()
+            out
+        })?
+        match reserved {
+            Option.Some { value: r } => {
+                std.sys.Stdio.eprintln("RESERVE_HOLD_COMMITTED ok=true id=${r.id} amount=${r.amount_micro_usd}")
+                0u8
+            }
+            Option.None => {
+                std.sys.Stdio.eprintln("RESERVE_HOLD_COMMITTED ok=false")
+                1u8
+            }
+        }
+    } else if scenario == "reserve_once" {
+        let amount: u64 = env_u64("WEFT_RESERVE_AMOUNT", 600u64)
+        let out = mill.ledger_store.budget_reserve(
+            mut conn,
+            reserve_req("ws_budget", "proj_cap", amount, Option.None, caps_tokens, caps_time),
+        )?
+        match out {
+            Option.Some { value: r } => {
+                std.sys.Stdio.eprintln("RESERVE_RESULT ok=true id=${r.id} amount=${r.amount_micro_usd}")
+                0u8
+            }
+            Option.None => {
+                std.sys.Stdio.eprintln("RESERVE_RESULT ok=false")
+                0u8
+            }
+        }
+    } else if scenario == "usage_hold" {
+        let out: mill.ledger_store.UsageWriteOutcome = conn.tx<mill.ledger_store.UsageWriteOutcome>(|mut c: pg.Conn| -> mill.ledger_store.UsageWriteOutcome {
+            let rec = usage_rec("run_u1", 10u64, "model-concurrent", "ws_usage", "proj_usage", "repo_usage", "builder", 1u64, 1000u64, 0u64, 0u64, false, false, 50u64)
+            let outcome = mill.ledger_store.usage_record_in_tx(mut c, rec)?
+            std.sys.Stdio.eprintln("USAGE_HOLD_READY kind=${usage_kind_name(outcome.kind)} cost=${outcome.cost_micro_usd}")
+            let _ = wait_stdin()
+            outcome
+        })?
+        std.sys.Stdio.eprintln("USAGE_HOLD_COMMITTED kind=${usage_kind_name(out.kind)} cost=${out.cost_micro_usd}")
+        0u8
+    } else if scenario == "usage_repeat" {
+        let out = mill.ledger_store.usage_record(
+            mut conn,
+            usage_rec("run_u1", 10u64, "model-concurrent", "ws_usage", "proj_usage", "repo_usage", "builder", 1u64, 1000u64, 0u64, 0u64, false, false, 50u64),
+        )?
+        std.sys.Stdio.eprintln("USAGE_REPEAT kind=${usage_kind_name(out.kind)} cost=${out.cost_micro_usd}")
+        0u8
+    } else {
+        std.sys.Stdio.eprintln("ledger_store_it: unknown scenario")
+        1u8
+    }
+}
+
+priv fn usage_kind_name(kind: mill.ledger_store.UsageWriteKind) -> str {
+    match kind {
+        mill.ledger_store.UsageWriteKind.Recorded => "Recorded",
+        mill.ledger_store.UsageWriteKind.Duplicate => "Duplicate",
+        mill.ledger_store.UsageWriteKind.Stale => "Stale",
+        mill.ledger_store.UsageWriteKind.Rejected => "Rejected",
+    }
+}
+
+priv fn run(url: str, schema: str, scenario: str) -> u8 needs {
+    std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.TlsRoots, std.sys.Env, crypto.Crypto, tls.Tls,
+} {
+    try {
+        let conn: pg.Conn = mill.store.connect(url)?
+        defer conn.close()
+        mill.store.use_schema(mut conn, schema)?
+        if scenario == "full" {
+            let report = Report { passed: 0u64, failed: 0u64 }
+            exercise(mut conn, mut report)?
+            std.sys.Stdio.eprintln("SUMMARY: ${report.passed} passed, ${report.failed} failed")
+            if report.failed == 0u64 { 0u8 } else { 1u8 }
+        } else {
+            run_scenario(mut conn, scenario)?
+        }
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("ledger_store_it: database operation failed: ${e}")
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll,
+    std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} {
+    let url: Option<str> = std.sys.Env.var("WEFT_TEST_DATABASE_URL")
+    let schema: Option<str> = std.sys.Env.var("WEFT_TEST_SCHEMA")
+    let scenario: str = std.sys.Env.var("WEFT_LEDGER_SCENARIO") ?? "full"
+    match (url, schema) {
+        (Option.Some { value: db_url }, Option.Some { value: schema_name }) => {
+            // Test-only local integration driver: audited crypto.awslc + plaintext loopback
+            // Postgres transport (tls.Disabled).
+            provide { crypto.awslc.Sys, crypto.awslc.Live, tls.Disabled } {
+                run(db_url, schema_name, scenario)
+            }
+        }
+        (Option.None, _) => {
+            std.sys.Stdio.eprintln("WEFT_TEST_DATABASE_URL is not set")
+            1u8
+        }
+        (_, Option.None) => {
+            std.sys.Stdio.eprintln("WEFT_TEST_SCHEMA is not set")
+            1u8
+        }
+    }
+}
