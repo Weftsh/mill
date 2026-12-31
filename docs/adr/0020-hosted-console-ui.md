@@ -1,0 +1,105 @@
+---
+id: ADR-0020
+status: Accepted
+date: 2026-12-30
+requirements: [PRD-7, PRD-29, PRD-37, PRD-38, PRD-39]
+invariants: [INV-META-1, INV-SEC-4]
+depends_on: [ADR-0001, ADR-0015, ADR-0016, ADR-0017, TRD-03, TRD-12]
+---
+
+# ADR-0020: Hosted console UI rendered by Blood with minimal JS action glue
+
+## Context
+
+The hosted control plane now has session-authenticated workspace APIs, metadata-only console read
+routes (`projects`, `jobs`, `servers`, `usage`, `overview`), read-only billing status and
+owner-only checkout/portal actions, and GitHub OAuth App login. Operators need a real multi-tenant
+web console UI in front of those routes. This slice must stay metadata-only (`ADR-0001`), keep all
+first-party logic in Blood (`ADR-0010`, `R-04`), avoid introducing a Node/Vite/React build chain or
+client-side rendering of metadata, and defer richer live source views (transcript, diff, log tail)
+to the future authenticated live-proxy boundary and `@opencode/ui` components.
+
+Numbering note: ADR-0018 (worker) and ADR-0019 (GitHub apps) are reserved by open branches; this
+decision uses the next free number, ADR-0020.
+
+## Decision
+
+- **Server-rendered HTML in Blood.** `src/console_web.blood` is a pure renderer with no store,
+  socket or environment access. It uses `pkg/html` directly (a direct `Dep { name: "html", source:
+  .Blood }` in `package.blood`; `package.lock` pins the same audited `v0.0.28` ref already used
+  transitively by `http`) and `html.strict` templates plus `html.Attrs`,
+  `html.Url.parse_local`, `html.Css` and `html.Js`. No `Html.raw_trusted` is applied to database or
+  API metadata; the only raw-trusted strings are fixed program-controlled CSS/JS assets. All
+  metadata passes through `display_text` (bounded scalar/byte scan, strips C0/C1 controls,
+  bidi/format/invisible scalars and invalid UTF-8 tails with an ellipsis bound) and then HTML
+  escaping in strict data/attribute contexts. No inline scripts, handlers or styles are emitted;
+  assets are served from `/assets/console.css` and `/assets/console.js`.
+- **Routes and authorization.** `src/http_service.blood` adds 13 `GET` routes (19 -> 32 total):
+  - `GET /`: signed-out GitHub sign-in page with a plain `<a href="/auth/github/login">Sign in with
+    GitHub</a>` (no consumer Claude/ChatGPT OAuth); a live session redirects `303` to `/workspaces`.
+  - `GET /workspaces`: sign-in required (`401` HTML page), lists only member workspaces
+    (`name`, `plan`, `role`, links), plus a create-workspace form whose JS posts JSON `{name}` to
+    `POST /api/workspaces` (201 -> `/w/{id}/overview`).
+  - `GET /w/{id}/overview`, `/projects`, `/jobs`, `/servers`, `/usage`, `/billing`: reuse the
+    existing session cookie lookup, workspace membership authorization (owner/admin/member for
+    reads; non-member/unknown `404` non-enumerating), and console read/billing/checkout/portal
+    store helpers and DTO validators. Jobs/usage use the same strict query parsers as the API
+    (unknown/duplicate/empty/malformed -> fixed `400` page; cross-tenant project filter -> `404`).
+    Empty query parameters are omitted from server-built links/forms and pruned by the filter-form
+    JS before native GET submission.
+  - `GET /billing`, `/billing/success`, `/billing/cancel`: fixed-copy landing pages with relative
+    links. `/billing/success` and `/billing/cancel` never read, render or log `session_id`.
+  - `GET /assets/console.css`, `/assets/console.js`: fixed trusted asset strings generated and
+    served by Blood without a session.
+- **Billing UI safety.** Members read metadata-only plan/status/quantity/period/cancel/
+  `has_subscription`; only `owner` sees **Start checkout** and **Manage billing** buttons, which
+  call the existing owner-only JSON API routes (`POST /api/workspaces/{id}/billing/checkout` and
+  `/portal`, body `{}`) with the browser's automatic same-origin `Origin`/cookie (never set by JS).
+  Admin/member see a fixed owner-only note and no action buttons. Stripe customer/subscription ids,
+  keys, card/PII, raw provider responses and secrets are never selected, rendered, logged or
+  embedded in JS.
+- **Minimal JS action glue.** The static JS asset contains only fixed click/submit/fetch glue:
+  JSON POST with `credentials: 'same-origin'`, `Content-Type: application/json` and `Accept:
+  application/json`; fixed error-code/status messages; redirect URL validation (HTTPS always,
+  loopback HTTP only when the current page is loopback, no userinfo); `location.assign`; a logout
+  POST to `/auth/logout` then `/`; workspace creation and filter-empty pruning. It never uses
+  `innerHTML`, `outerHTML`, `document.write`, `eval`, `document.cookie`, `localStorage` or
+  `console.log`, never renders metadata into JS source, and never sets `Origin`/`Cookie` headers.
+- **Response and error policy.** HTML responses send `Content-Type: text/html; charset=utf-8`,
+  `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
+  `X-Frame-Options: DENY`, and CSP `default-src 'none'; script-src 'self'; style-src 'self';
+  img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors
+  'none'`. Assets get their content type, `no-store`, `nosniff`, `no-referrer`, `DENY` and a
+  restricted CSP (CSS only styles; JS only self script). Errors are fixed HTML pages (`401` sign
+  in, `403` owner only, `404` workspace not found, `400`/`413`/`415` invalid request, `503`
+  unavailable, generic otherwise) with no raw provider/API details. Logs remain route/status only;
+  query strings, cookies, bodies, `session_id`, metadata and secrets are never logged.
+- **Scope boundaries.** Pages show only allowlisted metadata already returned by read APIs
+  (including exact integer micro-USD/token decimal strings formatted without floats/overflow and
+  `(est)` labels). No source views, prompts, transcripts, diffs, logs, email/avatar/OAuth tokens,
+  Stripe ids, card/PII, or secrets are shown or requested. Budget-state panels, updates/releases,
+  PostHog/needs-a-person, environment/profile and invite/member management UIs are omitted rather
+  than backed by invented data until their read APIs exist. `@opencode/ui` is deferred to future
+  live source views behind the authenticated worker proxy; no Node/Vite/React build chain is added
+  for metadata views.
+
+## Consequences
+
+- The hosted console is a small Blood/HTML/vanilla-JS slice with no new native or Node dependency
+  and no database migration. Metadata views inherit the existing API tenant, query and no-store
+  guarantees.
+- Verification: pure renderer tests in `src/console_web_verify.blood` (26 tests: pages/links/
+  forms, owner vs admin/member billing controls, estimated labels, large decimal/date overflow-safe
+  formatting, empty/error states, hostile metadata escaping, local URL/path safety, JS asset
+  contract/forbidden APIs, CSS, CSP/header constants, no source/card/secret content) plus
+  `src/http_service_verify.blood` route/header/asset assertions and the extended
+  `scripts/testing/postgres_console_read.py` (102 real-service checks: original 60 read-API checks
+  plus session/redirects, workspace list/create form, overview/projects/jobs/servers/usage/billing
+  auth/tenant/escaping/empty/missing-row checks, owner vs member billing buttons, `/billing/success`
+  ignoring `session_id`, asset headers/CSP, hostile metadata escaping, metadata-only logs and
+  cleanup). No new `.Proved` model is claimed; these are contract/integration tests (`INV-META-1`,
+  `INV-SEC-4`). No protected gate/workflow/checker files are changed.
+- Pending: invite/member management UI, checkout/portal multi-step polish and rate limiting,
+  logout UX polish, budget-state panels, updates/releases/PostHog/needs-a-person/environment-profile
+  views once backed by APIs, live source proxy/`@opencode/ui` source views, accessibility/i18n
+  audit and production HTTPS/edge header configuration.

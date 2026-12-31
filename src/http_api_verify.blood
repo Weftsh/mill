@@ -588,6 +588,11 @@ test "parse_config embeds auth config without breaking core config and reserves 
         "/api/me",
         "/api/workspaces",
         "/api/workspaces/ws_a",
+        "/workspaces",
+        "/w/ws_a/overview",
+        "/billing",
+        "/billing/success",
+        "/assets/console.css",
     ] {
         assert !hook_path_ok(reserved)
     }
