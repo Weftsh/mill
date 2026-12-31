@@ -58,7 +58,7 @@ REVIEWER = (
     "---\n"
     "description: Reviews pull requests\n"
     "mode: subagent\n"
-    "model: console-anthropic/claude-sonnet-5-6\n"
+    "model: opencode-go/kimi-k3.1-pro\n"
     "permissions:\n"
     "  - action: shell\n"
     '    resource: "*"\n'
@@ -713,7 +713,7 @@ class CheckRulesTests(unittest.TestCase):
 
     def test_r10_agent_model_is_pinned(self) -> None:
         for rel, expected in (
-            (".opencode/agents/reviewer.md", "console-anthropic/claude-sonnet-5-6"),
+            (".opencode/agents/reviewer.md", "opencode-go/kimi-k3.1-pro"),
             (".opencode/agents/qa.md", "opencode-go/glm-5.3"),
             (".opencode/agents/merger.md", "console-anthropic/claude-sonnet-5-6"),
         ):

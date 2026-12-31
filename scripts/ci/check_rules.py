@@ -605,7 +605,7 @@ def _permission_decision(rules: list[dict[str, str]], action: str, resource: str
 def check_agent_flow(root: Path) -> list[Violation]:
     out: list[Violation] = []
     expected_models = {
-        "reviewer": "console-anthropic/claude-sonnet-5-6",
+        "reviewer": "opencode-go/kimi-k3.1-pro",
         "qa": "opencode-go/glm-5.3",
         "merger": "console-anthropic/claude-sonnet-5-6",
     }
