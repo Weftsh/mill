@@ -15,6 +15,7 @@ pub const JOBS_PATTERN: str = "/api/workspaces/{id}/jobs"
 pub const SERVERS_PATTERN: str = "/api/workspaces/{id}/servers"
 pub const USAGE_PATTERN: str = "/api/workspaces/{id}/usage"
 pub const OVERVIEW_PATTERN: str = "/api/workspaces/{id}/overview"
+pub const BUDGETS_PATTERN: str = "/api/workspaces/{id}/budgets"
 
 pub const MAX_ID_LEN: u64 = 128u64
 pub const MAX_QUERY_BYTES: u64 = 2048u64
@@ -52,6 +53,11 @@ pub struct UsageQuery {
     pub project_id: Option<str>,
     pub from: Option<str>,
     pub to: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct BudgetsQuery {
+    pub project_id: Option<str>,
 }
 
 @derive(Eq, Show, std.Json)
@@ -166,6 +172,30 @@ pub struct UsageResponse {
     pub breakdown: Vec<UsageBreakdown>,
     pub breakdown_limit: u64,
     pub breakdown_truncated: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BudgetView {
+    pub workspace_id: str,
+    pub project_id: str,
+    pub window_kind: str,
+    pub period_start: str,
+    pub soft_cap_micro_usd: Option<str>,
+    pub hard_cap_micro_usd: Option<str>,
+    pub reserved_micro_usd: str,
+    pub spent_micro_usd: str,
+    pub overrun_micro_usd: str,
+    pub has_estimated: bool,
+    pub hard_stop: bool,
+    pub gate: str,
+    pub updated_at: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BudgetsResponse {
+    pub workspace_id: str,
+    pub project_id: Option<str>,
+    pub budgets: Vec<BudgetView>,
 }
 
 @derive(Eq, Show, std.Json)
@@ -568,6 +598,35 @@ pub fn parse_usage_page_query(raw: str) -> Result<UsageQuery, QueryReject> {
     parse_usage_query_with(raw, true)
 }
 
+fn parse_budgets_query_with(raw: str, allow_empty: bool) -> Result<BudgetsQuery, QueryReject> {
+    let pairs: Vec<(str, str)> = parse_pairs(raw, allow_empty)?
+    let project_id: Option<str> = Option.None
+    let seen_project: bool = false
+    for (key, value) in pairs {
+        if key == "project_id" {
+            if seen_project { return Result.Err { error: QueryReject.DuplicateParam } }
+            seen_project = true
+            if allow_empty && value.len() == 0u64 { continue }
+            if !id_ok(value.clone()) { return Result.Err { error: QueryReject.InvalidProjectId } }
+            project_id = Option.Some { value: value.clone() }
+        } else {
+            return Result.Err { error: QueryReject.UnknownParam }
+        }
+    }
+    Result.Ok { value: BudgetsQuery { project_id: project_id } }
+}
+
+pub fn parse_budgets_query(raw: str) -> Result<BudgetsQuery, QueryReject> {
+    parse_budgets_query_with(raw, false)
+}
+
+/// HTML budgets page parser: strict like the API except an empty `project_id` filter field is
+/// treated as absent so no-JS submissions render all workspace budgets. Unknown keys, duplicate
+/// keys (including empty duplicates) and other empty keys still fail with 400.
+pub fn parse_budgets_page_query(raw: str) -> Result<BudgetsQuery, QueryReject> {
+    parse_budgets_query_with(raw, true)
+}
+
 pub fn repo_view_ok(value: RepoView) -> bool {
     id_ok(value.id) && repo_full_name_ok(value.full_name)
         && text_ok(value.default_branch, 200u64)
@@ -727,6 +786,60 @@ pub fn usage_response_ok(value: UsageResponse) -> bool {
         prev_project = row.project_id.clone()
         prev_stage = row.stage.clone()
         prev_model = row.model.clone()
+    }
+    true
+}
+
+pub fn window_kind_ok(value: str) -> bool {
+    value == "daily" || value == "monthly"
+}
+
+pub fn budget_gate_ok(value: str) -> bool {
+    value == "clear" || value == "paused" || value == "acked"
+}
+
+pub fn optional_decimal_ok(value: Option<str>) -> bool {
+    match value {
+        Option.Some { value: text } => decimal_ok(text),
+        Option.None => true,
+    }
+}
+
+pub fn budget_view_ok(value: BudgetView) -> bool {
+    id_ok(value.workspace_id) && id_ok(value.project_id)
+        && window_kind_ok(value.window_kind) && date_ok(value.period_start)
+        && optional_decimal_ok(value.soft_cap_micro_usd)
+        && optional_decimal_ok(value.hard_cap_micro_usd)
+        && decimal_ok(value.reserved_micro_usd) && decimal_ok(value.spent_micro_usd)
+        && decimal_ok(value.overrun_micro_usd) && budget_gate_ok(value.gate)
+        && timestamp_ok(value.updated_at)
+}
+
+pub fn budgets_response_ok(value: BudgetsResponse) -> bool {
+    if !id_ok(value.workspace_id) { return false }
+    match value.project_id {
+        Option.Some { value: project_id } => if !id_ok(project_id) { return false },
+        Option.None => (),
+    }
+    let prev_project: str = ""
+    let prev_window: str = ""
+    let prev_period: str = ""
+    for i: u64 in 0u64..value.budgets.len() {
+        let row = value.budgets[i]
+        if !budget_view_ok(row) || row.workspace_id != value.workspace_id { return false }
+        match value.project_id {
+            Option.Some { value: project_id } => if row.project_id != project_id { return false },
+            Option.None => (),
+        }
+        if i > 0u64 {
+            let ordered: bool = row.project_id > prev_project
+                || (row.project_id == prev_project && (row.window_kind > prev_window
+                    || (row.window_kind == prev_window && row.period_start < prev_period)))
+            if !ordered { return false }
+        }
+        prev_project = row.project_id.clone()
+        prev_window = row.window_kind.clone()
+        prev_period = row.period_start.clone()
     }
     true
 }

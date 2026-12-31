@@ -35,23 +35,33 @@ decision uses the next free number, ADR-0020.
   U+061C, U+180E, covered bidi/format scalars (U+200B–U+200F, U+202A–U+202E, U+2060–U+206F, U+FEFF, U+FFF9–U+FFFB, U+E0000–U+E007F; not every Unicode `Cf` scalar) and invalid UTF-8
   tails with an ellipsis bound) and then HTML escaping in strict data/attribute contexts. No inline scripts, handlers or styles are emitted;
   assets are served from `/assets/console.css` and `/assets/console.js`.
-- **Routes and authorization.** `src/http_service.blood` adds 13 `GET` routes (19 -> 32 total):
+- **Routes and authorization.** `src/http_service.blood` adds `GET /w/{id}/budgets`, `GET /api/workspaces/{id}/budgets` and the other hosted UI routes (34 total; the new budgets API/page routes use ids 32-33 to keep existing ids stable):
   - `GET /`: signed-out GitHub sign-in page with a plain `<a href="/auth/github/login">Sign in with
     GitHub</a>` (no consumer Claude/ChatGPT OAuth); a live session redirects `303` to `/workspaces`.
   - `GET /workspaces`: sign-in required (`401` HTML page), lists only member workspaces
     (`name`, `plan`, `role`, links), plus a create-workspace form whose JS posts JSON `{name}` to
     `POST /api/workspaces` (201 -> `/w/{id}/overview`).
-  - `GET /w/{id}/overview`, `/projects`, `/jobs`, `/servers`, `/usage`, `/billing`: reuse the
-    existing session cookie lookup, workspace membership authorization (owner/admin/member for
-    reads; non-member/unknown `404` non-enumerating), and console read/billing/checkout/portal
-    store helpers and DTO validators. Jobs/usage reuse the API query validators
+  - `GET /w/{id}/overview`, `/projects`, `/jobs`, `/servers`, `/usage`, `/budgets`, `/billing`:
+    reuse the existing session cookie lookup, workspace membership authorization (owner/admin/member
+    for reads; non-member/unknown `404` non-enumerating), and console read/billing/checkout/portal
+    store helpers and DTO validators. Jobs/usage/budgets reuse the API query validators
     (`unknown`/`duplicate`/`malformed` -> fixed `400` page; cross-tenant project filter -> `404`).
     HTML page parsers treat empty values only for the page's allowed filter keys (jobs:
-    `project_id`, `state`, `limit`; usage: `project_id`, `from`, `to`) as absent so no-JS GET
-    submissions render defaults/all results; unknown keys and duplicate keys (including empty
-    duplicates) remain fixed `400`, and the JSON API parsers remain strict and reject every empty
-    value with `400`. Empty query parameters are omitted from server-built
+    `project_id`, `state`, `limit`; usage: `project_id`, `from`, `to`; budgets: `project_id`) as
+    absent so no-JS GET submissions render defaults/all results; unknown keys and duplicate keys
+    (including empty duplicates) remain fixed `400`, and the JSON API parsers remain strict and
+    reject every empty value with `400`. Empty query parameters are omitted from server-built
     links/forms and pruned by the filter-form JS before native GET submission.
+  - `GET /api/workspaces/{id}/budgets` and the `/budgets` page: session/member-scoped read-only
+    metadata from the current `budget_period` row per project/window; explicit allowlist
+    (`workspace_id`, `project_id`, `window_kind`, `period_start`, nullable `soft_cap_micro_usd`/
+    `hard_cap_micro_usd`, `reserved_micro_usd`, `spent_micro_usd`, `overrun_micro_usd`,
+    `has_estimated`, `hard_stop`, `gate`, `updated_at`; no JSONB, settings, credentials,
+    reservations or content). Integer micro-USD stays an exact decimal string; caps are
+    `Uncapped`/null when missing; order is project_id/window_kind `COLLATE "C"` ascending then
+    period_start descending. The page shows per-project/window daily/monthly caps, reserved/spent/
+    overrun formatting, estimated marker, gate/hard_stop labels, a strict `project_id` filter and
+    empty states.
   - `GET /billing`, `/billing/success`, `/billing/cancel`: fixed-copy landing pages with relative
     links. `/billing/success` and `/billing/cancel` never read, render or log `session_id`.
   - `GET /assets/console.css`, `/assets/console.js`: fixed trusted asset strings generated and
@@ -83,9 +93,10 @@ decision uses the next free number, ADR-0020.
 - **Scope boundaries.** Pages show only allowlisted metadata already returned by read APIs
   (including exact integer micro-USD/token decimal strings formatted without floats/overflow and
   `(est)` labels). No source views, prompts, transcripts, diffs, logs, email/avatar/OAuth tokens,
-  Stripe ids, card/PII, or secrets are shown or requested. Budget-state panels, updates/releases,
-  PostHog/needs-a-person, environment/profile and invite/member management UIs are omitted rather
-  than backed by invented data until their read APIs exist. `@opencode/ui` is deferred to future
+  Stripe ids, card/PII, or secrets are shown or requested. Budget-state panels read the current
+  `budget_period` metadata allowlist; detailed reservation lists, updates/releases,
+  PostHog/needs-a-person, environment/profile and invite/member management UIs remain omitted
+  rather than backed by invented data until their read APIs exist. `@opencode/ui` is deferred to future
   live source views behind the authenticated worker proxy; no Node/Vite/React build chain is added
   for metadata views.
 
@@ -94,24 +105,29 @@ decision uses the next free number, ADR-0020.
 - The hosted console is a small Blood/HTML/vanilla-JS slice with no new native or Node dependency
   and no database migration. Metadata views inherit the existing API tenant, query and no-store
   guarantees.
-- Verification: pure renderer tests in `src/console_web_verify.blood` (27 tests: pages/links/
-  forms, owner vs admin/member billing controls, estimated labels, large decimal/date overflow-safe
-  formatting, empty/error states, hostile metadata escaping, covered bidi/format/line-separator
-  stripping (including U+061C, U+2028/U+2029), local URL/path safety, JS asset
-  contract/message-order/forbidden APIs, CSS, CSP/header constants, no source/card/secret content)
-  plus `src/console_read_verify.blood` page-vs-API query parser tests, `src/http_service_verify.blood`
-  route/header/asset assertions and the extended `scripts/testing/postgres_console_read.py` (107
-  real-service checks: original 60 read-API checks plus 47 hosted-UI checks covering
-  session/redirects, workspace list/create form, overview/projects/jobs/servers/usage/billing
-  auth/tenant/escaping/empty/missing-row checks, no-JS empty-filter job/usage pages rendering
-  defaults while unknown/duplicate/unsupported empty filter keys stay fixed `400`, owner vs member
-  billing buttons, `/billing/success` ignoring
-  `session_id`, asset headers/CSP and billing error-mapping order, hostile metadata escaping
-  (including U+061C/U+2028/U+2029 and the covered bidi/format controls), metadata-only logs and
-  cleanup). No new
-  `.Proved` model is claimed; these are contract/integration tests (`INV-META-1`, `INV-SEC-4`). No
-  protected gate/workflow/checker files are changed.
+- Verification: pure renderer tests in `src/console_web_verify.blood` (29 tests: pages/links/
+  forms, owner vs admin/member billing controls, budget caps/uncapped/labels/filter/escaping,
+  estimated labels, large decimal/date overflow-safe formatting, empty/error states, hostile
+  metadata escaping, covered bidi/format/line-separator stripping (including U+061C,
+  U+2028/U+2029), local URL/path safety, JS asset contract/message-order/forbidden APIs, CSS,
+  CSP/header constants, no source/card/secret content) plus `src/console_read_verify.blood`
+  (8 tests including budget query/DTO validation), `src/console_read_store_verify.blood` (3 tests
+  including budget SQL allowlist/scoping/order), `src/http_service_verify.blood` route/header/asset
+  assertions (34 routes, ids 32-33) and the extended `scripts/testing/postgres_console_read.py`
+  (127 real-service checks: 70 read-API checks including budgets auth/404/strict query/allowlist/
+  exact-string/large-value/tenant/project-filter checks plus 57 hosted-UI checks covering
+  session/redirects, workspace list/create form, overview/projects/jobs/servers/usage/budgets/
+  billing auth/tenant/escaping/empty/missing-row checks, no-JS empty-filter job/usage/budgets
+  pages rendering defaults while unknown/duplicate/unsupported empty filter keys stay fixed `400`,
+  owner vs member billing buttons, `/billing/success` ignoring `session_id`, asset headers/CSP and
+  billing error-mapping order, hostile metadata escaping (including U+061C/U+2028/U+2029 and the
+  covered bidi/format controls), metadata-only logs and cleanup). No new `.Proved` model is
+  claimed; these are contract/integration tests (`INV-META-1`, `INV-SEC-4`). No new migration/index
+  and no protected gate/workflow/checker files are changed. 332 Blood tests total (295 main-module
+  including worker 5, worker_store 2, worker_gateway 3, worker_shim 6, worker_it 1, console_read 8,
+  console_read_store 3 and console_web 29; plus 27 broker and 10 console); checker 83 self-tests
+  and merge guard 56 tests are unchanged.
 - Pending: invite/member management UI, checkout/portal multi-step polish and rate limiting,
-  logout UX polish, budget-state panels, updates/releases/PostHog/needs-a-person/environment-profile
-  views once backed by APIs, live source proxy/`@opencode/ui` source views, accessibility/i18n
-  audit and production HTTPS/edge header configuration.
+  logout UX polish, budget reservation detail/updates/releases/PostHog/needs-a-person/
+  environment-profile views once backed by APIs, live source proxy/`@opencode/ui` source views,
+  accessibility/i18n audit and production HTTPS/edge header configuration.
