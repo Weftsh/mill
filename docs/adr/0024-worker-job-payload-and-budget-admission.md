@@ -9,6 +9,12 @@ depends_on: [ADR-0001, ADR-0002, ADR-0006, ADR-0009, ADR-0018, TRD-04, TRD-05, T
 
 # ADR-0024: Lease-bound worker job payload and atomic budget admission
 
+> Follow-up: `ADR-0026` bumps the wire protocol to **v3** (v1/v2 rejected) adding
+> metadata-only environment profile source/trust/approval and sorted environment-profile
+> secret names, migration `0009_environment_profile_metadata.sql`, and the worker
+> environment-profile lifecycle runner built on `src/env.blood`. The v2 payload/budget
+> decisions below remain the foundation.
+
 ## Context
 
 `ADR-0018` built the worker runtime v1 WebSocket protocol, gateway, store and shim, but the
@@ -25,7 +31,8 @@ harnesses apply all available migrations in sorted order, preserving GitHub App 
 
 ## Decision
 
-- **Protocol v2 is a breaking version bump.** `PROTOCOL_VERSION` is `2`. Parsers are strict
+- **Protocol v2 is a breaking version bump.** `PROTOCOL_VERSION` was `2` in this slice
+  (now `3` after `ADR-0026`; v1/v2 frames are rejected as `unsupported_version`). Parsers are strict
   (unknown/duplicate top-level keys rejected, bounded fields, and raw-JSON shape validation
   rejects unknown, duplicate, missing or non-string keys nested inside every `model_chain`
   entry), so additive fields to `lease_granted`
@@ -67,7 +74,7 @@ harnesses apply all available migrations in sorted order, preserving GitHub App 
   partial unique index `budget_reservation (workspace_id, project_id, job_id) WHERE
   state = 'open' AND job_id IS NOT NULL` (at most one open reservation per job). No
   transcript/diff/log/prompt/secret-value columns exist; the schema column-name guard scans
-  all 389 scanned column names (32 tables, 370 required columns, 25 schema checks).
+  all 402 scanned column names (33 tables, 383 required columns, 26 schema checks).
 - **Pure payload module:** `src/worker_job.blood` and `src/worker_job_verify.blood` (SPDX,
   4 tests) own reference grammar/sort/dedupe, stage/model-chain rules, `lease_granted` /
   `lease_none` validation and `ReservationDisposition` (`Release` on completion or unstarted
@@ -139,12 +146,12 @@ harnesses apply all available migrations in sorted order, preserving GitHub App 
 
 ## Verification
 
-`./scripts/gates.sh`: Blood `check`, `lint`, `test --frozen` 377 tests (worker 5,
-worker_job 4, worker_store 2, worker_gateway 3, worker_shim 6, worker_it 1), checker 85
+`./scripts/gates.sh`: Blood `check`, `lint`, `test --frozen` 421 tests (worker 6,
+worker_job 5, worker_store 2, worker_gateway 3, worker_shim 10, worker_it 1), checker 85
 self-tests, merge guard 116 tests; no new `.Proved` claim. Live Postgres:
-`scripts/testing/postgres_schema.py` 25 checks (32 tables, 370 required columns,
+`scripts/testing/postgres_schema.py` 26 checks (33 tables, 383 required columns,
 worker job payload chain/job/lease constraints, indices and column-name guard);
-`scripts/testing/postgres_worker.py` 133 checks (the original 100 updated for v2 metadata
+`scripts/testing/postgres_worker.py` 162 checks (the original 100 updated for v2 metadata
 fixtures plus 33 new checks covering exact lease_granted payload/keys/bounds including a
 `kms://` ref, PR head_sha schema requirement, v1 rejection close 1002, lease_none reasons,
 script empty chain vs model empty/duplicate/unknown-capability/secret-shaped chain
@@ -168,12 +175,15 @@ script changes are made.
 
 ## Pending
 
-Real sandbox/OpenCode runtime adapter, worker credential broker/secret-store value
-resolution and consumption of the expanded payload, environment profile runner,
-durable local worker state/reconnect reconciliation across restart, worker usage reporting
-and late-usage reconciliation, head-of-line scheduler starvation mitigation, the
-intake/scheduler producer for `budget_reserve_micro_usd`, caps, `job_model_chain` and
-`environment_name` (new jobs fail closed until populated), and production gateway TLS/rate
-limiting. Migrations `0001`-`0008` are contiguous on merged main; the harnesses apply sorted
-migrations dynamically and preserve both the GitHub App onboarding (`0007`) and worker job
-payload (`0008`) schema slices.
+Real sandbox/OpenCode runtime adapter; worker credential broker/secret-store value
+resolution and consumption of the expanded payload; environment profile runner pending
+items are tracked in `ADR-0026` (protocol v3 metadata and fake/local runner slice now
+exist; profile content/source fetch, real rootless runtime, GitHub fork/approval ingestion
+and shared cache persistence still pending); durable local worker state/reconnect
+reconciliation across restart; worker usage reporting and late-usage reconciliation;
+head-of-line scheduler starvation mitigation; the intake/scheduler producer for
+`budget_reserve_micro_usd`, caps, `job_model_chain` and `environment_name` (new jobs fail
+closed until populated); and production gateway TLS/rate limiting. Migrations
+`0001`-`0009` are contiguous on merged main; the harnesses apply sorted migrations
+dynamically and preserve GitHub App onboarding (`0007`), worker job payload (`0008`) and
+environment profile metadata (`0009`).

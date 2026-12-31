@@ -710,6 +710,28 @@ priv fn github_app_credentials_smoke() -> bool {
         && production_closed
 }
 
+/// Checks the pure environment runner plan boundary (empty explicit untrusted profile, no
+/// cache key) without driving a real runtime.
+priv fn env_runner_smoke() -> bool {
+    let cache = mill.env.cache_inputs("repo_smoke", "ws_smoke", "smoke", "smoke", "smoke", "x86_64", "smoke")
+    let req = mill.env_runner.PlanRequest {
+        job_id: "job_smoke", attempt: 1u64, explicit_profile: true,
+        profile: mill.env.empty_profile(), layers: Vec.new<Vec<mill.env.EnvEntry>>(),
+        available_secrets: Vec.new<str>(), injection_plan: Vec.new<str>(),
+        trusted: false, profile_source: "", cache_inputs: cache,
+    }
+    match mill.env_runner.build_plan(req) {
+        Result.Ok { value: plan } => {
+            let rt = mill.env_runner.fake_runtime_new()
+            match mill.env_runner.run_with_stage(mut rt, plan, Vec.new<mill.env.SecretValue>()) {
+                mill.env_runner.RunOutcome.Ready { info } => info.cache_key is Option.None && !info.cache_seeded,
+                _ => false,
+            }
+        }
+        Result.Err { error: _ } => false,
+    }
+}
+
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     assert budget_self_check()
     if !sample_builder_starts() {
@@ -743,6 +765,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let console_tui: str = if mill.console_tui.smoke() { "" } else { " console-tui=broken" }
     let hook: str = if job_hook_smoke() { "" } else { " job-hook=broken" }
     let env: str = if env_smoke() { "" } else { " env=broken" }
+    let env_runner: str = if env_runner_smoke() { "" } else { " env-runner=broken" }
     let broker: str = if broker_smoke() { "" } else { " broker=broken" }
     let usage: str = if usage_smoke() { "" } else { " usage=broken" }
     let posthog: str = if posthog_smoke() { "" } else { " posthog=broken" }
@@ -752,5 +775,5 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let auth: str = if auth_smoke() { "" } else { " auth=broken" }
     let manifest: str = if github_app_manifest_smoke() { "" } else { " manifest=broken" }
     let github_app_credentials: str = if github_app_credentials_smoke() { "" } else { " github-app-credentials=broken" }
-    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${console_tui}${hook}${env}${broker}${usage}${posthog}${store}${http_service}${ledger}${auth}${manifest}${github_app_credentials}\n")?
+    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${console_tui}${hook}${env}${env_runner}${broker}${usage}${posthog}${store}${http_service}${ledger}${auth}${manifest}${github_app_credentials}\n")?
 }

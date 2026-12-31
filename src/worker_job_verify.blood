@@ -76,6 +76,10 @@ priv fn sample_grant() -> mill.worker.LeaseGranted {
         environment_name: Option.Some { value: "node-22" },
         environment_profile_version: Option.Some { value: "v1" },
         environment_profile_hash: Option.Some { value: hash },
+        environment_profile_source: "default_branch",
+        environment_profile_trusted: true,
+        environment_approval_sha: Option.None,
+        environment_secret_refs: [ "secret-ref://repo/build" ].to_vec(),
         secret_refs: [
             "secret-ref://workspace/review",
             "worker:workspace/internal/vercel-ai-gateway",
@@ -279,4 +283,76 @@ test "reservation disposition releases on completion and settles only expired st
     assert reservation_disposition(false, false, true) is ReservationDisposition.Release
     assert expiry_disposition(true) is ReservationDisposition.SettleEstimated
     assert expiry_disposition(false) is ReservationDisposition.Release
+}
+
+test "lease_granted v3 environment profile source, trust, approval and secret refs are coherent" {
+    let good: mill.worker.LeaseGranted = sample_grant()
+    assert lease_granted_ok(good.clone())
+    // No profile: all profile metadata empty, trusted false, no env secret refs.
+    let no_profile: mill.worker.LeaseGranted = good.clone()
+    no_profile.environment_profile_version = Option.None
+    no_profile.environment_profile_hash = Option.None
+    no_profile.environment_profile_source = ""
+    no_profile.environment_profile_trusted = false
+    no_profile.environment_approval_sha = Option.None
+    no_profile.environment_secret_refs = Vec.new<str>()
+    assert lease_granted_ok(no_profile.clone())
+    // Missing version/hash/source/trust coherence.
+    let missing_hash: mill.worker.LeaseGranted = good.clone()
+    missing_hash.environment_profile_hash = Option.None
+    assert !lease_granted_ok(missing_hash)
+    let missing_version: mill.worker.LeaseGranted = good.clone()
+    missing_version.environment_profile_version = Option.None
+    assert !lease_granted_ok(missing_version)
+    let missing_source: mill.worker.LeaseGranted = good.clone()
+    missing_source.environment_profile_source = ""
+    assert !lease_granted_ok(missing_source)
+    let bad_source: mill.worker.LeaseGranted = good.clone()
+    bad_source.environment_profile_source = "fork"
+    assert !lease_granted_ok(bad_source)
+    // Untrusted profile must carry no approval and no env secrets.
+    let untrusted: mill.worker.LeaseGranted = good.clone()
+    untrusted.environment_profile_trusted = false
+    untrusted.environment_approval_sha = Option.Some { value: "0123456789abcdef0123456789abcdef01234567" }
+    assert !lease_granted_ok(untrusted)
+    let untrusted_refs: mill.worker.LeaseGranted = good.clone()
+    untrusted_refs.environment_profile_trusted = false
+    untrusted_refs.environment_approval_sha = Option.None
+    assert !lease_granted_ok(untrusted_refs)
+    // Default-branch trusted profile must not carry an approval SHA.
+    let db_approval: mill.worker.LeaseGranted = good.clone()
+    db_approval.environment_approval_sha = Option.Some { value: "0123456789abcdef0123456789abcdef01234567" }
+    assert !lease_granted_ok(db_approval)
+    // Trusted PR-head requires a 40-hex approval SHA and always gets empty env secret refs.
+    let pr_ok: mill.worker.LeaseGranted = good.clone()
+    pr_ok.environment_profile_source = "pr_head"
+    pr_ok.environment_profile_trusted = true
+    pr_ok.environment_approval_sha = Option.Some { value: "0123456789abcdef0123456789abcdef01234567" }
+    pr_ok.environment_secret_refs = Vec.new<str>()
+    assert lease_granted_ok(pr_ok.clone())
+    let pr_no_approval: mill.worker.LeaseGranted = pr_ok.clone()
+    pr_no_approval.environment_approval_sha = Option.None
+    assert !lease_granted_ok(pr_no_approval)
+    let pr_bad_approval: mill.worker.LeaseGranted = pr_ok.clone()
+    pr_bad_approval.environment_approval_sha = Option.Some { value: "nothex" }
+    assert !lease_granted_ok(pr_bad_approval)
+    let pr_refs: mill.worker.LeaseGranted = pr_ok.clone()
+    pr_refs.environment_secret_refs = [ "kms://weft/env" ].to_vec()
+    assert !lease_granted_ok(pr_refs)
+    // Env secret refs are sorted, deduped, validated reference names only.
+    let unsorted_env: mill.worker.LeaseGranted = good.clone()
+    unsorted_env.environment_secret_refs = [
+        "worker:z/last", "kms://weft/a" ].to_vec()
+    assert !lease_granted_ok(unsorted_env)
+    let bad_env_ref: mill.worker.LeaseGranted = good.clone()
+    bad_env_ref.environment_secret_refs = [ "worker:ghp_placeholder-token" ].to_vec()
+    assert !lease_granted_ok(bad_env_ref)
+    let dup_env_ref: mill.worker.LeaseGranted = good.clone()
+    dup_env_ref.environment_secret_refs = [
+        "kms://weft/a", "kms://weft/a" ].to_vec()
+    assert !lease_granted_ok(dup_env_ref)
+    // No-profile grant with stray approval fails closed.
+    let stray_approval: mill.worker.LeaseGranted = no_profile.clone()
+    stray_approval.environment_approval_sha = Option.Some { value: "0123456789abcdef0123456789abcdef01234567" }
+    assert !lease_granted_ok(stray_approval)
 }
