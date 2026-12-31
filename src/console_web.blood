@@ -21,6 +21,7 @@ pub const WORKSPACE_JOBS_PATTERN: str = "/w/{id}/jobs"
 pub const WORKSPACE_SERVERS_PATTERN: str = "/w/{id}/servers"
 pub const WORKSPACE_USAGE_PATTERN: str = "/w/{id}/usage"
 pub const WORKSPACE_BUDGETS_PATTERN: str = "/w/{id}/budgets"
+pub const WORKSPACE_RELEASES_PATTERN: str = "/w/{id}/releases"
 pub const WORKSPACE_BILLING_PATTERN: str = "/w/{id}/billing"
 pub const BILLING_PATH: str = "/billing"
 pub const BILLING_SUCCESS_PATH: str = "/billing/success"
@@ -50,6 +51,7 @@ pub const MSG_INVALID_REQUEST: str = "The request is not valid."
 pub const MSG_UNAVAILABLE: str = "The service is temporarily unavailable."
 pub const MSG_OWNER_BILLING_NOTE: str = "Only the workspace owner can start checkout or manage billing."
 pub const MSG_BREAKDOWN_TRUNCATED: str = "Showing the first 200 breakdown rows; totals cover all matching usage."
+pub const MSG_ROLLOUTS_TRUNCATED: str = "Showing the first 200 server rollout rows; earlier workspace rollouts may be omitted."
 
 pub fn local_url(path: str) -> html.Url {
     if !local_path_ok(path.clone()) { return html.Url.invalid() }
@@ -308,6 +310,15 @@ pub fn budgets_page_path(workspace_id: str, project_id: Option<str>) -> str {
     out
 }
 
+pub fn releases_page_path(workspace_id: str, channel: Option<str>, limit: u64) -> str {
+    let out: str = workspace_path(workspace_id, "releases")
+    push_query_option(mut out, "channel", channel)
+    if limit != mill.console_read.DEFAULT_RELEASES_LIMIT {
+        push_query_value(mut out, "limit", "${limit}")
+    }
+    out
+}
+
 priv fn anchor(label: str, path: str, class_name: str) -> html.Html {
     let clean: str = display_text(label)
     let url: html.Url = local_url(path)
@@ -371,6 +382,7 @@ fn workspace_header(workspace: mill.auth_store.WorkspaceRow, active: str) -> htm
     let servers: html.Html = anchor("Servers", workspace_path(workspace.id.clone(), "servers"), if active == "servers" { "nav-link active" } else { "nav-link" })
     let usage: html.Html = anchor("Usage", workspace_path(workspace.id.clone(), "usage"), if active == "usage" { "nav-link active" } else { "nav-link" })
     let budgets: html.Html = anchor("Budgets", workspace_path(workspace.id.clone(), "budgets"), if active == "budgets" { "nav-link active" } else { "nav-link" })
+    let releases: html.Html = anchor("Updates", workspace_path(workspace.id.clone(), "releases"), if active == "releases" { "nav-link active" } else { "nav-link" })
     let billing: html.Html = anchor("Billing", workspace_path(workspace.id.clone(), "billing"), if active == "billing" { "nav-link active" } else { "nav-link" })
     let all_link: html.Html = anchor("All workspaces", WORKSPACES_PATH, "nav-link")
     html.strict"""
@@ -379,7 +391,7 @@ fn workspace_header(workspace: mill.auth_store.WorkspaceRow, active: str) -> htm
 <p class="workspace-meta"><span class="workspace-name">$name</span> <span class="badge">Plan: $plan</span> <span class="badge">Role: $role</span></p>
 <button type="button" class="button ghost" data-action="logout">Sign out</button>
 </header>
-<nav class="workspace-nav" aria-label="Workspace">$overview $projects $jobs $servers $usage $budgets $billing $all_link</nav>
+<nav class="workspace-nav" aria-label="Workspace">$overview $projects $jobs $servers $usage $budgets $releases $billing $all_link</nav>
 """ ?? html.Html.empty()
 }
 
@@ -443,12 +455,13 @@ pub fn workspaces_page(workspaces: Vec<mill.auth_store.WorkspaceRow>) -> html.Ht
         let servers: html.Html = anchor("Servers", workspace_path(id.clone(), "servers"), "button ghost")
         let usage: html.Html = anchor("Usage", workspace_path(id.clone(), "usage"), "button ghost")
         let budgets: html.Html = anchor("Budgets", workspace_path(id.clone(), "budgets"), "button ghost")
+        let releases: html.Html = anchor("Updates", workspace_path(id.clone(), "releases"), "button ghost")
         let billing: html.Html = anchor("Billing", workspace_path(id.clone(), "billing"), "button ghost")
         let card: html.Html = (html.strict"""
 <li class="workspace-card">
 <h2>$name</h2>
 <p><span class="badge">Plan: $plan</span> <span class="badge">Role: $role</span></p>
-<p class="card-links">$overview $projects $jobs $servers $usage $budgets $billing</p>
+<p class="card-links">$overview $projects $jobs $servers $usage $budgets $releases $billing</p>
 </li>
 """) ?? html.Html.empty()
         list_buf.html(card)
@@ -975,6 +988,142 @@ $form
 $table_section
 """) ?? html.Html.empty()
     workspace_shell(workspace, "budgets", "Budgets", content)
+}
+
+pub fn releases_page(
+    workspace: mill.auth_store.WorkspaceRow,
+    query: mill.console_read.ReleasesQuery,
+    releases: mill.console_read.ReleasesResponse,
+) -> html.Html {
+    let channel_value: str = match query.channel {
+        Option.Some { value } => value.clone(),
+        Option.None => "",
+    }
+    let channel_input: html.Html = filter_input("channel", "Channel (canary or stable)", "text", channel_value)
+    let limit_value: str = "${query.limit}"
+    let limit_input: html.Html = filter_input("limit", "Limit (1-200)", "number", limit_value)
+    let action_path: str = releases_page_path(workspace.id.clone(), query.channel.clone(), query.limit)
+    let action_url: html.Url = local_url(action_path)
+    let form_attrs: html.Attrs = html.Attrs.new().url("action", action_url).set("method", "get")
+    let reset: html.Html = anchor("Reset filters", workspace_path(workspace.id.clone(), "releases"), "button ghost")
+    let form: html.Html = (html.strict"""
+<form class="filter-form" $form_attrs data-filter-form>
+$channel_input
+$limit_input
+<button type="submit" class="button">Filter</button>
+$reset
+</form>
+""") ?? html.Html.empty()
+    let rows_buf: html.Buffer = html.Buffer.new()
+    let count: u64 = releases.releases.len()
+    for i: u64 in 0u64..count {
+        let row = releases.releases[i]
+        let id: str = display_text(row.id.clone())
+        let version: str = display_text(row.version.clone())
+        let channel: str = display_text(row.channel.clone())
+        let manifest: str = display_text(row.manifest_sha256.clone())
+        let image: str = display_text(row.opencode_image.clone())
+        let worker: str = display_text(row.worker_version.clone())
+        let min_compatible: str = text_or_dash(row.min_compatible_version)
+        let published: str = text_or_dash(row.published_at)
+        let created: str = display_text(row.created_at.clone())
+        let html_row: html.Html = (html.strict"""
+<tr>
+<td><code>$version</code><br><span class="muted">release $id</span></td>
+<td><span class="badge">$channel</span></td>
+<td><code>$worker</code></td>
+<td><code>$image</code></td>
+<td>$min_compatible</td>
+<td><code>$manifest</code></td>
+<td>$published<br><span class="muted">created $created</span></td>
+</tr>
+""") ?? html.Html.empty()
+        rows_buf.html(html_row)
+    }
+    let rows: html.Html = rows_buf.finish()
+    let table_section: html.Html = if count == 0u64 {
+        match query.channel {
+            Option.Some { value: _ } => (html.strict"<p class=\"empty\">No releases match this filter.</p>") ?? html.Html.empty(),
+            Option.None => (html.strict"<p class=\"empty\">No releases yet.</p>") ?? html.Html.empty(),
+        }
+    } else {
+        (html.strict"""
+<table class="data-table releases-table">
+<thead><tr><th>Version</th><th>Channel</th><th>Worker</th><th>OpenCode image</th><th>Min compatible</th><th>Manifest SHA-256</th><th>Published</th></tr></thead>
+<tbody>$rows</tbody>
+</table>
+""") ?? html.Html.empty()
+    }
+    let summary: str = "Showing ${count} releases (limit ${releases.limit})."
+    let rollout_buf: html.Buffer = html.Buffer.new()
+    let rollout_count: u64 = releases.server_releases.len()
+    for i: u64 in 0u64..rollout_count {
+        let row = releases.server_releases[i]
+        let server_id: str = display_text(row.server_id.clone())
+        let server_name: str = display_text(row.server_name.clone())
+        let release_id: str = display_text(row.release_id.clone())
+        let release_version: str = display_text(row.release_version.clone())
+        let channel: str = display_text(row.channel.clone())
+        let delivery_mode: str = display_text(row.delivery_mode.clone())
+        let status: str = display_text(row.status.clone())
+        let current_version: str = text_or_dash(row.current_version)
+        let previous_version: str = text_or_dash(row.previous_version)
+        let offered: str = text_or_dash(row.offered_at)
+        let staged: str = text_or_dash(row.staged_at)
+        let activated: str = text_or_dash(row.activated_at)
+        let failed: str = text_or_dash(row.failed_at)
+        let error_class: str = text_or_dash(row.error_class)
+        let updated: str = display_text(row.updated_at.clone())
+        let html_row: html.Html = (html.strict"""
+<tr>
+<td>$server_name<br><span class="muted">server <code>$server_id</code></span></td>
+<td><code>$release_version</code><br><span class="muted">release $release_id</span></td>
+<td><span class="badge">$channel</span></td>
+<td>$delivery_mode</td>
+<td><span class="state">$status</span></td>
+<td>current $current_version<br><span class="muted">previous $previous_version</span></td>
+<td>offered $offered<br><span class="muted">staged $staged</span></td>
+<td>activated $activated<br><span class="muted">failed $failed · $error_class</span></td>
+<td>$updated</td>
+</tr>
+""") ?? html.Html.empty()
+        rollout_buf.html(html_row)
+    }
+    let rollout_rows: html.Html = rollout_buf.finish()
+    let rollout_section: html.Html = if rollout_count == 0u64 {
+        match query.channel {
+            Option.Some { value: _ } => (html.strict"<p class=\"empty\">No server rollouts match this channel.</p>") ?? html.Html.empty(),
+            Option.None => (html.strict"<p class=\"empty\">No server rollouts yet.</p>") ?? html.Html.empty(),
+        }
+    } else {
+        (html.strict"""
+<table class="data-table rollouts-table">
+<thead><tr><th>Server</th><th>Release</th><th>Channel</th><th>Delivery</th><th>Status</th><th>Versions</th><th>Offered / staged</th><th>Activated / failed</th><th>Updated</th></tr></thead>
+<tbody>$rollout_rows</tbody>
+</table>
+""") ?? html.Html.empty()
+    }
+    let trunc_buf: html.Buffer = html.Buffer.new()
+    if releases.server_releases_truncated {
+        let notice: html.Html = (html.strict"<p class=\"notice\" role=\"status\">$MSG_ROLLOUTS_TRUNCATED</p>") ?? html.Html.empty()
+        trunc_buf.html(notice)
+    }
+    let truncation: html.Html = trunc_buf.finish()
+    let rollout_limit: u64 = releases.server_releases_limit
+    let content: html.Html = (html.strict"""
+<section class="panel">
+$form
+</section>
+<p class="muted">$summary</p>
+$table_section
+<section class="panel">
+<h2>Server rollouts</h2>
+<p class="muted">Workspace servers only, up to $rollout_limit rows.</p>
+$truncation
+$rollout_section
+</section>
+""") ?? html.Html.empty()
+    workspace_shell(workspace, "releases", "Updates", content)
 }
 
 pub fn billing_page(

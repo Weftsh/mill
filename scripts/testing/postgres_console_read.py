@@ -71,6 +71,10 @@ UI_SERVER_NAME = "<img src=x onerror=alert(1)>"
 UI_JOB_STAGE = "<script>alert('stage')</script>"
 UI_JOB_KEY = "Weftsh/webui:issue:42:<script>alert('key')</script>:web"
 UI_JOB_MODEL = "<b>model</b>"
+UI_RELEASE_VERSION = "<script>alert('rel')</script>" + "".join(UI_CONTROL_CHARS) + "end"
+UI_RELEASE_ERROR = "<img src=x onerror=alert(9)>"
+RELEASE_CHANGELOG_MARKER = "fixture-release-changelog-marker"
+RELEASE_SIGNATURE_MARKER = "fixture-release-signature-marker"
 HTML_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
 CSS_CSP = "default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'"
 JS_CSP = "default-src 'none'; script-src 'self'; base-uri 'none'; frame-ancestors 'none'"
@@ -330,6 +334,7 @@ def main() -> int:
         MARKER_SETTINGS, MARKER_PROJECT_CREDS, MARKER_REPO_META, MARKER_SERVER_META,
         MARKER_STRIPE_CUSTOMER, MARKER_STRIPE_SUBSCRIPTION, MARKER_CHECKOUT_SESSION,
         UI_WS_NAME, UI_PROJECT_NAME, UI_BUDGET_PROJECT_ID, UI_SERVER_NAME, UI_JOB_STAGE, UI_JOB_KEY,
+        UI_RELEASE_VERSION, UI_RELEASE_ERROR, RELEASE_CHANGELOG_MARKER, RELEASE_SIGNATURE_MARKER,
     ])
 
     now_utc = datetime.now(timezone.utc)
@@ -666,6 +671,75 @@ INSERT INTO budget_period (workspace_id, project_id, window_kind, period_start,
      '2026-12-21 12:30:00+00'::timestamptz);
 """
         psql.run(budget_seed_sql)
+        release_seed_sql = f"""
+INSERT INTO release (id, version, channel, manifest_sha256, opencode_image, worker_version,
+    min_compatible_version, changelog, signature, published_at, created_at) VALUES
+    ('rel_stable_1', '2026.12.1', 'stable', '{"a" * 64}',
+     'ghcr.io/weft/opencode@sha256:relstable1', '0.0.28', '2026.11.0',
+     {sql_literal(RELEASE_CHANGELOG_MARKER + "-stable1")},
+     {sql_literal(RELEASE_SIGNATURE_MARKER + "-stable1")},
+     '2026-12-10 10:00:00+00', '2026-12-10 09:00:00+00'),
+    ('rel_stable_2', '2026.12.2', 'stable', '{"b" * 64}',
+     'ghcr.io/weft/opencode@sha256:relstable2', '0.0.28', NULL,
+     {sql_literal(RELEASE_CHANGELOG_MARKER + "-stable2")},
+     {sql_literal(RELEASE_SIGNATURE_MARKER + "-stable2")},
+     '2026-12-20 10:00:00+00', '2026-12-20 09:00:00+00'),
+    ('rel_canary_1', '2026.12.3-canary', 'canary', '{"c" * 64}',
+     'ghcr.io/weft/opencode@sha256:relcanary1', '0.0.28', '2026.12.2',
+     {sql_literal(RELEASE_CHANGELOG_MARKER + "-canary1")},
+     {sql_literal(RELEASE_SIGNATURE_MARKER + "-canary1")},
+     '2026-12-21 10:00:00+00', '2026-12-21 09:00:00+00'),
+    ('rel_canary_null', '2026.12.4-canary', 'canary', '{"d" * 64}',
+     'ghcr.io/weft/opencode@sha256:relcanarynull', '0.0.28', NULL,
+     {sql_literal(RELEASE_CHANGELOG_MARKER + "-canarynull")},
+     {sql_literal(RELEASE_SIGNATURE_MARKER + "-canarynull")},
+     NULL, '2026-12-22 09:00:00+00'),
+    ('rel_web_hostile', {sql_literal(UI_RELEASE_VERSION)}, 'stable', '{"e" * 64}',
+     'ghcr.io/weft/opencode@sha256:relweb', '0.0.28', NULL,
+     {sql_literal(RELEASE_CHANGELOG_MARKER + "-web")},
+     {sql_literal(RELEASE_SIGNATURE_MARKER + "-web")},
+     '2026-12-05 10:00:00+00', '2026-12-05 09:00:00+00');
+INSERT INTO server (id, workspace_id, name, status, channel, delivery_mode, worker_version,
+    opencode_image, current_version, previous_version, total_slots, leased_slots,
+    reserved_slots, last_heartbeat_at, metadata, created_at, updated_at) VALUES
+    ('srv_many_rel', 'ws_console_many', 'worker-many-rel', 'ready', 'stable', 'automatic',
+     '0.0.28', 'ghcr.io/weft/opencode@sha256:manyrel', '2026.12.1', NULL, 1, 0, 0,
+     NULL, '{{}}'::jsonb, '2026-12-01 00:00:00+00', '2026-12-20 12:00:00+00');
+INSERT INTO server_release (workspace_id, server_id, release_id, channel, delivery_mode,
+    status, current_version, previous_version, offered_at, staged_at, activated_at,
+    failed_at, error_class, created_at, updated_at) VALUES
+    ('ws_console_a', 'srv_a_ready', 'rel_stable_2', 'stable', 'automatic', 'active',
+     '2026.12.2', '2026.12.1', '2026-12-20 10:00:00+00', '2026-12-20 10:05:00+00',
+     '2026-12-20 10:10:00+00', NULL, NULL, '2026-12-20 10:00:00+00',
+     '2026-12-20 10:10:00+00'),
+    ('ws_console_a', 'srv_a_ready', 'rel_stable_1', 'stable', 'automatic', 'previous',
+     '2026.12.1', NULL, '2026-12-10 10:00:00+00', '2026-12-10 10:05:00+00',
+     '2026-12-10 10:10:00+00', NULL, NULL, '2026-12-10 10:00:00+00',
+     '2026-12-10 10:10:00+00'),
+    ('ws_console_a', 'srv_a_error', 'rel_canary_1', 'canary', 'approve', 'pending',
+     NULL, NULL, '2026-12-21 10:00:00+00', NULL, NULL, NULL, NULL,
+     '2026-12-21 10:00:00+00', '2026-12-21 10:00:00+00'),
+    ('ws_console_a', 'srv_a_error', 'rel_canary_1', 'canary', 'approve', 'failed',
+     NULL, NULL, '2026-12-21 11:00:00+00', NULL, NULL, '2026-12-21 11:05:00+00',
+     'healthcheck_failed', '2026-12-21 11:00:00+00', '2026-12-21 11:05:00+00'),
+    ('ws_console_b', 'srv_b_ready', 'rel_stable_1', 'stable', 'automatic', 'active',
+     '2026.12.1', NULL, '2026-12-10 10:00:00+00', '2026-12-10 10:05:00+00',
+     '2026-12-10 10:10:00+00', NULL, NULL, '2026-12-10 10:00:00+00',
+     '2026-12-10 10:10:00+00'),
+    ('ws_console_web', 'srv_web', 'rel_web_hostile', 'stable', 'automatic', 'failed',
+     NULL, NULL, '2026-12-05 10:00:00+00', NULL, NULL, '2026-12-05 10:05:00+00',
+     {sql_literal(UI_RELEASE_ERROR)}, '2026-12-05 10:00:00+00',
+     '2026-12-05 10:05:00+00');
+INSERT INTO server_release (workspace_id, server_id, release_id, channel, delivery_mode,
+    status, current_version, previous_version, offered_at, staged_at, activated_at,
+    failed_at, error_class, created_at, updated_at)
+SELECT 'ws_console_many', 'srv_many_rel', 'rel_stable_1', 'stable', 'automatic', 'previous',
+    '2026.12.1', NULL, NULL, NULL, NULL, NULL, NULL,
+    TIMESTAMPTZ '2026-12-01 00:00:00+00' + (i || ' minutes')::interval,
+    TIMESTAMPTZ '2026-12-01 00:00:00+00' + (i || ' minutes')::interval
+FROM generate_series(1, 201) AS g(i);
+"""
+        psql.run(release_seed_sql)
 
         def record(ok: bool, name: str) -> None:
             nonlocal passed, failed
@@ -701,6 +775,7 @@ INSERT INTO budget_period (workspace_id, project_id, window_kind, period_start,
             f"/api/workspaces/{ws_a}/usage",
             f"/api/workspaces/{ws_a}/overview",
             f"/api/workspaces/{ws_a}/budgets",
+            f"/api/workspaces/{ws_a}/releases",
         ]
 
         def get_json(path: str, token: str | None, expected: int = 200) -> tuple[int, dict[str, str], Any, bytes]:
@@ -751,7 +826,7 @@ INSERT INTO budget_period (workspace_id, project_id, window_kind, period_start,
 
         # Non-member/unknown workspace -> non-enumerating 404.
         nonmember_ok = True
-        for suffix in ("projects", "jobs", "servers", "usage", "overview", "budgets"):
+        for suffix in ("projects", "jobs", "servers", "usage", "overview", "budgets", "releases"):
             status, headers, body, raw = get_json(f"/api/workspaces/{ws_a}/{suffix}", token_b)
             if status != 404 or body != {"error": "not_found"} \
                     or headers.get("cache-control") != "no-store" \
@@ -800,6 +875,17 @@ INSERT INTO budget_period (workspace_id, project_id, window_kind, period_start,
             f"/api/workspaces/{ws_a}/budgets?unknown=1",
             f"/api/workspaces/{ws_a}/budgets?limit=1",
             f"/api/workspaces/{ws_a}/budgets?project_id=bad%0Aid",
+            f"/api/workspaces/{ws_a}/releases?channel=beta",
+            f"/api/workspaces/{ws_a}/releases?channel=",
+            f"/api/workspaces/{ws_a}/releases?channel=stable&channel=canary",
+            f"/api/workspaces/{ws_a}/releases?channel=bad%0Aid",
+            f"/api/workspaces/{ws_a}/releases?channel=%ff",
+            f"/api/workspaces/{ws_a}/releases?limit=0",
+            f"/api/workspaces/{ws_a}/releases?limit=201",
+            f"/api/workspaces/{ws_a}/releases?limit=abc",
+            f"/api/workspaces/{ws_a}/releases?limit=1&limit=2",
+            f"/api/workspaces/{ws_a}/releases?project_id=proj_a1",
+            f"/api/workspaces/{ws_a}/releases?unknown=1",
         ]
         bad_ok = True
         for path in bad_queries:
@@ -1393,6 +1479,238 @@ INSERT INTO budget_period (workspace_id, project_id, window_kind, period_start,
             "budgets for workspace B contain only B rows with exact strings",
         )
 
+        # Releases/updates metadata read API: global product release metadata allowlist (no
+        # changelog/signature/JSONB), workspace-scoped server rollout rows, deterministic
+        # ordering, optional channel filter and bounded limit, strict query and tenant isolation.
+        release_keys = {
+            "id", "version", "channel", "manifest_sha256", "opencode_image", "worker_version",
+            "min_compatible_version", "published_at", "created_at",
+        }
+        rollout_keys = {
+            "server_id", "server_name", "release_id", "release_version", "channel",
+            "delivery_mode", "status", "current_version", "previous_version", "offered_at",
+            "staged_at", "activated_at", "failed_at", "error_class", "created_at", "updated_at",
+        }
+        expected_releases = [
+            {
+                "id": "rel_canary_1", "version": "2026.12.3-canary", "channel": "canary",
+                "manifest_sha256": "c" * 64,
+                "opencode_image": "ghcr.io/weft/opencode@sha256:relcanary1",
+                "worker_version": "0.0.28", "min_compatible_version": "2026.12.2",
+                "published_at": "2026-12-21 10:00:00+00",
+                "created_at": "2026-12-21 09:00:00+00",
+            },
+            {
+                "id": "rel_stable_2", "version": "2026.12.2", "channel": "stable",
+                "manifest_sha256": "b" * 64,
+                "opencode_image": "ghcr.io/weft/opencode@sha256:relstable2",
+                "worker_version": "0.0.28", "min_compatible_version": None,
+                "published_at": "2026-12-20 10:00:00+00",
+                "created_at": "2026-12-20 09:00:00+00",
+            },
+            {
+                "id": "rel_stable_1", "version": "2026.12.1", "channel": "stable",
+                "manifest_sha256": "a" * 64,
+                "opencode_image": "ghcr.io/weft/opencode@sha256:relstable1",
+                "worker_version": "0.0.28", "min_compatible_version": "2026.11.0",
+                "published_at": "2026-12-10 10:00:00+00",
+                "created_at": "2026-12-10 09:00:00+00",
+            },
+            {
+                "id": "rel_web_hostile", "version": UI_RELEASE_VERSION, "channel": "stable",
+                "manifest_sha256": "e" * 64,
+                "opencode_image": "ghcr.io/weft/opencode@sha256:relweb",
+                "worker_version": "0.0.28", "min_compatible_version": None,
+                "published_at": "2026-12-05 10:00:00+00",
+                "created_at": "2026-12-05 09:00:00+00",
+            },
+            {
+                "id": "rel_canary_null", "version": "2026.12.4-canary", "channel": "canary",
+                "manifest_sha256": "d" * 64,
+                "opencode_image": "ghcr.io/weft/opencode@sha256:relcanarynull",
+                "worker_version": "0.0.28", "min_compatible_version": None,
+                "published_at": None, "created_at": "2026-12-22 09:00:00+00",
+            },
+        ]
+        expected_a_rollouts = [
+            {
+                "server_id": "srv_a_error", "server_name": "worker-b",
+                "release_id": "rel_canary_1", "release_version": "2026.12.3-canary",
+                "channel": "canary", "delivery_mode": "approve", "status": "failed",
+                "current_version": None, "previous_version": None,
+                "offered_at": "2026-12-21 11:00:00+00", "staged_at": None,
+                "activated_at": None, "failed_at": "2026-12-21 11:05:00+00",
+                "error_class": "healthcheck_failed",
+                "created_at": "2026-12-21 11:00:00+00",
+                "updated_at": "2026-12-21 11:05:00+00",
+            },
+            {
+                "server_id": "srv_a_error", "server_name": "worker-b",
+                "release_id": "rel_canary_1", "release_version": "2026.12.3-canary",
+                "channel": "canary", "delivery_mode": "approve", "status": "pending",
+                "current_version": None, "previous_version": None,
+                "offered_at": "2026-12-21 10:00:00+00", "staged_at": None,
+                "activated_at": None, "failed_at": None, "error_class": None,
+                "created_at": "2026-12-21 10:00:00+00",
+                "updated_at": "2026-12-21 10:00:00+00",
+            },
+            {
+                "server_id": "srv_a_ready", "server_name": "worker-a",
+                "release_id": "rel_stable_2", "release_version": "2026.12.2",
+                "channel": "stable", "delivery_mode": "automatic", "status": "active",
+                "current_version": "2026.12.2", "previous_version": "2026.12.1",
+                "offered_at": "2026-12-20 10:00:00+00",
+                "staged_at": "2026-12-20 10:05:00+00",
+                "activated_at": "2026-12-20 10:10:00+00",
+                "failed_at": None, "error_class": None,
+                "created_at": "2026-12-20 10:00:00+00",
+                "updated_at": "2026-12-20 10:10:00+00",
+            },
+            {
+                "server_id": "srv_a_ready", "server_name": "worker-a",
+                "release_id": "rel_stable_1", "release_version": "2026.12.1",
+                "channel": "stable", "delivery_mode": "automatic", "status": "previous",
+                "current_version": "2026.12.1", "previous_version": None,
+                "offered_at": "2026-12-10 10:00:00+00",
+                "staged_at": "2026-12-10 10:05:00+00",
+                "activated_at": "2026-12-10 10:10:00+00",
+                "failed_at": None, "error_class": None,
+                "created_at": "2026-12-10 10:00:00+00",
+                "updated_at": "2026-12-10 10:10:00+00",
+            },
+        ]
+        status, headers, body, raw = get_json(f"/api/workspaces/{ws_a}/releases", token_owner)
+        record(
+            status == 200 and headers.get("cache-control") == "no-store"
+            and headers.get("x-content-type-options") == "nosniff"
+            and isinstance(body, dict)
+            and set(body.keys()) == {
+                "workspace_id", "channel", "limit", "releases", "server_releases",
+                "server_releases_limit", "server_releases_truncated",
+            }
+            and body["workspace_id"] == ws_a and body["channel"] is None
+            and body["limit"] == 50 and body["server_releases_limit"] == 200
+            and body["server_releases_truncated"] is False
+            and body["releases"] == expected_releases
+            and body["server_releases"] == expected_a_rollouts
+            and all(set(row.keys()) == release_keys for row in body["releases"])
+            and all(set(row.keys()) == rollout_keys for row in body["server_releases"])
+            and all(row["server_id"].startswith("srv_a_") for row in body["server_releases"])
+            and assert_forbidden_keys(body)
+            and b"changelog" not in raw and b"signature" not in raw
+            and b"srv_b_ready" not in raw and b"srv_web" not in raw
+            and b"worker-c" not in raw and b"UI_WS" not in raw
+            and all(marker.encode() not in raw for marker in (
+                RELEASE_CHANGELOG_MARKER, RELEASE_SIGNATURE_MARKER,
+                MARKER_SETTINGS, MARKER_PROJECT_CREDS, MARKER_REPO_META, MARKER_SERVER_META,
+            ))
+            and psql.rows(
+                "SELECT id FROM release "
+                "ORDER BY published_at DESC NULLS LAST, created_at DESC, id COLLATE \"C\" ASC "
+                "LIMIT 50;"
+            ) == [row["id"] for row in body["releases"]],
+            "releases API returns ordered metadata-only global releases plus own-workspace rollouts without changelog/signature",
+        )
+        status, headers, body, raw = get_json(
+            f"/api/workspaces/{ws_a}/releases?channel=stable", token_member,
+        )
+        record(
+            status == 200 and headers.get("cache-control") == "no-store"
+            and isinstance(body, dict) and body.get("channel") == "stable"
+            and [row["id"] for row in body.get("releases", [])]
+                == ["rel_stable_2", "rel_stable_1", "rel_web_hostile"]
+            and all(row["channel"] == "stable" for row in body["releases"])
+            and [row["status"] for row in body.get("server_releases", [])] == ["active", "previous"]
+            and all(row["channel"] == "stable" for row in body["server_releases"])
+            and b"2026.12.3-canary" not in raw and b"rel_canary" not in raw
+            and b"changelog" not in raw and b"signature" not in raw
+            and assert_forbidden_keys(body),
+            "releases channel=stable filters release and rollout lists strictly",
+        )
+        status, headers, body, raw = get_json(
+            f"/api/workspaces/{ws_a}/releases?channel=canary&limit=1", token_admin,
+        )
+        record(
+            status == 200 and headers.get("cache-control") == "no-store"
+            and isinstance(body, dict) and body.get("channel") == "canary"
+            and body.get("limit") == 1
+            and [row["id"] for row in body.get("releases", [])] == ["rel_canary_1"]
+            and [row["status"] for row in body.get("server_releases", [])] == ["failed", "pending"]
+            and all(row["channel"] == "canary" for row in body["server_releases"])
+            and b"rel_canary_null" not in raw and b"rel_stable" not in raw
+            and assert_forbidden_keys(body),
+            "releases channel=canary&limit=1 bounds releases while keeping bounded own-workspace rollouts",
+        )
+        status, headers, body, raw = get_json(f"/api/workspaces/{ws_a}/releases?limit=2", token_owner)
+        record(
+            status == 200 and isinstance(body, dict) and body.get("limit") == 2
+            and [row["id"] for row in body.get("releases", [])] == ["rel_canary_1", "rel_stable_2"]
+            and len(body.get("server_releases", [])) == 4
+            and body.get("server_releases_truncated") is False
+            and assert_forbidden_keys(body),
+            "releases limit=2 bounds only the global release list and keeps rollout rows",
+        )
+        status, headers, body, raw = get_json(f"/api/workspaces/{ws_b}/releases", token_b)
+        record(
+            status == 200 and headers.get("cache-control") == "no-store"
+            and headers.get("x-content-type-options") == "nosniff"
+            and isinstance(body, dict) and body.get("workspace_id") == ws_b
+            and body.get("releases") == expected_releases
+            and len(body.get("server_releases", [])) == 1
+            and body["server_releases"][0]["server_id"] == "srv_b_ready"
+            and body["server_releases"][0]["server_name"] == "worker-c"
+            and body["server_releases"][0]["status"] == "active"
+            and b"srv_a_" not in raw and b"srv_web" not in raw
+            and b"worker-a" not in raw and b"healthcheck_failed" not in raw
+            and b"changelog" not in raw and b"signature" not in raw
+            and all(marker.encode() not in raw for marker in (
+                RELEASE_CHANGELOG_MARKER, RELEASE_SIGNATURE_MARKER,
+            ))
+            and assert_forbidden_keys(body),
+            "releases API for workspace B returns global metadata but only workspace B rollout rows",
+        )
+        status, headers, body, raw = get_json("/api/workspaces/ws_console_web/releases", token_web)
+        record(
+            status == 200 and isinstance(body, dict)
+            and body.get("workspace_id") == "ws_console_web"
+            and body.get("releases") == expected_releases
+            and len(body.get("server_releases", [])) == 1
+            and body["server_releases"][0]["server_id"] == "srv_web"
+            and body["server_releases"][0]["server_name"] == UI_SERVER_NAME
+            and body["server_releases"][0]["release_version"] == UI_RELEASE_VERSION
+            and body["server_releases"][0]["error_class"] == UI_RELEASE_ERROR
+            and body["server_releases"][0]["status"] == "failed"
+            and b"srv_a_" not in raw and b"srv_b_" not in raw
+            and all(marker.encode() not in raw for marker in (
+                RELEASE_CHANGELOG_MARKER, RELEASE_SIGNATURE_MARKER,
+                MARKER_SETTINGS, MARKER_PROJECT_CREDS, MARKER_REPO_META, MARKER_SERVER_META,
+            ))
+            and assert_forbidden_keys(body),
+            "releases API for hostile workspace exposes escaped-later metadata but only its own rollout",
+        )
+        status, headers, body, raw = get_json(
+            "/api/workspaces/ws_console_many/releases", token_many,
+        )
+        record(
+            status == 200 and headers.get("cache-control") == "no-store"
+            and isinstance(body, dict)
+            and len(body.get("server_releases", [])) == 200
+            and body.get("server_releases_limit") == 200
+            and body.get("server_releases_truncated") is True
+            and all(row["server_id"] == "srv_many_rel" and row["status"] == "previous"
+                    for row in body["server_releases"])
+            and assert_forbidden_keys(body),
+            "releases rollout rows are bounded to 200 with a truncation flag",
+        )
+        status, headers, body, raw = get_json(f"/api/workspaces/{ws_a}/releases", token_b)
+        record(
+            status == 404 and body == {"error": "not_found"}
+            and headers.get("cache-control") == "no-store"
+            and b"rel_stable_1" not in raw and b"2026.12.1" not in raw
+            and b"srv_a_" not in raw,
+            "releases API non-member 404 does not leak global release metadata or rollouts",
+        )
+
         # Hosted multi-tenant HTML console UI checks (ADR-0020): session/redirects,
         # workspace picker/list/create form, metadata pages, owner-only billing controls,
         # fixed landing/error pages, trusted assets/headers, escaping and metadata-only output.
@@ -1917,6 +2235,188 @@ INSERT INTO budget_period (workspace_id, project_id, window_kind, period_start,
             "budgets page renders empty state when workspace has no budget rows",
         )
 
+        # Releases/updates page: metadata table, workspace rollout summary, strict filters,
+        # escaping, empty/truncation states, no-JS behavior and auth/tenant errors.
+        status, headers, releases_html, releases_raw = get_html(
+            "/w/ws_console_a/releases", token=token_member,
+        )
+        record(
+            status == 200 and html_headers_ok(headers)
+            and '<h1 class="page-heading">Updates</h1>' in releases_html
+            and 'href="/w/ws_console_a/releases"' in releases_html
+            and '>Updates</a>' in releases_html
+            and "data-filter-form" in releases_html
+            and 'name="channel"' in releases_html and 'name="limit"' in releases_html
+            and 'action="/w/ws_console_a/releases"' in releases_html
+            and 'value="50"' in releases_html
+            and "Showing 5 releases (limit 50)." in releases_html
+            and "<code>2026.12.2</code>" in releases_html
+            and "<code>0.0.28</code>" in releases_html
+            and "<code>ghcr.io/weft/opencode@sha256:relstable2</code>" in releases_html
+            and "2026-12-20 10:00:00+00" in releases_html
+            and "<span class=\"state\">active</span>" in releases_html
+            and "<span class=\"state\">failed</span>" in releases_html
+            and "healthcheck_failed" in releases_html
+            and "current 2026.12.2" in releases_html
+            and "Workspace servers only, up to 200 rows." in releases_html
+            and "Showing the first 200 server rollout rows" not in releases_html
+            and b"srv_b_ready" not in releases_raw and b"srv_web" not in releases_raw
+            and b"changelog" not in releases_raw and b"signature" not in releases_raw
+            and all(marker.encode() not in releases_raw for marker in (
+                RELEASE_CHANGELOG_MARKER, RELEASE_SIGNATURE_MARKER,
+                MARKER_SETTINGS, MARKER_PROJECT_CREDS, MARKER_REPO_META, MARKER_SERVER_META,
+            )),
+            "GET /w/{id}/releases renders release metadata and own-workspace rollout statuses without content fields",
+        )
+        release_roles_ok = True
+        for token in (token_owner, token_admin, token_member):
+            st, hd, ht, _ = get_html("/w/ws_console_a/releases", token=token)
+            if st != 200 or not html_headers_ok(hd) or '<h1 class="page-heading">Updates</h1>' not in ht:
+                release_roles_ok = False
+        record(release_roles_ok, "releases page is readable by owner, admin and member roles")
+        status, headers, nonmember_releases, nonmember_releases_raw = get_html(
+            "/w/ws_console_a/releases", token=token_b,
+        )
+        status2, _, unknown_releases, unknown_releases_raw = get_html(
+            "/w/ws_missing/releases", token=token_owner,
+        )
+        record(
+            status == 404 and status2 == 404 and html_headers_ok(headers)
+            and nonmember_releases == unknown_releases
+            and "<h1>Workspace not found</h1>" in nonmember_releases
+            and b"rel_stable_1" not in nonmember_releases_raw
+            and b"2026.12.1" not in nonmember_releases_raw
+            and b"rel_stable_1" not in unknown_releases_raw
+            and b"srv_a_" not in nonmember_releases_raw,
+            "releases page non-member and unknown workspace return identical non-enumerating 404 HTML",
+        )
+        status, headers, unauth_releases, _ = get_html("/w/ws_console_a/releases")
+        record(
+            status == 401 and html_headers_ok(headers)
+            and "<h1>Sign in required</h1>" in unauth_releases
+            and "Please sign in to continue." in unauth_releases
+            and "2026.12.2" not in unauth_releases,
+            "releases page requires a live session (401 HTML)",
+        )
+        status, headers, stable_releases, stable_raw = get_html(
+            "/w/ws_console_a/releases?channel=stable&limit=2", token=token_owner,
+        )
+        record(
+            status == 200 and html_headers_ok(headers)
+            and 'value="stable"' in stable_releases and 'value="2"' in stable_releases
+            and 'action="/w/ws_console_a/releases?channel=stable&amp;limit=2"' in stable_releases
+            and "Showing 2 releases (limit 2)." in stable_releases
+            and "<code>2026.12.2</code>" in stable_releases
+            and "<code>2026.12.1</code>" in stable_releases
+            and "<code>2026.12.4-canary</code>" not in stable_releases
+            and "healthcheck_failed" not in stable_releases
+            and "current 2026.12.2" in stable_releases
+            and b"rel_canary_1" not in stable_raw,
+            "releases page reflects channel/limit filters in form, action and scoped rows",
+        )
+        status, headers, canary_releases, _ = get_html(
+            "/w/ws_console_a/releases?channel=canary", token=token_owner,
+        )
+        record(
+            status == 200 and html_headers_ok(headers)
+            and "<code>2026.12.3-canary</code>" in canary_releases
+            and "<code>2026.12.4-canary</code>" in canary_releases
+            and "<code>2026.12.2</code>" not in canary_releases
+            and "healthcheck_failed" in canary_releases
+            and 'action="/w/ws_console_a/releases?channel=canary"' in canary_releases
+            and "Showing 2 releases (limit 50)." in canary_releases,
+            "releases page channel=canary filters release and rollout rows",
+        )
+        status, headers, nojs_releases, _ = get_html(
+            "/w/ws_console_a/releases?channel=&limit=", token=token_member,
+        )
+        record(
+            status == 200 and html_headers_ok(headers)
+            and nojs_releases == releases_html
+            and "<h1>Invalid request</h1>" not in nojs_releases,
+            "releases HTML page treats empty no-JS channel/limit fields as absent",
+        )
+        rq_bad: list[tuple[int, str]] = []
+        for path in (
+            "/w/ws_console_a/releases?channel=beta",
+            "/w/ws_console_a/releases?limit=0",
+            "/w/ws_console_a/releases?limit=abc",
+            "/w/ws_console_a/releases?bogus=",
+            "/w/ws_console_a/releases?project_id=",
+            "/w/ws_console_a/releases?channel=&channel=stable",
+        ):
+            st, _, ht, _ = get_html(path, token=token_owner)
+            rq_bad.append((st, ht))
+        malformed_status, _, malformed_html, _ = get_html(
+            "/w/ws_console_a/releases?channel=%ZZ", token=token_owner,
+        )
+        record(
+            all(st == 400 and "<h1>Invalid request</h1>" in ht
+                and "2026.12.2" not in ht for st, ht in rq_bad)
+            and malformed_status == 400 and "2026.12.2" not in malformed_html,
+            "releases HTML page rejects unknown, duplicate, unsupported, empty-invalid and malformed filters with 400",
+        )
+        status, headers, web_releases, web_releases_raw = get_html(
+            "/w/ws_console_web/releases", token=token_web,
+        )
+        record(
+            status == 200 and html_headers_ok(headers)
+            and "&lt;script&gt;alert(&quot;ws&quot;)&lt;/script&gt;" in web_releases
+            and "&lt;script&gt;alert(&#39;rel&#39;)&lt;/script&gt;  end" in web_releases
+            and "&lt;img src=x onerror=alert(9)&gt;" in web_releases
+            and "&lt;img src=x onerror=alert(1)&gt;" in web_releases
+            and "<script>alert" not in web_releases
+            and "<img src=x" not in web_releases
+            and UI_RELEASE_VERSION not in web_releases
+            and UI_RELEASE_ERROR not in web_releases
+            and not any(ch in web_releases for ch in UI_CONTROL_CHARS)
+            and all(marker.encode() not in web_releases_raw for marker in (
+                RELEASE_CHANGELOG_MARKER, RELEASE_SIGNATURE_MARKER,
+                MARKER_SETTINGS, MARKER_PROJECT_CREDS, MARKER_REPO_META, MARKER_SERVER_META,
+            )),
+            "releases page escapes hostile release/server/error metadata and strips control/bidi characters",
+        )
+        status, headers, empty_rollouts, _ = get_html(
+            "/w/ws_console_locale/releases", token=token_locale,
+        )
+        record(
+            status == 200 and html_headers_ok(headers)
+            and "No server rollouts yet." in empty_rollouts
+            and "Showing 5 releases (limit 50)." in empty_rollouts
+            and "<table class=\"data-table rollouts-table\">" not in empty_rollouts,
+            "releases page renders empty workspace rollout state while showing global releases",
+        )
+        status, headers, empty_canary_rollouts, _ = get_html(
+            "/w/ws_console_locale/releases?channel=canary", token=token_locale,
+        )
+        record(
+            status == 200 and html_headers_ok(headers)
+            and "No server rollouts match this channel." in empty_canary_rollouts
+            and "<table class=\"data-table rollouts-table\">" not in empty_canary_rollouts,
+            "releases page renders channel-filtered empty rollout state",
+        )
+        status, headers, many_releases, many_raw = get_html(
+            "/w/ws_console_many/releases", token=token_many,
+        )
+        record(
+            status == 200 and html_headers_ok(headers)
+            and "Showing the first 200 server rollout rows; earlier workspace rollouts may be omitted." in many_releases
+            and "Workspace servers only, up to 200 rows." in many_releases
+            and many_releases.count("srv_many_rel") >= 200,
+            "releases page shows rollout truncation notice at the 200-row bound",
+        )
+        status, headers, ws_overview_link, _ = get_html(
+            "/w/ws_console_a/overview", token=token_owner,
+        )
+        status2, _, ws_list_links, _ = get_html("/workspaces", token=token_owner)
+        record(
+            status == 200 and status2 == 200
+            and 'href="/w/ws_console_a/releases"' in ws_overview_link
+            and '>Updates</a>' in ws_overview_link
+            and 'href="/w/ws_console_a/releases"' in ws_list_links,
+            "workspace nav and workspaces cards link the Updates/releases page",
+        )
+
         # Billing page: owner buttons vs admin/member, metadata only, missing row.
         status, headers, billing_html, billing_raw = get_html("/w/ws_console_a/billing", token=token_owner)
         record(
@@ -2069,7 +2569,8 @@ INSERT INTO budget_period (workspace_id, project_id, window_kind, period_start,
             for marker in (
                 MARKER_SETTINGS, MARKER_PROJECT_CREDS, MARKER_REPO_META, MARKER_SERVER_META,
                 MARKER_STRIPE_CUSTOMER, MARKER_STRIPE_SUBSCRIPTION, MARKER_CHECKOUT_SESSION,
-                UI_BUDGET_PROJECT_ID,
+                UI_BUDGET_PROJECT_ID, UI_RELEASE_VERSION, UI_RELEASE_ERROR,
+                RELEASE_CHANGELOG_MARKER, RELEASE_SIGNATURE_MARKER,
                 token_owner, token_admin, token_member, token_b, token_web, SESSION_SECRET,
             ):
                 if marker in page:
@@ -2077,7 +2578,7 @@ INSERT INTO budget_period (workspace_id, project_id, window_kind, period_start,
             if any(x in page for x in (
                 " onclick=", " onload=", " style=", "<script>", "<script>alert",
                 "<style>", "<img", "<svg", "javascript:", "session_id", "transcript",
-                "diff", "log tail", "postgres://",
+                "diff", "log tail", "postgres://", "changelog", "signature",
             )):
                 pages_ok = False
             if "<script src=\"/assets/console.js\" defer></script>" not in page:
@@ -2139,6 +2640,14 @@ INSERT INTO budget_period (workspace_id, project_id, window_kind, period_start,
             and "weft-http route=33 status=401" in log_text
             and "weft-http route=33 status=404" in log_text
             and "weft-http route=33 status=400" in log_text
+            and "weft-http route=39 status=200" in log_text
+            and "weft-http route=39 status=401" in log_text
+            and "weft-http route=39 status=404" in log_text
+            and "weft-http route=39 status=400" in log_text
+            and "weft-http route=40 status=200" in log_text
+            and "weft-http route=40 status=401" in log_text
+            and "weft-http route=40 status=404" in log_text
+            and "weft-http route=40 status=400" in log_text
             and "postgres://" not in log_text
             and "Cookie" not in log_text and "Set-Cookie" not in log_text
             and "Authorization" not in log_text and "Bearer" not in log_text
@@ -2153,8 +2662,10 @@ INSERT INTO budget_period (workspace_id, project_id, window_kind, period_start,
                 MARKER_SETTINGS, MARKER_PROJECT_CREDS, MARKER_REPO_META, MARKER_SERVER_META,
                 MARKER_STRIPE_CUSTOMER, MARKER_STRIPE_SUBSCRIPTION, MARKER_CHECKOUT_SESSION,
                 UI_WS_NAME, UI_PROJECT_NAME, UI_BUDGET_PROJECT_ID, UI_SERVER_NAME, UI_JOB_STAGE,
-                UI_JOB_KEY,
+                UI_JOB_KEY, UI_RELEASE_VERSION, UI_RELEASE_ERROR,
+                RELEASE_CHANGELOG_MARKER, RELEASE_SIGNATURE_MARKER,
                 "session_id", "?project_id", "?state=", "?limit=", "?from=", "?to=",
+                "?channel=",
             ))
             and all(tok not in log_text for tok in (token_web,))
         )
@@ -2166,7 +2677,15 @@ INSERT INTO budget_period (workspace_id, project_id, window_kind, period_start,
             psql,
             "SELECT count(*) FROM workspace WHERE settings::text LIKE '%fixture-settings-marker%';",
         )
-        record(marker_count == "1", "fixture JSONB markers were isolated to DB fixtures and never emitted")
+        release_marker_count = scalar(
+            psql,
+            "SELECT count(*) FROM release WHERE changelog LIKE '%fixture-release-%' "
+            "AND signature LIKE '%fixture-release-%';",
+        )
+        record(
+            marker_count == "1" and release_marker_count == "5",
+            "fixture JSONB and release changelog/signature markers stayed in DB fixtures and were never emitted",
+        )
         all_tokens = (
             token_owner, token_admin, token_member, token_b, token_expired, token_revoked,
             token_many, token_locale, token_unicode, token_web,

@@ -16,6 +16,8 @@ An invariant is a property that must hold for every reachable state or transitio
 - **P** — property-based test with shrinking and stored replay/regress token.
 - **T** — contract/integration test against fakes or sandboxed live services (external boundaries).
 
+The hosted console releases/updates metadata view adds evidence under `INV-META-1` / `INV-SEC-4` in [`control-plane.md`](control-plane.md) (allowed `release`/`server_release` metadata only, no changelog/signature/JSONB; no new invariant ID).
+
 `requires`/`ensures` are runtime checks and do not satisfy an invariant.
 
 ## Catalog

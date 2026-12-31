@@ -2,7 +2,7 @@
 id: ADR-0020
 status: Accepted
 date: 2026-12-30
-requirements: [PRD-7, PRD-29, PRD-37, PRD-38, PRD-39]
+requirements: [PRD-7, PRD-15, PRD-19, PRD-29, PRD-37, PRD-38, PRD-39]
 invariants: [INV-META-1, INV-SEC-4]
 depends_on: [ADR-0001, ADR-0015, ADR-0016, ADR-0017, TRD-03, TRD-12]
 ---
@@ -12,7 +12,7 @@ depends_on: [ADR-0001, ADR-0015, ADR-0016, ADR-0017, TRD-03, TRD-12]
 ## Context
 
 The hosted control plane now has session-authenticated workspace APIs, metadata-only console read
-routes (`projects`, `jobs`, `servers`, `usage`, `overview`), read-only billing status and
+routes (`projects`, `jobs`, `servers`, `usage`, `overview`, `budgets`), read-only billing status and
 owner-only checkout/portal actions, and GitHub OAuth App login. Operators need a real multi-tenant
 web console UI in front of those routes. This slice must stay metadata-only (`ADR-0001`), keep all
 first-party logic in Blood (`ADR-0010`, `R-04`), avoid introducing a Node/Vite/React build chain or
@@ -35,20 +35,21 @@ decision uses the next free number, ADR-0020.
   U+061C, U+180E, covered bidi/format scalars (U+200B–U+200F, U+202A–U+202E, U+2060–U+206F, U+FEFF, U+FFF9–U+FFFB, U+E0000–U+E007F; not every Unicode `Cf` scalar) and invalid UTF-8
   tails with an ellipsis bound) and then HTML escaping in strict data/attribute contexts. No inline scripts, handlers or styles are emitted;
   assets are served from `/assets/console.css` and `/assets/console.js`.
-- **Routes and authorization.** `src/http_service.blood` adds `GET /w/{id}/budgets`, `GET /api/workspaces/{id}/budgets` and the other hosted UI routes (39 total on this branch; the new budgets API/page routes use ids 32-33 to keep existing ids stable):
+- **Routes and authorization.** `src/http_service.blood` adds `GET /w/{id}/budgets`, `GET /api/workspaces/{id}/budgets`, `GET /w/{id}/releases`, `GET /api/workspaces/{id}/releases` and the other hosted UI routes (41 total on this branch; budgets API/page use ids 32-33 and releases API/page use ids 39-40 to keep existing ids stable):
   - `GET /`: signed-out GitHub sign-in page with a plain `<a href="/auth/github/login">Sign in with
     GitHub</a>` (no consumer Claude/ChatGPT OAuth); a live session redirects `303` to `/workspaces`.
   - `GET /workspaces`: sign-in required (`401` HTML page), lists only member workspaces
     (`name`, `plan`, `role`, links), plus a create-workspace form whose JS posts JSON `{name}` to
     `POST /api/workspaces` (201 -> `/w/{id}/overview`).
-  - `GET /w/{id}/overview`, `/projects`, `/jobs`, `/servers`, `/usage`, `/budgets`, `/billing`:
+  - `GET /w/{id}/overview`, `/projects`, `/jobs`, `/servers`, `/usage`, `/budgets`, `/releases`, `/billing`:
     reuse the existing session cookie lookup, workspace membership authorization (owner/admin/member
     for reads; non-member/unknown `404` non-enumerating), and console read/billing/checkout/portal
     store helpers and DTO validators. Jobs/usage/budgets reuse the API query validators
     (`unknown`/`duplicate`/`malformed` -> fixed `400` page; cross-tenant project filter -> `404`).
     HTML page parsers treat empty values only for the page's allowed filter keys (jobs:
-    `project_id`, `state`, `limit`; usage: `project_id`, `from`, `to`; budgets: `project_id`) as
-    absent so no-JS GET submissions render defaults/all results; unknown keys and duplicate keys
+    `project_id`, `state`, `limit`; usage: `project_id`, `from`, `to`; budgets: `project_id`;
+    releases: `channel`, `limit`) as absent so no-JS GET submissions render defaults/all
+    results; unknown keys and duplicate keys
     (including empty duplicates) remain fixed `400`, and the JSON API parsers remain strict and
     reject every empty value with `400`. Empty query parameters are omitted from server-built
     links/forms and pruned by the filter-form JS before native GET submission.
@@ -62,6 +63,25 @@ decision uses the next free number, ADR-0020.
     period_start descending. The page shows per-project/window daily/monthly caps, reserved/spent/
     overrun formatting, estimated marker, gate/hard_stop labels, a strict `project_id` filter and
     empty states.
+  - `GET /api/workspaces/{id}/releases` and the `/releases` page (nav label **Updates**): a
+    session/member-scoped, read-only, metadata-only updates view with no migration. `release` rows
+    are global product release metadata with no tenant columns; the API requires workspace
+    membership (so non-members/unknown workspaces get non-enumerating `401`/`404`) and selects an
+    explicit allowlist (`id`, `version`, `channel`, `manifest_sha256`, `opencode_image`,
+    `worker_version`, `min_compatible_version`, `published_at`, `created_at`) gated by a workspace
+    existence predicate, ordered `published_at DESC NULLS LAST, created_at DESC, id COLLATE "C"`
+    ascending. `server_release` rollout rows are strictly workspace-scoped through
+    `sr.workspace_id = $1` plus composite `(workspace_id, server_id)` server join and the referenced
+    release version/allowlist (`server_id`, `server_name`, `release_id`, `release_version`,
+    `channel`, `delivery_mode`, `status`, `current_version`, `previous_version`, `offered_at`,
+    `staged_at`, `activated_at`, `failed_at`, `error_class`, `created_at`, `updated_at`), ordered
+    `server_id COLLATE "C" ASC, created_at DESC, release_id COLLATE "C" ASC`, bounded to 200 rows
+    with a truncation flag. `changelog` and `signature` free text and all JSONB/secret/credential
+    fields are never selected, rendered or logged; no cross-tenant server/rollout row leaks.
+    Strict optional query keys are `channel` (`canary`|`stable`, filtering both lists) and `limit`
+    (default 50, 1..200, bounding the release list); API rejects empty/unknown/duplicate/malformed
+    values with `400`, while the page treats empty `channel`/`limit` filter fields as absent and
+    renders the release/rollout tables, filters, empty states and truncation notice.
   - `GET /billing`, `/billing/success`, `/billing/cancel`: fixed-copy landing pages with relative
     links. `/billing/success` and `/billing/cancel` never read, render or log `session_id`.
   - `GET /assets/console.css`, `/assets/console.js`: fixed trusted asset strings generated and
@@ -94,9 +114,10 @@ decision uses the next free number, ADR-0020.
   (including exact integer micro-USD/token decimal strings formatted without floats/overflow and
   `(est)` labels). No source views, prompts, transcripts, diffs, logs, email/avatar/OAuth tokens,
   Stripe ids, card/PII, or secrets are shown or requested. Budget-state panels read the current
-  `budget_period` metadata allowlist; detailed reservation lists, updates/releases,
-  PostHog/needs-a-person, environment/profile and invite/member management UIs remain omitted
-  rather than backed by invented data until their read APIs exist. `@opencode/ui` is deferred to future
+  `budget_period` metadata allowlist and the updates/releases view reads the allowlisted
+  `release`/`server_release` metadata; detailed reservation lists, PostHog/needs-a-person,
+  environment/profile and invite/member management UIs remain omitted rather than backed by
+  invented data until their read APIs exist. `@opencode/ui` is deferred to future
   live source views behind the authenticated worker proxy; no Node/Vite/React build chain is added
   for metadata views.
 
@@ -105,30 +126,34 @@ decision uses the next free number, ADR-0020.
 - The hosted console is a small Blood/HTML/vanilla-JS slice with no new native or Node dependency
   and no database migration. Metadata views inherit the existing API tenant, query and no-store
   guarantees.
-- Verification: pure renderer tests in `src/console_web_verify.blood` (29 tests: pages/links/
+- Verification: pure renderer tests in `src/console_web_verify.blood` (32 tests: pages/links/
   forms, owner vs admin/member billing controls, budget caps/uncapped/labels/filter/escaping,
   estimated labels, large decimal/date overflow-safe formatting, empty/error states, hostile
   metadata escaping, covered bidi/format/line-separator stripping (including U+061C,
   U+2028/U+2029), local URL/path safety, JS asset contract/message-order/forbidden APIs, CSS,
   CSP/header constants, no source/card/secret content) plus `src/console_read_verify.blood`
-  (8 tests including budget query/DTO validation), `src/console_read_store_verify.blood` (3 tests
-  including budget SQL allowlist/scoping/order), `src/http_service_verify.blood` route/header/asset
-  assertions (39 routes; hosted UI/budget ids 19-33) and the extended `scripts/testing/postgres_console_read.py`
-  (127 real-service checks: 70 read-API checks including budgets auth/404/strict query/allowlist/
-  exact-string/large-value/tenant/project-filter checks plus 57 hosted-UI checks covering
-  session/redirects, workspace list/create form, overview/projects/jobs/servers/usage/budgets/
-  billing auth/tenant/escaping/empty/missing-row checks, no-JS empty-filter job/usage/budgets
-  pages rendering defaults while unknown/duplicate/unsupported empty filter keys stay fixed `400`,
-  owner vs member billing buttons, `/billing/success` ignoring `session_id`, asset headers/CSP and
-  billing error-mapping order, hostile metadata escaping (including U+061C/U+2028/U+2029 and the
-  covered bidi/format controls), metadata-only logs and cleanup). No new `.Proved` model is
-  claimed; these are contract/integration tests (`INV-META-1`, `INV-SEC-4`). No new migration/index
-  and no protected gate/workflow/checker files are changed. 366 Blood tests total (329 main-module
-  including worker 5, worker_store 2, worker_gateway 3, worker_shim 6, worker_it 1, console_read 8,
-  console_read_store 3 and console_web 29, plus `github_app_manifest` 14 and GitHub App
-  onboarding/credential 20; plus 27 broker and 10 console); checker 85 self-tests and merge guard
-  116 tests pass.
+  (11 tests including budgets and releases query/DTO validation), `src/console_read_store_verify.blood` (4 tests
+  including budget/release SQL allowlist/scoping/order), `src/http_service_verify.blood` route/header/asset
+  assertions (41 routes; hosted UI/budget/release ids 19-33 and 39-40) and the extended `scripts/testing/postgres_console_read.py`
+  (152 real-service checks: 82 read-API checks including budgets/releases auth/404/strict query/
+  allowlist/exact-string/large-value/tenant/project-filter/workspace-rollout checks plus 70
+  hosted-UI checks covering session/redirects, workspace list/create form, overview/projects/jobs/
+  servers/usage/budgets/releases/billing auth/tenant/escaping/empty/missing-row checks, no-JS
+  empty-filter pages rendering defaults while unknown/duplicate/unsupported empty filter keys stay
+  fixed `400`, owner vs member billing buttons, `/billing/success` ignoring `session_id`, asset
+  headers/CSP and billing error-mapping order, releases metadata/rollout/truncation/filter/escaping
+  checks, hostile metadata escaping (including U+061C/U+2028/U+2029 and the covered bidi/format
+  controls), metadata-only logs and cleanup). No new `.Proved` model is
+  claimed; these are contract/integration tests (`INV-META-1`, `INV-SEC-4`, `INV-UPD-1`/`INV-UPD-2`
+  read-view inputs only). No new migration/index and no gate scripts, workflow or checker files
+  are changed; `scripts/testing/postgres_console_read.py` is a protected `scripts/testing/**` path
+  and requires human owner approval on the exact current head (`R-14`, `INV-GATE-1`). 373 Blood
+  tests total (336 main-module including worker 5, worker_store 2, worker_gateway 3, worker_shim 6,
+  worker_it 1, console_read 11, console_read_store 4 and console_web 32, plus `github_app_manifest`
+  14 and GitHub App onboarding/credential 20; plus 27 broker and 10 console); checker 85
+  self-tests and merge guard 116 tests pass.
 - Pending: invite/member management UI, checkout/portal multi-step polish and rate limiting,
-  logout UX polish, budget reservation detail/updates/releases/PostHog/needs-a-person/
-  environment-profile views once backed by APIs, live source proxy/`@opencode/ui` source views,
+  logout UX polish, budget reservation detail/PostHog/needs-a-person/
+  environment-profile views once backed by APIs, release approval/rollback actions and live
+  changelog/file preview (requires a future explicit allowlist separate from metadata), live source proxy/`@opencode/ui` source views,
   accessibility/i18n audit and production HTTPS/edge header configuration.

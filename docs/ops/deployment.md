@@ -9,7 +9,7 @@ depends_on: [TRD-03, TRD-08, ADR-0001, ADR-0013, ADR-0014, ADR-0015, ADR-0016, A
 # Deployment and edge operations
 
 Operational guide for the current main control-plane HTTP service (`mill.http_service.main`,
-39 routes). Templates live in [`deploy/`](../../deploy/):
+41 routes). Templates live in [`deploy/`](../../deploy/):
 
 - [`deploy/Caddyfile.example`](../../deploy/Caddyfile.example) — Caddy automatic HTTPS reverse proxy
 - [`deploy/nginx.conf.example`](../../deploy/nginx.conf.example) — nginx TLS reverse proxy

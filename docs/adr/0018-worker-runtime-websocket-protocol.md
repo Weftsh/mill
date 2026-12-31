@@ -144,7 +144,7 @@ adapter, credential broker or environment profile runner.
 
 ## Verification
 
-Offline Blood tests (`./scripts/gates.sh`, 366 tests total including console/budget, GitHub App manifest, and onboarding registry/credential tests): `src/worker_verify.blood` 5,
+Offline Blood tests (`./scripts/gates.sh`, 373 tests total including console/budget, GitHub App manifest, and onboarding registry/credential tests): `src/worker_verify.blood` 5,
 `src/worker_store_verify.blood` 2, `src/worker_gateway_verify.blood` 3,
 `src/worker_shim_verify.blood` 6, `src/worker_it_verify.blood` 1 cover strict protocol parsing,
 digest/domain separation, config fail-closed/loopback rules, session lease phases/claim

@@ -210,6 +210,74 @@ priv fn usage_page_q(raw: str) -> UsageQuery {
     }
 }
 
+
+priv fn sample_release() -> ReleaseView {
+    ReleaseView {
+        id: "rel_stable_1",
+        version: "2026.12.1",
+        channel: "stable",
+        manifest_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        opencode_image: "ghcr.io/weft/opencode@sha256:deadbeef",
+        worker_version: "0.0.28",
+        min_compatible_version: Option.Some { value: "2026.11.0" },
+        published_at: Option.Some { value: "2026-12-20 10:00:00+00" },
+        created_at: "2026-12-20 09:00:00+00",
+    }
+}
+
+priv fn sample_server_release() -> ServerReleaseView {
+    ServerReleaseView {
+        server_id: "srv_a",
+        server_name: "worker-a",
+        release_id: "rel_stable_1",
+        release_version: "2026.12.1",
+        channel: "stable",
+        delivery_mode: "automatic",
+        status: "active",
+        current_version: Option.Some { value: "2026.12.1" },
+        previous_version: Option.Some { value: "2026.11.1" },
+        offered_at: Option.Some { value: "2026-12-20 10:00:00+00" },
+        staged_at: Option.Some { value: "2026-12-20 10:05:00+00" },
+        activated_at: Option.Some { value: "2026-12-20 10:10:00+00" },
+        failed_at: Option.None,
+        error_class: Option.None,
+        created_at: "2026-12-20 10:00:00+00",
+        updated_at: "2026-12-20 10:10:00+00",
+    }
+}
+
+priv fn sample_releases() -> ReleasesResponse {
+    ReleasesResponse {
+        workspace_id: "ws_a",
+        channel: Option.None,
+        limit: DEFAULT_RELEASES_LIMIT,
+        releases: [sample_release()].to_vec(),
+        server_releases: [sample_server_release()].to_vec(),
+        server_releases_limit: MAX_SERVER_RELEASES,
+        server_releases_truncated: false,
+    }
+}
+
+priv fn releases_q(raw: str) -> ReleasesQuery {
+    match parse_releases_query(raw) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => {
+            assert false
+            ReleasesQuery { channel: Option.None, limit: DEFAULT_RELEASES_LIMIT }
+        }
+    }
+}
+
+priv fn releases_page_q(raw: str) -> ReleasesQuery {
+    match parse_releases_page_query(raw) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => {
+            assert false
+            ReleasesQuery { channel: Option.None, limit: DEFAULT_RELEASES_LIMIT }
+        }
+    }
+}
+
 test "console query parser is strict about unknown, duplicate, empty and malformed params" {
     assert parse_no_query("") == Result.Ok { value: () }
     assert parse_no_query("limit=1") == Result.Err { error: QueryReject.UnknownParam }
@@ -552,11 +620,14 @@ test "console response JSON exposes only allowlisted metadata keys" {
     let overview_json: str = std.json.encode(sample_overview())
     assert overview_json.contains("\"jobs_by_state\"") && overview_json.contains("\"usage_last_24h\"")
     let budgets_json: str = std.json.encode(sample_budgets())
+    let releases_json_allow: str = std.json.encode(sample_releases())
+    assert releases_json_allow.contains("\"server_releases\"") && releases_json_allow.contains("\"manifest_sha256\"")
+    assert !releases_json_allow.contains("changelog") && !releases_json_allow.contains("signature")
     assert budgets_json.contains("\"budgets\"") && budgets_json.contains("\"soft_cap_micro_usd\"")
     assert budgets_json.contains("\"spent_micro_usd\":\"100000\"")
     assert budgets_json.contains("\"hard_stop\":false") && budgets_json.contains("\"has_estimated\":true")
     assert budgets_json.contains("\"gate\":\"clear\"")
-    for text in [projects_json, jobs_json, servers_json, usage_json, overview_json, budgets_json] {
+    for text in [projects_json, jobs_json, servers_json, usage_json, overview_json, budgets_json, releases_json_allow] {
         let lowered: str = text.lower()
         for forbidden in [
             "transcript", "diff", "log", "prompt", "session", "cookie", "secret",
@@ -636,4 +707,188 @@ test "console metadata validators match PostgreSQL character bounds and reject i
         cost_micro_usd: "1", estimated: false,
     }].to_vec()
     assert usage_response_ok(unicode_usage)
+}
+
+test "console releases query parser validates channel and limit strictly for API and HTML pages" {
+    let defaults: ReleasesQuery = releases_q("")
+    assert defaults.channel == Option.None
+    assert defaults.limit == DEFAULT_RELEASES_LIMIT
+    assert releases_q("channel=canary").channel == Option.Some { value: "canary" }
+    assert releases_q("channel=stable&limit=1").limit == 1u64
+    assert releases_q("limit=200").limit == 200u64
+    assert parse_releases_query("channel=beta") == Result.Err { error: QueryReject.InvalidChannel }
+    assert parse_releases_query("channel=").is_err()
+    assert parse_releases_query("limit=").is_err()
+    assert parse_releases_query("limit=0") == Result.Err { error: QueryReject.InvalidLimit }
+    assert parse_releases_query("limit=201") == Result.Err { error: QueryReject.InvalidLimit }
+    assert parse_releases_query("limit=abc") == Result.Err { error: QueryReject.InvalidLimit }
+    assert parse_releases_query("channel=stable&channel=canary") == Result.Err { error: QueryReject.DuplicateParam }
+    assert parse_releases_query("limit=1&limit=2") == Result.Err { error: QueryReject.DuplicateParam }
+    assert parse_releases_query("project_id=proj_a") == Result.Err { error: QueryReject.UnknownParam }
+    assert parse_releases_query("channel=bad%0Aid").is_err()
+    assert parse_releases_query("channel=%ff").is_err()
+    let long_query: str = "channel="
+    for _i: u64 in 0u64..2050u64 { long_query.push("a") }
+    assert parse_releases_query(long_query.clone()) == Result.Err { error: QueryReject.TooLong }
+
+    let page_default: ReleasesQuery = releases_page_q("channel=&limit=")
+    assert page_default.channel == Option.None
+    assert page_default.limit == DEFAULT_RELEASES_LIMIT
+    let page_mixed: ReleasesQuery = releases_page_q("channel=&limit=5")
+    assert page_mixed.channel == Option.None
+    assert page_mixed.limit == 5u64
+    assert releases_page_q("channel=stable&limit=").channel == Option.Some { value: "stable" }
+    assert parse_releases_page_query("bogus=") == Result.Err { error: QueryReject.UnknownParam }
+    assert parse_releases_page_query("channel=&channel=stable") == Result.Err { error: QueryReject.DuplicateParam }
+    assert parse_releases_page_query("limit=1&limit=2") == Result.Err { error: QueryReject.DuplicateParam }
+    assert parse_releases_page_query("channel=beta").is_err()
+    assert parse_releases_page_query("channel=bad%0Aid").is_err()
+    assert parse_releases_page_query(long_query) == Result.Err { error: QueryReject.TooLong }
+}
+
+test "console release DTO validators enforce allowlisted metadata, optional fields and order" {
+    assert releases_response_ok(sample_releases())
+    assert release_view_ok(sample_release())
+    assert server_release_view_ok(sample_server_release())
+    let minimal = sample_release()
+    minimal.min_compatible_version = Option.None
+    minimal.published_at = Option.None
+    assert release_view_ok(minimal)
+    let bad_workspace = sample_releases()
+    bad_workspace.workspace_id = ""
+    assert !releases_response_ok(bad_workspace)
+    let bad_channel = sample_releases()
+    bad_channel.channel = Option.Some { value: "beta" }
+    assert !releases_response_ok(bad_channel)
+    let mismatched_channel = sample_releases()
+    mismatched_channel.channel = Option.Some { value: "canary" }
+    assert !releases_response_ok(mismatched_channel)
+    let bad_limit = sample_releases()
+    bad_limit.limit = 0u64
+    assert !releases_response_ok(bad_limit)
+    let high_limit = sample_releases()
+    high_limit.limit = 201u64
+    assert !releases_response_ok(high_limit)
+    let over_limit = sample_releases()
+    over_limit.limit = 1u64
+    over_limit.releases = [sample_release(), sample_release()].to_vec()
+    assert !releases_response_ok(over_limit)
+    let bad_release_sha = sample_release()
+    bad_release_sha.manifest_sha256 = "short"
+    assert !release_view_ok(bad_release_sha)
+    let upper_sha = sample_release()
+    upper_sha.manifest_sha256 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    assert !release_view_ok(upper_sha)
+    let bad_release_channel = sample_release()
+    bad_release_channel.channel = "beta"
+    assert !release_view_ok(bad_release_channel)
+    let empty_version = sample_release()
+    empty_version.version = ""
+    assert !release_view_ok(empty_version)
+    let bad_created = sample_release()
+    bad_created.created_at = ""
+    assert !release_view_ok(bad_created)
+    let bad_image = sample_release()
+    bad_image.opencode_image = ""
+    assert !release_view_ok(bad_image)
+    let empty_min = sample_release()
+    empty_min.min_compatible_version = Option.Some { value: "" }
+    assert release_view_ok(empty_min)
+
+    let bad_server = sample_server_release()
+    bad_server.status = "done"
+    assert !server_release_view_ok(bad_server)
+    let bad_server_channel = sample_server_release()
+    bad_server_channel.channel = "beta"
+    assert !server_release_view_ok(bad_server_channel)
+    let bad_delivery = sample_server_release()
+    bad_delivery.delivery_mode = "manual"
+    assert !server_release_view_ok(bad_delivery)
+    let bad_server_id = sample_server_release()
+    bad_server_id.server_id = ""
+    assert !server_release_view_ok(bad_server_id)
+    let bad_release_id = sample_server_release()
+    bad_release_id.release_id = ""
+    assert !server_release_view_ok(bad_release_id)
+    let bad_release_version = sample_server_release()
+    bad_release_version.release_version = ""
+    assert !server_release_view_ok(bad_release_version)
+    let bad_updated = sample_server_release()
+    bad_updated.updated_at = ""
+    assert !server_release_view_ok(bad_updated)
+    for status in [
+        "pending", "offered", "staged", "active", "previous", "failed", "rolled_back",
+    ] {
+        let ok_row = sample_server_release()
+        ok_row.status = status.clone()
+        assert server_release_view_ok(ok_row)
+        assert release_status_ok(status)
+    }
+    assert !release_status_ok("") && !release_status_ok("done")
+
+    let ordered = sample_releases()
+    let newer = sample_release()
+    newer.id = "rel_stable_2"
+    newer.version = "2026.12.2"
+    newer.published_at = Option.Some { value: "2026-12-21 10:00:00+00" }
+    let undated = sample_release()
+    undated.id = "rel_stable_3"
+    undated.version = "2026.12.3"
+    undated.published_at = Option.None
+    undated.created_at = "2026-12-22 10:00:00+00"
+    ordered.releases = [newer.clone(), sample_release(), undated.clone()].to_vec()
+    assert releases_response_ok(ordered)
+    let null_before_dated = sample_releases()
+    null_before_dated.releases = [undated.clone(), sample_release()].to_vec()
+    assert !releases_response_ok(null_before_dated)
+    let ascending = sample_releases()
+    ascending.releases = [sample_release(), newer.clone()].to_vec()
+    assert !releases_response_ok(ascending)
+    let tie_ok = sample_releases()
+    let tie = sample_release()
+    tie.id = "rel_stable_0"
+    tie.created_at = "2026-12-20 09:00:00+00"
+    tie_ok.releases = [sample_release(), tie.clone()].to_vec()
+    assert !releases_response_ok(tie_ok)
+    let tie_ok2 = sample_releases()
+    let tie_later = sample_release()
+    tie_later.id = "rel_stable_2"
+    tie_later.created_at = "2026-12-20 09:00:00+00"
+    tie_ok2.releases = [tie_later, sample_release()].to_vec()
+    assert !releases_response_ok(tie_ok2)
+
+    let bad_rollout_limit = sample_releases()
+    bad_rollout_limit.server_releases_limit = 10u64
+    assert !releases_response_ok(bad_rollout_limit)
+    let truncated_ok = sample_releases()
+    truncated_ok.server_releases_truncated = true
+    assert !releases_response_ok(truncated_ok)
+    let rollout_order = sample_releases()
+    let second_server = sample_server_release()
+    second_server.server_id = "srv_b"
+    second_server.server_name = "worker-b"
+    rollout_order.server_releases = [sample_server_release(), second_server].to_vec()
+    assert releases_response_ok(rollout_order)
+    let rollout_bad_order = sample_releases()
+    let first_server = sample_server_release()
+    let earlier_server = sample_server_release()
+    earlier_server.server_id = "srv_0"
+    rollout_bad_order.server_releases = [first_server, earlier_server].to_vec()
+    assert !releases_response_ok(rollout_bad_order)
+    let rollout_cross_channel = sample_releases()
+    rollout_cross_channel.channel = Option.Some { value: "canary" }
+    let no_releases: Vec<ReleaseView> = Vec.new()
+    rollout_cross_channel.releases = no_releases
+    assert !releases_response_ok(rollout_cross_channel)
+}
+
+test "console release JSON exposes only allowlisted metadata without changelog or signature" {
+    let releases_json: str = std.json.encode(sample_releases())
+    assert releases_json.contains("\"releases\"") && releases_json.contains("\"server_releases\"")
+    assert releases_json.contains("\"manifest_sha256\"") && releases_json.contains("\"worker_version\"")
+    assert releases_json.contains("\"min_compatible_version\"") && releases_json.contains("\"published_at\"")
+    let lowered: str = releases_json.lower()
+    assert !lowered.contains("changelog") && !lowered.contains("signature")
+    assert !lowered.contains("secret") && !lowered.contains("metadata") && !lowered.contains("transcript")
+    assert !lowered.contains("signature") && !releases_json.contains("free text")
 }

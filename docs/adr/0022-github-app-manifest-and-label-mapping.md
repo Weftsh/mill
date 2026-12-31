@@ -106,7 +106,7 @@ coexist on this branch and consolidation remains pending.
 
 ## Verification
 
-`BLOOD_NO_VERDICT_CACHE=1 ./scripts/gates.sh` passes with 366 Blood tests total (329
+`BLOOD_NO_VERDICT_CACHE=1 ./scripts/gates.sh` passes with 373 Blood tests total (336
 main-module including 14 `mill.github_app_manifest` tests and 20 onboarding registry/credential
 tests, 27 broker, 10 console), rule checker 85 self-tests and merge guard 116 tests. The 14 tests cover role permission/event matrices;
 deterministic manifest JSON and no secret fields; no-hook vs with-hook GitHub schema shapes;
@@ -121,7 +121,7 @@ non-human role bot identities; canonical/trigger label set validation; issue/PR 
 trigger role-label consistency; and a hostile-string sweep. Local Postgres suites on the merged
 branch (`origin/main` `8cee41f`, including this helper, console budget-state API/page PR #40 and
 owner-approval merge guard PR #38) pass: schema 24, store 46, http 34, budget/usage 23, Stripe 34,
-auth 68, checkout 59, billing portal 63, console_read 127, worker 100 and github_apps 71;
-39 routes (34 main + 5 onboarding). This slice itself adds no migration, dependency or protected
+auth 68, checkout 59, billing portal 63, console_read 152, worker 100 and github_apps 71;
+41 routes (36 main + 5 onboarding). This slice itself adds no migration, dependency or protected
 gate/workflow/checker change; the merged onboarding slice includes its own migration and gate
 updates.
