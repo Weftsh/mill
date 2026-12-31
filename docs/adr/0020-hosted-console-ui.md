@@ -134,17 +134,36 @@ decision uses the next free number, ADR-0020.
   Stripe ids, card/PII, or secrets are shown or requested. Budget-state panels read the current
   `budget_period` metadata allowlist and the updates/releases view reads the allowlisted
   `release`/`server_release` metadata; detailed reservation lists, PostHog/needs-a-person,
-  environment/profile and invite/member management UIs remain omitted rather than backed by
+  environment/profile and invite UIs remain omitted rather than backed by
   invented data until their read APIs exist. `@opencode/ui` is deferred to future
   live source views behind the authenticated worker proxy; no Node/Vite/React build chain is added
   for metadata views.
+
+- **Workspace member management.** `src/members.blood` (pure policy/DTOs) and
+  `src/members_store.blood` add three API routes and one page (ids 42-45), with no migration:
+  - `GET /api/workspaces/{id}/members`: any member; rows are exactly `github_user_id` (decimal
+    string), `login`, `role`, `created_at` (UTC), ordered by `created_at` then numeric
+    `github_user_id` ascending.
+  - `PATCH` / `DELETE /api/workspaces/{id}/members/{github_user_id}`: owner-only, same-origin
+    `Origin` required. `PATCH` takes a JSON object with only `role` (`owner`/`admin`/`member`,
+    8192-byte cap) and returns the member; `DELETE` returns `204` and removes only the membership.
+  - A workspace always keeps one owner (`409 last_owner`, `INV-MEM-1`). Each change runs in one
+    transaction that locks the workspace row (`FOR NO KEY UPDATE`) and then its member rows, so
+    concurrent demotions and removals are serialized.
+  - Statuses: `401` bad session; non-enumerating `404` for a non-member, unknown workspace or a
+    target that is not a member (including a non-canonical id); `403` wrong origin or non-owner;
+    `400` bad body or query; `413`/`415` oversized or non-JSON body; `503` store failure.
+  - `GET /w/{id}/members` (in the nav on every workspace page) lists members with written role
+    pills. Owners get labelled role and remove controls driven by the fixed console script
+    (`PATCH`/`DELETE`, confirm before removal); others see a read-only note.
+  - Invites and adding members are not implemented.
 
 ## Consequences
 
 - The hosted console is a small Blood/HTML/vanilla-JS slice with no new native or Node dependency
   and no database migration. Metadata views inherit the existing API tenant, query and no-store
   guarantees.
-- Verification: pure renderer tests in `src/console_web_verify.blood` (35 tests: pages/links/
+- Verification: pure renderer tests in `src/console_web_verify.blood` (38 tests: pages/links/
   forms, owner vs admin/member billing controls, budget caps/uncapped/labels/filter/escaping,
   estimated labels, large decimal/date overflow-safe formatting, empty/error states, hostile
   metadata escaping, covered bidi/format/line-separator stripping (including U+061C,
@@ -175,7 +194,13 @@ decision uses the next free number, ADR-0020.
   worker_gateway 3, worker_shim 10, worker_it 1, console_read 11, console_read_store 4 and
   console_web 35, plus `github_app_manifest` 14 and GitHub App onboarding/credential 20; plus 27
   broker and 10 console); checker 85 self-tests and merge guard 116 tests pass.
-- Pending: invite/member management UI, checkout/portal multi-step polish and rate limiting,
+- Member management verification: `src/members_verify.blood` (5 tests),
+  `src/members_store_verify.blood` (2 tests), 3 more renderer/script tests and 35 more
+  `postgres_console_read.py` checks (189 in total: 83 read-API, 71 hosted UI, 35 members),
+  including a held-lock check and races across two service processes. Blood total is now 431
+  tests (394 main-module, 27 broker, 10 console); 46 routes. The counts above describe the
+  earlier slice. These are tests, not proofs.
+- Pending: member invites, checkout/portal multi-step polish and rate limiting,
   logout UX polish, budget reservation detail/PostHog/needs-a-person/
   environment-profile views once backed by APIs, release approval/rollback actions and live
   changelog/file preview (requires a future explicit allowlist separate from metadata), live source proxy/`@opencode/ui` source views,

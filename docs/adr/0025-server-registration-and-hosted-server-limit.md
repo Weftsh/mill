@@ -69,7 +69,7 @@ of the request/response/log path. No migration is needed: `server`,
   runtime/report fields) stay at schema defaults/NULL and are never touched. `Invalid` covers
   malformed request ids/names before any DB access; no new migration.
 - **HTTP route (`src/http_api.blood`, `src/http_service.blood`):**
-  `POST /api/workspaces/{id}/servers` is route id `41` (42 routes total, ids 0..41), registered
+  `POST /api/workspaces/{id}/servers` is route id `41` (46 routes total with the member routes, ids 0..45), registered
   after the existing `GET /servers`. Order: live console session auth (`401 unauthorized` or
   `503` missing auth config), same-origin `Origin` (`403 forbidden`) and JSON `Content-Type`
   (`415 unsupported_media_type`) before body/DB, valid workspace id format (`404`), 8192-byte

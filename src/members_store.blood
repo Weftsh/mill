@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.members_store
+
+// Transactional Postgres store for workspace member management (ADR-0015, ADR-0020, TRD-03,
+// TRD-08). Every SQL statement is a compile-time constant with positional parameters and is
+// scoped by `workspace_id = $1`. Only `github_user_id`, `login`, `role` and the membership
+// `created_at` are selected; no session, email, settings JSONB or billing column is read.
+//
+// Role changes and removals run in one transaction with a fixed lock order: the workspace row
+// (`FOR NO KEY UPDATE`) first, then that workspace's member rows. The workspace lock serializes
+// all member mutations of one workspace, so the owner count read under it cannot go stale and
+// concurrent demotions/removals cannot leave a workspace without an owner.
+
+pub const SQL_LIST_MEMBERS: str = "SELECT m.github_user_id::text, u.login, m.role, to_char(m.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') FROM workspace_member m JOIN console_user u ON u.github_user_id = m.github_user_id WHERE m.workspace_id = $1 AND EXISTS (SELECT 1 FROM workspace_member a WHERE a.workspace_id = $1 AND a.github_user_id = $2::bigint) ORDER BY m.created_at ASC, m.github_user_id ASC"
+pub const SQL_LOCK_WORKSPACE: str = "SELECT id FROM workspace WHERE id = $1 FOR NO KEY UPDATE"
+pub const SQL_LOCK_MEMBERS: str = "SELECT m.github_user_id::text, u.login, m.role, to_char(m.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') FROM workspace_member m JOIN console_user u ON u.github_user_id = m.github_user_id WHERE m.workspace_id = $1 ORDER BY m.github_user_id ASC FOR UPDATE OF m"
+pub const SQL_UPDATE_ROLE: str = "UPDATE workspace_member SET role = $3 WHERE workspace_id = $1 AND github_user_id = $2::bigint"
+pub const SQL_DELETE_MEMBER: str = "DELETE FROM workspace_member WHERE workspace_id = $1 AND github_user_id = $2::bigint"
+
+@derive(Eq, Show)
+pub struct ChangeRequest {
+    pub workspace_id: str,
+    pub actor_user_id: u64,
+    pub target_user_id: u64,
+    /// `Some` changes the role; `None` removes the membership.
+    pub new_role: Option<str>,
+}
+
+@derive(Eq, Show)
+pub enum ChangeOutcome {
+    Updated { member: mill.members.MemberView },
+    Removed,
+    NotFound,
+    ForbiddenRole,
+    LastOwner,
+    Invalid,
+}
+
+priv fn text_or_empty(cell: Option<Vec<u8>>) -> str {
+    match cell {
+        Option.Some { value } => mill.console_read.bytes_to_text(value.view_of()) ?? "",
+        Option.None => "",
+    }
+}
+
+priv fn decode_member(row: Vec<Option<Vec<u8>>>) -> Option<mill.members.MemberView> {
+    if row.len() < 4u64 { return Option.None }
+    let view: mill.members.MemberView = mill.members.MemberView {
+        github_user_id: text_or_empty(row[0u64].clone()),
+        login: text_or_empty(row[1u64].clone()),
+        role: text_or_empty(row[2u64].clone()),
+        created_at: text_or_empty(row[3u64].clone()),
+    }
+    if !mill.members.member_view_ok(view.clone()) { return Option.None }
+    Option.Some { value: view }
+}
+
+priv fn user_id_ok(id: u64) -> bool {
+    id > 0u64 && id <= mill.auth.MAX_USER_ID
+}
+
+/// Lists a workspace's members for a caller who is one of them. A non-member or unknown
+/// workspace returns None (the caller always appears in their own workspace's list).
+pub fn list_members(
+    mut conn: pg.Conn,
+    github_user_id: u64,
+    workspace_id: str,
+) -> Option<mill.members.MembersResponse> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !user_id_ok(github_user_id) || !mill.auth.workspace_id_ok(workspace_id.clone()) {
+        return Option.None
+    }
+    let result: pg.QueryResult = conn.query(SQL_LIST_MEMBERS, [
+        pg.Param.text(workspace_id.clone()),
+        pg.Param.text("${github_user_id}"),
+    ], 0u64, pg.PrepareMode.None)?
+    if result.rows.len() == 0u64 { return Option.None }
+    let members: Vec<mill.members.MemberView> = Vec.new()
+    for row in result.rows {
+        match decode_member(row.clone()) {
+            Option.Some { value } => members.push(value),
+            Option.None => fail pg.Error.Protocol("workspace member row is invalid"),
+        }
+    }
+    Option.Some { value: mill.members.MembersResponse { workspace_id: workspace_id.clone(), members: members } }
+}
+
+/// Changes one member's role or removes the membership, atomically. Only membership rows are
+/// written; the user, sessions and other workspaces are untouched.
+pub fn change_member(
+    mut conn: pg.Conn,
+    req: ChangeRequest,
+) -> ChangeOutcome needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !user_id_ok(req.actor_user_id)
+        || !user_id_ok(req.target_user_id)
+        || !mill.auth.workspace_id_ok(req.workspace_id.clone()) {
+        return ChangeOutcome.Invalid
+    }
+    conn.tx<ChangeOutcome>(|mut c: pg.Conn| -> ChangeOutcome {
+        let lock_res: pg.QueryResult = c.query(SQL_LOCK_WORKSPACE, [
+            pg.Param.text(req.workspace_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if lock_res.rows.len() == 0u64 { return ChangeOutcome.NotFound }
+        let locked: pg.QueryResult = c.query(SQL_LOCK_MEMBERS, [
+            pg.Param.text(req.workspace_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        let actor_id: str = "${req.actor_user_id}"
+        let target_id: str = "${req.target_user_id}"
+        let actor_role: Option<str> = Option.None
+        let target: Option<mill.members.MemberView> = Option.None
+        let owners: u64 = 0u64
+        for row in locked.rows {
+            let view: mill.members.MemberView = match decode_member(row.clone()) {
+                Option.Some { value } => value,
+                Option.None => fail pg.Error.Protocol("workspace member row is invalid"),
+            }
+            if view.role == mill.members.ROLE_OWNER { owners += 1u64 }
+            if view.github_user_id == actor_id { actor_role = Option.Some { value: view.role.clone() } }
+            if view.github_user_id == target_id { target = Option.Some { value: view.clone() } }
+        }
+        let .Some { value: actor } = actor_role else { return ChangeOutcome.NotFound }
+        let target_role: Option<str> = match target.clone() {
+            Option.Some { value } => Option.Some { value: value.role },
+            Option.None => Option.None,
+        }
+        let gate: mill.members.MemberGate = match req.new_role.clone() {
+            Option.Some { value: role } => mill.members.evaluate_change(actor, target_role, owners, role),
+            Option.None => mill.members.evaluate_remove(actor, target_role, owners),
+        }
+        match gate {
+            mill.members.MemberGate.Allowed => (),
+            mill.members.MemberGate.ForbiddenRole => return ChangeOutcome.ForbiddenRole,
+            mill.members.MemberGate.TargetNotFound => return ChangeOutcome.NotFound,
+            mill.members.MemberGate.LastOwner => return ChangeOutcome.LastOwner,
+            mill.members.MemberGate.InvalidRole => return ChangeOutcome.Invalid,
+        }
+        let .Some { value: found } = target else { return ChangeOutcome.NotFound }
+        match req.new_role.clone() {
+            Option.Some { value: role } => {
+                let written: i64 = c.exec(SQL_UPDATE_ROLE, [
+                    pg.Param.text(req.workspace_id.clone()),
+                    pg.Param.text(target_id),
+                    pg.Param.text(role.clone()),
+                ], 0u64, pg.PrepareMode.None)?
+                if written != 1i64 { fail pg.Error.Protocol("member role update affected no row") }
+                ChangeOutcome.Updated { member: mill.members.MemberView {
+                    github_user_id: found.github_user_id,
+                    login: found.login,
+                    role: role,
+                    created_at: found.created_at,
+                } }
+            }
+            Option.None => {
+                let written: i64 = c.exec(SQL_DELETE_MEMBER, [
+                    pg.Param.text(req.workspace_id.clone()),
+                    pg.Param.text(target_id),
+                ], 0u64, pg.PrepareMode.None)?
+                if written != 1i64 { fail pg.Error.Protocol("member removal affected no row") }
+                ChangeOutcome.Removed
+            }
+        }
+    })?
+}

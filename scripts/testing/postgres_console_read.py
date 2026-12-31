@@ -11,7 +11,10 @@ for the console read routes. It verifies 401 session failures, owner/admin/membe
 non-member/unknown-workspace and cross-tenant project 404s, strict query validation, projects /
 jobs (filters/ordering/limits/cap) / servers / usage (totals/breakdown/date/project scoping) /
 overview metadata and counts, allowlisted response keys, metadata-only logs, and temporary
-schema cleanup. No real credentials are used; output redacts the database URL and all test-only
+schema cleanup. It also verifies workspace member management (list allowlist/order,
+session/tenant/role/CSRF checks, strict bodies, role changes, removal, the last-owner guard under
+a held workspace lock and across two concurrent service processes, the members page and
+metadata-only logs). No real credentials are used; output redacts the database URL and all test-only
 token/marker values.
 
 Usage:
@@ -32,6 +35,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -181,6 +185,7 @@ class Browser:
         *,
         token: str | None = None,
         headers: dict[str, str] | None = None,
+        body: bytes | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
         req_headers: dict[str, str] = {"Connection": "close"}
         if headers:
@@ -189,7 +194,7 @@ class Browser:
             req_headers["Cookie"] = f"{SESSION_COOKIE}={token}"
         conn = http.client.HTTPConnection(HOST, self.port, timeout=15)
         try:
-            conn.request(method, path, headers=req_headers)
+            conn.request(method, path, body=body, headers=req_headers)
             resp = conn.getresponse()
             data = resp.read()
             status = resp.status
@@ -304,6 +309,344 @@ def job_dict(
     }
 
 
+def member_checks(
+    psql: Psql,
+    browser: Browser,
+    second: Browser,
+    log_path: Path,
+    record,
+    tokens: dict[str, str],
+) -> None:
+    ws = "ws_members"
+    base = f"/api/workspaces/{ws}/members"
+    page_path = f"/w/{ws}/members"
+    origin = f"http://{HOST}:{browser.port}"
+    psql.run(f"""
+INSERT INTO workspace (id, name, plan, settings, build_token_ref) VALUES
+    ('{ws}', 'Members Workspace', 'hosted', '{{"fixture":"{MARKER_SETTINGS}"}}'::jsonb,
+     '{MARKER_SETTINGS}'),
+    ('ws_members_other', 'Other Members Workspace', 'hosted', '{{}}'::jsonb, NULL);
+INSERT INTO console_user (github_user_id, login) VALUES
+    (3001, 'mowner'), (3002, 'madmin'), (3003, 'mmember'), (3004, 'msecond'), (3005, 'moutsider');
+INSERT INTO console_login_session (session_digest, github_user_id, expires_at) VALUES
+    ('{session_digest(tokens["owner"])}', 3001, now() + interval '1 day'),
+    ('{session_digest(tokens["admin"])}', 3002, now() + interval '1 day'),
+    ('{session_digest(tokens["member"])}', 3003, now() + interval '1 day'),
+    ('{session_digest(tokens["second"])}', 3004, now() + interval '1 day'),
+    ('{session_digest(tokens["outsider"])}', 3005, now() + interval '1 day');
+INSERT INTO workspace_member (workspace_id, github_user_id, role, created_at) VALUES
+    ('{ws}', 3001, 'owner', '2026-01-01 00:00:00+00'),
+    ('{ws}', 3003, 'member', '2026-01-02 00:00:00+00'),
+    ('{ws}', 3002, 'admin', '2026-01-02 00:00:00+00'),
+    ('{ws}', 3004, 'member', '2026-01-01 12:00:00.5+00'),
+    ('ws_members_other', 3005, 'owner', '2026-01-01 00:00:00+00'),
+    ('ws_members_other', 3003, 'member', '2026-01-01 00:00:00+00');
+INSERT INTO workspace_billing (workspace_id, stripe_customer_id, stripe_subscription_id, plan,
+    server_quantity, status, current_period_end, cancel_at_period_end, last_event_created) VALUES
+    ('{ws}', 'cus_MEMBERSMARKER', 'sub_MEMBERSMARKER', 'hosted', 1, 'active',
+     '2027-01-30 00:00:00+00', false, 1);
+""")
+
+    def call(method, path, who, *, body=None, req_origin=origin, content_type="application/json",
+             client=browser):
+        headers = {}
+        if req_origin == origin:
+            req_origin = f"http://{HOST}:{client.port}"
+        if req_origin is not None:
+            headers["Origin"] = req_origin
+        if content_type is not None and body is not None:
+            headers["Content-Type"] = content_type
+        token = tokens.get(who, who) if who is not None else None
+        return client.raw(method, path, token=token, headers=headers, body=body)
+
+    def parsed(raw: bytes):
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except ValueError:
+            return None
+
+    def safe(headers) -> bool:
+        return (headers.get("cache-control") == "no-store"
+                and headers.get("x-content-type-options") == "nosniff")
+
+    def role_body(role: str) -> bytes:
+        return json.dumps({"role": role}).encode()
+
+    def state() -> str:
+        return psql.scalar(
+            "SELECT string_agg(github_user_id || ':' || role, ',' ORDER BY github_user_id) "
+            f"FROM workspace_member WHERE workspace_id = '{ws}';"
+        )
+
+    def owners() -> str:
+        return psql.scalar(
+            f"SELECT count(*) FROM workspace_member WHERE workspace_id = '{ws}' AND role = 'owner';"
+        )
+
+    def ensure_owners(*ids: int) -> None:
+        created = {3001: "2026-01-01 00:00:00+00", 3004: "2026-01-01 12:00:00.5+00"}
+        for user_id in ids:
+            psql.run(
+                "INSERT INTO workspace_member (workspace_id, github_user_id, role, created_at) "
+                f"VALUES ('{ws}', {user_id}, 'owner', '{created[user_id]}') "
+                "ON CONFLICT (workspace_id, github_user_id) DO UPDATE SET role = 'owner';"
+            )
+
+    initial = state()
+    member_path = f"{base}/3003"
+
+    for label, who in (("missing", None), ("invalid", "bad")):
+        results = [
+            call("GET", base, who),
+            call("PATCH", member_path, who, body=role_body("admin")),
+            call("DELETE", member_path, who),
+        ]
+        record(
+            all(s_ == 401 and parsed(r) == {"error": "unauthorized"} and safe(h)
+                for s_, h, r in results)
+            and call("GET", page_path, who)[0] == 401 and state() == initial,
+            f"member API and page with {label} session return 401 without changes",
+        )
+
+    expected_body = {
+        "workspace_id": ws,
+        "members": [
+            {"github_user_id": i, "login": login, "role": role, "created_at": created}
+            for i, login, role, created in (
+                ("3001", "mowner", "owner", "2026-01-01T00:00:00.000000Z"),
+                ("3004", "msecond", "member", "2026-01-01T12:00:00.500000Z"),
+                ("3002", "madmin", "admin", "2026-01-02T00:00:00.000000Z"),
+                ("3003", "mmember", "member", "2026-01-02T00:00:00.000000Z"),
+            )
+        ],
+    }
+    for who in ("owner", "admin", "member"):
+        status, headers, raw = call("GET", base, who)
+        record(
+            status == 200 and safe(headers) and parsed(raw) == expected_body,
+            f"GET members as {who} returns the allowlisted rows in created_at, id order",
+        )
+    for label, path in (("non-member", base), ("unknown workspace", "/api/workspaces/ws_nope/members")):
+        status, headers, raw = call("GET", path, "outsider")
+        record(
+            status == 404 and parsed(raw) == {"error": "not_found"} and safe(headers),
+            f"GET members for {label} is a non-enumerating 404",
+        )
+    status, headers, raw = call("GET", base + "?limit=1", "owner")
+    record(status == 400 and safe(headers), "GET members rejects query parameters")
+
+    for label, bad_origin in (("missing", None), ("foreign", "https://evil.example")):
+        results = [
+            call("PATCH", member_path, "owner", body=role_body("admin"), req_origin=bad_origin),
+            call("DELETE", member_path, "owner", req_origin=bad_origin),
+        ]
+        record(
+            all(s_ == 403 and safe(h) for s_, h, _ in results) and state() == initial,
+            f"PATCH/DELETE with {label} Origin are 403 without changes",
+        )
+    for who, want in (("admin", 403), ("member", 403), ("outsider", 404)):
+        results = [
+            call("PATCH", member_path, who, body=role_body("owner")),
+            call("DELETE", member_path, who),
+        ]
+        record(
+            all(s_ == want and safe(h) for s_, h, _ in results) and state() == initial,
+            f"PATCH/DELETE as {who} are {want} without changes",
+        )
+    bad_bodies = [
+        b"", b"{}", b"[]", b"nope", role_body("root"), b'{"role":1}',
+        b'{"role":"admin","plan":"x"}', b'{"role":"admin","role":"owner"}',
+    ]
+    results = [call("PATCH", member_path, "owner", body=b) for b in bad_bodies]
+    record(
+        all(s_ == 400 and safe(h) for s_, h, _ in results) and state() == initial,
+        "PATCH rejects malformed, unknown, duplicate and invalid role bodies with 400",
+    )
+    wrong_type = call("PATCH", member_path, "owner", body=role_body("admin"), content_type="text/plain")
+    oversize = call("PATCH", member_path, "owner", body=role_body("admin") + b" " * 9000)
+    record(
+        wrong_type[0] == 415 and oversize[0] == 413 and safe(wrong_type[1]) and safe(oversize[1])
+        and state() == initial,
+        "PATCH requires bounded application/json",
+    )
+    for target in ("3005", "99999", "0", "03003", "abc", "9223372036854775808"):
+        results = [
+            call("PATCH", f"{base}/{target}", "owner", body=role_body("admin")),
+            call("DELETE", f"{base}/{target}", "owner"),
+        ]
+        record(
+            all(s_ == 404 and safe(h) for s_, h, _ in results) and state() == initial,
+            f"PATCH/DELETE of non-member target {target} is 404 without changes",
+        )
+
+    results = [
+        call("PATCH", f"{base}/3001", "owner", body=role_body("admin")),
+        call("PATCH", f"{base}/3001", "owner", body=role_body("member")),
+        call("DELETE", f"{base}/3001", "owner"),
+    ]
+    record(
+        all(s_ == 409 and parsed(r) == {"error": "last_owner"} and safe(h) for s_, h, r in results)
+        and state() == initial,
+        "demoting or removing the only owner is 409 last_owner",
+    )
+
+    status, headers, raw = call("PATCH", member_path, "owner", body=role_body("admin"))
+    record(
+        status == 200 and safe(headers)
+        and parsed(raw) == {"github_user_id": "3003", "login": "mmember", "role": "admin",
+                            "created_at": "2026-01-02T00:00:00.000000Z"}
+        and "3003:admin" in state(),
+        "owner changes a role and receives the allowlisted member",
+    )
+    promoted = call("PATCH", member_path, "owner", body=role_body("owner"))
+    demoted = call("PATCH", f"{base}/3001", "owner", body=role_body("member"))
+    record(
+        promoted[0] == 200 and demoted[0] == 200 and owners() == "1"
+        and call("PATCH", member_path, "owner", body=role_body("member"))[0] == 403,
+        "an owner can self-demote once another owner exists and loses owner rights at once",
+    )
+    ensure_owners(3001)
+    psql.run(
+        "UPDATE workspace_member SET role = 'member' "
+        f"WHERE workspace_id = '{ws}' AND github_user_id = 3003;"
+    )
+
+    status, headers, raw = call("DELETE", member_path, "owner")
+    kept = psql.scalar(
+        "SELECT (SELECT count(*) FROM console_user WHERE github_user_id = 3003) || ':' || "
+        "(SELECT count(*) FROM console_login_session WHERE github_user_id = 3003 AND revoked_at IS NULL) "
+        "|| ':' || (SELECT string_agg(workspace_id, ',') FROM workspace_member WHERE github_user_id = 3003);"
+    )
+    record(
+        status == 204 and raw == b"" and safe(headers) and "3003:" not in state()
+        and kept == "1:1:ws_members_other"
+        and call("GET", base, "member")[0] == 404
+        and call("DELETE", member_path, "owner")[0] == 404,
+        "DELETE removes only the membership, effective immediately",
+    )
+
+    ensure_owners(3004)
+    removed_self = call("DELETE", f"{base}/3004", "second")
+    record(
+        removed_self[0] == 204 and owners() == "1" and call("GET", base, "second")[0] == 404,
+        "an owner can remove themselves while another owner remains",
+    )
+    ensure_owners(3004)
+
+    # Deterministic lock check: another transaction holds the workspace row, demotes the other
+    # owner and commits; the request must wait and then see that only one owner is left.
+    holder = threading.Thread(target=psql.run, args=(
+        "BEGIN; "
+        f"SELECT id FROM workspace WHERE id = '{ws}' FOR NO KEY UPDATE; "
+        "SELECT pg_sleep(3) /* weft-members-lock-holder */; "
+        f"UPDATE workspace_member SET role = 'member' WHERE workspace_id = '{ws}' AND github_user_id = 3004; "
+        "COMMIT;",
+    ))
+    holder.start()
+    deadline = time.monotonic() + 10.0
+    holding = False
+    while not holding and time.monotonic() < deadline:
+        holding = psql.scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep' "
+            "AND query LIKE '%weft-members-lock-holder%';"
+        ) != "0"
+        time.sleep(0.05)
+    status, _, raw = call("PATCH", f"{base}/3001", "owner", body=role_body("member"))
+    holder.join(timeout=30)
+    record(
+        holding and status == 409 and parsed(raw) == {"error": "last_owner"} and owners() == "1",
+        "a role change waits for the workspace lock and re-reads the owner count",
+    )
+
+    def race(first, other) -> list[int]:
+        barrier = threading.Barrier(2)
+        statuses = [0, 0]
+
+        def run(index: int, args, client: Browser) -> None:
+            method, path, who, body = args
+            barrier.wait()
+            statuses[index] = call(method, path, who, body=body, client=client)[0]
+
+        threads = [
+            threading.Thread(target=run, args=(0, first, browser)),
+            threading.Thread(target=run, args=(1, other, second)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        return sorted(statuses)
+
+    scenarios = [
+        ("self-demotions", [200, 409],
+         ("PATCH", f"{base}/3001", "owner", role_body("member")),
+         ("PATCH", f"{base}/3004", "second", role_body("member"))),
+        ("mutual demotions", [200, 403],
+         ("PATCH", f"{base}/3004", "owner", role_body("member")),
+         ("PATCH", f"{base}/3001", "second", role_body("member"))),
+        ("self-removals", [204, 409],
+         ("DELETE", f"{base}/3001", "owner", None),
+         ("DELETE", f"{base}/3004", "second", None)),
+    ]
+    for label, want, first, other in scenarios:
+        ok = True
+        for _ in range(5):
+            ensure_owners(3001, 3004)
+            ok = race(first, other) == want and owners() == "1" and ok
+        record(ok, f"concurrent {label} across two service processes keep exactly one owner")
+    ensure_owners(3001)
+
+    status, headers, raw = call("GET", page_path, "owner")
+    owner_page = raw.decode("utf-8", errors="replace")
+    record(
+        status == 200 and safe(headers)
+        and headers.get("content-security-policy") == HTML_CSP
+        and '<h1 class="page-heading">Members</h1>' in owner_page
+        and f'href="{page_path}"' in owner_page
+        and f'data-endpoint="{base}/3002"' in owner_page
+        and 'data-member-action="role"' in owner_page
+        and 'data-member-action="remove"' in owner_page
+        and '<span class="badge">admin</span>' in owner_page
+        and "onclick" not in owner_page and "style=" not in owner_page,
+        "owner members page renders role words and controls under the strict CSP",
+    )
+    status, headers, raw = call("GET", page_path, "admin")
+    admin_page = raw.decode("utf-8", errors="replace")
+    record(
+        status == 200 and safe(headers)
+        and "Only the workspace owner can change roles or remove members." in admin_page
+        and "data-member-action" not in admin_page and "<select" not in admin_page,
+        "non-owner members page is read-only",
+    )
+    record(
+        call("GET", page_path, "outsider")[0] == 404
+        and call("GET", "/w/ws_nope/members", "owner")[0] == 404
+        and call("GET", page_path + "?x=1", "owner")[0] == 400,
+        "members page is tenant-scoped and rejects query parameters",
+    )
+    script = call("GET", "/assets/console.js", None)[2].decode("utf-8")
+    record(
+        "options.method = 'PATCH';" in script and "options.method = 'DELETE';" in script
+        and "innerHTML" not in script and "eval(" not in script,
+        "console script carries the member actions without unsafe DOM APIs",
+    )
+
+    rendered = owner_page + admin_page + call("GET", base, "owner")[2].decode("utf-8")
+    log_text = log_path.read_text(encoding="utf-8", errors="replace")
+    private = [
+        MARKER_SETTINGS, "cus_MEMBERSMARKER", "sub_MEMBERSMARKER",
+        *tokens.values(), *(session_digest(t) for t in tokens.values()),
+    ]
+    record(
+        not any(value in rendered for value in private)
+        and not any(value in log_text for value in [*private, "mowner", "madmin", ws])
+        and all(re.fullmatch(r"weft-http route=\d+ status=\d{3}", line)
+                for line in log_text.splitlines() if line.startswith("weft-http route="))
+        and all(f"route={route} " in log_text for route in (42, 43, 44, 45)),
+        "member responses leak no private values and logs stay route/status only",
+    )
+
+
 def main() -> int:
     url = os.environ.get("WEFT_TEST_DATABASE_URL")
     if not url:
@@ -324,6 +667,7 @@ def main() -> int:
     created = False
     proc: subprocess.Popen[bytes] | None = None
     proc_tz: subprocess.Popen[bytes] | None = None
+    member_procs: list[subprocess.Popen[bytes]] = []
     tz_db = ""
     tmp_dir: tempfile.TemporaryDirectory[str] | None = None
     passed = 0
@@ -2869,6 +3213,29 @@ INSERT INTO server_release (workspace_id, server_id, release_id, channel, delive
             "DB stores only keyed HMAC session digests; raw session tokens are absent",
         )
 
+        member_tokens = {
+            key: secrets.token_hex(32)
+            for key in ("owner", "admin", "member", "second", "outsider")
+        }
+        hints.extend(member_tokens.values())
+        member_logs = [tmp / "service-members-a.log", tmp / "service-members-b.log"]
+        member_clients: list[Browser] = []
+        for member_log in member_logs:
+            port = free_port()
+            env = service_env(url, schema, port)
+            with member_log.open("wb") as member_file:
+                member_proc = subprocess.Popen(
+                    [str(binary)], cwd=str(ROOT), env=env,
+                    stdout=subprocess.DEVNULL, stderr=member_file,
+                )
+            member_procs.append(member_proc)
+            client = Browser(port)
+            wait_ready(client, member_proc, member_log, redact)
+            member_clients.append(client)
+        member_checks(
+            psql, member_clients[0], member_clients[1], member_logs[0], record, member_tokens,
+        )
+
         print(f"INTEGRATION: {passed} passed, {failed} failed")
         code = 0 if failed == 0 else 1
     except Exception as exc:  # noqa: BLE001 - fail with a redacted message
@@ -2895,6 +3262,13 @@ INSERT INTO server_release (workspace_id, server_id, release_id, channel, delive
             except Exception as exc:  # noqa: BLE001
                 print(f"FAIL cleanup temporary database: {redact_with(psql, hints, str(exc))}")
                 code = 1
+        for member_proc in member_procs:
+            if member_proc.poll() is None:
+                member_proc.terminate()
+                try:
+                    member_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    member_proc.kill()
         if proc is not None and proc.poll() is None:
             proc.terminate()
             try:

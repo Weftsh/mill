@@ -126,15 +126,15 @@ boundaries until the real rootless sandbox/OpenCode adapter and credential broke
   contain no secret refs/values. The shim profile is explicit and empty because profile
   script content is not stored in this slice; real worker checkout/default-branch fetch and
   secret value resolution remain pending.
-- **Tests/evidence:** offline Blood 411 tests (new `env_runner_verify` 19 tests —
+- **Tests/evidence:** offline Blood 431 tests (new `env_runner_verify` 19 tests —
   including arbitrary-overlap + UTF-8-boundary-safe truncation scrub regressions —
   `worker_shim_verify` 10 tests — including model/review/QA token refs filtered out of
   `environment_secret_refs` in the profile injection plan while safe env refs remain —
   `worker_job_verify` 5, `worker_verify` 6; existing counts updated), `postgres_schema.py`
-  26 checks (33 tables, 383 required columns, 402 scanned columns; populated legacy
+  27 checks (34 tables, 397 required columns, 416 scanned columns; populated legacy
   0008->0009 upgrade/backfill normalization, environment metadata
   coherence/trust/approval, job fork-status constraints, secret-ref grammar, composite FK/cascade), and
-  `postgres_worker.py` 162 checks (133 v2-era updated to v3 + 29 new: default-branch
+  `postgres_worker.py` 183 checks (133 v2-era updated to v3 + 29 new + 21 lease grant: default-branch
   source/trust/approval/ordered sorted env refs including a 256-byte ref, approved PR-head
   empty env secrets; same-repo, fork, unclassified and stale-head PR jobs queued together in
   one repo for both default-branch and PR-head profiles, plus a non-PR job at the approved
