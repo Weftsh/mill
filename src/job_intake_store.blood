@@ -93,9 +93,9 @@ pub fn populate_in_tx(
     if updated != 1i64 { fail pg.Error.Protocol("job payload update failed") }
     for position: u64 in 0u64..plan.model_chain.len() {
         let _ = conn.exec(SQL_INSERT_CHAIN, [
-            pg.Param.text(workspace_id.clone()),
-            pg.Param.text(project_id.clone()),
-            pg.Param.text(job_id.clone()),
+            pg.Param.text(workspace_id),
+            pg.Param.text(project_id),
+            pg.Param.text(job_id),
             pg.Param.text("${position}"),
             pg.Param.text(plan.model_chain[position].provider.clone()),
             pg.Param.text(plan.model_chain[position].model.clone()),

@@ -151,10 +151,10 @@ pub fn plan(stage: str, config: StageConfig, rows: Vec<ModelRow>) -> Option<Plan
     if !mill.worker_job.budget_amount_ok(config.budget_reserve_micro_usd)
         || !mill.worker_job.job_cap_ok(config.max_tokens)
         || !mill.worker_job.job_cap_ok(config.max_time_seconds)
-        || !mill.worker_job.environment_name_ok(config.environment_name.clone()) {
+        || !mill.worker_job.environment_name_ok(config.environment_name) {
         return Option.None
     }
-    let .Some { value: chain } = model_chain(stage.clone(), config, rows) else { return Option.None }
+    let .Some { value: chain } = model_chain(stage, config, rows) else { return Option.None }
     if !mill.worker_job.model_chain_ok(stage, chain.clone()) { return Option.None }
     let environment_name: Option<str> = match config.environment_name {
         Option.Some { value } => Option.Some { value: value.clone() },

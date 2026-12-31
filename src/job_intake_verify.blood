@@ -39,13 +39,13 @@ priv fn all_names() -> Vec<str> {
 test "every job stage plans exactly the routing core chain or an empty script chain" {
     let seen: Vec<mill.routing.Stage> = []
     for name in all_names() {
-        let .Some { value: stage } = stage_of(name.clone()) else {
+        let .Some { value: stage } = stage_of(name) else {
             assert false
             return
         }
         assert !seen.contains(stage)
         seen.push(stage)
-        let .Some { value: planned } = plan(name.clone(), config(), rows()) else {
+        let .Some { value: planned } = plan(name, config(), rows()) else {
             assert false
             return
         }
@@ -94,10 +94,10 @@ test "planning follows core ordering and is deterministic" {
 test "missing or invalid configuration yields no plan, never a partial or default one" {
     let none: Vec<ModelRow> = []
     for name in mill.worker_job.MODEL_STAGES {
-        assert plan(name.clone(), config(), none.clone()) is Option.None
+        assert plan(name, config(), none) is Option.None
     }
     for name in mill.worker_job.SCRIPT_STAGES {
-        let .Some { value: planned } = plan(name.clone(), config(), none.clone()) else {
+        let .Some { value: planned } = plan(name, config(), none) else {
             assert false
             return
         }
@@ -140,7 +140,7 @@ test "image stages need an image-capable model" {
     let text_only: Vec<ModelRow> = [ModelRow {
         tier: "judgment", provider: "vercel", model: "text-model", image_input: false,
     }].to_vec()
-    assert plan("qa_tester", config(), text_only.clone()) is Option.None
-    assert plan("design_explorer", config(), text_only.clone()) is Option.None
+    assert plan("qa_tester", config(), text_only) is Option.None
+    assert plan("design_explorer", config(), text_only) is Option.None
     assert plan("reviewer", config(), text_only) is Option.Some { value: _ }
 }
