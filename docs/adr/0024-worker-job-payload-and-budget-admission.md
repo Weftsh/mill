@@ -113,7 +113,7 @@ later merge; whichever branch merges second keeps its reserved filename.
 
 ## Verification
 
-`./scripts/gates.sh`: Blood `check`, `lint`, `test --frozen` 336 tests (worker 5,
+`./scripts/gates.sh`: Blood `check`, `lint`, `test --frozen` 350 tests (worker 5,
 worker_job 4, worker_store 2, worker_gateway 3, worker_shim 6, worker_it 1), checker 85
 self-tests, merge guard 116 tests; no new `.Proved` claim. Live Postgres:
 `scripts/testing/postgres_schema.py` 24 checks (30 tables, 348 required columns, 53 FKs,

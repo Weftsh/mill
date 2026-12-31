@@ -123,7 +123,7 @@ decision uses the next free number, ADR-0020.
   billing error-mapping order, hostile metadata escaping (including U+061C/U+2028/U+2029 and the
   covered bidi/format controls), metadata-only logs and cleanup). No new `.Proved` model is
   claimed; these are contract/integration tests (`INV-META-1`, `INV-SEC-4`). No new migration/index
-  and no protected gate/workflow/checker files are changed. 336 Blood tests total (295 main-module
+  and no protected gate/workflow/checker files are changed. 350 Blood tests total (313 main-module
   including worker 5, worker_store 2, worker_gateway 3, worker_shim 6, worker_it 1, console_read 8,
   console_read_store 3 and console_web 29; plus 27 broker and 10 console); checker 83 self-tests
   and merge guard 56 tests are unchanged.
