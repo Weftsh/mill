@@ -1,0 +1,1452 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.ledger_store
+
+// Transactional Postgres persistence for project budgets and the usage ledger
+// (docs/trd/11-projects-usage-budgets.md, docs/invariants/routing-budgets.md,
+// docs/invariants/control-plane.md, ADR-0004, ADR-0006, ADR-0009).
+//
+// Every SQL string is a compile-time constant with positional parameters ($1...). Tenant queries
+// filter by workspace_id and, for project-scoped rows, project_id. Budget mutations lock the
+// project row and current period rows and apply the pure transitions in `mill.budget` before
+// persisting both periods and the reservation together. Usage writes lock the
+// `(workspace_id, run_id, attempt)` key, apply the cumulative sequence/pinned-price/estimate
+// rules and update or insert the single `(run_id, attempt, model)` row without changing its
+// original workspace/project/repo/stage attribution. No content or secret columns are touched.
+
+pub const MAX_TOKENS: u64 = 1_000_000_000u64
+pub const MAX_RATE_PER_MILLION: u64 = 1_000_000_000u64
+pub const MAX_BIGINT: u64 = 9_223_372_036_854_775_807u64
+
+pub const SQL_READ_PROJECT: str = "SELECT daily_soft_micro_usd, daily_hard_micro_usd, monthly_soft_micro_usd, monthly_hard_micro_usd, timezone, hard_cap_backstop_mode, hard_cap_backstop_ref, hard_cap_backstop_cap_micro_usd, budget_margin_micro_usd FROM project WHERE workspace_id = $1 AND id = $2"
+pub const SQL_LOCK_PROJECT: str = "SELECT daily_soft_micro_usd, daily_hard_micro_usd, monthly_soft_micro_usd, monthly_hard_micro_usd, timezone, hard_cap_backstop_mode, hard_cap_backstop_ref, hard_cap_backstop_cap_micro_usd, budget_margin_micro_usd FROM project WHERE workspace_id = $1 AND id = $2 FOR UPDATE"
+pub const SQL_CURRENT_STARTS: str = "SELECT (now() AT TIME ZONE $1)::date::text, date_trunc('month', now() AT TIME ZONE $1)::date::text"
+pub const SQL_CHECK_JOB: str = "SELECT 1 FROM job WHERE workspace_id = $1 AND project_id = $2 AND id = $3"
+pub const SQL_GET_PERIOD: str = "SELECT period_start::text, (period_start < $4::date), reserved_micro_usd, spent_micro_usd, overrun_micro_usd, has_estimated, hard_stop, gate FROM budget_period WHERE workspace_id = $1 AND project_id = $2 AND window_kind = $3 FOR UPDATE"
+pub const SQL_READ_PERIOD: str = "SELECT period_start::text, reserved_micro_usd, spent_micro_usd, overrun_micro_usd, has_estimated, hard_stop, gate FROM budget_period WHERE workspace_id = $1 AND project_id = $2 AND window_kind = $3"
+pub const SQL_INSERT_PERIOD: str = "INSERT INTO budget_period (workspace_id, project_id, window_kind, period_start, soft_cap_micro_usd, hard_cap_micro_usd, reserved_micro_usd, spent_micro_usd, overrun_micro_usd, has_estimated, hard_stop, gate) VALUES ($1, $2, $3, $4::date, $5, $6, 0, 0, 0, false, false, 'clear')"
+pub const SQL_UPDATE_PERIOD: str = "UPDATE budget_period SET period_start = $4::date, soft_cap_micro_usd = $5, hard_cap_micro_usd = $6, reserved_micro_usd = $7, spent_micro_usd = $8, overrun_micro_usd = $9, has_estimated = $10, hard_stop = $11, gate = $12, updated_at = now() WHERE workspace_id = $1 AND project_id = $2 AND window_kind = $3"
+pub const SQL_NEXT_DAILY_START: str = "SELECT ($1::date + 1)::text"
+pub const SQL_NEXT_MONTHLY_START: str = "SELECT (date_trunc('month', $1::date) + interval '1 month')::date::text"
+pub const SQL_SET_DAILY_HARD: str = "UPDATE project SET daily_hard_micro_usd = $3, updated_at = now() WHERE workspace_id = $1 AND id = $2"
+pub const SQL_SET_MONTHLY_HARD: str = "UPDATE project SET monthly_hard_micro_usd = $3, updated_at = now() WHERE workspace_id = $1 AND id = $2"
+pub const SQL_INSERT_RESERVATION: str = "INSERT INTO budget_reservation (workspace_id, project_id, job_id, amount_micro_usd, remaining_micro_usd, recorded_micro_usd, state) VALUES ($1, $2, $3, $4, $5, 0, 'open') RETURNING id"
+pub const SQL_GET_RESERVATION: str = "SELECT amount_micro_usd, remaining_micro_usd, recorded_micro_usd, state, estimated FROM budget_reservation WHERE workspace_id = $1 AND project_id = $2 AND id = $3 FOR UPDATE"
+pub const SQL_READ_RESERVATION: str = "SELECT amount_micro_usd, remaining_micro_usd, recorded_micro_usd, state, estimated FROM budget_reservation WHERE workspace_id = $1 AND project_id = $2 AND id = $3"
+pub const SQL_UPDATE_RESERVATION: str = "UPDATE budget_reservation SET remaining_micro_usd = $4, recorded_micro_usd = $5, state = $6, estimated = $7, closed_at = CASE WHEN $6 = 'open' THEN NULL ELSE now() END, updated_at = now() WHERE workspace_id = $1 AND project_id = $2 AND id = $3"
+
+pub const SQL_LOCK_USAGE_ATTEMPT: str = "SELECT pg_advisory_xact_lock(hashtext($1 || ':' || $2 || ':' || $3)::bigint)"
+pub const SQL_GET_USAGE: str = "SELECT run_id, attempt, workspace_id, project_id, repo_id, stage, model, report_seq, input_tokens, cached_tokens, output_tokens, est_cost_micro_usd, billing_kind, price_table_version, input_rate_per_million, cached_rate_per_million, output_rate_per_million, estimated, EXTRACT(EPOCH FROM recorded_at)::bigint FROM job_usage WHERE workspace_id = $1 AND project_id = $2 AND run_id = $3 AND attempt = $4 AND model = $5 FOR UPDATE"
+pub const SQL_READ_USAGE: str = "SELECT run_id, attempt, workspace_id, project_id, repo_id, stage, model, report_seq, input_tokens, cached_tokens, output_tokens, est_cost_micro_usd, billing_kind, price_table_version, input_rate_per_million, cached_rate_per_million, output_rate_per_million, estimated, EXTRACT(EPOCH FROM recorded_at)::bigint FROM job_usage WHERE workspace_id = $1 AND project_id = $2 AND run_id = $3 AND attempt = $4 AND model = $5"
+pub const SQL_USAGE_ATTEMPT_ATTRIBUTED: str = "SELECT 1 FROM job_usage WHERE workspace_id = $1 AND project_id = $2 AND run_id = $3 AND attempt = $4 LIMIT 1"
+pub const SQL_INSERT_USAGE: str = "INSERT INTO job_usage (run_id, attempt, workspace_id, project_id, repo_id, stage, model, report_seq, input_tokens, cached_tokens, output_tokens, est_cost_micro_usd, billing_kind, price_table_version, input_rate_per_million, cached_rate_per_million, output_rate_per_million, estimated, recorded_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, to_timestamp($19))"
+pub const SQL_UPDATE_USAGE: str = "UPDATE job_usage SET report_seq = $6, input_tokens = $7, cached_tokens = $8, output_tokens = $9, est_cost_micro_usd = $10, billing_kind = $11, price_table_version = $12, input_rate_per_million = $13, cached_rate_per_million = $14, output_rate_per_million = $15, estimated = $16, recorded_at = to_timestamp($17) WHERE workspace_id = $1 AND project_id = $2 AND run_id = $3 AND attempt = $4 AND model = $5"
+
+@derive(Eq, Show)
+struct ProjectConfig {
+    daily_soft: Option<u64>,
+    daily_hard: Option<u64>,
+    monthly_soft: Option<u64>,
+    monthly_hard: Option<u64>,
+    timezone: str,
+    backstop_mode: Option<str>,
+    backstop_ref: Option<str>,
+    backstop_cap: Option<u64>,
+    margin: u64,
+}
+
+struct BudgetCtx {
+    daily_start: str,
+    monthly_start: str,
+    project: mill.budget.Project,
+    backstop: mill.budget.Backstop,
+}
+
+@derive(Eq, Show)
+pub struct BudgetReserveRequest {
+    pub workspace_id: str,
+    pub project_id: str,
+    pub job_id: Option<str>,
+    pub max_tokens: Option<u64>,
+    pub max_time_secs: Option<u64>,
+    pub amount_micro_usd: u64,
+}
+
+@derive(Eq, Show)
+pub struct BudgetChargeRequest {
+    pub workspace_id: str,
+    pub project_id: str,
+    pub reservation_id: i64,
+    pub cost_micro_usd: u64,
+}
+
+@derive(Eq, Show)
+pub struct BudgetReservationRef {
+    pub workspace_id: str,
+    pub project_id: str,
+    pub reservation_id: i64,
+}
+
+@derive(Eq, Show)
+pub struct BudgetRaiseRequest {
+    pub workspace_id: str,
+    pub project_id: str,
+    pub window: mill.budget.Window,
+    pub new_hard_micro_usd: u64,
+}
+
+@derive(Eq, Show)
+pub struct BudgetResetRequest {
+    pub workspace_id: str,
+    pub project_id: str,
+    pub window: mill.budget.Window,
+}
+
+@derive(Copy, Eq, Show)
+pub struct BudgetReservation {
+    pub id: i64,
+    pub amount_micro_usd: u64,
+    pub remaining_micro_usd: u64,
+    pub recorded_micro_usd: u64,
+    pub open: bool,
+    pub estimated: bool,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BillingKind {
+    Api,
+    Subscription,
+    LocalCli,
+    Unknown,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum UsageWriteKind {
+    Recorded,
+    Duplicate,
+    Stale,
+    Rejected,
+}
+
+@derive(Copy, Eq, Show)
+pub struct UsageWriteOutcome {
+    pub kind: UsageWriteKind,
+    pub cost_micro_usd: u64,
+}
+
+@derive(Eq, Show)
+pub struct UsageRunContext {
+    pub workspace_id: str,
+    pub project_id: str,
+    pub repo_id: str,
+    pub stage: str,
+}
+
+@derive(Eq, Show)
+pub struct UsagePrice {
+    pub model: str,
+    pub version: str,
+    pub effective_from: u64,
+    pub effective_until: Option<u64>,
+    pub input_rate: u64,
+    pub cached_rate: u64,
+    pub output_rate: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct UsageReport {
+    pub seq: u64,
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+    pub billing: BillingKind,
+    pub estimated: bool,
+}
+
+@derive(Eq, Show)
+pub struct UsageRecordRequest {
+    pub run_id: str,
+    pub attempt: u64,
+    pub model: str,
+    pub context: UsageRunContext,
+    pub report: UsageReport,
+    pub price: UsagePrice,
+    pub at_secs: u64,
+}
+
+@derive(Eq, Show)
+pub struct UsageCloseRequest {
+    pub run_id: str,
+    pub attempt: u64,
+    pub model: str,
+    pub context: UsageRunContext,
+    pub reserved_micro_usd: u64,
+    pub billing: BillingKind,
+    pub price_version: str,
+    pub at_secs: u64,
+}
+
+@derive(Eq, Show)
+pub struct UsageStoredRow {
+    pub run_id: str,
+    pub attempt: u64,
+    pub workspace_id: str,
+    pub project_id: str,
+    pub repo_id: str,
+    pub stage: str,
+    pub model: str,
+    pub report_seq: u64,
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_micro_usd: u64,
+    pub billing: BillingKind,
+    pub price_table_version: str,
+    pub input_rate: u64,
+    pub cached_rate: u64,
+    pub output_rate: u64,
+    pub estimated: bool,
+    pub recorded_at_secs: u64,
+}
+
+@derive(Eq, Show)
+pub struct UsageDecision {
+    pub kind: UsageWriteKind,
+    pub cost_micro_usd: u64,
+    pub write: bool,
+    pub row: Option<UsageStoredRow>,
+}
+
+pub fn billing_name(kind: BillingKind) -> str {
+    match kind {
+        BillingKind.Api => "api",
+        BillingKind.Subscription => "subscription",
+        BillingKind.LocalCli => "local_cli",
+        BillingKind.Unknown => "unknown",
+    }
+}
+
+priv fn parse_billing(name: str) -> BillingKind {
+    if name == "api" { return BillingKind.Api }
+    if name == "subscription" { return BillingKind.Subscription }
+    if name == "local_cli" { return BillingKind.LocalCli }
+    BillingKind.Unknown
+}
+
+priv fn gate_name(gate: mill.budget.SoftGate) -> str {
+    match gate {
+        mill.budget.SoftGate.Clear => "clear",
+        mill.budget.SoftGate.Paused => "paused",
+        mill.budget.SoftGate.Acked => "acked",
+    }
+}
+
+priv fn parse_gate(name: str) -> mill.budget.SoftGate {
+    if name == "paused" { return mill.budget.SoftGate.Paused }
+    if name == "acked" { return mill.budget.SoftGate.Acked }
+    mill.budget.SoftGate.Clear
+}
+
+priv fn window_name(window: mill.budget.Window) -> str {
+    match window {
+        mill.budget.Window.Daily => "daily",
+        mill.budget.Window.Monthly => "monthly",
+    }
+}
+
+priv fn window_from_name(name: str) -> mill.budget.Window {
+    if name == "monthly" { mill.budget.Window.Monthly } else { mill.budget.Window.Daily }
+}
+
+priv fn bool_text(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn text_ok(value: str, max_len: u64) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > max_len { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+    }
+    true
+}
+
+priv fn text_cell(cell: Option<Vec<u8>>) -> Option<str> {
+    match cell {
+        Option.Some { value } => {
+            let parsed: Option<str> = try {
+                Option.Some { value: std.bytes.to_str(value.view_of())? }
+            } catch {
+                std.Malformed { .. } => Option.None,
+            }
+            parsed
+        }
+        Option.None => Option.None,
+    }
+}
+
+priv fn text_or_empty(cell: Option<Vec<u8>>) -> str {
+    match text_cell(cell) {
+        Option.Some { value } => value,
+        Option.None => "",
+    }
+}
+
+priv fn bool_cell(cell: Option<Vec<u8>>) -> bool {
+    let text: str = text_or_empty(cell)
+    text == "t" || text == "true"
+}
+
+priv fn int_cell(cell: Option<Vec<u8>>) -> Option<i64> {
+    match text_cell(cell) {
+        Option.Some { value } => {
+            let parsed: Option<i64> = try {
+                Option.Some { value: std.num.parse_i64(value)? }
+            } catch {
+                std.Malformed { .. } => Option.None,
+                std.Overflow { .. } => Option.None,
+            }
+            parsed
+        }
+        Option.None => Option.None,
+    }
+}
+
+priv fn u64_cell(cell: Option<Vec<u8>>) -> Option<u64> {
+    match text_cell(cell) {
+        Option.Some { value } => {
+            let parsed: Option<u64> = try {
+                Option.Some { value: std.num.parse_u64(value)? }
+            } catch {
+                std.Malformed { .. } => Option.None,
+                std.Overflow { .. } => Option.None,
+            }
+            parsed
+        }
+        Option.None => Option.None,
+    }
+}
+
+priv fn opt_u64_param(value: Option<u64>) -> pg.Param {
+    match value {
+        Option.Some { value: n } => pg.Param.text("${n}"),
+        Option.None => pg.Param.null(),
+    }
+}
+
+priv fn opt_text_param(value: Option<str>) -> pg.Param {
+    match value {
+        Option.Some { value: text } => pg.Param.text(text),
+        Option.None => pg.Param.null(),
+    }
+}
+
+priv fn affected(result: i64) -> bool {
+    result > 0i64
+}
+
+pub fn token_cost(tokens: u64, rate_per_million: u64) -> u64 {
+    if tokens > MAX_TOKENS || rate_per_million > MAX_RATE_PER_MILLION { return u64.MAX }
+    let num: u64 = tokens * rate_per_million
+    if num >= u64.MAX - 999_999u64 { return u64.MAX }
+    (num + 999_999u64) / 1_000_000u64
+}
+
+priv fn add_sat(a: u64, b: u64) -> u64 {
+    if a >= u64.MAX - b { u64.MAX } else { a + b }
+}
+
+pub fn usage_cost(input_rate: u64, cached_rate: u64, output_rate: u64, report: UsageReport) -> u64 {
+    let a: u64 = token_cost(report.input_tokens, input_rate)
+    let b: u64 = token_cost(report.cached_tokens, cached_rate)
+    let c: u64 = token_cost(report.output_tokens, output_rate)
+    add_sat(add_sat(a, b), c)
+}
+
+pub fn price_in_effect(price: UsagePrice, at: u64) -> bool {
+    if at < price.effective_from { return false }
+    match price.effective_until {
+        Option.Some { value: until } => at < until,
+        Option.None => true,
+    }
+}
+
+pub fn price_valid_for(model: str, price: UsagePrice, at: u64) -> bool {
+    price.model == model
+        && price_in_effect(price, at)
+        && price.input_rate <= MAX_RATE_PER_MILLION
+        && price.cached_rate <= MAX_RATE_PER_MILLION
+        && price.output_rate <= MAX_RATE_PER_MILLION
+}
+
+priv fn report_bounds_ok(report: UsageReport) -> bool {
+    report.seq > 0u64
+        && report.input_tokens <= MAX_TOKENS
+        && report.cached_tokens <= MAX_TOKENS
+        && report.output_tokens <= MAX_TOKENS
+}
+
+priv fn same_usage(existing: UsageStoredRow, report: UsageReport) -> bool {
+    existing.input_tokens == report.input_tokens
+        && existing.cached_tokens == report.cached_tokens
+        && existing.output_tokens == report.output_tokens
+        && existing.billing == report.billing
+        && existing.estimated == report.estimated
+}
+
+priv fn replacement_row(
+    move existing: UsageStoredRow,
+    seq: u64,
+    input_tokens: u64,
+    cached_tokens: u64,
+    output_tokens: u64,
+    cost_micro_usd: u64,
+    billing: BillingKind,
+    price_table_version: str,
+    input_rate: u64,
+    cached_rate: u64,
+    output_rate: u64,
+    estimated: bool,
+    recorded_at_secs: u64,
+) -> UsageStoredRow {
+    UsageStoredRow {
+        run_id: existing.run_id,
+        attempt: existing.attempt,
+        workspace_id: existing.workspace_id,
+        project_id: existing.project_id,
+        repo_id: existing.repo_id,
+        stage: existing.stage,
+        model: existing.model,
+        report_seq: seq,
+        input_tokens: input_tokens,
+        cached_tokens: cached_tokens,
+        output_tokens: output_tokens,
+        cost_micro_usd: cost_micro_usd,
+        billing: billing,
+        price_table_version: price_table_version.clone(),
+        input_rate: input_rate,
+        cached_rate: cached_rate,
+        output_rate: output_rate,
+        estimated: estimated,
+        recorded_at_secs: recorded_at_secs,
+    }
+}
+
+priv fn new_usage_row(req: UsageRecordRequest, price_version: str, cost: u64, input_rate: u64, cached_rate: u64, output_rate: u64) -> UsageStoredRow {
+    UsageStoredRow {
+        run_id: req.run_id.clone(),
+        attempt: req.attempt,
+        workspace_id: req.context.workspace_id.clone(),
+        project_id: req.context.project_id.clone(),
+        repo_id: req.context.repo_id.clone(),
+        stage: req.context.stage.clone(),
+        model: req.model.clone(),
+        report_seq: req.report.seq,
+        input_tokens: req.report.input_tokens,
+        cached_tokens: req.report.cached_tokens,
+        output_tokens: req.report.output_tokens,
+        cost_micro_usd: cost,
+        billing: req.report.billing,
+        price_table_version: price_version.clone(),
+        input_rate: input_rate,
+        cached_rate: cached_rate,
+        output_rate: output_rate,
+        estimated: req.report.estimated,
+        recorded_at_secs: req.at_secs,
+    }
+}
+
+priv fn estimated_zero_tokens(report: UsageReport) -> bool {
+    report.estimated
+        && report.input_tokens == 0u64
+        && report.cached_tokens == 0u64
+        && report.output_tokens == 0u64
+}
+
+/// Pure ledger replacement decision matching `src/usage.blood` semantics. Existing rows keep
+/// their original attribution, price version and rates unless they are reservation-estimate
+/// placeholders replaced by a first real report.
+pub fn decide_usage_write(move existing: Option<UsageStoredRow>, req: UsageRecordRequest) -> UsageDecision {
+    let report: UsageReport = req.report
+    if !report_bounds_ok(report) || !price_valid_for(req.model.clone(), req.price, req.at_secs) {
+        return UsageDecision { kind: UsageWriteKind.Rejected, cost_micro_usd: 0u64, write: false, row: Option.None }
+    }
+    match existing {
+        Option.Some { value: existing_row } => {
+            let existing_cost: u64 = existing_row.cost_micro_usd
+            if estimated_zero_tokens(report) {
+                return UsageDecision { kind: UsageWriteKind.Stale, cost_micro_usd: existing_cost, write: false, row: Option.Some { value: existing_row } }
+            }
+            let placeholder: bool = existing_row.report_seq == 0u64 && existing_row.estimated
+            if placeholder {
+                if report.estimated {
+                    return UsageDecision { kind: UsageWriteKind.Stale, cost_micro_usd: existing_cost, write: false, row: Option.Some { value: existing_row } }
+                }
+                let cost: u64 = usage_cost(req.price.input_rate, req.price.cached_rate, req.price.output_rate, report)
+                if cost > MAX_BIGINT {
+                    return UsageDecision { kind: UsageWriteKind.Rejected, cost_micro_usd: 0u64, write: false, row: Option.None }
+                }
+                let price_version: str = req.price.version.clone()
+                let input_rate: u64 = req.price.input_rate
+                let cached_rate: u64 = req.price.cached_rate
+                let output_rate: u64 = req.price.output_rate
+                let row = replacement_row(
+                    move existing_row, report.seq, report.input_tokens, report.cached_tokens,
+                    report.output_tokens, cost, report.billing, price_version, input_rate,
+                    cached_rate, output_rate, report.estimated, req.at_secs,
+                )
+                return UsageDecision { kind: UsageWriteKind.Recorded, cost_micro_usd: cost, write: true, row: Option.Some { value: row } }
+            }
+            if report.seq < existing_row.report_seq {
+                return UsageDecision { kind: UsageWriteKind.Stale, cost_micro_usd: existing_cost, write: false, row: Option.Some { value: existing_row } }
+            }
+            if report.seq == existing_row.report_seq {
+                if same_usage(existing_row, report) {
+                    return UsageDecision { kind: UsageWriteKind.Duplicate, cost_micro_usd: existing_cost, write: false, row: Option.Some { value: existing_row } }
+                }
+                return UsageDecision { kind: UsageWriteKind.Stale, cost_micro_usd: existing_cost, write: false, row: Option.Some { value: existing_row } }
+            }
+            if report.estimated && !existing_row.estimated {
+                return UsageDecision { kind: UsageWriteKind.Stale, cost_micro_usd: existing_cost, write: false, row: Option.Some { value: existing_row } }
+            }
+            if same_usage(existing_row, report) {
+                let seq: u64 = report.seq
+                let version: str = existing_row.price_table_version.clone()
+                let input_rate: u64 = existing_row.input_rate
+                let cached_rate: u64 = existing_row.cached_rate
+                let output_rate: u64 = existing_row.output_rate
+                let row = replacement_row(
+                    move existing_row, seq, report.input_tokens, report.cached_tokens,
+                    report.output_tokens, existing_cost, report.billing, version, input_rate,
+                    cached_rate, output_rate, report.estimated, req.at_secs,
+                )
+                return UsageDecision { kind: UsageWriteKind.Duplicate, cost_micro_usd: existing_cost, write: true, row: Option.Some { value: row } }
+            }
+            let cost: u64 = usage_cost(existing_row.input_rate, existing_row.cached_rate, existing_row.output_rate, report)
+            if cost > MAX_BIGINT {
+                return UsageDecision { kind: UsageWriteKind.Rejected, cost_micro_usd: 0u64, write: false, row: Option.None }
+            }
+            let seq: u64 = report.seq
+            let version: str = existing_row.price_table_version.clone()
+            let input_rate: u64 = existing_row.input_rate
+            let cached_rate: u64 = existing_row.cached_rate
+            let output_rate: u64 = existing_row.output_rate
+            let row = replacement_row(
+                move existing_row, seq, report.input_tokens, report.cached_tokens,
+                report.output_tokens, cost, report.billing, version, input_rate, cached_rate,
+                output_rate, report.estimated, req.at_secs,
+            )
+            UsageDecision { kind: UsageWriteKind.Recorded, cost_micro_usd: cost, write: true, row: Option.Some { value: row } }
+        }
+        Option.None => {
+            if estimated_zero_tokens(report) {
+                return UsageDecision { kind: UsageWriteKind.Stale, cost_micro_usd: 0u64, write: false, row: Option.None }
+            }
+            let cost: u64 = usage_cost(req.price.input_rate, req.price.cached_rate, req.price.output_rate, report)
+            if cost > MAX_BIGINT {
+                return UsageDecision { kind: UsageWriteKind.Rejected, cost_micro_usd: 0u64, write: false, row: Option.None }
+            }
+            let price_version: str = req.price.version.clone()
+            let input_rate: u64 = req.price.input_rate
+            let cached_rate: u64 = req.price.cached_rate
+            let output_rate: u64 = req.price.output_rate
+            let row = new_usage_row(req, price_version, cost, input_rate, cached_rate, output_rate)
+            UsageDecision { kind: UsageWriteKind.Recorded, cost_micro_usd: cost, write: true, row: Option.Some { value: row } }
+        }
+    }
+}
+
+priv fn close_attempt_decision(attributed: bool, move existing_model: Option<UsageStoredRow>, req: UsageCloseRequest) -> UsageDecision {
+    if attributed {
+        let existing_cost: u64 = match existing_model {
+            Option.Some { value: row } => row.cost_micro_usd,
+            Option.None => 0u64,
+        }
+        return UsageDecision { kind: UsageWriteKind.Duplicate, cost_micro_usd: existing_cost, write: false, row: existing_model }
+    }
+    if req.reserved_micro_usd > MAX_BIGINT {
+        return UsageDecision { kind: UsageWriteKind.Rejected, cost_micro_usd: 0u64, write: false, row: Option.None }
+    }
+    let row = UsageStoredRow {
+        run_id: req.run_id.clone(),
+        attempt: req.attempt,
+        workspace_id: req.context.workspace_id.clone(),
+        project_id: req.context.project_id.clone(),
+        repo_id: req.context.repo_id.clone(),
+        stage: req.context.stage.clone(),
+        model: req.model.clone(),
+        report_seq: 0u64,
+        input_tokens: 0u64,
+        cached_tokens: 0u64,
+        output_tokens: 0u64,
+        cost_micro_usd: req.reserved_micro_usd,
+        billing: req.billing,
+        price_table_version: req.price_version.clone(),
+        input_rate: 0u64,
+        cached_rate: 0u64,
+        output_rate: 0u64,
+        estimated: true,
+        recorded_at_secs: req.at_secs,
+    }
+    UsageDecision { kind: UsageWriteKind.Recorded, cost_micro_usd: req.reserved_micro_usd, write: true, row: Option.Some { value: row } }
+}
+
+priv fn budget_reserve_request_ok(req: BudgetReserveRequest) -> bool {
+    if !text_ok(req.workspace_id, 128u64) || !text_ok(req.project_id, 128u64) { return false }
+    if req.amount_micro_usd == 0u64 || req.amount_micro_usd > MAX_BIGINT { return false }
+    match req.job_id {
+        Option.Some { value } => if !text_ok(value, 128u64) { return false },
+        Option.None => {}
+    }
+    true
+}
+
+priv fn budget_charge_request_ok(req: BudgetChargeRequest) -> bool {
+    text_ok(req.workspace_id, 128u64)
+        && text_ok(req.project_id, 128u64)
+        && req.reservation_id > 0i64
+        && req.cost_micro_usd > 0u64
+        && req.cost_micro_usd <= MAX_BIGINT
+}
+
+pub fn budget_reservation_ref_ok(req: BudgetReservationRef) -> bool {
+    text_ok(req.workspace_id, 128u64)
+        && text_ok(req.project_id, 128u64)
+        && req.reservation_id > 0i64
+}
+
+priv fn usage_record_request_ok(req: UsageRecordRequest) -> bool {
+    text_ok(req.run_id, 128u64)
+        && req.attempt >= 1u64
+        && req.attempt <= MAX_BIGINT
+        && text_ok(req.model, 256u64)
+        && text_ok(req.context.workspace_id, 128u64)
+        && text_ok(req.context.project_id, 128u64)
+        && text_ok(req.context.repo_id, 128u64)
+        && text_ok(req.context.stage, 128u64)
+        && text_ok(req.price.version, 128u64)
+}
+
+priv fn usage_close_request_ok(req: UsageCloseRequest) -> bool {
+    text_ok(req.run_id, 128u64)
+        && req.attempt >= 1u64
+        && req.attempt <= MAX_BIGINT
+        && text_ok(req.model, 256u64)
+        && text_ok(req.context.workspace_id, 128u64)
+        && text_ok(req.context.project_id, 128u64)
+        && text_ok(req.context.repo_id, 128u64)
+        && text_ok(req.context.stage, 128u64)
+        && text_ok(req.price_version, 128u64)
+}
+
+priv fn project_config(res: pg.QueryResult) -> Option<ProjectConfig> {
+    if res.rows.len() != 1u64 { return Option.None }
+    let row = res.rows[0u64]
+    let tz_text: str = text_or_empty(row[4u64].clone())
+    let timezone: str = if tz_text.is_empty() { "UTC" } else { tz_text }
+    Option.Some { value: ProjectConfig {
+        daily_soft: u64_cell(row[0u64].clone()),
+        daily_hard: u64_cell(row[1u64].clone()),
+        monthly_soft: u64_cell(row[2u64].clone()),
+        monthly_hard: u64_cell(row[3u64].clone()),
+        timezone: timezone,
+        backstop_mode: text_cell(row[5u64].clone()),
+        backstop_ref: text_cell(row[6u64].clone()),
+        backstop_cap: u64_cell(row[7u64].clone()),
+        margin: u64_cell(row[8u64].clone()) ?? 0u64,
+    } }
+}
+
+priv fn read_project(mut conn: pg.Conn, workspace_id: str, project_id: str, lock: bool) -> Option<ProjectConfig> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    let sql: str = if lock { SQL_LOCK_PROJECT } else { SQL_READ_PROJECT }
+    let res: pg.QueryResult = conn.query(sql, [
+        pg.Param.text(workspace_id),
+        pg.Param.text(project_id),
+    ], 0u64, pg.PrepareMode.None)?
+    project_config(res)
+}
+
+priv fn backstop_from_config(cfg: ProjectConfig) -> mill.budget.Backstop {
+    match cfg.backstop_mode {
+        Option.Some { value: mode } => {
+            if mode == "provider_cap" {
+                match cfg.backstop_ref {
+                    Option.Some { value: cap_ref } => mill.budget.Backstop.ProviderCap { cap_ref: cap_ref.clone() },
+                    Option.None => mill.budget.Backstop.Missing,
+                }
+            } else if mode == "dedicated_key" {
+                match cfg.backstop_ref {
+                    Option.Some { value: key_ref } => match cfg.backstop_cap {
+                        Option.Some { value: cap } => {
+                            if cap > 0u64 {
+                                mill.budget.Backstop.DedicatedKey { key_ref: key_ref.clone(), cap_micro_usd: cap }
+                            } else {
+                                mill.budget.Backstop.Missing
+                            }
+                        }
+                        Option.None => mill.budget.Backstop.Missing,
+                    }
+                    Option.None => mill.budget.Backstop.Missing,
+                }
+            } else {
+                mill.budget.Backstop.Missing
+            }
+        }
+        Option.None => mill.budget.Backstop.Missing,
+    }
+}
+
+priv fn current_starts(mut conn: pg.Conn, timezone: str) -> (str, str) needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    let res: pg.QueryResult = conn.query(SQL_CURRENT_STARTS, [pg.Param.text(timezone)], 0u64, pg.PrepareMode.None)?
+    if res.rows.len() != 1u64 { fail pg.Error.Protocol("period start query returned no row") }
+    let daily: str = text_or_empty(res.rows[0u64][0u64].clone())
+    let monthly: str = text_or_empty(res.rows[0u64][1u64].clone())
+    (daily, monthly)
+}
+
+priv fn load_or_open_period_in_tx(
+    mut conn: pg.Conn,
+    workspace_id: str,
+    project_id: str,
+    window: str,
+    computed_start: str,
+    soft: Option<u64>,
+    hard: Option<u64>,
+    margin: u64,
+) -> (str, mill.budget.Period) needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    let res: pg.QueryResult = conn.query(SQL_GET_PERIOD, [
+        pg.Param.text(workspace_id.clone()),
+        pg.Param.text(project_id.clone()),
+        pg.Param.text(window.clone()),
+        pg.Param.text(computed_start.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    if res.rows.len() == 0u64 {
+        let period: mill.budget.Period = mill.budget.new_period(soft, hard)
+        let _ = conn.query(SQL_INSERT_PERIOD, [
+            pg.Param.text(workspace_id),
+            pg.Param.text(project_id),
+            pg.Param.text(window),
+            pg.Param.text(computed_start.clone()),
+            opt_u64_param(soft),
+            opt_u64_param(hard),
+        ], 0u64, pg.PrepareMode.None)?
+        return (computed_start.clone(), period)
+    }
+    let row = res.rows[0u64]
+    let old_start: str = text_or_empty(row[0u64].clone())
+    let outdated: bool = bool_cell(row[1u64].clone())
+    let period = mill.budget.Period {
+        soft: soft,
+        hard: hard,
+        reserved: u64_cell(row[2u64].clone()) ?? 0u64,
+        spent: u64_cell(row[3u64].clone()) ?? 0u64,
+        overrun: u64_cell(row[4u64].clone()) ?? 0u64,
+        has_estimated: bool_cell(row[5u64].clone()),
+        hard_stop: bool_cell(row[6u64].clone()),
+        gate: parse_gate(text_or_empty(row[7u64].clone())),
+    }
+    let next_start: str = old_start
+    if outdated {
+        let seed = mill.budget.new_project(period, period, margin)
+        let rolled = mill.budget.reset(seed, window_from_name(window.clone()))
+        period = if window == "daily" { rolled.daily } else { rolled.monthly }
+        next_start = computed_start.clone()
+    }
+    period.soft = soft
+    period.hard = hard
+    update_period_in_tx(
+        mut conn, workspace_id, project_id, window, next_start.clone(), period,
+    )?
+    (next_start, period)
+}
+
+priv fn update_period_in_tx(
+    mut conn: pg.Conn,
+    workspace_id: str,
+    project_id: str,
+    window: str,
+    period_start: str,
+    period: mill.budget.Period,
+) -> () needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let updated: i64 = conn.exec(SQL_UPDATE_PERIOD, [
+        pg.Param.text(workspace_id),
+        pg.Param.text(project_id),
+        pg.Param.text(window),
+        pg.Param.text(period_start),
+        opt_u64_param(period.soft),
+        opt_u64_param(period.hard),
+        pg.Param.text("${period.reserved}"),
+        pg.Param.text("${period.spent}"),
+        pg.Param.text("${period.overrun}"),
+        pg.Param.text(bool_text(period.has_estimated)),
+        pg.Param.text(bool_text(period.hard_stop)),
+        pg.Param.text(gate_name(period.gate)),
+    ], 0u64, pg.PrepareMode.None)?
+    if !affected(updated) { fail pg.Error.Protocol("budget period update matched no row") }
+}
+
+priv fn persist_project_in_tx(
+    mut conn: pg.Conn,
+    workspace_id: str,
+    project_id: str,
+    daily_start: str,
+    monthly_start: str,
+    project: mill.budget.Project,
+) -> () needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    update_period_in_tx(
+        mut conn, workspace_id.clone(), project_id.clone(), "daily", daily_start, project.daily,
+    )?
+    update_period_in_tx(
+        mut conn, workspace_id, project_id, "monthly", monthly_start, project.monthly,
+    )?
+}
+
+priv fn load_budget_ctx_in_tx(mut conn: pg.Conn, workspace_id: str, project_id: str) -> Option<BudgetCtx> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    let .Some { value: cfg } = read_project(mut conn, workspace_id.clone(), project_id.clone(), true)? else {
+        return Option.None
+    }
+    let (daily_computed, monthly_computed) = current_starts(mut conn, cfg.timezone.clone())?
+    let (daily_start, daily) = load_or_open_period_in_tx(
+        mut conn, workspace_id.clone(), project_id.clone(), "daily",
+        daily_computed, cfg.daily_soft, cfg.daily_hard, cfg.margin,
+    )?
+    let (monthly_start, monthly) = load_or_open_period_in_tx(
+        mut conn, workspace_id.clone(), project_id.clone(), "monthly",
+        monthly_computed, cfg.monthly_soft, cfg.monthly_hard, cfg.margin,
+    )?
+    let project: mill.budget.Project = mill.budget.new_project(daily, monthly, cfg.margin)
+    let backstop: mill.budget.Backstop = backstop_from_config(cfg)
+    Option.Some { value: BudgetCtx {
+        daily_start: daily_start,
+        monthly_start: monthly_start,
+        project: project,
+        backstop: backstop,
+    } }
+}
+
+priv fn read_period_state(
+    mut conn: pg.Conn,
+    workspace_id: str,
+    project_id: str,
+    window: str,
+    soft: Option<u64>,
+    hard: Option<u64>,
+) -> mill.budget.Period needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let res: pg.QueryResult = conn.query(SQL_READ_PERIOD, [
+        pg.Param.text(workspace_id),
+        pg.Param.text(project_id),
+        pg.Param.text(window),
+    ], 0u64, pg.PrepareMode.None)?
+    if res.rows.len() == 0u64 { return mill.budget.new_period(soft, hard) }
+    let row = res.rows[0u64]
+    mill.budget.Period {
+        soft: soft,
+        hard: hard,
+        reserved: u64_cell(row[1u64].clone()) ?? 0u64,
+        spent: u64_cell(row[2u64].clone()) ?? 0u64,
+        overrun: u64_cell(row[3u64].clone()) ?? 0u64,
+        has_estimated: bool_cell(row[4u64].clone()),
+        hard_stop: bool_cell(row[5u64].clone()),
+        gate: parse_gate(text_or_empty(row[6u64].clone())),
+    }
+}
+
+priv fn job_owned_in_tx(mut conn: pg.Conn, workspace_id: str, project_id: str, job_id: str) -> bool needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    let res: pg.QueryResult = conn.query(SQL_CHECK_JOB, [
+        pg.Param.text(workspace_id),
+        pg.Param.text(project_id),
+        pg.Param.text(job_id),
+    ], 0u64, pg.PrepareMode.None)?
+    res.rows.len() == 1u64
+}
+
+pub fn budget_reserve(mut conn: pg.Conn, req: BudgetReserveRequest) -> Option<BudgetReservation> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !budget_reserve_request_ok(req.clone()) { return Option.None }
+    conn.tx<Option<BudgetReservation>>(|mut c: pg.Conn| -> Option<BudgetReservation> {
+        budget_reserve_in_tx(mut c, req.clone())?
+    })?
+}
+
+@inline
+pub fn budget_reserve_in_tx(mut conn: pg.Conn, req: BudgetReserveRequest) -> Option<BudgetReservation> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !budget_reserve_request_ok(req.clone()) { return Option.None }
+    let .Some { value: ctx } = load_budget_ctx_in_tx(
+        mut conn, req.workspace_id.clone(), req.project_id.clone(),
+    )? else { return Option.None }
+    match req.job_id {
+        Option.Some { value: job_id } => {
+            if !job_owned_in_tx(mut conn, req.workspace_id.clone(), req.project_id.clone(), job_id)? {
+                return Option.None
+            }
+        }
+        Option.None => {}
+    }
+    let caps = mill.budget.JobCaps {
+        max_tokens: req.max_tokens,
+        max_time_secs: req.max_time_secs,
+    }
+    let .Some { value: step } = mill.budget.reserve(ctx.project, ctx.backstop, caps, req.amount_micro_usd) else {
+        return Option.None
+    }
+    persist_project_in_tx(
+        mut conn, req.workspace_id.clone(), req.project_id.clone(),
+        ctx.daily_start, ctx.monthly_start, step.project,
+    )?
+    let inserted: pg.QueryResult = conn.query(SQL_INSERT_RESERVATION, [
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(req.project_id.clone()),
+        opt_text_param(req.job_id),
+        pg.Param.text("${step.reservation.amount}"),
+        pg.Param.text("${step.reservation.remaining}"),
+    ], 0u64, pg.PrepareMode.None)?
+    if inserted.rows.len() != 1u64 { fail pg.Error.Protocol("reservation insert returned no row") }
+    let .Some { value: id } = int_cell(inserted.rows[0u64][0u64].clone()) else {
+        fail pg.Error.Protocol("reservation id was null")
+    }
+    Option.Some { value: BudgetReservation {
+        id: id,
+        amount_micro_usd: step.reservation.amount,
+        remaining_micro_usd: step.reservation.remaining,
+        recorded_micro_usd: step.reservation.recorded,
+        open: true,
+        estimated: false,
+    } }
+}
+
+priv fn reservation_from_row(row_id: i64, amount: u64, remaining: u64, recorded: u64, state: str, estimated: bool) -> BudgetReservation {
+    BudgetReservation {
+        id: row_id,
+        amount_micro_usd: amount,
+        remaining_micro_usd: remaining,
+        recorded_micro_usd: recorded,
+        open: state == "open",
+        estimated: estimated,
+    }
+}
+
+priv fn read_reservation_in_tx(mut conn: pg.Conn, workspace_id: str, project_id: str, reservation_id: i64, lock: bool) -> Option<BudgetReservation> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    let sql: str = if lock { SQL_GET_RESERVATION } else { SQL_READ_RESERVATION }
+    let res: pg.QueryResult = conn.query(sql, [
+        pg.Param.text(workspace_id),
+        pg.Param.text(project_id),
+        pg.Param.text("${reservation_id}"),
+    ], 0u64, pg.PrepareMode.None)?
+    if res.rows.len() == 0u64 { return Option.None }
+    let row = res.rows[0u64]
+    let amount: u64 = u64_cell(row[0u64].clone()) ?? 0u64
+    let remaining: u64 = u64_cell(row[1u64].clone()) ?? 0u64
+    let recorded: u64 = u64_cell(row[2u64].clone()) ?? 0u64
+    let state: str = text_or_empty(row[3u64].clone())
+    let estimated: bool = bool_cell(row[4u64].clone())
+    Option.Some { value: reservation_from_row(reservation_id, amount, remaining, recorded, state, estimated) }
+}
+
+pub fn budget_get_reservation(mut conn: pg.Conn, workspace_id: str, project_id: str, reservation_id: i64) -> Option<BudgetReservation> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !text_ok(workspace_id, 128u64) || !text_ok(project_id, 128u64) || reservation_id <= 0i64 {
+        return Option.None
+    }
+    read_reservation_in_tx(mut conn, workspace_id, project_id, reservation_id, false)?
+}
+
+priv fn update_reservation_in_tx(
+    mut conn: pg.Conn,
+    workspace_id: str,
+    project_id: str,
+    reservation_id: i64,
+    remaining: u64,
+    recorded: u64,
+    state: str,
+    estimated: bool,
+) -> () needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let updated: i64 = conn.exec(SQL_UPDATE_RESERVATION, [
+        pg.Param.text(workspace_id),
+        pg.Param.text(project_id),
+        pg.Param.text("${reservation_id}"),
+        pg.Param.text("${remaining}"),
+        pg.Param.text("${recorded}"),
+        pg.Param.text(state),
+        pg.Param.text(bool_text(estimated)),
+    ], 0u64, pg.PrepareMode.None)?
+    if !affected(updated) { fail pg.Error.Protocol("reservation update matched no row") }
+}
+
+pub fn budget_record(mut conn: pg.Conn, req: BudgetChargeRequest) -> Option<BudgetReservation> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !budget_charge_request_ok(req.clone()) { return Option.None }
+    conn.tx<Option<BudgetReservation>>(|mut c: pg.Conn| -> Option<BudgetReservation> {
+        budget_record_in_tx(mut c, req.clone())?
+    })?
+}
+
+@inline
+pub fn budget_record_in_tx(mut conn: pg.Conn, req: BudgetChargeRequest) -> Option<BudgetReservation> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !budget_charge_request_ok(req.clone()) { return Option.None }
+    let .Some { value: ctx } = load_budget_ctx_in_tx(
+        mut conn, req.workspace_id.clone(), req.project_id.clone(),
+    )? else { return Option.None }
+    let .Some { value: current } = read_reservation_in_tx(
+        mut conn, req.workspace_id.clone(), req.project_id.clone(), req.reservation_id, true,
+    )? else { return Option.None }
+    if !current.open { return Option.None }
+    let r = mill.budget.Reservation {
+        amount: current.amount_micro_usd,
+        remaining: current.remaining_micro_usd,
+        recorded: current.recorded_micro_usd,
+        open: true,
+    }
+    let .Some { value: step } = mill.budget.record(ctx.project, r, req.cost_micro_usd) else {
+        return Option.None
+    }
+    persist_project_in_tx(
+        mut conn, req.workspace_id.clone(), req.project_id.clone(),
+        ctx.daily_start, ctx.monthly_start, step.project,
+    )?
+    update_reservation_in_tx(
+        mut conn, req.workspace_id.clone(), req.project_id.clone(), current.id,
+        step.reservation.remaining, step.reservation.recorded, "open", false,
+    )?
+    Option.Some { value: BudgetReservation {
+        id: current.id,
+        amount_micro_usd: step.reservation.amount,
+        remaining_micro_usd: step.reservation.remaining,
+        recorded_micro_usd: step.reservation.recorded,
+        open: true,
+        estimated: false,
+    } }
+}
+
+pub fn budget_close(mut conn: pg.Conn, req: BudgetReservationRef) -> Option<BudgetReservation> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !budget_reservation_ref_ok(req.clone()) { return Option.None }
+    conn.tx<Option<BudgetReservation>>(|mut c: pg.Conn| -> Option<BudgetReservation> {
+        let .Some { value: ctx } = load_budget_ctx_in_tx(
+            mut c, req.workspace_id.clone(), req.project_id.clone(),
+        )? else { return Option.None }
+        let .Some { value: current } = read_reservation_in_tx(
+            mut c, req.workspace_id.clone(), req.project_id.clone(), req.reservation_id, true,
+        )? else { return Option.None }
+        if !current.open { return Option.None }
+        let r = mill.budget.Reservation {
+            amount: current.amount_micro_usd,
+            remaining: current.remaining_micro_usd,
+            recorded: current.recorded_micro_usd,
+            open: true,
+        }
+        let .Some { value: step } = mill.budget.close(ctx.project, r) else { return Option.None }
+        persist_project_in_tx(
+            mut c, req.workspace_id.clone(), req.project_id.clone(),
+            ctx.daily_start, ctx.monthly_start, step.project,
+        )?
+        update_reservation_in_tx(
+            mut c, req.workspace_id.clone(), req.project_id.clone(), current.id,
+            step.reservation.remaining, step.reservation.recorded, "closed", false,
+        )?
+        Option.Some { value: BudgetReservation {
+            id: current.id,
+            amount_micro_usd: step.reservation.amount,
+            remaining_micro_usd: step.reservation.remaining,
+            recorded_micro_usd: step.reservation.recorded,
+            open: false,
+            estimated: false,
+        } }
+    })?
+}
+
+pub fn budget_settle_estimated(mut conn: pg.Conn, req: BudgetReservationRef) -> Option<BudgetReservation> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !budget_reservation_ref_ok(req.clone()) { return Option.None }
+    conn.tx<Option<BudgetReservation>>(|mut c: pg.Conn| -> Option<BudgetReservation> {
+        let .Some { value: ctx } = load_budget_ctx_in_tx(
+            mut c, req.workspace_id.clone(), req.project_id.clone(),
+        )? else { return Option.None }
+        let .Some { value: current } = read_reservation_in_tx(
+            mut c, req.workspace_id.clone(), req.project_id.clone(), req.reservation_id, true,
+        )? else { return Option.None }
+        if !current.open { return Option.None }
+        let r = mill.budget.Reservation {
+            amount: current.amount_micro_usd,
+            remaining: current.remaining_micro_usd,
+            recorded: current.recorded_micro_usd,
+            open: true,
+        }
+        let .Some { value: step } = mill.budget.settle_estimated(ctx.project, r) else {
+            return Option.None
+        }
+        persist_project_in_tx(
+            mut c, req.workspace_id.clone(), req.project_id.clone(),
+            ctx.daily_start, ctx.monthly_start, step.project,
+        )?
+        update_reservation_in_tx(
+            mut c, req.workspace_id.clone(), req.project_id.clone(), current.id,
+            step.reservation.remaining, step.reservation.recorded, "settled", true,
+        )?
+        Option.Some { value: BudgetReservation {
+            id: current.id,
+            amount_micro_usd: step.reservation.amount,
+            remaining_micro_usd: step.reservation.remaining,
+            recorded_micro_usd: step.reservation.recorded,
+            open: false,
+            estimated: true,
+        } }
+    })?
+}
+
+pub fn budget_should_interrupt(mut conn: pg.Conn, req: BudgetReservationRef) -> bool needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !budget_reservation_ref_ok(req.clone()) { return false }
+    let res: Option<bool> = conn.tx<Option<bool>>(|mut c: pg.Conn| -> Option<bool> {
+        let .Some { value: ctx } = load_budget_ctx_in_tx(
+            mut c, req.workspace_id.clone(), req.project_id.clone(),
+        )? else { return Option.None }
+        let .Some { value: current } = read_reservation_in_tx(
+            mut c, req.workspace_id.clone(), req.project_id.clone(), req.reservation_id, false,
+        )? else { return Option.None }
+        let r = mill.budget.Reservation {
+            amount: current.amount_micro_usd,
+            remaining: current.remaining_micro_usd,
+            recorded: current.recorded_micro_usd,
+            open: current.open,
+        }
+        Option.Some { value: mill.budget.should_interrupt(ctx.project, r) }
+    })?
+    match res {
+        Option.Some { value: v } => v,
+        Option.None => false,
+    }
+}
+
+pub fn budget_project(mut conn: pg.Conn, workspace_id: str, project_id: str) -> Option<mill.budget.Project> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !text_ok(workspace_id, 128u64) || !text_ok(project_id, 128u64) { return Option.None }
+    let .Some { value: cfg } = read_project(mut conn, workspace_id.clone(), project_id.clone(), false)? else {
+        return Option.None
+    }
+    let daily = read_period_state(
+        mut conn, workspace_id.clone(), project_id.clone(), "daily",
+        cfg.daily_soft, cfg.daily_hard,
+    )?
+    let monthly = read_period_state(
+        mut conn, workspace_id, project_id, "monthly",
+        cfg.monthly_soft, cfg.monthly_hard,
+    )?
+    Option.Some { value: mill.budget.new_project(daily, monthly, cfg.margin) }
+}
+
+pub fn budget_resume(mut conn: pg.Conn, workspace_id: str, project_id: str) -> Option<mill.budget.Project> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !text_ok(workspace_id, 128u64) || !text_ok(project_id, 128u64) { return Option.None }
+    conn.tx<Option<mill.budget.Project>>(|mut c: pg.Conn| -> Option<mill.budget.Project> {
+        let .Some { value: ctx } = load_budget_ctx_in_tx(
+            mut c, workspace_id.clone(), project_id.clone(),
+        )? else { return Option.None }
+        let .Some { value: next } = mill.budget.resume(ctx.project) else { return Option.None }
+        persist_project_in_tx(
+            mut c, workspace_id.clone(), project_id.clone(),
+            ctx.daily_start, ctx.monthly_start, next,
+        )?
+        Option.Some { value: next }
+    })?
+}
+
+pub fn budget_raise_hard(mut conn: pg.Conn, req: BudgetRaiseRequest) -> Option<mill.budget.Project> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !text_ok(req.workspace_id, 128u64) || !text_ok(req.project_id, 128u64)
+        || req.new_hard_micro_usd == 0u64 || req.new_hard_micro_usd > MAX_BIGINT {
+        return Option.None
+    }
+    conn.tx<Option<mill.budget.Project>>(|mut c: pg.Conn| -> Option<mill.budget.Project> {
+        let .Some { value: ctx } = load_budget_ctx_in_tx(
+            mut c, req.workspace_id.clone(), req.project_id.clone(),
+        )? else { return Option.None }
+        let .Some { value: next } = mill.budget.raise_hard(ctx.project, req.window, req.new_hard_micro_usd) else {
+            return Option.None
+        }
+        let cap_text: str = "${req.new_hard_micro_usd}"
+        let updated: i64 = match req.window {
+            mill.budget.Window.Daily => c.exec(SQL_SET_DAILY_HARD, [
+                pg.Param.text(req.workspace_id.clone()),
+                pg.Param.text(req.project_id.clone()),
+                pg.Param.text(cap_text),
+            ], 0u64, pg.PrepareMode.None)?,
+            mill.budget.Window.Monthly => c.exec(SQL_SET_MONTHLY_HARD, [
+                pg.Param.text(req.workspace_id.clone()),
+                pg.Param.text(req.project_id.clone()),
+                pg.Param.text(cap_text),
+            ], 0u64, pg.PrepareMode.None)?,
+        }
+        if !affected(updated) { fail pg.Error.Protocol("project cap update matched no row") }
+        persist_project_in_tx(
+            mut c, req.workspace_id.clone(), req.project_id.clone(),
+            ctx.daily_start, ctx.monthly_start, next,
+        )?
+        Option.Some { value: next }
+    })?
+}
+
+pub fn budget_reset(mut conn: pg.Conn, req: BudgetResetRequest) -> Option<mill.budget.Project> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !text_ok(req.workspace_id, 128u64) || !text_ok(req.project_id, 128u64) { return Option.None }
+    conn.tx<Option<mill.budget.Project>>(|mut c: pg.Conn| -> Option<mill.budget.Project> {
+        let .Some { value: ctx } = load_budget_ctx_in_tx(
+            mut c, req.workspace_id.clone(), req.project_id.clone(),
+        )? else { return Option.None }
+        let next = mill.budget.reset(ctx.project, req.window)
+        let daily_start: str = match req.window {
+            mill.budget.Window.Daily => {
+                let res: pg.QueryResult = c.query(SQL_NEXT_DAILY_START, [
+                    pg.Param.text(ctx.daily_start.clone()),
+                ], 0u64, pg.PrepareMode.None)?
+                if res.rows.len() != 1u64 { fail pg.Error.Protocol("next daily period start missing") }
+                text_or_empty(res.rows[0u64][0u64].clone())
+            }
+            mill.budget.Window.Monthly => ctx.daily_start.clone(),
+        }
+        let monthly_start: str = match req.window {
+            mill.budget.Window.Daily => ctx.monthly_start.clone(),
+            mill.budget.Window.Monthly => {
+                let res: pg.QueryResult = c.query(SQL_NEXT_MONTHLY_START, [
+                    pg.Param.text(ctx.monthly_start.clone()),
+                ], 0u64, pg.PrepareMode.None)?
+                if res.rows.len() != 1u64 { fail pg.Error.Protocol("next monthly period start missing") }
+                text_or_empty(res.rows[0u64][0u64].clone())
+            }
+        }
+        persist_project_in_tx(
+            mut c, req.workspace_id.clone(), req.project_id.clone(),
+            daily_start, monthly_start, next,
+        )?
+        Option.Some { value: next }
+    })?
+}
+
+priv fn usage_row_from_result(res: pg.QueryResult) -> Option<UsageStoredRow> {
+    if res.rows.len() == 0u64 { return Option.None }
+    let row = res.rows[0u64]
+    Option.Some { value: UsageStoredRow {
+        run_id: text_or_empty(row[0u64].clone()),
+        attempt: u64_cell(row[1u64].clone()) ?? 0u64,
+        workspace_id: text_or_empty(row[2u64].clone()),
+        project_id: text_or_empty(row[3u64].clone()),
+        repo_id: text_or_empty(row[4u64].clone()),
+        stage: text_or_empty(row[5u64].clone()),
+        model: text_or_empty(row[6u64].clone()),
+        report_seq: u64_cell(row[7u64].clone()) ?? 0u64,
+        input_tokens: u64_cell(row[8u64].clone()) ?? 0u64,
+        cached_tokens: u64_cell(row[9u64].clone()) ?? 0u64,
+        output_tokens: u64_cell(row[10u64].clone()) ?? 0u64,
+        cost_micro_usd: u64_cell(row[11u64].clone()) ?? 0u64,
+        billing: parse_billing(text_or_empty(row[12u64].clone())),
+        price_table_version: text_or_empty(row[13u64].clone()),
+        input_rate: u64_cell(row[14u64].clone()) ?? 0u64,
+        cached_rate: u64_cell(row[15u64].clone()) ?? 0u64,
+        output_rate: u64_cell(row[16u64].clone()) ?? 0u64,
+        estimated: bool_cell(row[17u64].clone()),
+        recorded_at_secs: u64_cell(row[18u64].clone()) ?? 0u64,
+    } }
+}
+
+pub fn usage_record(mut conn: pg.Conn, req: UsageRecordRequest) -> UsageWriteOutcome needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !usage_record_request_ok(req.clone()) {
+        return UsageWriteOutcome { kind: UsageWriteKind.Rejected, cost_micro_usd: 0u64 }
+    }
+    conn.tx<UsageWriteOutcome>(|mut c: pg.Conn| -> UsageWriteOutcome {
+        usage_record_in_tx(mut c, req.clone())?
+    })?
+}
+
+@inline
+pub fn usage_record_in_tx(mut conn: pg.Conn, req: UsageRecordRequest) -> UsageWriteOutcome needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !usage_record_request_ok(req.clone()) {
+        return UsageWriteOutcome { kind: UsageWriteKind.Rejected, cost_micro_usd: 0u64 }
+    }
+    let _ = conn.query(SQL_LOCK_USAGE_ATTEMPT, [
+        pg.Param.text(req.context.workspace_id.clone()),
+        pg.Param.text(req.run_id.clone()),
+        pg.Param.text("${req.attempt}"),
+    ], 0u64, pg.PrepareMode.None)?
+    let existing_res: pg.QueryResult = conn.query(SQL_GET_USAGE, [
+        pg.Param.text(req.context.workspace_id.clone()),
+        pg.Param.text(req.context.project_id.clone()),
+        pg.Param.text(req.run_id.clone()),
+        pg.Param.text("${req.attempt}"),
+        pg.Param.text(req.model.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    let existing: Option<UsageStoredRow> = usage_row_from_result(existing_res)
+    let had_existing: bool = existing.is_some()
+    let decision: UsageDecision = decide_usage_write(move existing, req.clone())
+    if decision.write {
+        let .Some { value: row } = decision.row else {
+            fail pg.Error.Protocol("usage write decision had no row")
+        }
+        if had_existing {
+            let updated: i64 = conn.exec(SQL_UPDATE_USAGE, [
+                pg.Param.text(row.workspace_id.clone()),
+                pg.Param.text(row.project_id.clone()),
+                pg.Param.text(row.run_id.clone()),
+                pg.Param.text("${row.attempt}"),
+                pg.Param.text(row.model.clone()),
+                pg.Param.text("${row.report_seq}"),
+                pg.Param.text("${row.input_tokens}"),
+                pg.Param.text("${row.cached_tokens}"),
+                pg.Param.text("${row.output_tokens}"),
+                pg.Param.text("${row.cost_micro_usd}"),
+                pg.Param.text(billing_name(row.billing)),
+                pg.Param.text(row.price_table_version.clone()),
+                pg.Param.text("${row.input_rate}"),
+                pg.Param.text("${row.cached_rate}"),
+                pg.Param.text("${row.output_rate}"),
+                pg.Param.text(bool_text(row.estimated)),
+                pg.Param.text("${row.recorded_at_secs}"),
+            ], 0u64, pg.PrepareMode.None)?
+            if !affected(updated) { fail pg.Error.Protocol("usage update matched no row") }
+        } else {
+            let inserted: i64 = conn.exec(SQL_INSERT_USAGE, [
+                pg.Param.text(row.run_id.clone()),
+                pg.Param.text("${row.attempt}"),
+                pg.Param.text(row.workspace_id.clone()),
+                pg.Param.text(row.project_id.clone()),
+                pg.Param.text(row.repo_id.clone()),
+                pg.Param.text(row.stage.clone()),
+                pg.Param.text(row.model.clone()),
+                pg.Param.text("${row.report_seq}"),
+                pg.Param.text("${row.input_tokens}"),
+                pg.Param.text("${row.cached_tokens}"),
+                pg.Param.text("${row.output_tokens}"),
+                pg.Param.text("${row.cost_micro_usd}"),
+                pg.Param.text(billing_name(row.billing)),
+                pg.Param.text(row.price_table_version.clone()),
+                pg.Param.text("${row.input_rate}"),
+                pg.Param.text("${row.cached_rate}"),
+                pg.Param.text("${row.output_rate}"),
+                pg.Param.text(bool_text(row.estimated)),
+                pg.Param.text("${row.recorded_at_secs}"),
+            ], 0u64, pg.PrepareMode.None)?
+            if !affected(inserted) { fail pg.Error.Protocol("usage insert wrote no row") }
+        }
+    }
+    UsageWriteOutcome { kind: decision.kind, cost_micro_usd: decision.cost_micro_usd }
+}
+
+pub fn usage_close_attempt(mut conn: pg.Conn, req: UsageCloseRequest) -> UsageWriteOutcome needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !usage_close_request_ok(req.clone()) {
+        return UsageWriteOutcome { kind: UsageWriteKind.Rejected, cost_micro_usd: 0u64 }
+    }
+    conn.tx<UsageWriteOutcome>(|mut c: pg.Conn| -> UsageWriteOutcome {
+        usage_close_attempt_in_tx(mut c, req.clone())?
+    })?
+}
+
+@inline
+pub fn usage_close_attempt_in_tx(mut conn: pg.Conn, req: UsageCloseRequest) -> UsageWriteOutcome needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !usage_close_request_ok(req.clone()) {
+        return UsageWriteOutcome { kind: UsageWriteKind.Rejected, cost_micro_usd: 0u64 }
+    }
+    let _ = conn.query(SQL_LOCK_USAGE_ATTEMPT, [
+        pg.Param.text(req.context.workspace_id.clone()),
+        pg.Param.text(req.run_id.clone()),
+        pg.Param.text("${req.attempt}"),
+    ], 0u64, pg.PrepareMode.None)?
+    let attributed_res: pg.QueryResult = conn.query(SQL_USAGE_ATTEMPT_ATTRIBUTED, [
+        pg.Param.text(req.context.workspace_id.clone()),
+        pg.Param.text(req.context.project_id.clone()),
+        pg.Param.text(req.run_id.clone()),
+        pg.Param.text("${req.attempt}"),
+    ], 0u64, pg.PrepareMode.None)?
+    let attributed: bool = attributed_res.rows.len() > 0u64
+    let existing_res: pg.QueryResult = conn.query(SQL_GET_USAGE, [
+        pg.Param.text(req.context.workspace_id.clone()),
+        pg.Param.text(req.context.project_id.clone()),
+        pg.Param.text(req.run_id.clone()),
+        pg.Param.text("${req.attempt}"),
+        pg.Param.text(req.model.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    let existing: Option<UsageStoredRow> = usage_row_from_result(existing_res)
+    let decision: UsageDecision = close_attempt_decision(attributed, move existing, req.clone())
+    if decision.write {
+        let .Some { value: row } = decision.row else {
+            fail pg.Error.Protocol("usage close decision had no row")
+        }
+        let inserted: i64 = conn.exec(SQL_INSERT_USAGE, [
+            pg.Param.text(row.run_id.clone()),
+            pg.Param.text("${row.attempt}"),
+            pg.Param.text(row.workspace_id.clone()),
+            pg.Param.text(row.project_id.clone()),
+            pg.Param.text(row.repo_id.clone()),
+            pg.Param.text(row.stage.clone()),
+            pg.Param.text(row.model.clone()),
+            pg.Param.text("${row.report_seq}"),
+            pg.Param.text("${row.input_tokens}"),
+            pg.Param.text("${row.cached_tokens}"),
+            pg.Param.text("${row.output_tokens}"),
+            pg.Param.text("${row.cost_micro_usd}"),
+            pg.Param.text(billing_name(row.billing)),
+            pg.Param.text(row.price_table_version.clone()),
+            pg.Param.text("${row.input_rate}"),
+            pg.Param.text("${row.cached_rate}"),
+            pg.Param.text("${row.output_rate}"),
+            pg.Param.text(bool_text(row.estimated)),
+            pg.Param.text("${row.recorded_at_secs}"),
+        ], 0u64, pg.PrepareMode.None)?
+        if !affected(inserted) { fail pg.Error.Protocol("usage placeholder insert wrote no row") }
+    }
+    UsageWriteOutcome { kind: decision.kind, cost_micro_usd: decision.cost_micro_usd }
+}
+
+pub fn usage_row(
+    mut conn: pg.Conn,
+    workspace_id: str,
+    project_id: str,
+    run_id: str,
+    attempt: u64,
+    model: str,
+) -> Option<UsageStoredRow> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !text_ok(workspace_id, 128u64) || !text_ok(project_id, 128u64)
+        || !text_ok(run_id, 128u64) || attempt < 1u64 || attempt > MAX_BIGINT
+        || !text_ok(model, 256u64) {
+        return Option.None
+    }
+    let res: pg.QueryResult = conn.query(SQL_READ_USAGE, [
+        pg.Param.text(workspace_id),
+        pg.Param.text(project_id),
+        pg.Param.text(run_id),
+        pg.Param.text("${attempt}"),
+        pg.Param.text(model),
+    ], 0u64, pg.PrepareMode.None)?
+    usage_row_from_result(res)
+}

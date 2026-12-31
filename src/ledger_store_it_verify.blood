@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.ledger_store_it
+
+// The live Postgres integration driver is exercised by
+// scripts/testing/postgres_budget_usage.py against a disposable local schema. This offline test
+// keeps R-08 and checks the pure store surface the driver relies on without opening a database.
+
+test "budget/usage integration driver depends on valid store plans and pure transitions" {
+    assert mill.store.schema_ident_ok("weft_test_1")
+    assert !mill.store.schema_ident_ok("bad schema")
+    let price = mill.ledger_store.UsagePrice {
+        model: "model-a",
+        version: "price-v1",
+        effective_from: 0u64,
+        effective_until: Option.Some { value: 100u64 },
+        input_rate: 1_000_000u64,
+        cached_rate: 100_000u64,
+        output_rate: 2_000_000u64,
+    }
+    assert mill.ledger_store.price_valid_for("model-a", price, 50u64)
+    assert !mill.ledger_store.price_valid_for("model-a", price, 100u64)
+    let request = mill.ledger_store.UsageRecordRequest {
+        run_id: "run_1",
+        attempt: 1u64,
+        model: "model-a",
+        context: mill.ledger_store.UsageRunContext {
+            workspace_id: "ws_a",
+            project_id: "proj_a",
+            repo_id: "repo_a",
+            stage: "builder",
+        },
+        report: mill.ledger_store.UsageReport {
+            seq: 1u64,
+            input_tokens: 1000u64,
+            cached_tokens: 0u64,
+            output_tokens: 0u64,
+            billing: mill.ledger_store.BillingKind.Api,
+            estimated: false,
+        },
+        price: price,
+        at_secs: 50u64,
+    }
+    let decision = mill.ledger_store.decide_usage_write(Option.None, request)
+    assert decision.kind is mill.ledger_store.UsageWriteKind.Recorded
+    assert decision.cost_micro_usd == 1000u64
+    assert mill.ledger_store.budget_reservation_ref_ok(mill.ledger_store.BudgetReservationRef {
+        workspace_id: "ws_a",
+        project_id: "proj_a",
+        reservation_id: 1i64,
+    })
+}

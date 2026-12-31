@@ -471,6 +471,49 @@ priv fn store_smoke() -> bool {
         && mill.store.job_event_key("job_1", "job.queued", 0u64) == "job_1:job.queued:0"
 }
 
+/// Runs one usage ledger decision so the built binary links the budget/usage store module.
+priv fn ledger_store_smoke() -> bool {
+    let req = mill.ledger_store.UsageRecordRequest {
+        run_id: "smoke-run",
+        attempt: 1u64,
+        model: "smoke-model",
+        context: mill.ledger_store.UsageRunContext {
+            workspace_id: "ws_smoke",
+            project_id: "proj_smoke",
+            repo_id: "repo_smoke",
+            stage: "builder",
+        },
+        report: mill.ledger_store.UsageReport {
+            seq: 1u64,
+            input_tokens: 1_000_000u64,
+            cached_tokens: 0u64,
+            output_tokens: 0u64,
+            billing: mill.ledger_store.BillingKind.Api,
+            estimated: false,
+        },
+        price: mill.ledger_store.UsagePrice {
+            model: "smoke-model",
+            version: "smoke-price-v1",
+            effective_from: 0u64,
+            effective_until: Option.None,
+            input_rate: 1_000_000u64,
+            cached_rate: 100_000u64,
+            output_rate: 2_000_000u64,
+        },
+        at_secs: 10u64,
+    }
+    let decision = mill.ledger_store.decide_usage_write(Option.None, req)
+    decision.kind is mill.ledger_store.UsageWriteKind.Recorded
+        && decision.write
+        && decision.cost_micro_usd == 1_000_000u64
+        && mill.ledger_store.billing_name(mill.ledger_store.BillingKind.Api) == "api"
+        && mill.ledger_store.budget_reservation_ref_ok(mill.ledger_store.BudgetReservationRef {
+            workspace_id: "ws_smoke",
+            project_id: "proj_smoke",
+            reservation_id: 1i64,
+        })
+}
+
 /// Builds one metadata-only console view and applies a filter/selection without rendering.
 priv fn console_smoke() -> bool {
     let plan = mill.budget.new_project(
@@ -559,5 +602,6 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let posthog: str = if posthog_smoke() { "" } else { " posthog=broken" }
     let store: str = if store_smoke() { "" } else { " store=broken" }
     let http_service: str = if http_smoke() { "" } else { " http=broken" }
-    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${console_tui}${hook}${env}${broker}${usage}${posthog}${store}${http_service}\n")?
+    let ledger: str = if ledger_store_smoke() { "" } else { " ledger=broken" }
+    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${console_tui}${hook}${env}${broker}${usage}${posthog}${store}${http_service}${ledger}\n")?
 }

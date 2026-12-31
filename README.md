@@ -46,6 +46,16 @@ WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_h
 
 See [`docs/trd/03-control-plane.md`](docs/trd/03-control-plane.md) for the security boundary, routes, status mapping and pending production hardening.
 
+## Local budget/usage persistence test
+
+The transactional budget/usage Postgres slice (`src/ledger_store.blood`, migration `db/migrations/0003_budget_usage.sql`) persists budget periods/reservations and the usage ledger matching `src/usage.blood` semantics. Local integration test (needs a disposable local Postgres; credentials stay in env and output is redacted):
+
+```sh
+WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_budget_usage.py
+```
+
+See [`docs/trd/11-projects-usage-budgets.md`](docs/trd/11-projects-usage-budgets.md) for the table/pure-contract mapping.
+
 ## Licensing
 
 Weft Factory is **source-available** under the Functional Source License 1.1, ALv2 future license (`FSL-1.1-ALv2`), the same license as the larger Weft codebase. It is not OSI-certified open source; each release converts to Apache 2.0 two years after release. Imported components remain under their own licenses; see [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).
