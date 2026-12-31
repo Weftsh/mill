@@ -11,9 +11,14 @@ namespace mill.http_api
 // configuration, never from the request payload or unauthenticated headers; the payload `repo`
 // must match the configured full name, and the store re-checks current project/repo ownership
 // before delivery lookup. Delivery dedupe is repo-scoped, so separate bindings in one workspace
-// do not leak job metadata or block each other. Only loopback database hosts are accepted
-// because the local entrypoint uses test-only crypto/TLS layers; multiple bindings need separate
-// processes/ports until a multi-tenant credential registry exists.
+// do not leak job metadata or block each other. This local/dev slice accepts only loopback
+// database hosts (production non-loopback Postgres wiring remains pending) and the local HTTP
+// server is plaintext loopback only. The root entrypoint wires audited `crypto.awslc` for HMAC
+// and audited `tls.awslc` for outbound GitHub OAuth HTTPS and for Postgres TLS when negotiated,
+// with no `tls.Disabled` layer; local loopback Postgres tests use SSL off, while standalone
+// store/ledger integration drivers use test-only `tls.Disabled` for plaintext loopback Postgres.
+// Multiple bindings need separate processes/ports until a multi-tenant credential registry
+// exists.
 
 pub const MAX_HOOK_BODY: u64 = 65536u64
 pub const MAX_HTTP_BODY: u64 = 262144u64
