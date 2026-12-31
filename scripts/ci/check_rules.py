@@ -604,14 +604,20 @@ def _permission_decision(rules: list[dict[str, str]], action: str, resource: str
 
 def check_agent_flow(root: Path) -> list[Violation]:
     out: list[Violation] = []
+    expected_models = {
+        "reviewer": "console-anthropic/claude-sonnet-5-6",
+        "qa": "opencode-go/glm-5.3",
+        "merger": "console-anthropic/claude-sonnet-5-6",
+    }
     for name in ("reviewer", "qa", "merger"):
         rel = f".opencode/agents/{name}.md"
         text = read_text(root, rel)
         if text is None:
             out.append(Violation("R-10", rel, 1, "agent definition is required"))
             continue
-        if not re.search(r"(?m)^model:\s*console-anthropic/claude-sonnet-5-6\s*$", text):
-            out.append(Violation("R-10", rel, 1, "must pin model console-anthropic/claude-sonnet-5-6"))
+        expected_model = expected_models[name]
+        if not re.search(rf"(?m)^model:\s*{re.escape(expected_model)}\s*$", text):
+            out.append(Violation("R-10", rel, 1, f"must pin model {expected_model}"))
         if not re.search(r"(?m)^mode:\s*(subagent|all)\s*$", text):
             out.append(Violation("R-10", rel, 1, "must be a subagent or all-mode agent"))
         if not re.search(r"(?m)^description:\s*\S", text):
