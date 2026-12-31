@@ -87,9 +87,43 @@ In a session where custom agent IDs are not selectable, launch `general` subagen
    changes.
 7. The merge guard requires the `blood`, `rules` and `postgres` checks, plus a pull request, no
    force pushes and the review/QA verdict rules; changes land only through the guard. The repository
-   ruleset `main-protection` requires the `blood`, `rules` and `postgres` status checks. The merge
-   guard does not enforce gate-file owner approval: changes to protected gate files still require a
-   human owner approval on the current head (`ADR-0008`, `INV-GATE-1`, `R-14`).
+   ruleset `main-protection` requires the `blood`, `rules` and `postgres` status checks.
+8. **Protected gate files require human owner approval on the exact current head**
+   (`ADR-0008`, `INV-GATE-1`, `R-14`). Protected paths are the compile-time
+   `PROTECTED_PATH_PATTERNS` in `scripts/agents/merge_pr.py`, matching `TRD-08`:
+   `.github/workflows/**`, `.github/actions/**`, `.github/CODEOWNERS`, `tools/factory/**`,
+   `factory.json`, `RULES.md`, `.opencode/agents/**`, `scripts/ci/**`, `scripts/agents/**`
+   (including the guard and its tests), `scripts/testing/**` (required `postgres` suites),
+   `scripts/gates*.sh`, `src/gate.blood`, `src/gate_verify.blood`, and owner-marked
+   label/workflow/release manifest paths (`labels.yml`/`.github/labels.yml`, `release/**`,
+   `release-manifest.json`). The guard requires the `changedFiles` count, reads every page of
+   the PR file list, counts renames by their previous path, treats deletes as gate changes, and
+   fails closed if the file list or count is missing, malformed, duplicated, inconsistent or
+   truncated. GitHub blocks PR-author self-approval, so the owner (`hkd987`) approves by posting
+   an **unedited** comment whose first non-empty line starts at column 0 and is exactly:
+
+   ```text
+   Owner approval for the protected gate-file change on `<full 40-char head SHA>`
+   ```
+
+   Only a single optional trailing period `.` is allowed on that line; explanations go on later
+   lines. Indented/code-block or quoted lines, any refusal/negation/withheld/revoked/do-not-merge
+   suffix, and edited comments (`updated_at` differs from `created_at` or `includesCreatedEdit`)
+   fail closed. Comments are fetched from the paginated REST issue-comments endpoint
+   (`GET /repos/{owner}/{repo}/issues/{n}/comments?per_page=100`, which carries real
+   `created_at`/`updated_at`, `user` and `author_association`), not `gh pr view --json comments`
+   (which lacks `updated_at`). The author must be an `OWNER`, `MEMBER` or `COLLABORATOR` human
+   with verified GitHub collaborator write/admin/maintain permission; lookup errors and 403 fail
+   closed, so the merger/guard must run with a token allowed to read collaborator permissions
+   (push/admin, e.g. owner `hkd987`), never the pull-only `weftybot` token. Logins ending in
+   `[bot]`, bot-marked authors, `weftybot`, configured automations and untrusted authors fail
+   closed. PR-author self-approval is allowed only when the author is the pinned repo owner login `hkd987` with collaborator `admin` permission; `Weftsh/mill` is org-owned and reports `hkd987` as `MEMBER`, so `OWNER` association is neither required nor sufficient, and non-owner `MEMBER` or non-admin `hkd987` self-approval fails closed. Any stale approval
+   comment blocks every later head **until the owner deletes that stale comment** (even alongside
+   a current-head approval comment or `APPROVED` review); duplicates, malformed/mid-text approvals
+   and conflicting current-head `CHANGES_REQUESTED` reviews fail closed. A real GitHub `APPROVED`
+   review on the exact current head from a trusted non-bot human with write access is also
+   accepted. Missing or unverifiable approval blocks both dry-run and `--merge` with an explicit
+   `blocked:` reason.
 
 ## Labels
 
