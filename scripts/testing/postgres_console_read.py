@@ -647,6 +647,148 @@ INSERT INTO workspace_billing (workspace_id, stripe_customer_id, stripe_subscrip
     )
 
 
+def server_form_checks(
+    psql: Psql,
+    browser: Browser,
+    log_path: Path,
+    record,
+    tokens: dict[str, str],
+) -> None:
+    ws = "ws_form"
+    ws_self = "ws_form_self"
+    base = f"/api/workspaces/{ws}/servers"
+    page_path = f"/w/{ws}/servers"
+    origin = f"http://{HOST}:{browser.port}"
+    psql.run(f"""
+INSERT INTO workspace (id, name, plan, settings, build_token_ref) VALUES
+    ('{ws}', 'Form Workspace', 'hosted', '{{}}'::jsonb, NULL),
+    ('{ws_self}', 'Form Self Host', 'self_host', '{{}}'::jsonb, NULL);
+INSERT INTO console_user (github_user_id, login) VALUES
+    (4001, 'fowner'), (4002, 'fadmin'), (4003, 'fmember'), (4004, 'foutsider');
+INSERT INTO console_login_session (session_digest, github_user_id, expires_at) VALUES
+    ('{session_digest(tokens["owner"])}', 4001, now() + interval '1 day'),
+    ('{session_digest(tokens["admin"])}', 4002, now() + interval '1 day'),
+    ('{session_digest(tokens["member"])}', 4003, now() + interval '1 day'),
+    ('{session_digest(tokens["outsider"])}', 4004, now() + interval '1 day');
+INSERT INTO workspace_member (workspace_id, github_user_id, role) VALUES
+    ('{ws}', 4001, 'owner'), ('{ws}', 4002, 'admin'), ('{ws}', 4003, 'member'),
+    ('{ws_self}', 4001, 'owner');
+""")
+
+    def page(who, path=page_path):
+        status, headers, raw = browser.raw("GET", path, token=tokens.get(who))
+        return status, headers, raw.decode("utf-8", errors="replace")
+
+    def register(name, who, *, path=base, req_origin=origin, content_type="application/json"):
+        headers = {"Content-Type": content_type}
+        if req_origin is not None:
+            headers["Origin"] = req_origin
+        status, _, raw = browser.raw(
+            "POST", path, token=tokens.get(who), headers=headers,
+            body=json.dumps({"name": name}).encode(),
+        )
+        return status, json.loads(raw.decode("utf-8"))
+
+    def rows() -> str:
+        return psql.scalar(
+            f"SELECT count(*) FROM server WHERE workspace_id IN ('{ws}', '{ws_self}');"
+        )
+
+    for who in ("owner", "admin"):
+        status, headers, html = page(who)
+        record(
+            status == 200
+            and headers.get("content-security-policy") == HTML_CSP
+            and 'id="register-server-form"' in html
+            and f'data-endpoint="{base}"' in html
+            and '<label for="server-name">Server name</label>' in html
+            and "No servers registered." in html
+            and "onsubmit" not in html and "style=" not in html,
+            f"servers page offers the registration form to the {who} under the strict CSP",
+        )
+    status, _, html = page("member")
+    record(
+        status == 200
+        and "Only a workspace owner or admin can register servers." in html
+        and "data-register-server" not in html and "<form" not in html and "<input" not in html,
+        "servers page is read-only for a member",
+    )
+    record(
+        page(None)[0] == 401 and page("outsider")[0] == 404,
+        "servers page needs a session and a membership",
+    )
+
+    record(
+        register("denied", None)[0] == 401
+        and register("denied", "member")[0] == 403
+        and register("denied", "outsider")[0] == 404
+        and register("denied", "owner", req_origin=None)[0] == 403
+        and register("denied", "owner", req_origin="https://evil.example")[0] == 403
+        and register("denied", "owner", content_type="application/x-www-form-urlencoded")[0] == 415
+        and rows() == "0",
+        "registration without session, role, same origin or JSON changes nothing",
+    )
+    record(
+        all(register(name, "owner") == (400, {"error": "bad_request"})
+            for name in ("", "   ", "x" * 201, "bad\u0007name"))
+        and rows() == "0",
+        "registration rejects empty, blank, over-long and control-character names",
+    )
+
+    hostile = '<img src=x onerror=alert(1)>"&'
+    created = register(hostile, "owner")
+    _, _, html = page("owner")
+    record(
+        created[0] == 201
+        and "&lt;img src=x onerror=alert(1)&gt;" in html and "<img" not in html
+        and '<span class="badge">offline</span>' in html and "<dt>Free</dt><dd>1</dd>" in html,
+        "a registered server is listed offline with its hostile name escaped",
+    )
+    record(
+        register(hostile, "owner") == (409, {"error": "server_name_taken"}) and rows() == "1",
+        "a duplicate name is 409 server_name_taken without a new row",
+    )
+    second = register("form-second", "admin")
+    record(
+        second[0] == 201 and "form-second" in page("member")[2],
+        "an admin registration is visible to a member",
+    )
+    record(
+        register("form-third", "owner") == (409, {"error": "server_limit", "limit": 2})
+        and rows() == "2",
+        "registration past the hosted limit is 409 server_limit without a new row",
+    )
+
+    long_name = "\U0001F600" * 200
+    status, _ = register(long_name, "owner", path=f"/api/workspaces/{ws_self}/servers")
+    record(
+        status == 201 and long_name in page("owner", f"/w/{ws_self}/servers")[2],
+        "a 200-scalar astral name registers and is listed",
+    )
+
+    script = browser.raw("GET", "/assets/console.js")[2].decode("utf-8")
+    record(
+        all(text in script for text in (
+            "data-register-server", "serverErrorMessage", "server_limit", "server_name_taken",
+            "window.location.reload();",
+        ))
+        and "innerHTML" not in script and "eval(" not in script,
+        "console script carries the registration glue without unsafe DOM APIs",
+    )
+
+    log_text = log_path.read_text(encoding="utf-8", errors="replace")
+    record(
+        not any(value in log_text for value in (
+            *tokens.values(), *(session_digest(t) for t in tokens.values()),
+            "form-second", "onerror", "fowner", ws,
+        ))
+        and all(re.fullmatch(r"weft-http route=\d+ status=\d{3}", line)
+                for line in log_text.splitlines() if line.startswith("weft-http route="))
+        and "route=41 status=201" in log_text,
+        "registration logs stay route/status only",
+    )
+
+
 def main() -> int:
     url = os.environ.get("WEFT_TEST_DATABASE_URL")
     if not url:
@@ -3235,6 +3377,12 @@ INSERT INTO server_release (workspace_id, server_id, release_id, channel, delive
         member_checks(
             psql, member_clients[0], member_clients[1], member_logs[0], record, member_tokens,
         )
+
+        form_tokens = {
+            key: secrets.token_hex(32) for key in ("owner", "admin", "member", "outsider")
+        }
+        hints.extend(form_tokens.values())
+        server_form_checks(psql, member_clients[1], member_logs[1], record, form_tokens)
 
         print(f"INTEGRATION: {passed} passed, {failed} failed")
         code = 0 if failed == 0 else 1
