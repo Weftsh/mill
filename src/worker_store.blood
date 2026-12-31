@@ -13,7 +13,9 @@ namespace mill.worker_store
 // Lock order for lease mutations is server -> job -> lease; claim reserves budget as
 // server -> job -> project (FOR NO KEY UPDATE) -> budget rows -> lease. start_session expiry
 // loops active leases ordered by project_id so transactions that expire multiple leases
-// acquire project locks in a canonical order.
+// acquire project locks in a canonical order. A claim examines each candidate under its own
+// savepoint and rolls it back when the budget blocks it, so it never holds the job or project
+// lock of a skipped candidate and holds at most one project lock at a time (ADR-0029).
 
 pub const SQL_RESOLVE_SERVER: str = "SELECT id, workspace_id, connect_digest, (connect_revoked_at IS NOT NULL), status, connection_epoch::text, total_slots::text, leased_slots::text, runtime_supported FROM server WHERE id = $1"
 pub const SQL_SET_CONNECT_DIGEST: str = "UPDATE server SET connect_digest = $3, connect_digest_issued_at = now(), connect_revoked_at = NULL, updated_at = now() WHERE workspace_id = $1 AND id = $2 RETURNING id"
@@ -26,11 +28,11 @@ pub const SQL_DELETE_CAPABILITIES: str = "DELETE FROM server_capability WHERE wo
 pub const SQL_INSERT_CAPABILITY: str = "INSERT INTO server_capability (workspace_id, server_id, kind, name, status, reported_at) VALUES ($1, $2, $3, $4, $5, now())"
 pub const SQL_RECALC_LEASED_SLOTS: str = "UPDATE server s SET leased_slots = COALESCE((SELECT SUM(l.slot_weight)::bigint FROM lease l WHERE l.workspace_id = s.workspace_id AND l.server_id = s.id AND l.state = 'active'), 0)::int, updated_at = now() WHERE s.workspace_id = $1 AND s.id = $2 RETURNING leased_slots::text"
 pub const SQL_ACTIVE_LEASES_FOR_SERVER: str = "SELECT l.project_id, l.job_id, l.attempt::text, COALESCE(l.worker_id, ''), (l.expires_at <= now()), l.slot_weight::text, (l.acked_at IS NOT NULL), j.state FROM lease l JOIN job j ON j.workspace_id = l.workspace_id AND j.project_id = l.project_id AND j.id = l.job_id WHERE l.workspace_id = $1 AND l.server_id = $2 AND l.state = 'active' ORDER BY l.project_id ASC, l.id ASC"
-pub const SQL_SELECT_CLAIM_JOB: str = "SELECT j.id, j.project_id, j.repo_id, j.stage, j.kind, j.number, j.model, j.provider, j.slot_weight::text, j.head_sha, j.release_version, j.max_tokens::text, j.max_time_seconds::text, j.budget_reserve_micro_usd::text, j.environment_name, r.full_name, r.default_branch, rem.profile_version, rem.profile_hash, rem.profile_id, rem.profile_source, rem.source_commit, rem.trusted, rem.approval_sha, rem.cache_key, CASE WHEN j.kind = 'pr' AND j.pr_from_fork_head_sha = j.head_sha THEN j.pr_from_fork END FROM job j JOIN repository r ON r.workspace_id = j.workspace_id AND r.id = j.repo_id LEFT JOIN repo_environment_meta rem ON rem.workspace_id = j.workspace_id AND rem.repo_id = j.repo_id WHERE j.workspace_id = $1 AND j.state = 'queued' AND j.hold = false AND j.slot_weight <= $3::int AND (j.provider IS NULL OR EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'provider' AND c.name = j.provider AND c.status = 'ready')) AND (j.model IS NULL OR EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'model' AND c.name = j.model AND c.status = 'ready')) AND (j.environment_name IS NULL OR EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'environment' AND c.name = j.environment_name AND c.status = 'ready')) AND NOT EXISTS (SELECT 1 FROM job_model_chain jmc WHERE jmc.workspace_id = j.workspace_id AND jmc.project_id = j.project_id AND jmc.job_id = j.id AND (NOT EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'provider' AND c.name = jmc.provider AND c.status = 'ready') OR NOT EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'model' AND c.name = jmc.model AND c.status = 'ready'))) ORDER BY (CASE WHEN j.budget_reserve_micro_usd IS NULL OR j.max_tokens IS NULL OR j.max_time_seconds IS NULL THEN 1 ELSE 0 END) ASC, (CASE WHEN j.priority = 'urgent' THEN 0 ELSE 1 END) ASC, j.queued_at ASC, j.id ASC LIMIT 1 FOR UPDATE OF j SKIP LOCKED"
+pub const SQL_SELECT_CLAIM_JOB: str = "SELECT j.id, j.project_id, j.repo_id, j.stage, j.kind, j.number, j.model, j.provider, j.slot_weight::text, j.head_sha, j.release_version, j.max_tokens::text, j.max_time_seconds::text, j.budget_reserve_micro_usd::text, j.environment_name, r.full_name, r.default_branch, rem.profile_version, rem.profile_hash, rem.profile_id, rem.profile_source, rem.source_commit, rem.trusted, rem.approval_sha, rem.cache_key, CASE WHEN j.kind = 'pr' AND j.pr_from_fork_head_sha = j.head_sha THEN j.pr_from_fork END, (CASE WHEN j.budget_reserve_micro_usd IS NULL OR j.max_tokens IS NULL OR j.max_time_seconds IS NULL THEN 1 ELSE 0 END)::text, (CASE WHEN j.priority = 'urgent' THEN 0 ELSE 1 END)::text, j.queued_at::text FROM job j JOIN repository r ON r.workspace_id = j.workspace_id AND r.id = j.repo_id LEFT JOIN repo_environment_meta rem ON rem.workspace_id = j.workspace_id AND rem.repo_id = j.repo_id WHERE j.workspace_id = $1 AND j.state = 'queued' AND j.hold = false AND j.slot_weight <= $3::int AND (j.provider IS NULL OR EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'provider' AND c.name = j.provider AND c.status = 'ready')) AND (j.model IS NULL OR EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'model' AND c.name = j.model AND c.status = 'ready')) AND (j.environment_name IS NULL OR EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'environment' AND c.name = j.environment_name AND c.status = 'ready')) AND (NOT EXISTS (SELECT 1 FROM job_model_chain jmc WHERE jmc.workspace_id = j.workspace_id AND jmc.project_id = j.project_id AND jmc.job_id = j.id) OR EXISTS (SELECT 1 FROM job_model_chain jmc WHERE jmc.workspace_id = j.workspace_id AND jmc.project_id = j.project_id AND jmc.job_id = j.id AND EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'provider' AND c.name = jmc.provider AND c.status = 'ready') AND EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'model' AND c.name = jmc.model AND c.status = 'ready'))) AND ((CASE WHEN j.budget_reserve_micro_usd IS NULL OR j.max_tokens IS NULL OR j.max_time_seconds IS NULL THEN 1 ELSE 0 END), (CASE WHEN j.priority = 'urgent' THEN 0 ELSE 1 END), j.queued_at, j.id) > ($4::int, $5::int, $6::timestamptz, $7) AND NOT EXISTS (SELECT 1 FROM unnest(string_to_array($8, chr(10))) AS blocked(entry) WHERE split_part(blocked.entry, ' ', 1) = j.project_id AND j.budget_reserve_micro_usd >= split_part(blocked.entry, ' ', 2)::bigint) ORDER BY (CASE WHEN j.budget_reserve_micro_usd IS NULL OR j.max_tokens IS NULL OR j.max_time_seconds IS NULL THEN 1 ELSE 0 END) ASC, (CASE WHEN j.priority = 'urgent' THEN 0 ELSE 1 END) ASC, j.queued_at ASC, j.id ASC LIMIT 1 FOR UPDATE OF j SKIP LOCKED"
 pub const SQL_LOCK_CLAIM_PROJECT: str = "SELECT 1 FROM project WHERE workspace_id = $1 AND id = $2 FOR NO KEY UPDATE"
 pub const SQL_CLAIM_PROJECT_REFS: str = "SELECT DISTINCT e.val FROM project p, LATERAL jsonb_each_text(p.model_credential_refs) AS e(k, val) WHERE p.workspace_id = $1 AND p.id = $2 ORDER BY 1 LIMIT 65"
 pub const SQL_CLAIM_TOKEN_CONFIG: str = "SELECT review_token_configured, review_token_ref, qa_token_configured, qa_token_ref, build_token_configured, build_token_ref, merge_token_configured, merge_token_ref, ops_token_configured, ops_token_ref FROM workspace WHERE id = $1"
-pub const SQL_CLAIM_MODEL_CHAIN: str = "SELECT provider, model FROM job_model_chain WHERE workspace_id = $1 AND project_id = $2 AND job_id = $3 ORDER BY position ASC LIMIT 65"
+pub const SQL_CLAIM_MODEL_CHAIN: str = "SELECT jmc.provider, jmc.model, (EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $4 AND c.kind = 'provider' AND c.name = jmc.provider AND c.status = 'ready') AND EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $4 AND c.kind = 'model' AND c.name = jmc.model AND c.status = 'ready')) FROM job_model_chain jmc WHERE jmc.workspace_id = $1 AND jmc.project_id = $2 AND jmc.job_id = $3 ORDER BY position ASC LIMIT 65"
 pub const SQL_CLAIM_ENV_REFS: str = "SELECT ref_name FROM repo_environment_secret_ref WHERE workspace_id = $1 AND project_id = $2 AND repo_id = $3 ORDER BY position ASC LIMIT 65"
 pub const SQL_SET_LEASE_BUDGET_RESERVATION: str = "UPDATE lease SET budget_reservation_id = $3::bigint WHERE id = $1 AND workspace_id = $2 AND state = 'active'"
 pub const SQL_SET_LEASE_SLOT_WEIGHT: str = "UPDATE lease SET slot_weight = $3::int WHERE id = $1 AND workspace_id = $2 AND state = 'active'"
@@ -510,10 +512,404 @@ pub fn heartbeat(mut conn: pg.Conn, req: HeartbeatRequest) -> HeartbeatOutcome n
     outcome ?? HeartbeatOutcome.Invalid
 }
 
+priv enum CandidateStep {
+    Done { outcome: ClaimOutcome },
+    Blocked { project_id: str, amount: Option<u64> },
+}
+
+/// Admits one locked candidate row. `Blocked` means budget only; `amount` is set when the
+/// reserve itself refused it. An invalid payload ends the claim with no lease.
+priv fn claim_candidate(mut c: pg.Conn, req: ClaimRequest, prow: Vec<Option<Vec<u8>>>, total: u64, leased: u64) -> CandidateStep needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    let job_id: str = text_or_empty(prow[0u64].clone())
+    let project_id: str = text_or_empty(prow[1u64].clone())
+    let repo_id: str = text_or_empty(prow[2u64].clone())
+    let stage: str = text_or_empty(prow[3u64].clone())
+    let kind: str = text_or_empty(prow[4u64].clone())
+    let number: Option<u64> = match parse_u64_text(text_or_empty(prow[5u64].clone())) {
+        Option.Some { value: n } => Option.Some { value: n },
+        Option.None => Option.None,
+    }
+    let model: Option<str> = text_cell(prow[6u64].clone())
+    let provider: Option<str> = text_cell(prow[7u64].clone())
+    let weight: u64 = parse_u64_text(text_or_empty(prow[8u64].clone())) ?? 0u64
+    if weight < 1u64 || weight > 1024u64 || !mill.worker.claim_fits(total, leased, weight) {
+        return CandidateStep.Done { outcome: ClaimOutcome.None }
+    }
+    let head_sha: Option<str> = text_cell(prow[9u64].clone())
+    let release_version: Option<str> = text_cell(prow[10u64].clone())
+    let max_tokens_opt: Option<u64> = match text_cell(prow[11u64].clone()) {
+        Option.Some { value: text } => parse_u64_text(text),
+        Option.None => Option.None,
+    }
+    let max_time_opt: Option<u64> = match text_cell(prow[12u64].clone()) {
+        Option.Some { value: text } => parse_u64_text(text),
+        Option.None => Option.None,
+    }
+    let amount_opt: Option<u64> = match text_cell(prow[13u64].clone()) {
+        Option.Some { value: text } => parse_u64_text(text),
+        Option.None => Option.None,
+    }
+    let environment_name: Option<str> = text_cell(prow[14u64].clone())
+    let repo_full_name: str = text_or_empty(prow[15u64].clone())
+    let default_branch: str = text_or_empty(prow[16u64].clone())
+    let raw_env_version: Option<str> = text_cell(prow[17u64].clone())
+    let raw_env_hash: Option<str> = text_cell(prow[18u64].clone())
+    let raw_env_profile_id: Option<str> = text_cell(prow[19u64].clone())
+    let raw_env_source: Option<str> = text_cell(prow[20u64].clone())
+    let raw_env_source_commit: Option<str> = text_cell(prow[21u64].clone())
+    let raw_env_trusted: bool = bool_cell(prow[22u64].clone())
+    let raw_env_approval: Option<str> = text_cell(prow[23u64].clone())
+    let raw_env_cache_key: Option<str> = text_cell(prow[24u64].clone())
+    let raw_pr_from_fork: Option<bool> = opt_bool_cell(prow[25u64].clone())
+
+    // Lock order: server -> job -> project/budget rows -> lease.
+    let project_locked: pg.QueryResult = c.query(SQL_LOCK_CLAIM_PROJECT, [
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(project_id.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    if !has_row(project_locked) { return CandidateStep.Done { outcome: ClaimOutcome.None } }
+
+    let project_ref_rows: pg.QueryResult = c.query(SQL_CLAIM_PROJECT_REFS, [
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(project_id.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    if project_ref_rows.rows.len() > mill.worker_job.MAX_SECRET_REFS {
+        return CandidateStep.Done { outcome: ClaimOutcome.None }
+    }
+    let raw_refs: Vec<str> = Vec.new<str>()
+    for rrow in project_ref_rows.rows {
+        raw_refs.push(text_or_empty(rrow[0u64].clone()))
+    }
+    let token_rows: pg.QueryResult = c.query(SQL_CLAIM_TOKEN_CONFIG, [
+        pg.Param.text(req.workspace_id.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    if !has_row(token_rows) { return CandidateStep.Done { outcome: ClaimOutcome.None } }
+    let trow = token_rows.rows[0u64]
+    let review_token_configured: bool = bool_cell(trow[0u64].clone())
+    let review_ref: Option<str> = text_cell(trow[1u64].clone())
+    let qa_token_configured: bool = bool_cell(trow[2u64].clone())
+    let qa_ref: Option<str> = text_cell(trow[3u64].clone())
+    let build_token_configured: bool = bool_cell(trow[4u64].clone())
+    let build_ref: Option<str> = text_cell(trow[5u64].clone())
+    let merge_token_configured: bool = bool_cell(trow[6u64].clone())
+    let merge_ref: Option<str> = text_cell(trow[7u64].clone())
+    let ops_token_configured: bool = bool_cell(trow[8u64].clone())
+    let ops_ref: Option<str> = text_cell(trow[9u64].clone())
+    let token_refs: [(bool, Option<str>); 5] = [
+        (review_token_configured, review_ref),
+        (qa_token_configured, qa_ref),
+        (build_token_configured, build_ref),
+        (merge_token_configured, merge_ref),
+        (ops_token_configured, ops_ref),
+    ]
+    for pair in token_refs {
+        let configured: bool = pair.0
+        if configured {
+            match pair.1 {
+                Option.Some { value: tref } => {
+                    if !mill.worker_job.secret_ref_ok(tref.clone()) {
+                        return CandidateStep.Done { outcome: ClaimOutcome.None }
+                    }
+                    let owned_ref: str = "${tref}"
+                    raw_refs.push(owned_ref)
+                }
+                Option.None => return CandidateStep.Done { outcome: ClaimOutcome.None },
+            }
+        }
+    }
+    let secret_refs: Vec<str> = match mill.worker_job.normalize_secret_refs(raw_refs) {
+        Option.Some { value: normalized } => normalized,
+        Option.None => return CandidateStep.Done { outcome: ClaimOutcome.None },
+    }
+
+    let env_ref_rows: pg.QueryResult = c.query(SQL_CLAIM_ENV_REFS, [
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(project_id.clone()),
+        pg.Param.text(repo_id.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    if env_ref_rows.rows.len() > mill.worker_job.MAX_SECRET_REFS {
+        return CandidateStep.Done { outcome: ClaimOutcome.None }
+    }
+    let raw_env_refs: Vec<str> = Vec.new<str>()
+    for erow in env_ref_rows.rows {
+        raw_env_refs.push(text_or_empty(erow[0u64].clone()))
+    }
+    let normalized_env_refs: Vec<str> = match mill.worker_job.normalize_secret_refs(raw_env_refs) {
+        Option.Some { value: refs } => refs,
+        Option.None => return CandidateStep.Done { outcome: ClaimOutcome.None },
+    }
+
+    // Fork status is per job and bound to its head: a PR job without a current same-repo
+    // classification is untrusted, whatever the repo-wide profile row says.
+    let untrusted_pr: bool = kind == "pr" && !(raw_pr_from_fork == Option.Some { value: false })
+
+    // Resolve stored environment profile trust fail-closed through the shared env trust
+    // policy metadata. Absent/incoherent/untrusted profiles fall back to no profile
+    // metadata and no profile secrets; only a trusted default-branch profile may inject
+    // profile secret names (PR-head profiles always get an empty profile secret list).
+    let env_profile_id: Option<str> = Option.None
+    let env_version: Option<str> = Option.None
+    let env_hash: Option<str> = Option.None
+    let env_source: str = ""
+    let env_trusted: bool = false
+    let env_approval: Option<str> = Option.None
+    let env_cache_key: Option<str> = Option.None
+    let env_secret_refs: Vec<str> = Vec.new<str>()
+    let meta_present: bool = (raw_env_version is Option.Some { value: _ })
+        || (raw_env_hash is Option.Some { value: _ })
+        || (raw_env_source is Option.Some { value: _ })
+        || raw_env_trusted
+    if meta_present {
+        match (raw_env_source.clone(), raw_env_version.clone(), raw_env_hash.clone()) {
+            (Option.Some { value: candidate_source }, Option.Some { value: v_text }, Option.Some { value: h_text }) => {
+                if mill.worker_job.environment_profile_source_ok(candidate_source.clone()) {
+                    let version_ok: bool = mill.worker_job.environment_version_ok(Option.Some { value: v_text.clone() })
+                    let hash_ok: bool = mill.worker_job.environment_hash_ok(Option.Some { value: h_text.clone() })
+                    let approval_shape_ok: bool = match raw_env_approval.clone() {
+                        Option.Some { value: a } => mill.worker_job.hex40_ok(a),
+                        Option.None => true,
+                    }
+                    let trusted_context_ok: bool = if !raw_env_trusted {
+                        raw_env_approval is Option.None
+                    } else if candidate_source == "pr_head" {
+                        raw_env_approval is Option.Some { value: _ }
+                    } else {
+                        raw_env_approval is Option.None
+                    }
+                    if version_ok && hash_ok && approval_shape_ok && trusted_context_ok {
+                        if candidate_source == "default_branch" && raw_env_trusted {
+                            let source_commit_ok: bool = match raw_env_source_commit.clone() {
+                                Option.Some { value: sc } => mill.worker_job.hex40_ok(sc),
+                                Option.None => true,
+                            }
+                            if source_commit_ok {
+                                env_version = Option.Some { value: v_text.clone() }
+                                env_hash = Option.Some { value: h_text.clone() }
+                                env_source = "default_branch"
+                                env_approval = Option.None
+                                // An untrusted PR job keeps the default-branch profile but
+                                // gets no secret names and may not write the shared cache.
+                                if !untrusted_pr {
+                                    env_trusted = true
+                                    env_cache_key = raw_env_cache_key.clone()
+                                    env_secret_refs = normalized_env_refs.clone()
+                                }
+                                env_profile_id = match raw_env_profile_id.clone() {
+                                    Option.Some { value: pid } => if mill.worker_job.bounded_visible(pid.clone(), 200u64) {
+                                        Option.Some { value: pid }
+                                    } else {
+                                        Option.None
+                                    },
+                                    Option.None => Option.None,
+                                }
+                            }
+                        } else if candidate_source == "pr_head" && raw_env_trusted {
+                            let head_candidate: str = match head_sha.clone() {
+                                Option.Some { value: hs } => hs,
+                                Option.None => "",
+                            };
+                            // Fork status unknown or fork => trust policy treats as fork,
+                            // so trusted PR-head profile metadata falls back to empty.
+                            let fork_flag: bool = !(raw_pr_from_fork == Option.Some { value: false })
+                            match raw_env_approval.clone() {
+                                Option.Some { value: approval_sha } => {
+                                    if !head_candidate.is_empty() && head_candidate == approval_sha {
+                                        let base = mill.env.push_trust(
+                                            mill.env.new_trust_head(fork_flag, true, head_candidate.clone()),
+                                            head_candidate.clone(), fork_flag, true)
+                                        let reviewed = mill.env.review_trust(base, true, approval_sha.clone())
+                                        let policy = mill.env.trust_policy(reviewed.clone())
+                                        if mill.env.approval_on_current_head(reviewed)
+                                            && policy.effective is mill.env.ProfileSource.PrHead {
+                                            env_version = Option.Some { value: v_text.clone() }
+                                            env_hash = Option.Some { value: h_text.clone() }
+                                            env_source = "pr_head"
+                                            env_trusted = true
+                                            env_approval = Option.Some { value: approval_sha.clone() }
+                                            env_cache_key = raw_env_cache_key.clone()
+                                            env_secret_refs = Vec.new<str>()
+                                            env_profile_id = raw_env_profile_id.clone()
+                                        }
+                                    }
+                                }
+                                Option.None => (),
+                            }
+                        }
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+
+    let chain_rows: pg.QueryResult = c.query(SQL_CLAIM_MODEL_CHAIN, [
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(project_id.clone()),
+        pg.Param.text(job_id.clone()),
+        pg.Param.text(req.server_id.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    if chain_rows.rows.len() > mill.worker_job.MAX_MODEL_CHAIN {
+        return CandidateStep.Done { outcome: ClaimOutcome.None }
+    }
+    let model_chain: Vec<mill.worker.ModelRef> = Vec.new<mill.worker.ModelRef>()
+    let chain_ready: Vec<bool> = Vec.new<bool>()
+    for crow in chain_rows.rows {
+        model_chain.push(mill.worker.ModelRef {
+            provider: text_or_empty(crow[0u64].clone()),
+            model: text_or_empty(crow[1u64].clone()),
+        })
+        chain_ready.push(bool_cell(crow[2u64].clone()))
+    }
+
+    // Fail closed on incomplete/invalid job payload metadata before any lease/slot write.
+    if !mill.worker.id_ok(job_id.clone()) || !mill.worker.id_ok(project_id.clone())
+        || !mill.worker.id_ok(repo_id.clone()) {
+        return CandidateStep.Done { outcome: ClaimOutcome.None }
+    }
+    if !(kind == "issue" || kind == "pr" || kind == "schedule") {
+        return CandidateStep.Done { outcome: ClaimOutcome.None }
+    }
+    match (kind.clone(), number) {
+        ("schedule", Option.None) => (),
+        ("schedule", Option.Some { value: _ }) => return CandidateStep.Done { outcome: ClaimOutcome.None },
+        (_, Option.Some { value: n }) => if n < 1u64 || n > mill.worker_job.MAX_JOB_CAP {
+            return CandidateStep.Done { outcome: ClaimOutcome.None }
+        },
+        (_, Option.None) => return CandidateStep.Done { outcome: ClaimOutcome.None },
+    }
+    if !mill.worker_job.model_chain_ok(stage.clone(), model_chain.clone())
+        || !mill.worker_job.head_sha_for_kind_ok(kind.clone(), head_sha.clone())
+        || !mill.worker_job.release_version_ok(release_version.clone())
+        || !mill.worker_job.repo_full_name_ok(repo_full_name.clone())
+        || !mill.worker_job.default_branch_ok(default_branch.clone())
+        || !mill.worker_job.environment_name_ok(environment_name.clone())
+        || !mill.worker_job.environment_version_ok(env_version.clone())
+        || !mill.worker_job.environment_hash_ok(env_hash.clone()) {
+        return CandidateStep.Done { outcome: ClaimOutcome.None }
+    }
+    match model.clone() {
+        Option.Some { value: m } => if !mill.worker_job.model_name_ok(m) {
+            return CandidateStep.Done { outcome: ClaimOutcome.None }
+        },
+        Option.None => (),
+    }
+    match provider.clone() {
+        Option.Some { value: p } => if !mill.worker_job.provider_name_ok(p) {
+            return CandidateStep.Done { outcome: ClaimOutcome.None }
+        },
+        Option.None => (),
+    }
+    let .Some { value: max_tokens } = max_tokens_opt else {
+        return CandidateStep.Blocked { project_id: project_id, amount: Option.None }
+    }
+    let .Some { value: max_time_seconds } = max_time_opt else {
+        return CandidateStep.Blocked { project_id: project_id, amount: Option.None }
+    }
+    let .Some { value: amount_micro_usd } = amount_opt else {
+        return CandidateStep.Blocked { project_id: project_id, amount: Option.None }
+    }
+    if !mill.worker_job.job_cap_ok(max_tokens) || !mill.worker_job.job_cap_ok(max_time_seconds)
+        || !mill.worker_job.budget_amount_ok(amount_micro_usd) {
+        return CandidateStep.Blocked { project_id: project_id, amount: Option.None }
+    }
+
+    // Atomic budget admission: the caller's candidate savepoint rolls back a block, leaving
+    // job/lease/slot/budget state untouched.
+    let reservation_opt: Option<mill.ledger_store.BudgetReservation> =
+        mill.ledger_store.budget_reserve_in_tx(mut c, mill.ledger_store.BudgetReserveRequest {
+            workspace_id: req.workspace_id.clone(),
+            project_id: project_id.clone(),
+            job_id: Option.Some { value: job_id.clone() },
+            max_tokens: Option.Some { value: max_tokens },
+            max_time_secs: Option.Some { value: max_time_seconds },
+            amount_micro_usd: amount_micro_usd,
+        })?
+    let .Some { value: reservation } = reservation_opt else {
+        return CandidateStep.Blocked { project_id: project_id, amount: Option.Some { value: amount_micro_usd } }
+    }
+    if reservation.id <= 0i64 || reservation.amount_micro_usd != amount_micro_usd {
+        fail pg.Error.Protocol("claim budget reservation mismatch")
+    }
+    let budget_reservation_id: u64 = reservation.id.to_u64()
+
+    let grant: Option<mill.store.LeaseGrant> = mill.store.acquire_lease_in_tx(mut c, mill.store.LeaseRequest {
+        workspace_id: req.workspace_id.clone(),
+        project_id: project_id.clone(),
+        job_id: job_id.clone(),
+        server_id: req.server_id.clone(),
+        worker_id: req.worker_id.clone(),
+        lease_seconds: req.lease_seconds,
+    })?
+    let .Some { value: g } = grant else {
+        fail pg.Error.Protocol("claim lease acquire failed after budget reserve")
+    }
+    let weight_updated: i64 = c.exec(SQL_SET_LEASE_SLOT_WEIGHT, [
+        pg.Param.text("${g.lease_id}"),
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text("${weight}"),
+    ], 0u64, pg.PrepareMode.None)?
+    if weight_updated <= 0i64 {
+        fail pg.Error.Protocol("claim lease slot weight update failed")
+    }
+    let res_updated: i64 = c.exec(SQL_SET_LEASE_BUDGET_RESERVATION, [
+        pg.Param.text("${g.lease_id}"),
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text("${budget_reservation_id}"),
+    ], 0u64, pg.PrepareMode.None)?
+    if res_updated <= 0i64 {
+        fail pg.Error.Protocol("claim lease budget reservation update failed")
+    }
+    let slots_updated: pg.QueryResult = c.query(SQL_ADD_LEASED_SLOTS, [
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(req.server_id.clone()),
+        pg.Param.text("${weight}"),
+    ], 0u64, pg.PrepareMode.None)?
+    if !has_row(slots_updated) {
+        fail pg.Error.Protocol("leased_slots capacity changed under server lock")
+    }
+    let _ = c.exec(SQL_INSERT_ATTEMPT, [
+        pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(project_id.clone()),
+        pg.Param.text(repo_id.clone()),
+        pg.Param.text(job_id.clone()),
+        pg.Param.text("${g.epoch}"),
+        pg.Param.text(req.server_id.clone()),
+        pg.Param.text(req.worker_id.clone()),
+        pg.Param.text(provider.clone() ?? ""),
+        pg.Param.text(model.clone() ?? ""),
+    ], 0u64, pg.PrepareMode.None)?
+    CandidateStep.Done { outcome: ClaimOutcome.Granted { job: ClaimedJob {
+        job_id: job_id, project_id: project_id, repo_id: repo_id, stage: stage, kind: kind,
+        number: number, model: model, provider: provider, attempt: g.epoch,
+        slot_weight: weight, lease_seconds: req.lease_seconds,
+        head_sha: head_sha, release_version: release_version,
+        repo_full_name: repo_full_name, default_branch: default_branch,
+        model_chain: mill.worker_job.ready_chain(model_chain, chain_ready), budget_reservation_id: budget_reservation_id,
+        budget_amount_micro_usd: amount_micro_usd, max_tokens: max_tokens,
+        max_time_seconds: max_time_seconds, environment_name: environment_name,
+        environment_profile_version: env_version, environment_profile_hash: env_hash,
+        environment_profile_id: env_profile_id, environment_profile_source: env_source,
+        environment_source_commit: raw_env_source_commit, environment_profile_trusted: env_trusted,
+        environment_approval_sha: env_approval, environment_cache_key: env_cache_key,
+        environment_pr_from_fork: raw_pr_from_fork,
+        environment_secret_refs: env_secret_refs,
+        secret_refs: secret_refs, review_token_configured: review_token_configured,
+        qa_token_configured: qa_token_configured,
+    } } }
+}
+
+/// Candidates one claim examines before answering `BudgetBlocked` (ADR-0029). A blocked
+/// reserve also excludes the same project's jobs that ask for at least as much, so one
+/// project's backlog does not use up the bound.
+pub const MAX_CLAIM_CANDIDATES: u64 = 32u64
+
 /// Claims one eligible queued job for this authenticated server/worker as a new lease.
 /// Checks epoch/revocation/ready/runtime_supported/fresh heartbeat (<=90s), locks the server,
-/// picks the highest-priority oldest queued job that is not held, fits in free slots and has
-/// ready provider/model capabilities when the job names them, calls the shared
+/// picks the highest-priority oldest queued job that is not held, fits in free slots, has
+/// ready provider/model capabilities when the job names them and at least one ready model
+/// chain entry, and passes budget admission (over-budget candidates are skipped), calls the shared
 /// `mill.store.acquire_lease_in_tx`, records job_attempt metadata and updates leased_slots.
 pub fn claim_job(mut conn: pg.Conn, req: ClaimRequest) -> ClaimOutcome needs {
     std.sys.Net, std.sys.Poll, tls.Tls,
@@ -546,395 +942,46 @@ pub fn claim_job(mut conn: pg.Conn, req: ClaimRequest) -> ClaimOutcome needs {
         let free: u64 = mill.slots.free_slots(total, leased)
         if free == 0u64 { return Option.Some { value: ClaimOutcome.None } }
 
-        let picked: pg.QueryResult = c.query(SQL_SELECT_CLAIM_JOB, [
-            pg.Param.text(req.workspace_id.clone()),
-            pg.Param.text(req.server_id.clone()),
-            pg.Param.text("${free}"),
-        ], 0u64, pg.PrepareMode.None)?
-        if !has_row(picked) { return Option.Some { value: ClaimOutcome.None } }
-        let prow = picked.rows[0u64]
-        let job_id: str = text_or_empty(prow[0u64].clone())
-        let project_id: str = text_or_empty(prow[1u64].clone())
-        let repo_id: str = text_or_empty(prow[2u64].clone())
-        let stage: str = text_or_empty(prow[3u64].clone())
-        let kind: str = text_or_empty(prow[4u64].clone())
-        let number: Option<u64> = match parse_u64_text(text_or_empty(prow[5u64].clone())) {
-            Option.Some { value: n } => Option.Some { value: n },
-            Option.None => Option.None,
-        }
-        let model: Option<str> = text_cell(prow[6u64].clone())
-        let provider: Option<str> = text_cell(prow[7u64].clone())
-        let weight: u64 = parse_u64_text(text_or_empty(prow[8u64].clone())) ?? 0u64
-        if weight < 1u64 || weight > 1024u64 || !mill.worker.claim_fits(total, leased, weight) {
-            return Option.Some { value: ClaimOutcome.None }
-        }
-        let head_sha: Option<str> = text_cell(prow[9u64].clone())
-        let release_version: Option<str> = text_cell(prow[10u64].clone())
-        let max_tokens_opt: Option<u64> = match text_cell(prow[11u64].clone()) {
-            Option.Some { value: text } => parse_u64_text(text),
-            Option.None => Option.None,
-        }
-        let max_time_opt: Option<u64> = match text_cell(prow[12u64].clone()) {
-            Option.Some { value: text } => parse_u64_text(text),
-            Option.None => Option.None,
-        }
-        let amount_opt: Option<u64> = match text_cell(prow[13u64].clone()) {
-            Option.Some { value: text } => parse_u64_text(text),
-            Option.None => Option.None,
-        }
-        let environment_name: Option<str> = text_cell(prow[14u64].clone())
-        let repo_full_name: str = text_or_empty(prow[15u64].clone())
-        let default_branch: str = text_or_empty(prow[16u64].clone())
-        let raw_env_version: Option<str> = text_cell(prow[17u64].clone())
-        let raw_env_hash: Option<str> = text_cell(prow[18u64].clone())
-        let raw_env_profile_id: Option<str> = text_cell(prow[19u64].clone())
-        let raw_env_source: Option<str> = text_cell(prow[20u64].clone())
-        let raw_env_source_commit: Option<str> = text_cell(prow[21u64].clone())
-        let raw_env_trusted: bool = bool_cell(prow[22u64].clone())
-        let raw_env_approval: Option<str> = text_cell(prow[23u64].clone())
-        let raw_env_cache_key: Option<str> = text_cell(prow[24u64].clone())
-        let raw_pr_from_fork: Option<bool> = opt_bool_cell(prow[25u64].clone())
-
-        // Lock order: server -> job -> project/budget rows -> lease.
-        let project_locked: pg.QueryResult = c.query(SQL_LOCK_CLAIM_PROJECT, [
-            pg.Param.text(req.workspace_id.clone()),
-            pg.Param.text(project_id.clone()),
-        ], 0u64, pg.PrepareMode.None)?
-        if !has_row(project_locked) { return Option.Some { value: ClaimOutcome.None } }
-
-        let project_ref_rows: pg.QueryResult = c.query(SQL_CLAIM_PROJECT_REFS, [
-            pg.Param.text(req.workspace_id.clone()),
-            pg.Param.text(project_id.clone()),
-        ], 0u64, pg.PrepareMode.None)?
-        if project_ref_rows.rows.len() > mill.worker_job.MAX_SECRET_REFS {
-            return Option.Some { value: ClaimOutcome.None }
-        }
-        let raw_refs: Vec<str> = Vec.new<str>()
-        for rrow in project_ref_rows.rows {
-            raw_refs.push(text_or_empty(rrow[0u64].clone()))
-        }
-        let token_rows: pg.QueryResult = c.query(SQL_CLAIM_TOKEN_CONFIG, [
-            pg.Param.text(req.workspace_id.clone()),
-        ], 0u64, pg.PrepareMode.None)?
-        if !has_row(token_rows) { return Option.Some { value: ClaimOutcome.None } }
-        let trow = token_rows.rows[0u64]
-        let review_token_configured: bool = bool_cell(trow[0u64].clone())
-        let review_ref: Option<str> = text_cell(trow[1u64].clone())
-        let qa_token_configured: bool = bool_cell(trow[2u64].clone())
-        let qa_ref: Option<str> = text_cell(trow[3u64].clone())
-        let build_token_configured: bool = bool_cell(trow[4u64].clone())
-        let build_ref: Option<str> = text_cell(trow[5u64].clone())
-        let merge_token_configured: bool = bool_cell(trow[6u64].clone())
-        let merge_ref: Option<str> = text_cell(trow[7u64].clone())
-        let ops_token_configured: bool = bool_cell(trow[8u64].clone())
-        let ops_ref: Option<str> = text_cell(trow[9u64].clone())
-        let token_refs: [(bool, Option<str>); 5] = [
-            (review_token_configured, review_ref),
-            (qa_token_configured, qa_ref),
-            (build_token_configured, build_ref),
-            (merge_token_configured, merge_ref),
-            (ops_token_configured, ops_ref),
-        ]
-        for pair in token_refs {
-            let configured: bool = pair.0
-            if configured {
-                match pair.1 {
-                    Option.Some { value: tref } => {
-                        if !mill.worker_job.secret_ref_ok(tref.clone()) {
-                            return Option.Some { value: ClaimOutcome.None }
-                        }
-                        let owned_ref: str = "${tref}"
-                        raw_refs.push(owned_ref)
-                    }
-                    Option.None => return Option.Some { value: ClaimOutcome.None },
-                }
-            }
-        }
-        let secret_refs: Vec<str> = match mill.worker_job.normalize_secret_refs(raw_refs) {
-            Option.Some { value: normalized } => normalized,
-            Option.None => return Option.Some { value: ClaimOutcome.None },
-        }
-
-        let env_ref_rows: pg.QueryResult = c.query(SQL_CLAIM_ENV_REFS, [
-            pg.Param.text(req.workspace_id.clone()),
-            pg.Param.text(project_id.clone()),
-            pg.Param.text(repo_id.clone()),
-        ], 0u64, pg.PrepareMode.None)?
-        if env_ref_rows.rows.len() > mill.worker_job.MAX_SECRET_REFS {
-            return Option.Some { value: ClaimOutcome.None }
-        }
-        let raw_env_refs: Vec<str> = Vec.new<str>()
-        for erow in env_ref_rows.rows {
-            raw_env_refs.push(text_or_empty(erow[0u64].clone()))
-        }
-        let normalized_env_refs: Vec<str> = match mill.worker_job.normalize_secret_refs(raw_env_refs) {
-            Option.Some { value: refs } => refs,
-            Option.None => return Option.Some { value: ClaimOutcome.None },
-        }
-
-        // Fork status is per job and bound to its head: a PR job without a current same-repo
-        // classification is untrusted, whatever the repo-wide profile row says.
-        let untrusted_pr: bool = kind == "pr" && !(raw_pr_from_fork == Option.Some { value: false })
-
-        // Resolve stored environment profile trust fail-closed through the shared env trust
-        // policy metadata. Absent/incoherent/untrusted profiles fall back to no profile
-        // metadata and no profile secrets; only a trusted default-branch profile may inject
-        // profile secret names (PR-head profiles always get an empty profile secret list).
-        let env_profile_id: Option<str> = Option.None
-        let env_version: Option<str> = Option.None
-        let env_hash: Option<str> = Option.None
-        let env_source: str = ""
-        let env_trusted: bool = false
-        let env_approval: Option<str> = Option.None
-        let env_cache_key: Option<str> = Option.None
-        let env_secret_refs: Vec<str> = Vec.new<str>()
-        let meta_present: bool = (raw_env_version is Option.Some { value: _ })
-            || (raw_env_hash is Option.Some { value: _ })
-            || (raw_env_source is Option.Some { value: _ })
-            || raw_env_trusted
-        if meta_present {
-            match (raw_env_source.clone(), raw_env_version.clone(), raw_env_hash.clone()) {
-                (Option.Some { value: candidate_source }, Option.Some { value: v_text }, Option.Some { value: h_text }) => {
-                    if mill.worker_job.environment_profile_source_ok(candidate_source.clone()) {
-                        let version_ok: bool = mill.worker_job.environment_version_ok(Option.Some { value: v_text.clone() })
-                        let hash_ok: bool = mill.worker_job.environment_hash_ok(Option.Some { value: h_text.clone() })
-                        let approval_shape_ok: bool = match raw_env_approval.clone() {
-                            Option.Some { value: a } => mill.worker_job.hex40_ok(a),
-                            Option.None => true,
-                        }
-                        let trusted_context_ok: bool = if !raw_env_trusted {
-                            raw_env_approval is Option.None
-                        } else if candidate_source == "pr_head" {
-                            raw_env_approval is Option.Some { value: _ }
-                        } else {
-                            raw_env_approval is Option.None
-                        }
-                        if version_ok && hash_ok && approval_shape_ok && trusted_context_ok {
-                            if candidate_source == "default_branch" && raw_env_trusted {
-                                let source_commit_ok: bool = match raw_env_source_commit.clone() {
-                                    Option.Some { value: sc } => mill.worker_job.hex40_ok(sc),
-                                    Option.None => true,
-                                }
-                                if source_commit_ok {
-                                    env_version = Option.Some { value: v_text.clone() }
-                                    env_hash = Option.Some { value: h_text.clone() }
-                                    env_source = "default_branch"
-                                    env_approval = Option.None
-                                    // An untrusted PR job keeps the default-branch profile but
-                                    // gets no secret names and may not write the shared cache.
-                                    if !untrusted_pr {
-                                        env_trusted = true
-                                        env_cache_key = raw_env_cache_key.clone()
-                                        env_secret_refs = normalized_env_refs.clone()
-                                    }
-                                    env_profile_id = match raw_env_profile_id.clone() {
-                                        Option.Some { value: pid } => if mill.worker_job.bounded_visible(pid.clone(), 200u64) {
-                                            Option.Some { value: pid }
-                                        } else {
-                                            Option.None
-                                        },
-                                        Option.None => Option.None,
-                                    }
-                                }
-                            } else if candidate_source == "pr_head" && raw_env_trusted {
-                                let head_candidate: str = match head_sha.clone() {
-                                    Option.Some { value: hs } => hs,
-                                    Option.None => "",
-                                };
-                                // Fork status unknown or fork => trust policy treats as fork,
-                                // so trusted PR-head profile metadata falls back to empty.
-                                let fork_flag: bool = !(raw_pr_from_fork == Option.Some { value: false })
-                                match raw_env_approval.clone() {
-                                    Option.Some { value: approval_sha } => {
-                                        if !head_candidate.is_empty() && head_candidate == approval_sha {
-                                            let base = mill.env.push_trust(
-                                                mill.env.new_trust_head(fork_flag, true, head_candidate.clone()),
-                                                head_candidate.clone(), fork_flag, true)
-                                            let reviewed = mill.env.review_trust(base, true, approval_sha.clone())
-                                            let policy = mill.env.trust_policy(reviewed.clone())
-                                            if mill.env.approval_on_current_head(reviewed)
-                                                && policy.effective is mill.env.ProfileSource.PrHead {
-                                                env_version = Option.Some { value: v_text.clone() }
-                                                env_hash = Option.Some { value: h_text.clone() }
-                                                env_source = "pr_head"
-                                                env_trusted = true
-                                                env_approval = Option.Some { value: approval_sha.clone() }
-                                                env_cache_key = raw_env_cache_key.clone()
-                                                env_secret_refs = Vec.new<str>()
-                                                env_profile_id = raw_env_profile_id.clone()
-                                            }
-                                        }
-                                    }
-                                    Option.None => (),
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => (),
-            }
-        }
-
-        let chain_rows: pg.QueryResult = c.query(SQL_CLAIM_MODEL_CHAIN, [
-            pg.Param.text(req.workspace_id.clone()),
-            pg.Param.text(project_id.clone()),
-            pg.Param.text(job_id.clone()),
-        ], 0u64, pg.PrepareMode.None)?
-        if chain_rows.rows.len() > mill.worker_job.MAX_MODEL_CHAIN {
-            return Option.Some { value: ClaimOutcome.None }
-        }
-        let model_chain: Vec<mill.worker.ModelRef> = Vec.new<mill.worker.ModelRef>()
-        for crow in chain_rows.rows {
-            model_chain.push(mill.worker.ModelRef {
-                provider: text_or_empty(crow[0u64].clone()),
-                model: text_or_empty(crow[1u64].clone()),
-            })
-        }
-
-        // Fail closed on incomplete/invalid job payload metadata before any lease/slot write.
-        if !mill.worker.id_ok(job_id.clone()) || !mill.worker.id_ok(project_id.clone())
-            || !mill.worker.id_ok(repo_id.clone()) {
-            return Option.Some { value: ClaimOutcome.None }
-        }
-        if !(kind == "issue" || kind == "pr" || kind == "schedule") {
-            return Option.Some { value: ClaimOutcome.None }
-        }
-        match (kind.clone(), number) {
-            ("schedule", Option.None) => (),
-            ("schedule", Option.Some { value: _ }) => return Option.Some { value: ClaimOutcome.None },
-            (_, Option.Some { value: n }) => if n < 1u64 || n > mill.worker_job.MAX_JOB_CAP {
-                return Option.Some { value: ClaimOutcome.None }
-            },
-            (_, Option.None) => return Option.Some { value: ClaimOutcome.None },
-        }
-        if !mill.worker_job.model_chain_ok(stage.clone(), model_chain.clone())
-            || !mill.worker_job.head_sha_for_kind_ok(kind.clone(), head_sha.clone())
-            || !mill.worker_job.release_version_ok(release_version.clone())
-            || !mill.worker_job.repo_full_name_ok(repo_full_name.clone())
-            || !mill.worker_job.default_branch_ok(default_branch.clone())
-            || !mill.worker_job.environment_name_ok(environment_name.clone())
-            || !mill.worker_job.environment_version_ok(env_version.clone())
-            || !mill.worker_job.environment_hash_ok(env_hash.clone()) {
-            return Option.Some { value: ClaimOutcome.None }
-        }
-        match model.clone() {
-            Option.Some { value: m } => if !mill.worker_job.model_name_ok(m) {
-                return Option.Some { value: ClaimOutcome.None }
-            },
-            Option.None => (),
-        }
-        match provider.clone() {
-            Option.Some { value: p } => if !mill.worker_job.provider_name_ok(p) {
-                return Option.Some { value: ClaimOutcome.None }
-            },
-            Option.None => (),
-        }
-        let .Some { value: max_tokens } = max_tokens_opt else {
-            return Option.Some { value: ClaimOutcome.BudgetBlocked }
-        }
-        let .Some { value: max_time_seconds } = max_time_opt else {
-            return Option.Some { value: ClaimOutcome.BudgetBlocked }
-        }
-        let .Some { value: amount_micro_usd } = amount_opt else {
-            return Option.Some { value: ClaimOutcome.BudgetBlocked }
-        }
-        if !mill.worker_job.job_cap_ok(max_tokens) || !mill.worker_job.job_cap_ok(max_time_seconds)
-            || !mill.worker_job.budget_amount_ok(amount_micro_usd) {
-            return Option.Some { value: ClaimOutcome.BudgetBlocked }
-        }
-
-        // Atomic budget admission: run reserve under a savepoint so a budget block rolls back
-        // any period-row creation/update and leaves job/lease/slot/budget state untouched.
-        let _ = c.simple_query("SAVEPOINT weft_claim_budget")?
-        let reservation_opt: Option<mill.ledger_store.BudgetReservation> =
-            mill.ledger_store.budget_reserve_in_tx(mut c, mill.ledger_store.BudgetReserveRequest {
-                workspace_id: req.workspace_id.clone(),
-                project_id: project_id.clone(),
-                job_id: Option.Some { value: job_id.clone() },
-                max_tokens: Option.Some { value: max_tokens },
-                max_time_secs: Option.Some { value: max_time_seconds },
-                amount_micro_usd: amount_micro_usd,
-            })?
-        let reservation: mill.ledger_store.BudgetReservation = match reservation_opt {
-            Option.Some { value: r } => {
-                let _ = c.simple_query("RELEASE SAVEPOINT weft_claim_budget")?
-                r
-            }
-            Option.None => {
-                let _ = c.simple_query("ROLLBACK TO SAVEPOINT weft_claim_budget")?
-                let _ = c.simple_query("RELEASE SAVEPOINT weft_claim_budget")?
+        let after_bucket: str = "-1"
+        let after_urgency: str = "0"
+        let after_queued: str = "-infinity"
+        let after_id: str = ""
+        let blocked: str = ""
+        for examined: u64 in 0u64..MAX_CLAIM_CANDIDATES {
+            let _ = c.simple_query("SAVEPOINT weft_claim_candidate")?
+            let picked: pg.QueryResult = c.query(SQL_SELECT_CLAIM_JOB, [
+                pg.Param.text(req.workspace_id.clone()),
+                pg.Param.text(req.server_id.clone()),
+                pg.Param.text("${free}"),
+                pg.Param.text(after_bucket.clone()),
+                pg.Param.text(after_urgency.clone()),
+                pg.Param.text(after_queued.clone()),
+                pg.Param.text(after_id.clone()),
+                pg.Param.text(blocked.clone()),
+            ], 0u64, pg.PrepareMode.None)?
+            if !has_row(picked) {
+                if examined == 0u64 { return Option.Some { value: ClaimOutcome.None } }
                 return Option.Some { value: ClaimOutcome.BudgetBlocked }
             }
+            let prow = picked.rows[0u64]
+            match claim_candidate(mut c, req.clone(), prow.clone(), total, leased)? {
+                CandidateStep.Done { outcome } => return Option.Some { value: outcome },
+                CandidateStep.Blocked { project_id, amount } => {
+                    // Undoes any period-row write and releases this candidate's row locks.
+                    let _ = c.simple_query("ROLLBACK TO SAVEPOINT weft_claim_candidate")?
+                    let _ = c.simple_query("RELEASE SAVEPOINT weft_claim_candidate")?
+                    match amount {
+                        Option.Some { value: a } => blocked = "${blocked}${project_id} ${a}\n",
+                        Option.None => (),
+                    }
+                    after_id = text_or_empty(prow[0u64].clone())
+                    after_bucket = text_or_empty(prow[26u64].clone())
+                    after_urgency = text_or_empty(prow[27u64].clone())
+                    after_queued = text_or_empty(prow[28u64].clone())
+                }
+            }
         }
-        if reservation.id <= 0i64 || reservation.amount_micro_usd != amount_micro_usd {
-            fail pg.Error.Protocol("claim budget reservation mismatch")
-        }
-        let budget_reservation_id: u64 = reservation.id.to_u64()
-
-        let grant: Option<mill.store.LeaseGrant> = mill.store.acquire_lease_in_tx(mut c, mill.store.LeaseRequest {
-            workspace_id: req.workspace_id.clone(),
-            project_id: project_id.clone(),
-            job_id: job_id.clone(),
-            server_id: req.server_id.clone(),
-            worker_id: req.worker_id.clone(),
-            lease_seconds: req.lease_seconds,
-        })?
-        let .Some { value: g } = grant else {
-            fail pg.Error.Protocol("claim lease acquire failed after budget reserve")
-        }
-        let weight_updated: i64 = c.exec(SQL_SET_LEASE_SLOT_WEIGHT, [
-            pg.Param.text("${g.lease_id}"),
-            pg.Param.text(req.workspace_id.clone()),
-            pg.Param.text("${weight}"),
-        ], 0u64, pg.PrepareMode.None)?
-        if weight_updated <= 0i64 {
-            fail pg.Error.Protocol("claim lease slot weight update failed")
-        }
-        let res_updated: i64 = c.exec(SQL_SET_LEASE_BUDGET_RESERVATION, [
-            pg.Param.text("${g.lease_id}"),
-            pg.Param.text(req.workspace_id.clone()),
-            pg.Param.text("${budget_reservation_id}"),
-        ], 0u64, pg.PrepareMode.None)?
-        if res_updated <= 0i64 {
-            fail pg.Error.Protocol("claim lease budget reservation update failed")
-        }
-        let slots_updated: pg.QueryResult = c.query(SQL_ADD_LEASED_SLOTS, [
-            pg.Param.text(req.workspace_id.clone()),
-            pg.Param.text(req.server_id.clone()),
-            pg.Param.text("${weight}"),
-        ], 0u64, pg.PrepareMode.None)?
-        if !has_row(slots_updated) {
-            fail pg.Error.Protocol("leased_slots capacity changed under server lock")
-        }
-        let _ = c.exec(SQL_INSERT_ATTEMPT, [
-            pg.Param.text(req.workspace_id.clone()),
-            pg.Param.text(project_id.clone()),
-            pg.Param.text(repo_id.clone()),
-            pg.Param.text(job_id.clone()),
-            pg.Param.text("${g.epoch}"),
-            pg.Param.text(req.server_id.clone()),
-            pg.Param.text(req.worker_id.clone()),
-            pg.Param.text(provider.clone() ?? ""),
-            pg.Param.text(model.clone() ?? ""),
-        ], 0u64, pg.PrepareMode.None)?
-        Option.Some { value: ClaimOutcome.Granted { job: ClaimedJob {
-            job_id: job_id, project_id: project_id, repo_id: repo_id, stage: stage, kind: kind,
-            number: number, model: model, provider: provider, attempt: g.epoch,
-            slot_weight: weight, lease_seconds: req.lease_seconds,
-            head_sha: head_sha, release_version: release_version,
-            repo_full_name: repo_full_name, default_branch: default_branch,
-            model_chain: model_chain, budget_reservation_id: budget_reservation_id,
-            budget_amount_micro_usd: amount_micro_usd, max_tokens: max_tokens,
-            max_time_seconds: max_time_seconds, environment_name: environment_name,
-            environment_profile_version: env_version, environment_profile_hash: env_hash,
-            environment_profile_id: env_profile_id, environment_profile_source: env_source,
-            environment_source_commit: raw_env_source_commit, environment_profile_trusted: env_trusted,
-            environment_approval_sha: env_approval, environment_cache_key: env_cache_key,
-            environment_pr_from_fork: raw_pr_from_fork,
-            environment_secret_refs: env_secret_refs,
-            secret_refs: secret_refs, review_token_configured: review_token_configured,
-            qa_token_configured: qa_token_configured,
-        } } }
+        Option.Some { value: ClaimOutcome.BudgetBlocked }
     })?
     outcome ?? ClaimOutcome.Invalid
 }
