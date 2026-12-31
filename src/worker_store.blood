@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 namespace mill.worker_store
 
-// Transactional Postgres persistence for the worker runtime protocol (ADR-0018, TRD-04,
-// migration 0006_worker_runtime.sql).
+// Transactional Postgres persistence for the worker runtime protocol (ADR-0018, ADR-0024,
+// TRD-04; migrations 0006_worker_runtime.sql and 0008_worker_job_payload.sql).
 //
 // Every SQL string is a compile-time constant with positional parameters ($1...). Tenant-scoped
 // statements filter by authenticated workspace_id and server_id; the only unprefixed lookup is
 // `resolve_server(server_id)` (the gateway authenticates by server id + digest before any
 // workspace is known). The digest is computed and compared in Blood; no raw credential, bearer
 // header, frame body, transcript, diff, log or secret value is ever passed to SQL or stored.
-// Lock order for lease mutations is server -> job -> lease.
+// Lock order for lease mutations is server -> job -> lease; claim reserves budget as
+// server -> job -> project (FOR NO KEY UPDATE) -> budget rows -> lease. start_session expiry
+// loops active leases ordered by project_id so transactions that expire multiple leases
+// acquire project locks in a canonical order.
 
 pub const SQL_RESOLVE_SERVER: str = "SELECT id, workspace_id, connect_digest, (connect_revoked_at IS NOT NULL), status, connection_epoch::text, total_slots::text, leased_slots::text, runtime_supported FROM server WHERE id = $1"
 pub const SQL_SET_CONNECT_DIGEST: str = "UPDATE server SET connect_digest = $3, connect_digest_issued_at = now(), connect_revoked_at = NULL, updated_at = now() WHERE workspace_id = $1 AND id = $2 RETURNING id"
@@ -21,8 +24,13 @@ pub const SQL_LOCK_HEARTBEAT_ONLY: str = "UPDATE server SET last_heartbeat_at = 
 pub const SQL_DELETE_CAPABILITIES: str = "DELETE FROM server_capability WHERE workspace_id = $1 AND server_id = $2"
 pub const SQL_INSERT_CAPABILITY: str = "INSERT INTO server_capability (workspace_id, server_id, kind, name, status, reported_at) VALUES ($1, $2, $3, $4, $5, now())"
 pub const SQL_RECALC_LEASED_SLOTS: str = "UPDATE server s SET leased_slots = COALESCE((SELECT SUM(l.slot_weight)::bigint FROM lease l WHERE l.workspace_id = s.workspace_id AND l.server_id = s.id AND l.state = 'active'), 0)::int, updated_at = now() WHERE s.workspace_id = $1 AND s.id = $2 RETURNING leased_slots::text"
-pub const SQL_ACTIVE_LEASES_FOR_SERVER: str = "SELECT l.project_id, l.job_id, l.attempt::text, COALESCE(l.worker_id, ''), (l.expires_at <= now()), l.slot_weight::text, (l.acked_at IS NOT NULL), j.state FROM lease l JOIN job j ON j.workspace_id = l.workspace_id AND j.project_id = l.project_id AND j.id = l.job_id WHERE l.workspace_id = $1 AND l.server_id = $2 AND l.state = 'active' ORDER BY l.id"
-pub const SQL_SELECT_CLAIM_JOB: str = "SELECT j.id, j.project_id, j.repo_id, j.stage, j.kind, j.number, j.model, j.provider, j.slot_weight::text FROM job j WHERE j.workspace_id = $1 AND j.state = 'queued' AND j.hold = false AND j.slot_weight <= $3::int AND (j.provider IS NULL OR EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'provider' AND c.name = j.provider AND c.status = 'ready')) AND (j.model IS NULL OR EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'model' AND c.name = j.model AND c.status = 'ready')) ORDER BY (CASE WHEN j.priority = 'urgent' THEN 0 ELSE 1 END) ASC, j.queued_at ASC, j.id ASC LIMIT 1 FOR UPDATE OF j SKIP LOCKED"
+pub const SQL_ACTIVE_LEASES_FOR_SERVER: str = "SELECT l.project_id, l.job_id, l.attempt::text, COALESCE(l.worker_id, ''), (l.expires_at <= now()), l.slot_weight::text, (l.acked_at IS NOT NULL), j.state FROM lease l JOIN job j ON j.workspace_id = l.workspace_id AND j.project_id = l.project_id AND j.id = l.job_id WHERE l.workspace_id = $1 AND l.server_id = $2 AND l.state = 'active' ORDER BY l.project_id ASC, l.id ASC"
+pub const SQL_SELECT_CLAIM_JOB: str = "SELECT j.id, j.project_id, j.repo_id, j.stage, j.kind, j.number, j.model, j.provider, j.slot_weight::text, j.head_sha, j.release_version, j.max_tokens::text, j.max_time_seconds::text, j.budget_reserve_micro_usd::text, j.environment_name, r.full_name, r.default_branch, rem.profile_version, rem.profile_hash FROM job j JOIN repository r ON r.workspace_id = j.workspace_id AND r.id = j.repo_id LEFT JOIN repo_environment_meta rem ON rem.workspace_id = j.workspace_id AND rem.repo_id = j.repo_id WHERE j.workspace_id = $1 AND j.state = 'queued' AND j.hold = false AND j.slot_weight <= $3::int AND (j.provider IS NULL OR EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'provider' AND c.name = j.provider AND c.status = 'ready')) AND (j.model IS NULL OR EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'model' AND c.name = j.model AND c.status = 'ready')) AND (j.environment_name IS NULL OR EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'environment' AND c.name = j.environment_name AND c.status = 'ready')) AND NOT EXISTS (SELECT 1 FROM job_model_chain jmc WHERE jmc.workspace_id = j.workspace_id AND jmc.project_id = j.project_id AND jmc.job_id = j.id AND (NOT EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'provider' AND c.name = jmc.provider AND c.status = 'ready') OR NOT EXISTS (SELECT 1 FROM server_capability c WHERE c.workspace_id = $1 AND c.server_id = $2 AND c.kind = 'model' AND c.name = jmc.model AND c.status = 'ready'))) ORDER BY (CASE WHEN j.priority = 'urgent' THEN 0 ELSE 1 END) ASC, j.queued_at ASC, j.id ASC LIMIT 1 FOR UPDATE OF j SKIP LOCKED"
+pub const SQL_LOCK_CLAIM_PROJECT: str = "SELECT 1 FROM project WHERE workspace_id = $1 AND id = $2 FOR NO KEY UPDATE"
+pub const SQL_CLAIM_PROJECT_REFS: str = "SELECT DISTINCT e.val FROM project p, LATERAL jsonb_each_text(p.model_credential_refs) AS e(k, val) WHERE p.workspace_id = $1 AND p.id = $2 ORDER BY 1 LIMIT 65"
+pub const SQL_CLAIM_TOKEN_CONFIG: str = "SELECT review_token_configured, review_token_ref, qa_token_configured, qa_token_ref, build_token_configured, build_token_ref, merge_token_configured, merge_token_ref, ops_token_configured, ops_token_ref FROM workspace WHERE id = $1"
+pub const SQL_CLAIM_MODEL_CHAIN: str = "SELECT provider, model FROM job_model_chain WHERE workspace_id = $1 AND project_id = $2 AND job_id = $3 ORDER BY position ASC LIMIT 65"
+pub const SQL_SET_LEASE_BUDGET_RESERVATION: str = "UPDATE lease SET budget_reservation_id = $3::bigint WHERE id = $1 AND workspace_id = $2 AND state = 'active'"
 pub const SQL_SET_LEASE_SLOT_WEIGHT: str = "UPDATE lease SET slot_weight = $3::int WHERE id = $1 AND workspace_id = $2 AND state = 'active'"
 pub const SQL_ADD_LEASED_SLOTS: str = "UPDATE server SET leased_slots = leased_slots + $3::int, updated_at = now() WHERE workspace_id = $1 AND id = $2 AND leased_slots + $3::int <= total_slots RETURNING leased_slots::text"
 pub const SQL_SUB_LEASED_SLOTS: str = "UPDATE server SET leased_slots = GREATEST(leased_slots - $3::int, 0), updated_at = now() WHERE workspace_id = $1 AND id = $2 RETURNING leased_slots::text"
@@ -115,12 +123,28 @@ pub struct ClaimedJob {
     pub attempt: u64,
     pub slot_weight: u64,
     pub lease_seconds: u64,
+    pub head_sha: Option<str>,
+    pub release_version: Option<str>,
+    pub repo_full_name: str,
+    pub default_branch: str,
+    pub model_chain: Vec<mill.worker.ModelRef>,
+    pub budget_reservation_id: u64,
+    pub budget_amount_micro_usd: u64,
+    pub max_tokens: u64,
+    pub max_time_seconds: u64,
+    pub environment_name: Option<str>,
+    pub environment_profile_version: Option<str>,
+    pub environment_profile_hash: Option<str>,
+    pub secret_refs: Vec<str>,
+    pub review_token_configured: bool,
+    pub qa_token_configured: bool,
 }
 
 @derive(Eq, Show)
 pub enum ClaimOutcome {
     Granted { job: ClaimedJob },
     None,
+    BudgetBlocked,
     NotReady,
     StaleEpoch,
     Revoked,
@@ -356,8 +380,9 @@ pub fn start_session(mut conn: pg.Conn, req: HelloRequest) -> Option<HelloOutcom
 
         let resumed: Vec<mill.worker.ResumedLease> = Vec.new<mill.worker.ResumedLease>()
         let lost: Vec<mill.worker.ActiveLeaseRef> = Vec.new<mill.worker.ActiveLeaseRef>()
-        // Candidate active leases on this server (no row lock here: expire_lease_in_tx takes
-        // job -> lease locks in the shared order).
+        // Candidate active leases on this server ordered by project_id then id (no row lock
+        // here: expire_lease_in_tx takes job -> lease -> project/budget locks; canonical
+        // project order prevents two reconnect transactions from deadlocking on projects).
         let active: pg.QueryResult = c.query(SQL_ACTIVE_LEASES_FOR_SERVER, [
             pg.Param.text(req.workspace_id.clone()),
             pg.Param.text(req.server_id.clone()),
@@ -522,6 +547,182 @@ pub fn claim_job(mut conn: pg.Conn, req: ClaimRequest) -> ClaimOutcome needs {
         if weight < 1u64 || weight > 1024u64 || !mill.worker.claim_fits(total, leased, weight) {
             return Option.Some { value: ClaimOutcome.None }
         }
+        let head_sha: Option<str> = text_cell(prow[9u64].clone())
+        let release_version: Option<str> = text_cell(prow[10u64].clone())
+        let max_tokens_opt: Option<u64> = match text_cell(prow[11u64].clone()) {
+            Option.Some { value: text } => parse_u64_text(text),
+            Option.None => Option.None,
+        }
+        let max_time_opt: Option<u64> = match text_cell(prow[12u64].clone()) {
+            Option.Some { value: text } => parse_u64_text(text),
+            Option.None => Option.None,
+        }
+        let amount_opt: Option<u64> = match text_cell(prow[13u64].clone()) {
+            Option.Some { value: text } => parse_u64_text(text),
+            Option.None => Option.None,
+        }
+        let environment_name: Option<str> = text_cell(prow[14u64].clone())
+        let repo_full_name: str = text_or_empty(prow[15u64].clone())
+        let default_branch: str = text_or_empty(prow[16u64].clone())
+        let env_version: Option<str> = text_cell(prow[17u64].clone())
+        let env_hash: Option<str> = text_cell(prow[18u64].clone())
+
+        // Lock order: server -> job -> project/budget rows -> lease.
+        let project_locked: pg.QueryResult = c.query(SQL_LOCK_CLAIM_PROJECT, [
+            pg.Param.text(req.workspace_id.clone()),
+            pg.Param.text(project_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if !has_row(project_locked) { return Option.Some { value: ClaimOutcome.None } }
+
+        let project_ref_rows: pg.QueryResult = c.query(SQL_CLAIM_PROJECT_REFS, [
+            pg.Param.text(req.workspace_id.clone()),
+            pg.Param.text(project_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if project_ref_rows.rows.len() > mill.worker_job.MAX_SECRET_REFS {
+            return Option.Some { value: ClaimOutcome.None }
+        }
+        let raw_refs: Vec<str> = Vec.new<str>()
+        for rrow in project_ref_rows.rows {
+            raw_refs.push(text_or_empty(rrow[0u64].clone()))
+        }
+        let token_rows: pg.QueryResult = c.query(SQL_CLAIM_TOKEN_CONFIG, [
+            pg.Param.text(req.workspace_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if !has_row(token_rows) { return Option.Some { value: ClaimOutcome.None } }
+        let trow = token_rows.rows[0u64]
+        let review_token_configured: bool = bool_cell(trow[0u64].clone())
+        let review_ref: Option<str> = text_cell(trow[1u64].clone())
+        let qa_token_configured: bool = bool_cell(trow[2u64].clone())
+        let qa_ref: Option<str> = text_cell(trow[3u64].clone())
+        let build_token_configured: bool = bool_cell(trow[4u64].clone())
+        let build_ref: Option<str> = text_cell(trow[5u64].clone())
+        let merge_token_configured: bool = bool_cell(trow[6u64].clone())
+        let merge_ref: Option<str> = text_cell(trow[7u64].clone())
+        let ops_token_configured: bool = bool_cell(trow[8u64].clone())
+        let ops_ref: Option<str> = text_cell(trow[9u64].clone())
+        let token_refs: [(bool, Option<str>); 5] = [
+            (review_token_configured, review_ref),
+            (qa_token_configured, qa_ref),
+            (build_token_configured, build_ref),
+            (merge_token_configured, merge_ref),
+            (ops_token_configured, ops_ref),
+        ]
+        for pair in token_refs {
+            let configured: bool = pair.0
+            if configured {
+                match pair.1 {
+                    Option.Some { value: tref } => {
+                        if !mill.worker_job.secret_ref_ok(tref.clone()) {
+                            return Option.Some { value: ClaimOutcome.None }
+                        }
+                        let owned_ref: str = "${tref}"
+                        raw_refs.push(owned_ref)
+                    }
+                    Option.None => return Option.Some { value: ClaimOutcome.None },
+                }
+            }
+        }
+        let secret_refs: Vec<str> = match mill.worker_job.normalize_secret_refs(raw_refs) {
+            Option.Some { value: normalized } => normalized,
+            Option.None => return Option.Some { value: ClaimOutcome.None },
+        }
+
+        let chain_rows: pg.QueryResult = c.query(SQL_CLAIM_MODEL_CHAIN, [
+            pg.Param.text(req.workspace_id.clone()),
+            pg.Param.text(project_id.clone()),
+            pg.Param.text(job_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if chain_rows.rows.len() > mill.worker_job.MAX_MODEL_CHAIN {
+            return Option.Some { value: ClaimOutcome.None }
+        }
+        let model_chain: Vec<mill.worker.ModelRef> = Vec.new<mill.worker.ModelRef>()
+        for crow in chain_rows.rows {
+            model_chain.push(mill.worker.ModelRef {
+                provider: text_or_empty(crow[0u64].clone()),
+                model: text_or_empty(crow[1u64].clone()),
+            })
+        }
+
+        // Fail closed on incomplete/invalid job payload metadata before any lease/slot write.
+        if !mill.worker.id_ok(job_id.clone()) || !mill.worker.id_ok(project_id.clone())
+            || !mill.worker.id_ok(repo_id.clone()) {
+            return Option.Some { value: ClaimOutcome.None }
+        }
+        if !(kind == "issue" || kind == "pr" || kind == "schedule") {
+            return Option.Some { value: ClaimOutcome.None }
+        }
+        match (kind.clone(), number) {
+            ("schedule", Option.None) => (),
+            ("schedule", Option.Some { value: _ }) => return Option.Some { value: ClaimOutcome.None },
+            (_, Option.Some { value: n }) => if n < 1u64 || n > mill.worker_job.MAX_JOB_CAP {
+                return Option.Some { value: ClaimOutcome.None }
+            },
+            (_, Option.None) => return Option.Some { value: ClaimOutcome.None },
+        }
+        if !mill.worker_job.model_chain_ok(stage.clone(), model_chain.clone())
+            || !mill.worker_job.head_sha_for_kind_ok(kind.clone(), head_sha.clone())
+            || !mill.worker_job.release_version_ok(release_version.clone())
+            || !mill.worker_job.repo_full_name_ok(repo_full_name.clone())
+            || !mill.worker_job.default_branch_ok(default_branch.clone())
+            || !mill.worker_job.environment_name_ok(environment_name.clone())
+            || !mill.worker_job.environment_version_ok(env_version.clone())
+            || !mill.worker_job.environment_hash_ok(env_hash.clone()) {
+            return Option.Some { value: ClaimOutcome.None }
+        }
+        match model.clone() {
+            Option.Some { value: m } => if !mill.worker_job.model_name_ok(m) {
+                return Option.Some { value: ClaimOutcome.None }
+            },
+            Option.None => (),
+        }
+        match provider.clone() {
+            Option.Some { value: p } => if !mill.worker_job.provider_name_ok(p) {
+                return Option.Some { value: ClaimOutcome.None }
+            },
+            Option.None => (),
+        }
+        let .Some { value: max_tokens } = max_tokens_opt else {
+            return Option.Some { value: ClaimOutcome.BudgetBlocked }
+        }
+        let .Some { value: max_time_seconds } = max_time_opt else {
+            return Option.Some { value: ClaimOutcome.BudgetBlocked }
+        }
+        let .Some { value: amount_micro_usd } = amount_opt else {
+            return Option.Some { value: ClaimOutcome.BudgetBlocked }
+        }
+        if !mill.worker_job.job_cap_ok(max_tokens) || !mill.worker_job.job_cap_ok(max_time_seconds)
+            || !mill.worker_job.budget_amount_ok(amount_micro_usd) {
+            return Option.Some { value: ClaimOutcome.BudgetBlocked }
+        }
+
+        // Atomic budget admission: run reserve under a savepoint so a budget block rolls back
+        // any period-row creation/update and leaves job/lease/slot/budget state untouched.
+        let _ = c.simple_query("SAVEPOINT weft_claim_budget")?
+        let reservation_opt: Option<mill.ledger_store.BudgetReservation> =
+            mill.ledger_store.budget_reserve_in_tx(mut c, mill.ledger_store.BudgetReserveRequest {
+                workspace_id: req.workspace_id.clone(),
+                project_id: project_id.clone(),
+                job_id: Option.Some { value: job_id.clone() },
+                max_tokens: Option.Some { value: max_tokens },
+                max_time_secs: Option.Some { value: max_time_seconds },
+                amount_micro_usd: amount_micro_usd,
+            })?
+        let reservation: mill.ledger_store.BudgetReservation = match reservation_opt {
+            Option.Some { value: r } => {
+                let _ = c.simple_query("RELEASE SAVEPOINT weft_claim_budget")?
+                r
+            }
+            Option.None => {
+                let _ = c.simple_query("ROLLBACK TO SAVEPOINT weft_claim_budget")?
+                let _ = c.simple_query("RELEASE SAVEPOINT weft_claim_budget")?
+                return Option.Some { value: ClaimOutcome.BudgetBlocked }
+            }
+        }
+        if reservation.id <= 0i64 || reservation.amount_micro_usd != amount_micro_usd {
+            fail pg.Error.Protocol("claim budget reservation mismatch")
+        }
+        let budget_reservation_id: u64 = reservation.id.to_u64()
+
         let grant: Option<mill.store.LeaseGrant> = mill.store.acquire_lease_in_tx(mut c, mill.store.LeaseRequest {
             workspace_id: req.workspace_id.clone(),
             project_id: project_id.clone(),
@@ -531,13 +732,24 @@ pub fn claim_job(mut conn: pg.Conn, req: ClaimRequest) -> ClaimOutcome needs {
             lease_seconds: req.lease_seconds,
         })?
         let .Some { value: g } = grant else {
-            return Option.Some { value: ClaimOutcome.None }
+            fail pg.Error.Protocol("claim lease acquire failed after budget reserve")
         }
-        let _ = c.exec(SQL_SET_LEASE_SLOT_WEIGHT, [
+        let weight_updated: i64 = c.exec(SQL_SET_LEASE_SLOT_WEIGHT, [
             pg.Param.text("${g.lease_id}"),
             pg.Param.text(req.workspace_id.clone()),
             pg.Param.text("${weight}"),
         ], 0u64, pg.PrepareMode.None)?
+        if weight_updated <= 0i64 {
+            fail pg.Error.Protocol("claim lease slot weight update failed")
+        }
+        let res_updated: i64 = c.exec(SQL_SET_LEASE_BUDGET_RESERVATION, [
+            pg.Param.text("${g.lease_id}"),
+            pg.Param.text(req.workspace_id.clone()),
+            pg.Param.text("${budget_reservation_id}"),
+        ], 0u64, pg.PrepareMode.None)?
+        if res_updated <= 0i64 {
+            fail pg.Error.Protocol("claim lease budget reservation update failed")
+        }
         let slots_updated: pg.QueryResult = c.query(SQL_ADD_LEASED_SLOTS, [
             pg.Param.text(req.workspace_id.clone()),
             pg.Param.text(req.server_id.clone()),
@@ -561,6 +773,14 @@ pub fn claim_job(mut conn: pg.Conn, req: ClaimRequest) -> ClaimOutcome needs {
             job_id: job_id, project_id: project_id, repo_id: repo_id, stage: stage, kind: kind,
             number: number, model: model, provider: provider, attempt: g.epoch,
             slot_weight: weight, lease_seconds: req.lease_seconds,
+            head_sha: head_sha, release_version: release_version,
+            repo_full_name: repo_full_name, default_branch: default_branch,
+            model_chain: model_chain, budget_reservation_id: budget_reservation_id,
+            budget_amount_micro_usd: amount_micro_usd, max_tokens: max_tokens,
+            max_time_seconds: max_time_seconds, environment_name: environment_name,
+            environment_profile_version: env_version, environment_profile_hash: env_hash,
+            secret_refs: secret_refs, review_token_configured: review_token_configured,
+            qa_token_configured: qa_token_configured,
         } } }
     })?
     outcome ?? ClaimOutcome.Invalid

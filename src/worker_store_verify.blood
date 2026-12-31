@@ -20,7 +20,12 @@ priv fn sql_constants() -> Vec<str> {
         SQL_RECALC_LEASED_SLOTS,
         SQL_ACTIVE_LEASES_FOR_SERVER,
         SQL_SELECT_CLAIM_JOB,
+        SQL_LOCK_CLAIM_PROJECT,
+        SQL_CLAIM_PROJECT_REFS,
+        SQL_CLAIM_TOKEN_CONFIG,
+        SQL_CLAIM_MODEL_CHAIN,
         SQL_SET_LEASE_SLOT_WEIGHT,
+        SQL_SET_LEASE_BUDGET_RESERVATION,
         SQL_ADD_LEASED_SLOTS,
         SQL_SUB_LEASED_SLOTS,
         SQL_INSERT_ATTEMPT,
@@ -63,6 +68,7 @@ test "worker store SQL constants are parameterized, metadata-only and scoped" {
 
 test "worker store lock order, fencing, claim eligibility and slot accounting are explicit" {
     // server -> job -> lease lock order and epoch/revocation/heartbeat freshness.
+    assert SQL_ACTIVE_LEASES_FOR_SERVER.contains("ORDER BY l.project_id ASC, l.id ASC")
     assert SQL_LOCK_SERVER.contains("FOR UPDATE")
     assert SQL_LOCK_SERVER.contains("workspace_id = $1 AND id = $2")
     assert SQL_LOCK_SERVER.contains("connect_revoked_at IS NOT NULL")
@@ -87,9 +93,28 @@ test "worker store lock order, fencing, claim eligibility and slot accounting ar
     assert SQL_SELECT_CLAIM_JOB.contains("kind = 'model'")
     assert SQL_SELECT_CLAIM_JOB.contains("status = 'ready'")
     assert SQL_SELECT_CLAIM_JOB.contains("c.workspace_id = $1 AND c.server_id = $2")
+    assert SQL_SELECT_CLAIM_JOB.contains("kind = 'environment'")
+    assert SQL_SELECT_CLAIM_JOB.contains("job_model_chain")
+    assert SQL_SELECT_CLAIM_JOB.contains("jmc.provider")
+    assert SQL_SELECT_CLAIM_JOB.contains("jmc.model")
+    assert SQL_SELECT_CLAIM_JOB.contains("j.head_sha")
+    assert SQL_SELECT_CLAIM_JOB.contains("j.budget_reserve_micro_usd")
+    assert SQL_SELECT_CLAIM_JOB.contains("j.max_tokens")
+    assert SQL_SELECT_CLAIM_JOB.contains("j.max_time_seconds")
+    assert SQL_SELECT_CLAIM_JOB.contains("r.full_name")
+    assert SQL_SELECT_CLAIM_JOB.contains("repo_environment_meta")
+    assert SQL_LOCK_CLAIM_PROJECT.contains("FOR NO KEY UPDATE")
+    assert SQL_CLAIM_PROJECT_REFS.contains("jsonb_each_text")
+    assert SQL_CLAIM_PROJECT_REFS.contains("LIMIT 65")
+    assert SQL_CLAIM_TOKEN_CONFIG.contains("review_token_configured")
+    assert SQL_CLAIM_TOKEN_CONFIG.contains("qa_token_configured")
+    assert SQL_CLAIM_MODEL_CHAIN.contains("ORDER BY position ASC")
+    assert SQL_CLAIM_MODEL_CHAIN.contains("LIMIT 65")
 
-    // Slot accounting updates use the lease weight and are exactly-once capable.
+    // Slot accounting and budget reservation attach are lease-weight/reservation bound.
     assert SQL_SET_LEASE_SLOT_WEIGHT.contains("slot_weight = $3::int")
+    assert SQL_SET_LEASE_BUDGET_RESERVATION.contains("budget_reservation_id = $3::bigint")
+    assert SQL_SET_LEASE_BUDGET_RESERVATION.contains("state = 'active'")
     assert SQL_ADD_LEASED_SLOTS.contains("leased_slots = leased_slots + $3::int")
     assert SQL_ADD_LEASED_SLOTS.contains("leased_slots + $3::int <= total_slots")
     assert SQL_SUB_LEASED_SLOTS.contains("GREATEST(leased_slots - $3::int, 0)")

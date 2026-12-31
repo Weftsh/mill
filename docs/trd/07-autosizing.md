@@ -37,7 +37,7 @@ free_slots   = slots - leased_slots
 - Actual use is cgroup-enforced per job: a job exceeding its memory/CPU/disk allocation is killed as failed and alerts; it must not cause host OOM or fill the disk. Weight is the reservation, not a limit on host use beyond the reservation.
 - `total_disk_gb` is the worktree volume capacity, not free bytes. Host runtime/container overhead is part of the reserves.
 - Weights are in `prd/05-stages-and-routing.md`. Value in brackets (4) applies when the repo has `Cargo.toml` or a Playwright config.
-- Placement: the online server with the most free slots that fits the weight and has required providers/environment. Stages can be pinned to a server.
+- Placement: the online server with the most free slots that fits the weight and has required providers/environment. Stages can be pinned to a server. In the implemented worker claim slice (`ADR-0024`), admission requires ready `provider`/`model` capabilities for the job's named provider/model and every `job_model_chain` entry plus a ready `environment` capability when `environment_name` is set; a selected job that fails budget admission leaves the job queued with `lease_none` `budget_blocked` and zero slot mutation; missing payload metadata (`job_model_chain`, caps, estimate) fails closed (`empty`/`budget_blocked`) until intake/scheduler populates it, leaving new jobs queued at the head.
 - Local CLI concurrency limit (default 1 per CLI per server) is checked in addition to slots and still counts toward slots.
 
 ## Examples

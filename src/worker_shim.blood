@@ -31,6 +31,21 @@ pub struct WorkItem {
     pub model: Option<str>,
     pub provider: Option<str>,
     pub slot_weight: u64,
+    pub head_sha: Option<str>,
+    pub release_version: Option<str>,
+    pub repo_full_name: str,
+    pub default_branch: str,
+    pub model_chain: Vec<mill.worker.ModelRef>,
+    pub budget_reservation_id: u64,
+    pub budget_amount_micro_usd: u64,
+    pub max_tokens: u64,
+    pub max_time_seconds: u64,
+    pub environment_name: Option<str>,
+    pub environment_profile_version: Option<str>,
+    pub environment_profile_hash: Option<str>,
+    pub secret_refs: Vec<str>,
+    pub review_token_configured: bool,
+    pub qa_token_configured: bool,
 }
 
 @derive(Eq, Show)
@@ -54,6 +69,7 @@ pub struct SpyRuntime {
     pub runtime_supported: bool,
     pub events: Vec<str>,
     pub prepared: Vec<str>,
+    pub prepared_items: Vec<WorkItem>,
     pub fail_prepare: bool,
     pub fail_start: bool,
     pub complete_after_secs: u64,
@@ -65,6 +81,7 @@ pub fn spy_runtime_new(supported: bool) -> SpyRuntime {
         runtime_supported: supported,
         events: Vec.new<str>(),
         prepared: Vec.new<str>(),
+        prepared_items: Vec.new<WorkItem>(),
         fail_prepare: false,
         fail_start: false,
         complete_after_secs: 0u64,
@@ -86,6 +103,7 @@ impl WorkerRuntime for SpyRuntime {
         r.events.push("prepare:${key}")
         if r.fail_prepare { return false }
         r.prepared.push(key)
+        r.prepared_items.push(item.clone())
         true
     }
 
@@ -187,6 +205,16 @@ pub fn client_grant(mut state: ClientState, granted: mill.worker.LeaseGranted, n
         job_id: granted.job_id.clone(), attempt: granted.attempt, repo_id: granted.repo_id.clone(),
         stage: granted.stage.clone(), kind: granted.kind.clone(), number: granted.number,
         model: granted.model.clone(), provider: granted.provider.clone(), slot_weight: granted.slot_weight,
+        head_sha: granted.head_sha.clone(), release_version: granted.release_version.clone(),
+        repo_full_name: granted.repo_full_name.clone(), default_branch: granted.default_branch.clone(),
+        model_chain: granted.model_chain.clone(), budget_reservation_id: granted.budget_reservation_id,
+        budget_amount_micro_usd: granted.budget_amount_micro_usd, max_tokens: granted.max_tokens,
+        max_time_seconds: granted.max_time_seconds, environment_name: granted.environment_name.clone(),
+        environment_profile_version: granted.environment_profile_version.clone(),
+        environment_profile_hash: granted.environment_profile_hash.clone(),
+        secret_refs: granted.secret_refs.clone(),
+        review_token_configured: granted.review_token_configured,
+        qa_token_configured: granted.qa_token_configured,
     }
     state.leases.insert(key, ClientLease {
         item: item, phase: ClientLeasePhase.Granted,
@@ -522,11 +550,15 @@ pub fn parse_server_message(text: str) -> Option<ServerMessage> {
         return Option.Some { value: ServerMessage.HeartbeatAck }
     }
     if env.r#type == "lease_granted" {
+        if !mill.worker_job.lease_granted_json_strict(text.clone()) { return Option.None }
         let granted: mill.worker.LeaseGranted = decode_typed<mill.worker.LeaseGranted>(text)?
+        if !mill.worker_job.lease_granted_ok(granted.clone()) { return Option.None }
         return Option.Some { value: ServerMessage.LeaseGranted { granted: granted } }
     }
     if env.r#type == "lease_none" {
-        let _none: mill.worker.LeaseNone = decode_typed<mill.worker.LeaseNone>(text)?
+        if !mill.worker.json_keys_only(text, ["v", "type", "reason"]) { return Option.None }
+        let none: mill.worker.LeaseNone = decode_typed<mill.worker.LeaseNone>(text)?
+        if !mill.worker_job.lease_none_reason_ok(none.reason.clone()) { return Option.None }
         return Option.Some { value: ServerMessage.LeaseNone }
     }
     if env.r#type == "lease_acked" {

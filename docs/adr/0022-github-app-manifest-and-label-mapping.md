@@ -106,9 +106,9 @@ coexist on this branch and consolidation remains pending.
 
 ## Verification
 
-`BLOOD_NO_VERDICT_CACHE=1 ./scripts/gates.sh` passes with 366 Blood tests total (329
-main-module including 14 `mill.github_app_manifest` tests and 20 onboarding registry/credential
-tests, 27 broker, 10 console), rule checker 85 self-tests and merge guard 116 tests. The 14 tests cover role permission/event matrices;
+`BLOOD_NO_VERDICT_CACHE=1 ./scripts/gates.sh` passes with 370 Blood tests total (333
+main-module including 14 `mill.github_app_manifest` tests, 20 onboarding registry/credential
+tests and 4 `mill.worker_job` tests, 27 broker, 10 console), rule checker 85 self-tests and merge guard 116 tests. The 14 tests cover role permission/event matrices;
 deterministic manifest JSON and no secret fields; no-hook vs with-hook GitHub schema shapes;
 JSON escaping/bounds/controls/unicode; HTTPS/loopback-dev URL policy, strict host labels and
 callback/setup/hook failures; secret-like input rejection and fixed error labels; innocent
@@ -119,9 +119,9 @@ grammar accept/reject including short `whsec_`/`sk-ant-` prefixes; metadata-only
 column mapping/lineage and encoded DTO non-exposure; conversion field/secret rejection; distinct
 non-human role bot identities; canonical/trigger label set validation; issue/PR numbers and
 trigger role-label consistency; and a hostile-string sweep. Local Postgres suites on the merged
-branch (`origin/main` `8cee41f`, including this helper, console budget-state API/page PR #40 and
-owner-approval merge guard PR #38) pass: schema 24, store 46, http 34, budget/usage 23, Stripe 34,
-auth 68, checkout 59, billing portal 63, console_read 127, worker 100 and github_apps 71;
+branch (`origin/main` `b5780af`, including this helper, console budget-state API/page PR #40,
+owner-approval merge guard PR #38 and GitHub App onboarding PR #41) pass: schema 25, store 46, http 34, budget/usage 23, Stripe 34,
+auth 68, checkout 59, billing portal 63, console_read 127, worker 133 and github_apps 71;
 39 routes (34 main + 5 onboarding). This slice itself adds no migration, dependency or protected
 gate/workflow/checker change; the merged onboarding slice includes its own migration and gate
 updates.
