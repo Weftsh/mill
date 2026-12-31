@@ -1,0 +1,370 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.auth_store
+
+// Transactional Postgres store for hosted console auth metadata (ADR-0015, TRD-03, TRD-08,
+// migration 0005_console_auth.sql).
+//
+// Every SQL statement is a compile-time constant with positional parameters ($1...). Raw OAuth
+// access tokens, raw OAuth state nonces and raw session cookies are never passed to SQL; callers
+// pass only keyed HMAC-SHA256 hex digests produced by `mill.auth`. Every workspace/membership
+// query is scoped by `github_user_id` and (where applicable) `workspace_id`; membership rows are
+// owner/admin/member metadata and workspace creation always fixes `plan = 'hosted'`.
+
+pub const SQL_UPSERT_USER: str = "INSERT INTO console_user (github_user_id, login) VALUES ($1::bigint, $2) ON CONFLICT (github_user_id) DO UPDATE SET login = EXCLUDED.login, updated_at = now() RETURNING github_user_id::text, login"
+pub const SQL_LOCK_USER: str = "SELECT github_user_id::text FROM console_user WHERE github_user_id = $1::bigint FOR UPDATE"
+pub const SQL_REVOKE_USER_SESSIONS: str = "UPDATE console_login_session SET revoked_at = now() WHERE github_user_id = $1::bigint AND revoked_at IS NULL"
+pub const SQL_COUNT_MEMBERSHIPS: str = "SELECT count(*)::text FROM workspace_member WHERE github_user_id = $1::bigint"
+pub const SQL_INSERT_WORKSPACE: str = "INSERT INTO workspace (id, name, plan) VALUES ($1, $2, 'hosted') ON CONFLICT (id) DO NOTHING RETURNING id"
+pub const SQL_INSERT_MEMBER: str = "INSERT INTO workspace_member (workspace_id, github_user_id, role) VALUES ($1, $2::bigint, $3) ON CONFLICT (workspace_id, github_user_id) DO NOTHING"
+pub const SQL_INSERT_SESSION: str = "INSERT INTO console_login_session (session_digest, github_user_id, expires_at) VALUES ($1, $2::bigint, now() + make_interval(secs => $3::int))"
+pub const SQL_INSERT_NONCE: str = "INSERT INTO console_login_nonce (nonce_digest, expires_at) VALUES ($1, now() + make_interval(secs => $2::int))"
+pub const SQL_CONSUME_NONCE: str = "UPDATE console_login_nonce SET consumed_at = now() WHERE nonce_digest = $1 AND consumed_at IS NULL AND expires_at > now() RETURNING nonce_digest"
+pub const SQL_SESSION_USER: str = "UPDATE console_login_session s SET last_seen_at = now() FROM console_user u WHERE s.session_digest = $1 AND s.github_user_id = u.github_user_id AND s.revoked_at IS NULL AND s.expires_at > now() RETURNING u.github_user_id::text, u.login"
+pub const SQL_REVOKE_SESSION: str = "UPDATE console_login_session SET revoked_at = now() WHERE session_digest = $1 AND revoked_at IS NULL"
+pub const SQL_GET_WORKSPACE: str = "SELECT w.id, w.name, w.plan, wm.role FROM workspace_member wm JOIN workspace w ON w.id = wm.workspace_id WHERE wm.github_user_id = $1::bigint AND wm.workspace_id = $2"
+pub const SQL_LIST_WORKSPACES: str = "SELECT w.id, w.name, w.plan, wm.role FROM workspace_member wm JOIN workspace w ON w.id = wm.workspace_id WHERE wm.github_user_id = $1::bigint ORDER BY wm.created_at ASC, w.id ASC"
+
+@derive(Copy, Eq, Show)
+pub enum LoginOutcome {
+    Completed,
+    Invalid,
+}
+
+@derive(Eq, Show)
+pub struct SessionUser {
+    pub github_user_id: u64,
+    pub login: str,
+}
+
+@derive(Eq, Show)
+pub struct WorkspaceRow {
+    pub id: str,
+    pub name: str,
+    pub plan: str,
+    pub role: str,
+}
+
+@derive(Eq, Show)
+pub struct LoginRequest {
+    pub session_digest: str,
+    pub github_user_id: u64,
+    pub login: str,
+    pub session_ttl_secs: u64,
+    pub new_workspace_id: str,
+}
+
+priv fn text_cell(cell: Option<Vec<u8>>) -> Option<str> {
+    match cell {
+        Option.Some { value } => {
+            let parsed: Option<str> = try {
+                Option.Some { value: std.bytes.to_str(value.view_of())? }
+            } catch {
+                std.Malformed { .. } => Option.None,
+            }
+            parsed
+        }
+        Option.None => Option.None,
+    }
+}
+
+priv fn text_or_empty(cell: Option<Vec<u8>>) -> str {
+    match text_cell(cell) {
+        Option.Some { value } => value,
+        Option.None => "",
+    }
+}
+
+priv fn parse_u64_text(text: str) -> Option<u64> {
+    if text.is_empty() { return Option.None }
+    let parsed: Option<u64> = try {
+        Option.Some { value: std.num.parse_u64(text)? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    parsed
+}
+
+priv fn user_id_ok(value: u64) -> bool {
+    value > 0u64 && value <= mill.auth.MAX_USER_ID
+}
+
+priv fn has_row(result: pg.QueryResult) -> bool {
+    result.rows.len() > 0u64
+}
+
+priv fn decode_workspace_row(result: pg.QueryResult) -> Option<WorkspaceRow> {
+    if result.rows.len() == 0u64 { return Option.None }
+    let row = result.rows[0u64]
+    let id: str = text_or_empty(row[0u64].clone())
+    let name: str = text_or_empty(row[1u64].clone())
+    let plan: str = text_or_empty(row[2u64].clone())
+    let role: str = text_or_empty(row[3u64].clone())
+    if !mill.auth.workspace_id_ok(id.clone())
+        || !mill.auth.workspace_name_ok(name.clone())
+        || !mill.auth.role_ok(role.clone()) {
+        return Option.None
+    }
+    Option.Some { value: WorkspaceRow { id: id, name: name, plan: plan, role: role } }
+}
+
+/// Stores the keyed digest of one login state nonce with a short expiry. Returns false for a
+/// malformed digest, an invalid TTL or a failed insert.
+pub fn insert_nonce(
+    mut conn: pg.Conn,
+    nonce_digest: str,
+    ttl_secs: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !mill.auth.token_hex_ok(nonce_digest) || ttl_secs == 0u64 || ttl_secs > mill.auth.NONCE_TTL_SECS {
+        return false
+    }
+    let written: i64 = conn.exec(SQL_INSERT_NONCE, [
+        pg.Param.text(nonce_digest.clone()),
+        pg.Param.text("${ttl_secs}"),
+    ], 0u64, pg.PrepareMode.None)?
+    written >= 1i64
+}
+
+/// Atomically consumes an unexpired, unused login state nonce. A consumed, expired or unknown
+/// digest returns false; concurrent callbacks with the same nonce have exactly one winner.
+pub fn consume_nonce(
+    mut conn: pg.Conn,
+    nonce_digest: str,
+) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !mill.auth.token_hex_ok(nonce_digest) { return false }
+    let result: pg.QueryResult = conn.query(SQL_CONSUME_NONCE, [
+        pg.Param.text(nonce_digest.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    has_row(result)
+}
+
+/// Completes one authenticated GitHub login in a single transaction: upserts the metadata-only
+/// `console_user`, locks that user row (serializing concurrent first logins), revokes the user's
+/// previous active sessions (session rotation), creates the default hosted workspace and owner
+/// membership only when the user has no memberships, and inserts the new session digest. Raw
+/// session tokens never reach this store.
+pub fn complete_login_in_tx(
+    mut conn: pg.Conn,
+    req: LoginRequest,
+) -> LoginOutcome needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !mill.auth.token_hex_ok(req.session_digest.clone())
+        || !user_id_ok(req.github_user_id)
+        || !mill.auth.login_ok(req.login.clone())
+        || req.session_ttl_secs == 0u64
+        || req.session_ttl_secs > mill.auth.MAX_SESSION_TTL_SECS
+        || !mill.auth.workspace_id_ok(req.new_workspace_id.clone()) {
+        return LoginOutcome.Invalid
+    }
+    let user_id: str = "${req.github_user_id}"
+    let upserted: pg.QueryResult = conn.query(SQL_UPSERT_USER, [
+        pg.Param.text(user_id.clone()),
+        pg.Param.text(req.login.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    if !has_row(upserted) {
+        fail pg.Error.Protocol("console_user upsert returned no row")
+    }
+    let locked: pg.QueryResult = conn.query(SQL_LOCK_USER, [
+        pg.Param.text(user_id.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    if !has_row(locked) {
+        fail pg.Error.Protocol("console_user lock returned no row")
+    }
+    let _ = conn.exec(SQL_REVOKE_USER_SESSIONS, [
+        pg.Param.text(user_id.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+
+    let counted: pg.QueryResult = conn.query(SQL_COUNT_MEMBERSHIPS, [
+        pg.Param.text(user_id.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    let membership_count: u64 = if has_row(counted) {
+        match parse_u64_text(text_or_empty(counted.rows[0u64][0u64].clone())) {
+            Option.Some { value: n } => n,
+            Option.None => fail pg.Error.Protocol("workspace_member count is invalid"),
+        }
+    } else {
+        fail pg.Error.Protocol("workspace_member count returned no row")
+    }
+    if membership_count == 0u64 {
+        let workspace_name: str = "${req.login}'s workspace"
+        let inserted: pg.QueryResult = conn.query(SQL_INSERT_WORKSPACE, [
+            pg.Param.text(req.new_workspace_id.clone()),
+            pg.Param.text(workspace_name),
+        ], 0u64, pg.PrepareMode.None)?
+        if !has_row(inserted) {
+            fail pg.Error.Protocol("default workspace id collision")
+        }
+        let member_written: i64 = conn.exec(SQL_INSERT_MEMBER, [
+            pg.Param.text(req.new_workspace_id.clone()),
+            pg.Param.text(user_id.clone()),
+            pg.Param.text("owner"),
+        ], 0u64, pg.PrepareMode.None)?
+        if member_written < 1i64 {
+            fail pg.Error.Protocol("default workspace owner membership was not written")
+        }
+    }
+
+    let session_written: i64 = conn.exec(SQL_INSERT_SESSION, [
+        pg.Param.text(req.session_digest.clone()),
+        pg.Param.text(user_id),
+        pg.Param.text("${req.session_ttl_secs}"),
+    ], 0u64, pg.PrepareMode.None)?
+    if session_written < 1i64 {
+        fail pg.Error.Protocol("console_login_session insert affected no row")
+    }
+    LoginOutcome.Completed
+}
+
+/// Runs `complete_login_in_tx` in its own transaction so user/session/default-workspace writes
+/// commit or roll back together.
+pub fn complete_login(
+    mut conn: pg.Conn,
+    req: LoginRequest,
+) -> LoginOutcome needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !mill.auth.token_hex_ok(req.session_digest.clone())
+        || !user_id_ok(req.github_user_id)
+        || !mill.auth.login_ok(req.login.clone())
+        || req.session_ttl_secs == 0u64
+        || req.session_ttl_secs > mill.auth.MAX_SESSION_TTL_SECS
+        || !mill.auth.workspace_id_ok(req.new_workspace_id.clone()) {
+        return LoginOutcome.Invalid
+    }
+    conn.tx<LoginOutcome>(|mut c: pg.Conn| -> LoginOutcome {
+        complete_login_in_tx(mut c, req.clone())?
+    })?
+}
+
+/// Resolves a live (unrevoked, unexpired) session digest to metadata-only user identity and
+/// refreshes `last_seen_at` in one statement. Revoked/expired/unknown digests return None.
+pub fn session_user(
+    mut conn: pg.Conn,
+    session_digest: str,
+) -> Option<SessionUser> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !mill.auth.token_hex_ok(session_digest) { return Option.None }
+    let result: pg.QueryResult = conn.query(SQL_SESSION_USER, [
+        pg.Param.text(session_digest),
+    ], 0u64, pg.PrepareMode.None)?
+    if result.rows.len() == 0u64 { return Option.None }
+    let row = result.rows[0u64]
+    let id: u64 = match parse_u64_text(text_or_empty(row[0u64].clone())) {
+        Option.Some { value: n } => n,
+        Option.None => return Option.None,
+    }
+    let login: str = text_or_empty(row[1u64].clone())
+    if !user_id_ok(id) || !mill.auth.login_ok(login.clone()) { return Option.None }
+    Option.Some { value: SessionUser { github_user_id: id, login: login } }
+}
+
+/// Revokes one session digest; idempotent (already-revoked/unknown returns false, no error).
+pub fn revoke_session(
+    mut conn: pg.Conn,
+    session_digest: str,
+) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !mill.auth.token_hex_ok(session_digest) { return false }
+    let updated: i64 = conn.exec(SQL_REVOKE_SESSION, [
+        pg.Param.text(session_digest),
+    ], 0u64, pg.PrepareMode.None)?
+    updated >= 1i64
+}
+
+/// Lists only workspaces where `github_user_id` is a member, with the caller's role metadata.
+pub fn list_workspaces(
+    mut conn: pg.Conn,
+    github_user_id: u64,
+) -> Vec<WorkspaceRow> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !user_id_ok(github_user_id) { return Vec.new<WorkspaceRow>() }
+    let result: pg.QueryResult = conn.query(SQL_LIST_WORKSPACES, [
+        pg.Param.text("${github_user_id}"),
+    ], 0u64, pg.PrepareMode.None)?
+    let out: Vec<WorkspaceRow> = Vec.new<WorkspaceRow>()
+    for i: u64 in 0u64..result.rows.len() {
+        let row = result.rows[i]
+        let id: str = text_or_empty(row[0u64].clone())
+        let name: str = text_or_empty(row[1u64].clone())
+        let plan: str = text_or_empty(row[2u64].clone())
+        let role: str = text_or_empty(row[3u64].clone())
+        if !mill.auth.workspace_id_ok(id.clone())
+            || !mill.auth.workspace_name_ok(name.clone())
+            || !mill.auth.role_ok(role.clone()) {
+            fail pg.Error.Protocol("workspace_member row is invalid")
+        }
+        out.push(WorkspaceRow { id: id, name: name, plan: plan, role: role })
+    }
+    out
+}
+
+/// Looks up one workspace only when the user is a member; non-member and missing both return
+/// None so HTTP can fail closed with a non-enumerating 404.
+pub fn get_workspace(
+    mut conn: pg.Conn,
+    github_user_id: u64,
+    workspace_id: str,
+) -> Option<WorkspaceRow> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !user_id_ok(github_user_id) || !mill.auth.workspace_id_ok(workspace_id) {
+        return Option.None
+    }
+    let result: pg.QueryResult = conn.query(SQL_GET_WORKSPACE, [
+        pg.Param.text("${github_user_id}"),
+        pg.Param.text(workspace_id),
+    ], 0u64, pg.PrepareMode.None)?
+    decode_workspace_row(result)
+}
+
+/// Reusable workspace authorization helper for future checkout/console APIs: resolves the
+/// caller's membership row only for this `(github_user_id, workspace_id)` pair and returns it
+/// when the stored role is at least `required_role` (owner/admin/member hierarchy). Missing
+/// workspace, non-membership and insufficient role all return None.
+pub fn authorize_workspace_role(
+    mut conn: pg.Conn,
+    github_user_id: u64,
+    workspace_id: str,
+    required_role: str,
+) -> Option<WorkspaceRow> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !mill.auth.role_ok(required_role) { return Option.None }
+    let row: Option<WorkspaceRow> = get_workspace(mut conn, github_user_id, workspace_id)?
+    match row {
+        Option.Some { value: found } => {
+            if mill.auth.role_at_least(found.role.clone(), required_role) {
+                Option.Some { value: found }
+            } else {
+                Option.None
+            }
+        }
+        Option.None => Option.None,
+    }
+}
+
+/// Creates a new workspace with fixed `plan = 'hosted'` and owner membership atomically for the
+/// authenticated user. Caller cannot choose a plan or role; colliding random id returns None.
+pub fn create_workspace(
+    mut conn: pg.Conn,
+    github_user_id: u64,
+    workspace_id: str,
+    name: str,
+) -> Option<WorkspaceRow> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !user_id_ok(github_user_id)
+        || !mill.auth.workspace_id_ok(workspace_id)
+        || !mill.auth.workspace_name_ok(name) {
+        return Option.None
+    }
+    conn.tx<Option<WorkspaceRow>>(|mut c: pg.Conn| -> Option<WorkspaceRow> {
+        let inserted: pg.QueryResult = c.query(SQL_INSERT_WORKSPACE, [
+            pg.Param.text(workspace_id.clone()),
+            pg.Param.text(name.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if !has_row(inserted) { return Option.None }
+        let member_written: i64 = c.exec(SQL_INSERT_MEMBER, [
+            pg.Param.text(workspace_id.clone()),
+            pg.Param.text("${github_user_id}"),
+            pg.Param.text("owner"),
+        ], 0u64, pg.PrepareMode.None)?
+        if member_written < 1i64 {
+            fail pg.Error.Protocol("workspace owner membership was not written")
+        }
+        Option.Some { value: WorkspaceRow {
+            id: workspace_id.clone(),
+            name: name.clone(),
+            plan: "hosted",
+            role: "owner",
+        } }
+    })?
+}

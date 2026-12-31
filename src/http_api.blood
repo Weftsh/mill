@@ -21,8 +21,14 @@ pub const STRIPE_WEBHOOK_PATH: str = "/webhooks/stripe"
 pub const DEFAULT_HOOK_PATH: str = "/api/job-hook"
 pub const DEFAULT_HTTP_PORT: u16 = 8787u16
 pub const JOBS_LIMIT: u64 = 100u64
+pub const AUTH_LOGIN_PATH: str = "/auth/github/login"
+pub const AUTH_CALLBACK_PATH: str = "/auth/github/callback"
+pub const AUTH_LOGOUT_PATH: str = "/auth/logout"
+pub const API_ME_PATH: str = "/api/me"
+pub const API_WORKSPACES_PATH: str = "/api/workspaces"
+pub const API_WORKSPACE_PATTERN: str = "/api/workspaces/{id}"
 
-@derive(Eq, Show)
+@derive(Eq)
 pub struct RawEnv {
     pub hook_token: Option<str>,
     pub workspace_id: Option<str>,
@@ -34,10 +40,23 @@ pub struct RawEnv {
     pub http_port: Option<str>,
     pub hook_path: Option<str>,
     pub stripe_webhook_secret: Option<str>,
+    pub github_oauth_client_id: Option<str> = Option.None,
+    pub github_oauth_client_secret: Option<str> = Option.None,
+    pub weft_oauth_redirect_uri: Option<str> = Option.None,
+    pub weft_public_url: Option<str> = Option.None,
+    pub weft_session_secret: Option<str> = Option.None,
+    pub weft_session_ttl_secs: Option<str> = Option.None,
+    pub weft_console_url: Option<str> = Option.None,
+    pub weft_dev_local: Option<str> = Option.None,
+    pub github_oauth_authorize_url: Option<str> = Option.None,
+    pub github_oauth_token_url: Option<str> = Option.None,
+    pub github_oauth_user_url: Option<str> = Option.None,
 }
 
 // Secret fields deliberately have no `Show` derive: logs and error paths must never format a
-// config value containing the bearer token or database URL.
+// config value containing the bearer token, database URL or auth secrets. `auth_config` is
+// `None` when auth configuration is missing or invalid; auth routes fail closed with 503 while
+// the existing job-hook/jobs/Stripe routes keep working.
 @derive(Eq)
 pub struct ServiceConfig {
     pub hook_token: Option<str>,
@@ -50,6 +69,7 @@ pub struct ServiceConfig {
     pub http_port: u16,
     pub hook_path: str,
     pub stripe_webhook_secret: Option<str>,
+    pub auth_config: Option<mill.auth.AuthConfig> = Option.None,
 }
 
 @derive(Copy, Eq, Show)
@@ -113,6 +133,30 @@ pub struct WebhookBody {
     pub status: str,
 }
 
+@derive(Eq, Show, std.Json)
+pub struct MeBody {
+    pub github_user_id: u64,
+    pub login: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WorkspaceView {
+    pub id: str,
+    pub name: str,
+    pub plan: str,
+    pub role: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WorkspacesBody {
+    pub workspaces: Vec<WorkspaceView>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CreateWorkspaceBody {
+    pub name: str,
+}
+
 @derive(Eq, Show)
 pub enum StripeWebhookDecision {
     ConfigMissing,
@@ -155,7 +199,10 @@ pub fn hook_path_ok(path: str) -> bool {
     let n: u64 = path.len()
     if n == 0u64 || n > 128u64 { return false }
     if path.byte(0u64) != 47u8 { return false }
-    if path == "/" || path == "/healthz" || path == "/api/jobs" || path == STRIPE_WEBHOOK_PATH { return false }
+    if path == "/" || path == "/healthz" || path == "/api/jobs" || path == STRIPE_WEBHOOK_PATH
+        || path.starts_with("/auth/") || path == AUTH_LOGOUT_PATH
+        || path == API_ME_PATH || path == API_WORKSPACES_PATH || path.starts_with("/api/workspaces")
+        || path == AUTH_LOGIN_PATH || path == AUTH_CALLBACK_PATH { return false }
     for i: u64 in 0u64..n {
         let b: u8 = path.byte(i)
         let ok: bool = (b >= 48u8 && b <= 57u8)
@@ -208,6 +255,22 @@ priv fn normalize_token(move token: Option<str>) -> Option<str> {
 }
 
 pub fn parse_config(move env: RawEnv) -> Result<ServiceConfig, ConfigError> {
+    let auth_config: Option<mill.auth.AuthConfig> = match mill.auth.parse_auth_config(mill.auth.AuthRawEnv {
+        client_id: env.github_oauth_client_id.clone(),
+        client_secret: env.github_oauth_client_secret.clone(),
+        redirect_uri: env.weft_oauth_redirect_uri.clone(),
+        public_url: env.weft_public_url.clone(),
+        session_secret: env.weft_session_secret.clone(),
+        session_ttl_secs: env.weft_session_ttl_secs.clone(),
+        console_url: env.weft_console_url.clone(),
+        dev_local: env.weft_dev_local.clone(),
+        authorize_url: env.github_oauth_authorize_url.clone(),
+        token_url: env.github_oauth_token_url.clone(),
+        user_url: env.github_oauth_user_url.clone(),
+    }) {
+        Result.Ok { value } => Option.Some { value: value },
+        Result.Err { error: _ } => Option.None,
+    }
     let workspace_id: str = match env.workspace_id {
         Option.Some { value } => value,
         Option.None => return Result.Err { error: ConfigError.MissingWorkspace },
@@ -288,6 +351,7 @@ pub fn parse_config(move env: RawEnv) -> Result<ServiceConfig, ConfigError> {
         http_port: http_port,
         hook_path: hook_path,
         stripe_webhook_secret: normalize_token(env.stripe_webhook_secret),
+        auth_config: auth_config,
     } }
 }
 
@@ -455,10 +519,12 @@ pub fn error_code(status: u16) -> str {
         400u16 => "bad_request",
         401u16 => "unauthorized",
         403u16 => "forbidden",
+        404u16 => "not_found",
         409u16 => "conflict",
         413u16 => "payload_too_large",
         422u16 => "invalid_trigger",
         500u16 => "internal_error",
+        502u16 => "bad_gateway",
         503u16 => "store_unavailable",
         _ => "error",
     }
@@ -488,4 +554,20 @@ pub fn jobs_response(project_id: str, move rows: Vec<mill.store.JobRow>) -> Jobs
         jobs.push(job_view(row))
     }
     JobsResponse { project_id: project_id.clone(), jobs: jobs }
+}
+
+pub fn me_body(user: mill.auth_store.SessionUser) -> MeBody {
+    MeBody { github_user_id: user.github_user_id, login: user.login.clone() }
+}
+
+pub fn workspace_view(row: mill.auth_store.WorkspaceRow) -> WorkspaceView {
+    WorkspaceView { id: row.id.clone(), name: row.name.clone(), plan: row.plan.clone(), role: row.role.clone() }
+}
+
+pub fn workspaces_body(move rows: Vec<mill.auth_store.WorkspaceRow>) -> WorkspacesBody {
+    let out: Vec<WorkspaceView> = Vec.new<WorkspaceView>()
+    for row in move rows {
+        out.push(workspace_view(row))
+    }
+    WorkspacesBody { workspaces: out }
 }

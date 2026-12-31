@@ -5,16 +5,16 @@ namespace mill.http_service
 // metadata-only log line, response headers and JSON error/health bodies. The live socket +
 // Postgres integration is exercised by scripts/testing/postgres_http.py.
 
-test "http_service registers health, configurable hook path, jobs and Stripe webhook routes" {
+test "http_service registers health, configurable hook path, jobs, Stripe webhook and auth routes" {
     let b: http.RouterBuilder = http.RouterBuilder.new()
     build_routes(mut b, "/api/job-hook")?
     let router: http.Router = b.compile()?
-    assert http.Router.len(router) == 4u64
+    assert http.Router.len(router) == 11u64
 
     let custom: http.RouterBuilder = http.RouterBuilder.new()
     build_routes(mut custom, "/hooks/github")?
     let custom_router: http.Router = custom.compile()?
-    assert http.Router.len(custom_router) == 4u64
+    assert http.Router.len(custom_router) == 11u64
 }
 
 test "http_service responses and logs are metadata-only" {
@@ -45,4 +45,7 @@ test "http_service responses and logs are metadata-only" {
     assert !line.contains("postgres")
     assert !line.contains("token")
     assert ROUTE_HEALTH == 0u32 && ROUTE_JOBS == 2u32 && ROUTE_STRIPE_WEBHOOK == 3u32
+    assert ROUTE_AUTH_LOGIN == 4u32 && ROUTE_AUTH_CALLBACK == 5u32 && ROUTE_AUTH_LOGOUT == 6u32
+    assert ROUTE_API_ME == 7u32 && ROUTE_API_WORKSPACES == 8u32 && ROUTE_API_WORKSPACE == 10u32
+    assert ROUTE_API_WORKSPACES_CREATE == 9u32
 }

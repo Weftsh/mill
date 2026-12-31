@@ -1,0 +1,326 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.auth
+
+// Offline verification for the pure auth config/validation/HMAC digest helpers. All fixture
+// values are placeholders; no real GitHub client secret, session key or OAuth token is used.
+// Live callback/cookie/Postgres behavior is exercised by scripts/testing/postgres_auth.py.
+
+priv const FIXTURE_SESSION_SECRET: str = "unit-test-session-secret-placeholder-0123456789"
+priv const FIXTURE_TOKEN_HEX: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+priv fn auth_env() -> AuthRawEnv {
+    AuthRawEnv {
+        client_id: Option.Some { value: "local-oauth-client-id" },
+        client_secret: Option.Some { value: "local-oauth-client-placeholder" },
+        redirect_uri: Option.Some { value: "https://console.example/auth/github/callback" },
+        public_url: Option.None,
+        session_secret: Option.Some { value: FIXTURE_SESSION_SECRET },
+        session_ttl_secs: Option.None,
+        console_url: Option.None,
+        dev_local: Option.None,
+        authorize_url: Option.None,
+        token_url: Option.None,
+        user_url: Option.None,
+    }
+}
+
+priv fn dev_auth_env() -> AuthRawEnv {
+    AuthRawEnv {
+        redirect_uri: Option.Some { value: "http://127.0.0.1:8787/auth/github/callback" },
+        dev_local: Option.Some { value: "1" },
+        ..auth_env()
+    }
+}
+
+priv fn expect_auth(move result: Result<AuthConfig, AuthConfigError>) -> AuthConfig {
+    match result {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => {
+            assert false
+            AuthConfig {
+                client_id: "",
+                client_secret: "",
+                redirect_uri: "",
+                session_secret: "",
+                session_ttl_secs: 0u64,
+                console_url: "/",
+                dev_local: false,
+                cookie_secure: true,
+                authorize_url: DEFAULT_AUTHORIZE_URL,
+                token_url: DEFAULT_TOKEN_URL,
+                user_url: DEFAULT_USER_URL,
+            }
+        }
+    }
+}
+
+priv fn hex64() -> str {
+    let s: str = ""
+    for _i: u64 in 0u64..64u64 { s.push("a") }
+    s
+}
+
+test "parse_auth_config defaults, prod/dev endpoint rules and fail-closed errors" {
+    let prod: AuthConfig = expect_auth(parse_auth_config(auth_env()))
+    assert prod.client_id == "local-oauth-client-id"
+    assert prod.redirect_uri == "https://console.example/auth/github/callback"
+    assert prod.session_ttl_secs == DEFAULT_SESSION_TTL_SECS
+    assert prod.console_url == "/"
+    assert !prod.dev_local
+    assert prod.cookie_secure
+    assert prod.authorize_url == DEFAULT_AUTHORIZE_URL
+    assert prod.token_url == DEFAULT_TOKEN_URL
+    assert prod.user_url == DEFAULT_USER_URL
+
+    let dev: AuthConfig = expect_auth(parse_auth_config(dev_auth_env()))
+    assert dev.dev_local
+    assert !dev.cookie_secure
+    assert dev.redirect_uri == "http://127.0.0.1:8787/auth/github/callback"
+
+    // Production rejects loopback HTTP and non-default overrides.
+    let prod_http = AuthRawEnv {
+        redirect_uri: Option.Some { value: "http://127.0.0.1:8787/auth/github/callback" },
+        ..auth_env()
+    }
+    assert parse_auth_config(prod_http) == Result.Err { error: AuthConfigError.InvalidRedirectUri }
+    let prod_override = AuthRawEnv {
+        token_url: Option.Some { value: "https://evil.example/token" },
+        ..auth_env()
+    }
+    assert parse_auth_config(prod_override) == Result.Err { error: AuthConfigError.InvalidTokenUrl }
+    let prod_default_override = AuthRawEnv {
+        authorize_url: Option.Some { value: DEFAULT_AUTHORIZE_URL },
+        token_url: Option.Some { value: DEFAULT_TOKEN_URL },
+        user_url: Option.Some { value: DEFAULT_USER_URL },
+        ..auth_env()
+    }
+    assert parse_auth_config(prod_default_override).is_ok()
+
+    // Dev-local permits loopback HTTP endpoint overrides only.
+    let dev_override = AuthRawEnv {
+        authorize_url: Option.Some { value: "http://127.0.0.1:9999/authorize" },
+        token_url: Option.Some { value: "http://localhost:9999/token" },
+        user_url: Option.Some { value: "http://127.0.0.1:9999/user" },
+        console_url: Option.Some { value: "/console" },
+        session_ttl_secs: Option.Some { value: "3600" },
+        ..dev_auth_env()
+    }
+    let configured: AuthConfig = expect_auth(parse_auth_config(dev_override))
+    assert configured.authorize_url == "http://127.0.0.1:9999/authorize"
+    assert configured.token_url == "http://localhost:9999/token"
+    assert configured.user_url == "http://127.0.0.1:9999/user"
+    assert configured.console_url == "/console"
+    assert configured.session_ttl_secs == 3600u64
+    let dev_non_loopback = AuthRawEnv {
+        token_url: Option.Some { value: "http://192.0.2.1:9999/token" },
+        ..dev_auth_env()
+    }
+    assert parse_auth_config(dev_non_loopback) == Result.Err { error: AuthConfigError.InvalidTokenUrl }
+    let dev_https_override = AuthRawEnv {
+        user_url: Option.Some { value: "https://evil.example/user" },
+        ..dev_auth_env()
+    }
+    assert parse_auth_config(dev_https_override) == Result.Err { error: AuthConfigError.InvalidUserUrl }
+
+    // Public URL derives the callback; missing/invalid auth pieces fail closed.
+    let public_only = AuthRawEnv {
+        redirect_uri: Option.None,
+        public_url: Option.Some { value: "https://console.example/" },
+        ..auth_env()
+    }
+    let derived: AuthConfig = expect_auth(parse_auth_config(public_only))
+    assert derived.redirect_uri == "https://console.example/auth/github/callback"
+    let public_http_dev = AuthRawEnv {
+        redirect_uri: Option.None,
+        public_url: Option.Some { value: "http://127.0.0.1:8787" },
+        ..dev_auth_env()
+    }
+    assert expect_auth(parse_auth_config(public_http_dev)).redirect_uri == "http://127.0.0.1:8787/auth/github/callback"
+    let missing_redirect = AuthRawEnv { redirect_uri: Option.None, public_url: Option.None, ..auth_env() }
+    assert parse_auth_config(missing_redirect) == Result.Err { error: AuthConfigError.MissingRedirectUri }
+    let missing_id = AuthRawEnv { client_id: Option.None, ..auth_env() }
+    assert parse_auth_config(missing_id) == Result.Err { error: AuthConfigError.MissingClientId }
+    let bad_id = AuthRawEnv { client_id: Option.Some { value: "bad id" }, ..auth_env() }
+    assert parse_auth_config(bad_id) == Result.Err { error: AuthConfigError.InvalidClientId }
+    let missing_secret = AuthRawEnv { client_secret: Option.None, ..auth_env() }
+    assert parse_auth_config(missing_secret) == Result.Err { error: AuthConfigError.MissingClientSecret }
+    let missing_session = AuthRawEnv { session_secret: Option.None, ..auth_env() }
+    assert parse_auth_config(missing_session) == Result.Err { error: AuthConfigError.MissingSessionSecret }
+    let short_session = AuthRawEnv { session_secret: Option.Some { value: "too-short" }, ..auth_env() }
+    assert parse_auth_config(short_session) == Result.Err { error: AuthConfigError.InvalidSessionSecret }
+    for bad_ttl in ["0", "31536001", "abc", ""] {
+        let env = AuthRawEnv { session_ttl_secs: Option.Some { value: bad_ttl.clone() }, ..auth_env() }
+        assert parse_auth_config(env) == Result.Err { error: AuthConfigError.InvalidSessionTtl }
+    }
+    for bad_console in ["//evil.example", "http://evil.example/x", "javascript:alert(1)", "/bad\\path"] {
+        let env = AuthRawEnv { console_url: Option.Some { value: bad_console.clone() }, ..auth_env() }
+        assert parse_auth_config(env) == Result.Err { error: AuthConfigError.InvalidConsoleUrl }
+    }
+
+    // Pure validation helpers.
+    assert login_ok("octocat")
+    assert login_ok("a-b-c")
+    assert !login_ok("")
+    assert !login_ok("-octocat")
+    assert !login_ok("octocat-")
+    assert !login_ok("bad login")
+    let long_login: str = ""
+    for _i: u64 in 0u64..40u64 { long_login.push("a") }
+    assert !login_ok(long_login)
+    assert workspace_id_ok("ws_abc")
+    assert !workspace_id_ok("")
+    assert !workspace_id_ok("bad id")
+    assert workspace_name_ok("My workspace")
+    assert !workspace_name_ok("")
+    let long_name: str = ""
+    for _i: u64 in 0u64..201u64 { long_name.push("a") }
+    assert !workspace_name_ok(long_name)
+    assert !workspace_name_ok("   ")
+    assert role_at_least("owner", "owner")
+    assert role_at_least("owner", "admin") && role_at_least("owner", "member")
+    assert role_at_least("admin", "member") && !role_at_least("admin", "owner")
+    assert role_at_least("member", "member") && !role_at_least("member", "admin")
+    assert !role_at_least("bogus", "member")
+    assert token_hex_ok(FIXTURE_TOKEN_HEX)
+    assert !token_hex_ok("ABCDEF") && !token_hex_ok(hex64().upper())
+    assert fixed_eq(FIXTURE_TOKEN_HEX, hex64())
+    assert !fixed_eq(FIXTURE_TOKEN_HEX, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    assert !fixed_eq("aa", "aaa")
+}
+
+test "HMAC nonce and session digests are keyed, domain-separated and fail closed" {
+    provide { crypto.Unaudited } {
+        let nonce1: str = match nonce_digest(FIXTURE_SESSION_SECRET, FIXTURE_TOKEN_HEX) {
+            Option.Some { value } => value,
+            Option.None => { assert false; "" }
+        }
+        let nonce2: str = match nonce_digest(FIXTURE_SESSION_SECRET, FIXTURE_TOKEN_HEX) {
+            Option.Some { value } => value,
+            Option.None => { assert false; "" }
+        }
+        let session1: str = match session_digest(FIXTURE_SESSION_SECRET, FIXTURE_TOKEN_HEX) {
+            Option.Some { value } => value,
+            Option.None => { assert false; "" }
+        }
+        let other_token: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let nonce_other: str = match nonce_digest(FIXTURE_SESSION_SECRET, other_token) {
+            Option.Some { value } => value,
+            Option.None => { assert false; "" }
+        }
+        assert token_hex_ok(nonce1.clone()) && token_hex_ok(session1.clone())
+        assert nonce1 == nonce2
+        assert nonce1 != session1
+        assert nonce1 != nonce_other
+        let other_secret: str = "another-test-session-secret-placeholder-9876543210"
+        let nonce_other_key: str = match nonce_digest(other_secret, FIXTURE_TOKEN_HEX) {
+            Option.Some { value } => value,
+            Option.None => { assert false; "" }
+        }
+        assert nonce1 != nonce_other_key
+        assert nonce_digest("too-short", FIXTURE_TOKEN_HEX).is_none()
+        assert nonce_digest(FIXTURE_SESSION_SECRET, "not-hex").is_none()
+        assert hmac_digest(FIXTURE_SESSION_SECRET, "domain", FIXTURE_TOKEN_HEX).is_some()
+    }
+}
+
+test "OAuth URLs, cookies, callback query, token/user parsing and workspace body" {
+    let dev: AuthConfig = expect_auth(parse_auth_config(dev_auth_env()))
+    let state: str = hex64()
+    let url: str = authorize_redirect(dev.clone(), state.clone())
+    assert url.starts_with(DEFAULT_AUTHORIZE_URL)
+    assert url.contains("client_id=local-oauth-client-id")
+    assert url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A8787%2Fauth%2Fgithub%2Fcallback")
+    assert url.contains("scope=read%3Auser")
+    assert url.contains("state=${state}")
+    assert !url.contains("email")
+
+    let state_cookie_value: str = match state_cookie(dev.clone(), state.clone()) {
+        Option.Some { value } => value,
+        Option.None => { assert false; "" }
+    }
+    assert state_cookie_value.starts_with("weft_oauth_state=${state}")
+    assert state_cookie_value.contains("HttpOnly")
+    assert state_cookie_value.contains("SameSite=Lax")
+    assert state_cookie_value.contains("Path=/")
+    assert state_cookie_value.contains("Max-Age=600")
+    assert !state_cookie_value.contains("Secure")
+    let session_cookie_value: str = match session_cookie(dev.clone(), state.clone()) {
+        Option.Some { value } => value,
+        Option.None => { assert false; "" }
+    }
+    assert session_cookie_value.contains("Max-Age=604800")
+    let cleared: str = match clear_cookie(dev.clone(), SESSION_COOKIE) {
+        Option.Some { value } => value,
+        Option.None => { assert false; "" }
+    }
+    assert cleared.starts_with("weft_session=;") && cleared.contains("Max-Age=0")
+    let prod: AuthConfig = expect_auth(parse_auth_config(auth_env()))
+    let prod_cookie: str = match session_cookie(prod, state.clone()) {
+        Option.Some { value } => value,
+        Option.None => { assert false; "" }
+    }
+    assert prod_cookie.contains("Secure") && prod_cookie.contains("HttpOnly")
+    let header: str = "other=1; weft_session=${state}; x=y"
+    match cookie_token(Option.Some { value: header }, SESSION_COOKIE) {
+        Option.Some { value } => assert value == state,
+        Option.None => assert false,
+    }
+    assert cookie_token(Option.Some { value: "weft_session=bad" }, SESSION_COOKIE).is_none()
+    assert cookie_value(Option.None, SESSION_COOKIE).is_none()
+
+    let query: str = "code=oauth-code-1&state=${state}&extra=1"
+    match parse_callback_query(query) {
+        Option.Some { value: cb } => {
+            assert cb.code == "oauth-code-1" && cb.state == state
+        }
+        Option.None => assert false,
+    }
+    for bad_query in [
+        "",
+        "code=x",
+        "state=${state}",
+        "code=&state=${state}",
+        "code=x&code=y&state=${state}",
+        "code=x&state=${state}&state=${state}",
+        "code=x&state=bad",
+        "code=x&state=${state}&error=access_denied",
+    ] {
+        assert parse_callback_query(bad_query).is_none()
+    }
+
+    let token_body: str = token_request_body("client", "placeholder", "oauth-code-1", "https://console.example/cb")
+    assert token_body.contains("client_id=client")
+    assert token_body.contains("client_secret=placeholder")
+    assert token_body.contains("code=oauth-code-1")
+    assert token_body.contains("redirect_uri=https%3A%2F%2Fconsole.example%2Fcb")
+
+    match parse_token_response(b"{\"access_token\":\"gho_fixture_token\",\"token_type\":\"bearer\"}") {
+        Option.Some { value } => assert value == "gho_fixture_token",
+        Option.None => assert false,
+    }
+    assert parse_token_response(b"{\"error\":\"bad_verification_code\"}").is_none()
+    assert parse_token_response(b"{\"access_token\":\"\"}").is_none()
+    assert parse_token_response(b"not json").is_none()
+    assert parse_token_response(b"{\"access_token\":\"bad token\"}").is_none()
+
+    match parse_user_response(b"{\"id\":1234567,\"login\":\"octocat\",\"email\":\"ignored@example.invalid\",\"avatar_url\":\"https://example.invalid/a.png\"}") {
+        Option.Some { value: user } => {
+            assert user.id == 1234567u64 && user.login == "octocat"
+        }
+        Option.None => assert false,
+    }
+    assert parse_user_response(b"{\"id\":0,\"login\":\"octocat\"}").is_none()
+    assert parse_user_response(b"{\"id\":\"123\",\"login\":\"octocat\"}").is_none()
+    assert parse_user_response(b"{\"id\":123,\"login\":\"bad login\"}").is_none()
+    assert parse_user_response(b"{\"id\":123}").is_none()
+    assert parse_user_response(b"[]").is_none()
+
+    match parse_workspace_create(b"{\"name\":\"My Workspace\",\"plan\":\"enterprise\",\"role\":\"owner\"}") {
+        Option.Some { value: name } => assert name == "My Workspace",
+        Option.None => assert false,
+    }
+    assert parse_workspace_create(b"{\"name\":\"\"}").is_none()
+    assert parse_workspace_create(b"{\"name\":123}").is_none()
+    assert parse_workspace_create(b"{}").is_none()
+    assert parse_workspace_create(b"not json").is_none()
+}

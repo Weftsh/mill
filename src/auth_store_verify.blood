@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.auth_store
+
+// Offline verification for the auth store SQL contract: compile-time constants with positional
+// parameters only, fixed hosted plan, single-use atomic nonce consume, digest-only session
+// storage and user+workspace membership scoping. Live Postgres behavior is exercised by
+// scripts/testing/postgres_auth.py.
+
+priv fn sql_constants() -> Vec<str> {
+    [
+        SQL_UPSERT_USER,
+        SQL_LOCK_USER,
+        SQL_REVOKE_USER_SESSIONS,
+        SQL_COUNT_MEMBERSHIPS,
+        SQL_INSERT_WORKSPACE,
+        SQL_INSERT_MEMBER,
+        SQL_INSERT_SESSION,
+        SQL_INSERT_NONCE,
+        SQL_CONSUME_NONCE,
+        SQL_SESSION_USER,
+        SQL_REVOKE_SESSION,
+        SQL_GET_WORKSPACE,
+        SQL_LIST_WORKSPACES,
+    ].to_vec()
+}
+
+test "auth store SQL is parameterized, digest-only and fixes hosted plan" {
+    for sql in sql_constants() {
+        assert sql.contains("$1")
+        assert !sql.contains("$${")
+        assert !sql.contains("ws_a") && !sql.contains("ws_b")
+        assert !sql.lower().contains("drop table")
+        let lowered: str = sql.lower()
+        for forbidden in [
+            "access_token", "email", "avatar", "raw_session", "cookie", "password",
+            "client_secret", "secret", "bearer",
+        ] {
+            assert !lowered.contains(forbidden)
+        }
+        assert !lowered.contains("token")
+    }
+    assert SQL_INSERT_SESSION.contains("session_digest")
+    assert SQL_INSERT_SESSION.contains("make_interval")
+    assert SQL_INSERT_NONCE.contains("nonce_digest")
+    assert SQL_UPSERT_USER.contains("ON CONFLICT (github_user_id) DO UPDATE")
+    assert SQL_INSERT_WORKSPACE.contains("'hosted'")
+    assert SQL_INSERT_WORKSPACE.contains("ON CONFLICT (id) DO NOTHING")
+    assert !SQL_INSERT_WORKSPACE.contains("$3")
+    assert SQL_INSERT_MEMBER.contains("workspace_member") && SQL_INSERT_MEMBER.contains("role")
+}
+
+test "auth store SQL enforces atomic nonce consume and user/workspace scoping" {
+    assert SQL_CONSUME_NONCE.contains("consumed_at IS NULL")
+    assert SQL_CONSUME_NONCE.contains("expires_at > now()")
+    assert SQL_CONSUME_NONCE.contains("SET consumed_at = now()")
+    assert SQL_CONSUME_NONCE.contains("WHERE nonce_digest = $1")
+    assert SQL_CONSUME_NONCE.contains("RETURNING nonce_digest")
+
+    assert SQL_SESSION_USER.contains("revoked_at IS NULL")
+    assert SQL_SESSION_USER.contains("expires_at > now()")
+    assert SQL_SESSION_USER.contains("s.github_user_id = u.github_user_id")
+    assert SQL_REVOKE_SESSION.contains("SET revoked_at = now()")
+    assert SQL_REVOKE_SESSION.contains("revoked_at IS NULL")
+    assert SQL_REVOKE_USER_SESSIONS.contains("github_user_id = $1")
+    assert SQL_REVOKE_USER_SESSIONS.contains("revoked_at IS NULL")
+
+    assert SQL_COUNT_MEMBERSHIPS.contains("workspace_member")
+    assert SQL_COUNT_MEMBERSHIPS.contains("github_user_id = $1")
+    assert SQL_LIST_WORKSPACES.contains("workspace_member")
+    assert SQL_LIST_WORKSPACES.contains("wm.github_user_id = $1")
+    assert SQL_LIST_WORKSPACES.contains("w.id = wm.workspace_id")
+    assert SQL_GET_WORKSPACE.contains("wm.github_user_id = $1")
+    assert SQL_GET_WORKSPACE.contains("wm.workspace_id = $2")
+    assert SQL_LOCK_USER.contains("FOR UPDATE")
+    assert SQL_LOCK_USER.contains("github_user_id = $1")
+}
