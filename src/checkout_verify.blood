@@ -110,6 +110,21 @@ test "parse_checkout_config defaults, prod/dev URL rules and fail-closed errors"
         ..dev_checkout_env()
     }
     assert parse_checkout_config(dev_https_loopback).is_ok()
+    let dev_console_fragment = CheckoutRawEnv {
+        console_url: Option.Some { value: "http://127.0.0.1:8788#frag" },
+        ..dev_checkout_env()
+    }
+    assert parse_checkout_config(dev_console_fragment) == Result.Err { error: CheckoutConfigError.InvalidConsoleUrl }
+    let dev_api_fragment = CheckoutRawEnv {
+        api_base: Option.Some { value: "http://127.0.0.1:9999#frag" },
+        ..dev_checkout_env()
+    }
+    assert parse_checkout_config(dev_api_fragment) == Result.Err { error: CheckoutConfigError.InvalidApiBase }
+    let prod_api_fragment = CheckoutRawEnv {
+        api_base: Option.Some { value: "https://api.stripe.com#frag" },
+        ..checkout_env()
+    }
+    assert parse_checkout_config(prod_api_fragment) == Result.Err { error: CheckoutConfigError.InvalidApiBase }
 
     assert parse_checkout_config(CheckoutRawEnv { secret_key: Option.None, ..checkout_env() })
         == Result.Err { error: CheckoutConfigError.MissingSecretKey }
@@ -338,4 +353,60 @@ test "Stripe checkout response parsing is metadata-only and fails closed" {
     ).is_none()
     let huge: Vec<u8> = Vec.filled<u8>(MAX_STRIPE_RESPONSE + 1u64, 32u8)
     assert parse_checkout_session_response(huge.view_of(), false).is_none()
+}
+
+test "response URLs accept RFC3986 fragments while config URLs stay strict" {
+    let stripe_url: str = "https://checkout.stripe.com/c/pay/cs_test_abc123#fidkdWxOYHwnPyd1blpxYHZxWjA0"
+    let body: str = "{\"id\":\"cs_test_abc123\",\"url\":\"${stripe_url}\"}"
+    match parse_checkout_session_response(body, false) {
+        Option.Some { value: session } => {
+            assert session.id == "cs_test_abc123"
+            assert session.url == stripe_url
+        }
+        Option.None => assert false,
+    }
+    assert response_url_ok(stripe_url.clone(), false)
+    assert response_url_ok("https://checkout.stripe.com:8443/c/pay/cs_test_1#frag", false)
+    assert response_url_ok("https://checkout.stripe.com/c/pay/cs_test_1/#aZ09-._~!&'()*+,;=:@/?%20", false)
+    assert response_url_ok("http://127.0.0.1:9999/pay#frag", true)
+    assert !response_url_ok("http://127.0.0.1:9999/pay#frag", false)
+    assert parse_checkout_session_response(
+        "{\"id\":\"cs_test_abc123\",\"url\":\"http://127.0.0.1:9999/pay#frag\"}", true,
+    ).is_some()
+    assert parse_checkout_session_response(
+        "{\"id\":\"cs_test_abc123\",\"url\":\"http://checkout.stripe.com/pay#frag\"}", false,
+    ).is_none()
+    assert response_url_ok("https://checkout.stripe.com/c/pay#", false)
+    for bad in [
+        "https://checkout.stripe.com/c/pay#bad fragment",
+        "https://checkout.stripe.com/c/pay#bad\\frag",
+        "https://checkout.stripe.com/c/pay#bad{frag",
+        "https://checkout.stripe.com/c/pay#bad|frag",
+        "https://checkout.stripe.com/c/pay#bad%zz",
+        "https://checkout.stripe.com/c/pay#bad%2",
+        "https://checkout.stripe.com/c/pay#one#two",
+        "https://checkout.stripe.com/c/pay#bad\nfrag",
+        "https://user@checkout.stripe.com/c/pay#frag",
+        "https://user:pass@checkout.stripe.com/c/pay#frag",
+        "https://checkout.stripe.com:0/c/pay#frag",
+        "https://checkout.stripe.com:70000/c/pay#frag",
+        "javascript:alert(1)#frag",
+    ] {
+        assert !response_url_ok(bad.clone(), false)
+    }
+    let long_url: str = "https://checkout.stripe.com/"
+    for _i in 0u64..2049u64 { long_url.push("a") }
+    assert !response_url_ok(long_url, false)
+    // Config URLs (console/api_base) still reject fragments.
+    for bad_console in ["https://console.example#frag", "http://127.0.0.1:8788#frag"] {
+        let env = if bad_console.starts_with("http://") { dev_checkout_env() } else { checkout_env() }
+        assert parse_checkout_config(CheckoutRawEnv {
+            console_url: Option.Some { value: bad_console.clone() },
+            ..env
+        }) == Result.Err { error: CheckoutConfigError.InvalidConsoleUrl }
+    }
+    assert parse_checkout_config(CheckoutRawEnv {
+        api_base: Option.Some { value: "http://127.0.0.1:9999#frag" },
+        ..dev_checkout_env()
+    }) == Result.Err { error: CheckoutConfigError.InvalidApiBase }
 }

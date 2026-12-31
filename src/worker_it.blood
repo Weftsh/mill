@@ -7,6 +7,45 @@ namespace mill.worker_it
 // job_attempt metadata exactly once). Never started by `blood test` or a production binary; it
 // wires audited crypto.awslc plus test-only tls.Disabled for plaintext loopback Postgres.
 
+priv const SQL_HOLD_LEASE: str = "SELECT id FROM lease WHERE workspace_id = $1 AND job_id = $2 AND attempt = $3::int AND state = 'active' FOR UPDATE"
+
+priv fn wait_stdin() -> bool needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    let res: Result<u64, std.sys.IoError> = try std.sys.Stdio.read_in(mut buf)
+    match res {
+        Result.Ok { .. } => true,
+        Result.Err { .. } => false,
+    }
+}
+
+fn run_hold_lease(url: str, schema: str, workspace_id: str, job_id: str, attempt: u64) -> u8 needs {
+    std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
+} {
+    try {
+        let conn: pg.Conn = mill.store.connect(url)?
+        defer conn.close()
+        mill.store.use_schema(mut conn, schema)?
+        let locked: bool = conn.tx<bool>(|mut c: pg.Conn| -> bool {
+            let res: pg.QueryResult = c.query(SQL_HOLD_LEASE, [
+                pg.Param.text(workspace_id.clone()),
+                pg.Param.text(job_id.clone()),
+                pg.Param.text("${attempt}"),
+            ], 0u64, pg.PrepareMode.None)?
+            if res.rows.len() != 1u64 { return false }
+            std.sys.Stdio.eprintln("WORKER_LOCK_READY")
+            let _ = wait_stdin()
+            true
+        })?
+        if locked { 0u8 } else { 1u8 }
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("worker_it: lock hold failed")
+            1u8
+        }
+    }
+}
+
 fn run(url: str, schema: str, workspace_id: str) -> u8 needs {
     std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock,
     std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls,
@@ -33,10 +72,25 @@ pub fn main() -> u8 needs {
     let url: Option<str> = std.sys.Env.var("WEFT_TEST_DATABASE_URL")
     let schema: Option<str> = std.sys.Env.var("WEFT_TEST_SCHEMA")
     let workspace_id: str = std.sys.Env.var("WEFT_WORKER_SWEEP_WORKSPACE") ?? "ws_a"
+    let scenario: str = std.sys.Env.var("WEFT_WORKER_SCENARIO") ?? "sweep"
+    let lock_job: str = std.sys.Env.var("WEFT_WORKER_LOCK_JOB") ?? ""
+    let lock_attempt: u64 = match std.sys.Env.var("WEFT_WORKER_LOCK_ATTEMPT") {
+        Option.Some { value: text } => try {
+            std.num.parse_u64(text)?
+        } catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        },
+        Option.None => 0u64,
+    }
     match (url, schema) {
         (Option.Some { value: db_url }, Option.Some { value: schema_name }) => {
             provide { crypto.awslc.Sys, crypto.awslc.Live, tls.Disabled } {
-                run(db_url, schema_name, workspace_id)
+                if scenario == "hold_lease" {
+                    run_hold_lease(db_url, schema_name, workspace_id, lock_job, lock_attempt)
+                } else {
+                    run(db_url, schema_name, workspace_id)
+                }
             }
         }
         (Option.None, _) => {

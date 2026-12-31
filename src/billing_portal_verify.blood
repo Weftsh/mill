@@ -138,6 +138,18 @@ test "portal session response parsing is metadata-only and fails closed" {
     assert parse_portal_session_response("{\"url\":\"http://127.0.0.1:9999/session\"}", false).is_none()
     assert parse_portal_session_response("{\"url\":\"http://127.0.0.1:9999/session\"}", true).is_some()
     assert parse_portal_session_response("{\"url\":\"https://billing.stripe.com/p/session/dev\"}", true).is_some()
+    let frag_url: str = "https://billing.stripe.com/p/session/test_frag#fidkdWxOYHwnPyd1"
+    let frag_body: str = "{\"url\":\"${frag_url}\"}"
+    match parse_portal_session_response(frag_body, false) {
+        Option.Some { value: session } => assert session.url == frag_url,
+        Option.None => assert false,
+    }
+    assert parse_portal_session_response(
+        "{\"url\":\"https://billing.stripe.com/p/session/test_frag#bad space\"}", false,
+    ).is_none()
+    assert !mill.checkout.response_url_ok(
+        "https://billing.stripe.com/p/session/test_frag#bad\\slash", false,
+    )
     let huge: Vec<u8> = Vec.filled<u8>(mill.checkout.MAX_STRIPE_RESPONSE + 1u64, 32u8)
     assert parse_portal_session_response(huge.view_of(), false).is_none()
     let long_url: str = "https://billing.stripe.com/"

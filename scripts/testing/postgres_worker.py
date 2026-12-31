@@ -31,6 +31,7 @@ import json
 import os
 import re
 import secrets
+import select
 import shutil
 import socket
 import struct
@@ -66,11 +67,13 @@ CRED_EDGE = "local-worker-cred-edge-placeholder"
 CRED_C1 = "local-worker-cred-c1-placeholder"
 CRED_C2 = "local-worker-cred-c2-placeholder"
 CRED_SHIM = "local-worker-cred-shim-placeholder"
+CRED_RESUME = "local-worker-cred-resume-placeholder"
+CRED_DL = "local-worker-cred-dl-placeholder"
 CRED_MAL = "local-worker-cred-mal-placeholder"
 CRED_OTHER = "local-worker-cred-other-placeholder"
 ALL_SECRETS = [
     AUTH_SECRET, CRED_A1, CRED_A2, CRED_A3, CRED_B, CRED_REV, CRED_EDGE,
-    CRED_C1, CRED_C2, CRED_SHIM, CRED_MAL, CRED_OTHER,
+    CRED_C1, CRED_C2, CRED_SHIM, CRED_RESUME, CRED_DL, CRED_MAL, CRED_OTHER,
 ]
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -361,6 +364,8 @@ class Gateways:
         env["WEFT_WORKER_MAX_CONNS"] = str(max_conns)
         if auth_secret is not None:
             env["WEFT_WORKER_AUTH_SECRET"] = auth_secret
+        env["WEFT_WORKER_HELLO_TIMEOUT_MS"] = "300000"
+        env["WEFT_WORKER_IDLE_TIMEOUT_MS"] = "300000"
         if extra:
             env.update(extra)
         proc = subprocess.Popen(
@@ -397,6 +402,113 @@ class Gateways:
             logs.append(f"[{name}]\n{out or ''}{err or ''}")
         self.procs.clear()
         return "\n".join(logs)
+
+
+class TcpDropProxy:
+    """Loopback TCP proxy that can drop all active connections (simulating link loss)."""
+
+    def __init__(self, target_port: int):
+        self.target_port = target_port
+        self.listener: socket.socket | None = None
+        self.port = 0
+        self.lock = threading.Lock()
+        self.conns: list[tuple[socket.socket, socket.socket]] = []
+        self.running = False
+        self.accept_thread: threading.Thread | None = None
+
+    def start(self) -> int:
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind((HOST, 0))
+        listener.listen(16)
+        listener.settimeout(0.2)
+        self.listener = listener
+        self.port = int(listener.getsockname()[1])
+        self.running = True
+        self.accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self.accept_thread.start()
+        return self.port
+
+    def _accept_loop(self) -> None:
+        assert self.listener is not None
+        while self.running:
+            try:
+                client, _addr = self.listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                upstream = socket.create_connection((HOST, self.target_port), timeout=2.0)
+            except OSError:
+                client.close()
+                continue
+            client.settimeout(None)
+            upstream.settimeout(None)
+            with self.lock:
+                self.conns.append((client, upstream))
+            threading.Thread(target=self._pump, args=(client, upstream), daemon=True).start()
+            threading.Thread(target=self._pump, args=(upstream, client), daemon=True).start()
+
+    def _pump(self, src: socket.socket, dst: socket.socket) -> None:
+        try:
+            while self.running:
+                data = src.recv(16384)
+                if not data:
+                    break
+                dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    def drop_all(self) -> None:
+        with self.lock:
+            conns = list(self.conns)
+            self.conns.clear()
+        for a, b in conns:
+            for sock in (a, b):
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+    def close(self) -> None:
+        self.running = False
+        if self.listener is not None:
+            try:
+                self.listener.close()
+            except OSError:
+                pass
+        self.drop_all()
+        if self.accept_thread is not None:
+            self.accept_thread.join(timeout=2.0)
+
+
+def read_stderr_marker(proc: subprocess.Popen[str], marker: str, timeout: float = 10.0) -> str:
+    assert proc.stderr is not None
+    deadline = time.monotonic() + timeout
+    buffer = ""
+    while time.monotonic() < deadline:
+        remaining = max(0.05, deadline - time.monotonic())
+        ready, _, _ = select.select([proc.stderr], [], [], remaining)
+        if ready:
+            chunk = os.read(proc.stderr.fileno(), 4096)
+            if not chunk:
+                break
+            buffer += chunk.decode("utf-8", "replace")
+            if marker in buffer:
+                return buffer
+        if proc.poll() is not None:
+            break
+    raise CheckFailure(f"marker {marker} not seen; output={buffer[-400:]!r}")
 
 
 def run_checked(command: list[str], *, env: dict[str, str], step: str, timeout: int, redact) -> subprocess.CompletedProcess[str]:
@@ -527,21 +639,26 @@ def main() -> int:
         for sid, cred in [
             ("srv_a1", CRED_A1), ("srv_a2", CRED_A2), ("srv_a3", CRED_A3), ("srv_b", CRED_B),
             ("srv_rev", CRED_REV), ("srv_edge", CRED_EDGE), ("srv_c1", CRED_C1),
-            ("srv_c2", CRED_C2), ("srv_shim", CRED_SHIM), ("srv_mal", CRED_MAL),
-            ("srv_other", CRED_OTHER),
+            ("srv_c2", CRED_C2), ("srv_shim", CRED_SHIM), ("srv_resume", CRED_RESUME),
+            ("srv_dl", CRED_DL), ("srv_mal", CRED_MAL), ("srv_other", CRED_OTHER),
         ]:
             digest_rows.append((sid, digest_for(sid, cred)))
         base_sql = """
-INSERT INTO workspace (id, name) VALUES ('ws_a', 'Workspace A'), ('ws_b', 'Workspace B');
+INSERT INTO workspace (id, name) VALUES ('ws_a', 'Workspace A'), ('ws_b', 'Workspace B'), ('ws_dl', 'Workspace DL');
 INSERT INTO project (id, workspace_id, name) VALUES
-    ('proj_a', 'ws_a', 'Project A'), ('proj_b', 'ws_b', 'Project B');
+    ('proj_a', 'ws_a', 'Project A'), ('proj_b', 'ws_b', 'Project B'), ('proj_dl', 'ws_dl', 'Project DL');
 INSERT INTO repository (id, workspace_id, full_name) VALUES
-    ('repo_a', 'ws_a', 'Weftsh/mill'), ('repo_b', 'ws_b', 'Weftsh/other');
+    ('repo_a', 'ws_a', 'Weftsh/mill'), ('repo_b', 'ws_b', 'Weftsh/other'), ('repo_dl', 'ws_dl', 'Weftsh/dl');
 INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
-    ('ws_a', 'proj_a', 'repo_a'), ('ws_b', 'proj_b', 'repo_b');
+    ('ws_a', 'proj_a', 'repo_a'), ('ws_b', 'proj_b', 'repo_b'), ('ws_dl', 'proj_dl', 'repo_dl');
 """
         for sid, digest in digest_rows:
-            workspace = "ws_b" if sid in ("srv_b", "srv_other") else "ws_a"
+            if sid in ("srv_b", "srv_other"):
+                workspace = "ws_b"
+            elif sid == "srv_dl":
+                workspace = "ws_dl"
+            else:
+                workspace = "ws_a"
             base_sql += (
                 f"INSERT INTO server (id, workspace_id, name, status, connect_digest, connect_digest_issued_at, runtime_supported) "
                 f"VALUES ('{sid}', '{workspace}', '{sid}', 'offline', '{digest}', now(), false);\n"
@@ -814,6 +931,18 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 and scalar("SELECT state FROM job WHERE id = 'job_norm1';") == "leased",
                 "renew of elapsed lease returns lost + lease_lost frame without marking released",
             )
+            # Complete of an elapsed (unswept) lease is refused as lost too, without mutation.
+            ws_a2.send_json({"v": 1, "type": "lease_complete", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+                             "job_id": "job_norm1", "attempt": 1, "outcome": "failed", "error_class": ""})
+            expired_complete_resp = ws_a2.recv_json()
+            record(
+                expired_complete_resp is not None and expired_complete_resp.get("type") == "lease_lost"
+                and scalar("SELECT state FROM job WHERE id = 'job_norm1';") == "leased"
+                and scalar("SELECT state FROM lease WHERE job_id = 'job_norm1' AND attempt = 1;") == "active"
+                and scalar("SELECT leased_slots FROM server WHERE id = 'srv_a2';") == "4",
+                "complete of elapsed unswept lease is refused as lost without mutation",
+                f"resp={expired_complete_resp}",
+            )
             # Ack job_weight2 then attempt succeeded while only leased (refused), start, complete failed.
             ws_a2.send_json({"v": 1, "type": "lease_ack", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
                              "job_id": "job_weight2", "attempt": 1})
@@ -918,6 +1047,18 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             applied4 = sweep()
             record(applied4 == 0 and scalar("SELECT leased_slots FROM server WHERE id = 'srv_a2';") == "0",
                    "repeat timed_out sweep does not double-decrement slots")
+            # An expired lease attempt whose job state matches the outcome is not idempotent.
+            ws_a2.send_json({"v": 1, "type": "lease_complete", "worker_id": "worker-a2", "connection_epoch": epoch_a2,
+                             "job_id": "job_norm1", "attempt": 2, "outcome": "timed_out", "error_class": "timeout"})
+            expired_idem = ws_a2.recv_json()
+            record(
+                expired_idem is not None and expired_idem.get("type") == "lease_lost"
+                and scalar("SELECT state FROM job WHERE id = 'job_norm1';") == "timed_out"
+                and scalar("SELECT state FROM lease WHERE job_id = 'job_norm1' AND attempt = 2;") == "expired"
+                and scalar("SELECT leased_slots FROM server WHERE id = 'srv_a2';") == "0",
+                "complete on expired lease is refused even when job state matches outcome",
+                f"resp={expired_idem}",
+            )
 
             # --- Reconnect resume/lost, stale epoch and wrong owner fencing ----
             ws_edge, ack_edge = hello_session(port, "srv_edge", CRED_EDGE, "worker-edge", runtime_supported=True)
@@ -949,17 +1090,15 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 and scalar("SELECT state FROM lease WHERE job_id = 'job_reconn1' AND attempt = 1;") == "active",
                 "reconnect hello resumes active same-server/worker/epoch unexpired lease",
             )
-            # Old connection epoch is fenced.
-            ws_edge.send_json({"v": 1, "type": "lease_renew", "worker_id": "worker-edge", "connection_epoch": epoch_edge,
-                               "leases": [{"job_id": "job_reconn1", "attempt": 1}], "lease_seconds": 90})
-            old_epoch_resp = ws_edge.recv_json()
-            old_close = ws_edge.recv_until_close()
+            # The superseded old connection is closed promptly with 1008 and cannot mutate.
+            old_close = ws_edge.recv_until_close(3.0)
             record(
-                old_epoch_resp is not None and old_epoch_resp.get("type") == "error"
-                and old_epoch_resp.get("code") == "stale_epoch" and old_close == 1008
+                old_close == 1008
                 and scalar("SELECT connection_epoch FROM server WHERE id = 'srv_edge';") == str(epoch_edge2)
-                and scalar("SELECT state FROM job WHERE id = 'job_reconn1';") == "running",
-                "old epoch connection is fenced and cannot renew",
+                and scalar("SELECT state FROM job WHERE id = 'job_reconn1';") == "running"
+                and scalar("SELECT state FROM lease WHERE job_id = 'job_reconn1' AND attempt = 1;") == "active",
+                "old epoch connection is superseded and closed 1008",
+                f"close={old_close}",
             )
             ws_edge.close()
             # Reconnect without reporting active lease expires it as lost.
@@ -1095,24 +1234,54 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 ws_mal2.close()
             else:
                 record(False, "capability array over 256 closes 1009", f"handshake status={status}")
+            # Duplicate capability entries are rejected by pure validation before SQL (1002).
+            dup_ws = None
+            status, _headers, _body, dup_ws, _key = attempt_handshake(port, "srv_mal", CRED_MAL)
+            if status == 101 and dup_ws is not None:
+                dup_ws.send_json(hello_payload("worker-mal-dup", caps=[
+                    {"kind": "provider", "name": "dup-provider", "status": "ready"},
+                    {"kind": "provider", "name": "dup-provider", "status": "ready"},
+                ]))
+                dup_code = dup_ws.recv_until_close(3.0)
+                record(dup_code == 1002, "duplicate capability entries close 1002 before SQL", f"close={dup_code}")
+                dup_ws.close()
+            else:
+                record(False, "duplicate capability entries close 1002 before SQL", f"handshake status={status}")
 
-            # --- Connection cap ------------------------------------------------
+            # --- Connection cap, idle/hello timeout, and supersede ------------
             cap_port = None
             cap_proc = None
             try:
                 _cap_name, cap_port, cap_proc = gateways.start(max_conns=1)
-                ws_cap1, _ = hello_session(cap_port, "srv_b", CRED_B, "worker-b", runtime_supported=True)
-                status, _headers, body_cap, ws_cap_fail, _key = attempt_handshake(cap_port, "srv_b", CRED_B)
+                ws_cap1, ack_cap1 = hello_session(cap_port, "srv_b", CRED_B, "worker-b", runtime_supported=True)
+                status, _headers, body_cap, ws_cap_fail, _key = attempt_handshake(cap_port, "srv_other", CRED_OTHER)
                 record(
                     status == 503 and b"too_many_connections" in body_cap and ws_cap_fail is None,
-                    "connection cap returns 503 for excess connection",
+                    "connection cap returns 503 for excess connection from another server",
                     f"status={status}",
                 )
-                ws_cap1.close()
+                # Same-server reconnect supersedes the old connection even at the cap and the
+                # old connection closes promptly instead of holding the slot until idle.
+                status2, _headers2, _body2, ws_cap_new, _key2 = attempt_handshake(cap_port, "srv_b", CRED_B)
+                old_close = ws_cap1.recv_until_close(3.0)
+                new_epoch_ok = False
+                if status2 == 101 and ws_cap_new is not None:
+                    ws_cap_new.send_json(hello_payload("worker-b", runtime_supported=True))
+                    ack_cap2 = ws_cap_new.recv_json(4.0)
+                    new_epoch_ok = (
+                        ack_cap2 is not None and ack_cap2.get("type") == "hello_ack"
+                        and int(ack_cap2.get("connection_epoch", 0)) > int(ack_cap1["connection_epoch"])
+                    )
+                    ws_cap_new.close()
+                record(
+                    status2 == 101 and new_epoch_ok and old_close == 1008,
+                    "same-server reconnect supersedes old connection and closes it 1008",
+                    f"status={status2} old_close={old_close}",
+                )
                 ok_after = False
-                for _ in range(20):
+                for _ in range(30):
                     time.sleep(0.05)
-                    st2, _h2, _b2, ws_cap_after, _k2 = attempt_handshake(cap_port, "srv_b", CRED_B)
+                    st2, _h2, _b2, ws_cap_after, _k2 = attempt_handshake(cap_port, "srv_other", CRED_OTHER)
                     if st2 == 101 and ws_cap_after is not None:
                         ok_after = True
                         ws_cap_after.close()
@@ -1121,6 +1290,51 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
             finally:
                 if cap_proc is not None:
                     cap_proc.kill()
+
+            timeout_port = None
+            timeout_proc = None
+            try:
+                _tname, timeout_port, timeout_proc = gateways.start(max_conns=2, extra={
+                    "WEFT_WORKER_HELLO_TIMEOUT_MS": "800",
+                    "WEFT_WORKER_IDLE_TIMEOUT_MS": "800",
+                })
+                st_s1, _h_s1, _b_s1, ws_s1, _k_s1 = attempt_handshake(timeout_port, "srv_c1", CRED_C1)
+                st_s2, _h_s2, _b_s2, ws_s2, _k_s2 = attempt_handshake(timeout_port, "srv_c2", CRED_C2)
+                st_s3, _h_s3, b_s3, ws_s3, _k_s3 = attempt_handshake(timeout_port, "srv_b", CRED_B)
+                record(
+                    st_s1 == 101 and st_s2 == 101 and ws_s1 is not None and ws_s2 is not None
+                    and st_s3 == 503 and b"too_many_connections" in b_s3 and ws_s3 is None,
+                    "cap 2 with 2 silent connections returns 503 for a third server",
+                    f"silent={st_s1},{st_s2} third={st_s3}",
+                )
+                closed1 = ws_s1.recv_until_close(3.5) if ws_s1 is not None else None
+                closed2 = ws_s2.recv_until_close(3.5) if ws_s2 is not None else None
+                retry_ok = False
+                if ws_s1 is not None:
+                    ws_s1.close()
+                if ws_s2 is not None:
+                    ws_s2.close()
+                for _ in range(30):
+                    time.sleep(0.05)
+                    st_r, _hr, _br, ws_r, _kr = attempt_handshake(timeout_port, "srv_b", CRED_B)
+                    if st_r == 101 and ws_r is not None:
+                        ws_r.send_json(hello_payload("worker-b", runtime_supported=True))
+                        ack_r = ws_r.recv_json(4.0)
+                        retry_ok = ack_r is not None and ack_r.get("type") == "hello_ack"
+                        ws_r.close()
+                        break
+                record(
+                    closed1 == 1008 and closed2 == 1008 and retry_ok,
+                    "hello timeout closes silent connections and frees cap slots",
+                    f"closed={closed1},{closed2} retry={retry_ok}",
+                )
+                ws_idle, _ack_idle = hello_session(timeout_port, "srv_c1", CRED_C1, "worker-idle", runtime_supported=True)
+                idle_close = ws_idle.recv_until_close(3.5)
+                ws_idle.close()
+                record(idle_close == 1008, "idle connection without heartbeat/activity closes 1008", f"close={idle_close}")
+            finally:
+                if timeout_proc is not None:
+                    timeout_proc.kill()
 
             # --- Shim e2e: unsupported host leases nothing; supported completes -
             ws_shim_env = os.environ.copy()
@@ -1201,6 +1415,204 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 and "Authorization" not in (shim_out2 or "") + (shim_err2 or ""),
                 "shim logs are metadata-only without credential/headers/frame bodies",
             )
+
+            # --- Live shim reconnect/resume: TCP drop mid-lease, reconnect, complete, claim next
+            resume_proxy = TcpDropProxy(port)
+            resume_proc: subprocess.Popen[str] | None = None
+            try:
+                proxy_port = resume_proxy.start()
+                seed_job("job_shim_resume", queued_offset=10, provider="stub-provider", model="stub-model")
+                seed_job("job_shim_next", queued_offset=1, provider="stub-provider", model="stub-model")
+                resume_env = os.environ.copy()
+                for key in list(resume_env):
+                    if key.startswith("WEFT_"):
+                        resume_env.pop(key, None)
+                resume_env.update({
+                    "WEFT_WORKER_URL": f"ws://{HOST}:{proxy_port}/worker/ws",
+                    "WEFT_WORKER_SERVER_ID": "srv_resume",
+                    "WEFT_WORKER_CREDENTIAL": CRED_RESUME,
+                    "WEFT_WORKER_ID": "worker-resume",
+                    "WEFT_WORKER_VERSION": "0.1.0",
+                    "WEFT_WORKER_OPENCODE_IMAGE": "ghcr.io/example/opencode@sha256:abc",
+                    "WEFT_WORKER_RUNTIME_SUPPORTED": "1",
+                    "WEFT_DEV_LOCAL": "1",
+                    "WEFT_WORKER_HEARTBEAT_SECS": "1",
+                    "WEFT_WORKER_RENEW_SECS": "1",
+                    "WEFT_WORKER_STUB_COMPLETE_AFTER_SECS": "3",
+                })
+                resume_proc = subprocess.Popen([str(shim_bin)], cwd=str(ROOT), env=resume_env, text=True,
+                                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                running_seen = False
+                deadline = time.monotonic() + 8.0
+                while time.monotonic() < deadline:
+                    if (scalar("SELECT state FROM job WHERE id = 'job_shim_resume';") == "running"
+                            and scalar("SELECT count(*) FROM lease WHERE job_id = 'job_shim_resume' AND state = 'active';") == "1"
+                            and scalar("SELECT leased_slots FROM server WHERE id = 'srv_resume';") == "1"):
+                        running_seen = True
+                        break
+                    if resume_proc.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                epoch_before_drop = int(scalar("SELECT connection_epoch FROM server WHERE id = 'srv_resume';") or "0")
+                if running_seen:
+                    resume_proxy.drop_all()
+                resumed_epoch = False
+                deadline = time.monotonic() + 8.0
+                while running_seen and time.monotonic() < deadline:
+                    epoch_now = int(scalar("SELECT connection_epoch FROM server WHERE id = 'srv_resume';") or "0")
+                    if epoch_now > epoch_before_drop:
+                        resumed_epoch = True
+                        break
+                    if resume_proc.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                completed_resume = False
+                completed_next = False
+                deadline = time.monotonic() + 14.0
+                while time.monotonic() < deadline:
+                    if scalar("SELECT state FROM job WHERE id = 'job_shim_resume';") == "succeeded":
+                        completed_resume = True
+                    if scalar("SELECT state FROM job WHERE id = 'job_shim_next';") == "succeeded":
+                        completed_next = True
+                    if completed_resume and completed_next:
+                        break
+                    if resume_proc.poll() is not None:
+                        break
+                    time.sleep(0.1)
+                resume_proc.kill()
+                resume_out, resume_err = resume_proc.communicate(timeout=5)
+                resume_log = (resume_out or "") + (resume_err or "")
+                child_logs.append("[shim-resume]\n" + resume_log)
+                epoch_after_drop = int(scalar("SELECT connection_epoch FROM server WHERE id = 'srv_resume';") or "0")
+                resume_state = scalar("SELECT state FROM job WHERE id = 'job_shim_resume';")
+                next_state = scalar("SELECT state FROM job WHERE id = 'job_shim_next';")
+                record(
+                    running_seen and resumed_epoch and completed_resume
+                    and resume_state == "succeeded"
+                    and scalar("SELECT state FROM lease WHERE job_id = 'job_shim_resume' AND attempt = 1;") == "released"
+                    and scalar("SELECT count(*) FROM lease WHERE job_id = 'job_shim_resume';") == "1"
+                    and scalar("SELECT state || ':' || attempt FROM job_attempt WHERE job_id = 'job_shim_resume';") == "succeeded:1"
+                    and scalar("SELECT leased_slots FROM server WHERE id = 'srv_resume';") == "0",
+                    "shim live reconnect resumes running lease after TCP drop and completes job",
+                    f"running={running_seen} epoch={epoch_before_drop}->{epoch_after_drop} resume={completed_resume} state={resume_state}",
+                )
+                record(
+                    completed_next and next_state == "succeeded"
+                    and scalar("SELECT count(*) FROM lease WHERE job_id = 'job_shim_next';") == "1"
+                    and scalar("SELECT leased_slots FROM server WHERE id = 'srv_resume';") == "0",
+                    "shim after resume claims and completes another queued job without slot leak",
+                    f"next={completed_next} state={next_state}",
+                )
+                prep_count = resume_log.count("event=runtime_prepare job=job_shim_resume result=ok")
+                start_count = resume_log.count("event=runtime_start job=job_shim_resume result=ok")
+                record(
+                    prep_count == 2 and start_count == 2
+                    and "event=disconnect" in resume_log and "event=connect result=ok" in resume_log,
+                    "shim resume prepares/starts runtime once per attempt (no duplicate preparation)",
+                    f"prepare={prep_count} start={start_count}",
+                )
+            except Exception as exc:  # noqa: BLE001
+                record(False, "shim live reconnect resumes running lease after TCP drop", str(exc))
+            finally:
+                if resume_proc is not None and resume_proc.poll() is None:
+                    resume_proc.kill()
+                    try:
+                        out_tail, err_tail = resume_proc.communicate(timeout=3)
+                        child_logs.append("[shim-resume-tail]\n" + (out_tail or "") + (err_tail or ""))
+                    except Exception:  # noqa: BLE001
+                        pass
+                resume_proxy.close()
+
+            # --- Expiry vs lease_complete concurrency (server->job->lease; no deadlock) ---
+            dl_ws: RawWS | None = None
+            holder_proc: subprocess.Popen[str] | None = None
+            sweep_proc: subprocess.Popen[str] | None = None
+            try:
+                seed_job("job_dl", workspace="ws_dl", project="proj_dl", repo="repo_dl",
+                         provider="stub-provider", model="stub-model")
+                dl_ws, ack_dl = hello_session(port, "srv_dl", CRED_DL, "worker-dl", runtime_supported=True)
+                epoch_dl = int(ack_dl["connection_epoch"])
+                dl_grant = claim(dl_ws, "worker-dl", epoch_dl)
+                if not (dl_grant and dl_grant.get("type") == "lease_granted" and dl_grant.get("job_id") == "job_dl"):
+                    raise CheckFailure(f"deadlock fixture claim failed: {dl_grant}")
+                dl_ws.send_json({"v": 1, "type": "lease_ack", "worker_id": "worker-dl",
+                                 "connection_epoch": epoch_dl, "job_id": "job_dl", "attempt": 1})
+                _ = dl_ws.recv_json()
+                dl_ws.send_json({"v": 1, "type": "lease_start", "worker_id": "worker-dl",
+                                 "connection_epoch": epoch_dl, "job_id": "job_dl", "attempt": 1})
+                _ = dl_ws.recv_json()
+                run_sql("UPDATE lease SET acquired_at = now() - interval '10 seconds', "
+                        "expires_at = now() - interval '1 second' "
+                        "WHERE workspace_id = 'ws_dl' AND job_id = 'job_dl' AND attempt = 1 AND state = 'active';")
+                holder_env = os.environ.copy()
+                for key in list(holder_env):
+                    if key.startswith("WEFT_"):
+                        holder_env.pop(key, None)
+                holder_env.update({
+                    "WEFT_TEST_DATABASE_URL": url,
+                    "WEFT_TEST_SCHEMA": schema,
+                    "WEFT_WORKER_SWEEP_WORKSPACE": "ws_dl",
+                    "WEFT_WORKER_SCENARIO": "hold_lease",
+                    "WEFT_WORKER_LOCK_JOB": "job_dl",
+                    "WEFT_WORKER_LOCK_ATTEMPT": "1",
+                })
+                holder_proc = subprocess.Popen([str(driver_bin)], cwd=str(ROOT), env=holder_env, text=True,
+                                               bufsize=1, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                               stderr=subprocess.PIPE)
+                read_stderr_marker(holder_proc, "WORKER_LOCK_READY", 8.0)
+                sweep_env = os.environ.copy()
+                for key in list(sweep_env):
+                    if key.startswith("WEFT_"):
+                        sweep_env.pop(key, None)
+                sweep_env.update({
+                    "WEFT_TEST_DATABASE_URL": url,
+                    "WEFT_TEST_SCHEMA": schema,
+                    "WEFT_WORKER_SWEEP_WORKSPACE": "ws_dl",
+                    "WEFT_WORKER_SCENARIO": "sweep",
+                })
+                sweep_proc = subprocess.Popen([str(driver_bin)], cwd=str(ROOT), env=sweep_env, text=True,
+                                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                time.sleep(0.5)
+                dl_ws.send_json({"v": 1, "type": "lease_complete", "worker_id": "worker-dl",
+                                 "connection_epoch": epoch_dl, "job_id": "job_dl", "attempt": 1,
+                                 "outcome": "succeeded", "error_class": ""})
+                time.sleep(0.3)
+                assert holder_proc.stdin is not None
+                holder_proc.stdin.write("\n")
+                holder_proc.stdin.flush()
+                holder_out, holder_err = holder_proc.communicate(timeout=8)
+                dl_resp = dl_ws.recv_json(6.0)
+                sweep_out, sweep_err = sweep_proc.communicate(timeout=10)
+                sweep_rc = sweep_proc.returncode
+                sweep_log = (sweep_out or "") + (sweep_err or "")
+                record(
+                    sweep_rc == 0 and "WORKER_SWEEP applied=1" in sweep_log
+                    and scalar("SELECT state || ':' || requeue_count FROM job WHERE id = 'job_dl';") == "queued:1"
+                    and scalar("SELECT state FROM lease WHERE job_id = 'job_dl' AND attempt = 1;") == "expired"
+                    and scalar("SELECT state || ':' || coalesce(error_class, '') FROM job_attempt WHERE job_id = 'job_dl' AND attempt = 1;") == "timed_out:timeout"
+                    and scalar("SELECT leased_slots FROM server WHERE id = 'srv_dl';") == "0",
+                    "expiry sweep vs concurrent lease_complete completes without deadlock and releases slot",
+                    f"rc={sweep_rc} holder_rc={holder_proc.returncode} log={sweep_log.strip()[-200:]}",
+                )
+                record(
+                    dl_resp is not None and dl_resp.get("type") == "lease_lost"
+                    and scalar("SELECT leased_slots FROM server WHERE id = 'srv_dl';") == "0",
+                    "concurrent lease_complete after expiry returns lease_lost (no double release)",
+                    f"resp={dl_resp} holder={holder_err.strip()[-120:]}",
+                )
+            except Exception as exc:  # noqa: BLE001
+                record(False, "expiry sweep vs concurrent lease_complete completes without deadlock", str(exc))
+            finally:
+                if dl_ws is not None:
+                    dl_ws.close()
+                for proc in (holder_proc, sweep_proc):
+                    if proc is not None and proc.poll() is None:
+                        proc.kill()
+                    if proc is not None and proc.stdin is not None:
+                        try:
+                            proc.stdin.close()
+                        except Exception:  # noqa: BLE001
+                            pass
 
             # --- Config fail-closed checks ------------------------------------
             env_missing = os.environ.copy()

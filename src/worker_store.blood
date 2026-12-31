@@ -808,6 +808,12 @@ pub fn complete_lease_for_server(mut conn: pg.Conn, req: CompleteOpRequest) -> C
             pg.Param.text(op.worker_id.clone()),
         ], 0u64, pg.PrepareMode.None)?
         if has_row(active) {
+            // An elapsed (unswept) lease is already lost for completion; renew/ack/start
+            // refuse it too and only the expiry sweep may transition it to requeued/timed_out.
+            let due: bool = bool_cell(active.rows[0u64][1u64].clone())
+            if due {
+                return Option.Some { value: CompleteOutcome { status: LeaseOpOutcome.Lost, idempotent: false, outcome: req.outcome.clone() } }
+            }
             let weight: u64 = parse_u64_text(text_or_empty(active.rows[0u64][3u64].clone())) ?? 0u64
             let .Some { value: job_outcome } = mill.worker.parse_outcome(req.outcome.clone()) else {
                 return Option.Some { value: invalid.clone() }
@@ -850,7 +856,11 @@ pub fn complete_lease_for_server(mut conn: pg.Conn, req: CompleteOpRequest) -> C
                 pg.Param.text(op.server_id.clone()),
                 pg.Param.text(op.worker_id.clone()),
             ], 0u64, pg.PrepareMode.None)?
-            if has_row(any) && current_state == req.outcome.clone() {
+            let released_state: bool = false
+            if has_row(any) {
+                released_state = text_or_empty(any.rows[0u64][0u64].clone()) == "released"
+            }
+            if has_row(any) && released_state && current_state == req.outcome.clone() {
                 Option.Some { value: CompleteOutcome { status: LeaseOpOutcome.Idempotent, idempotent: true, outcome: current_state } }
             } else {
                 Option.Some { value: CompleteOutcome { status: LeaseOpOutcome.Lost, idempotent: false, outcome: req.outcome.clone() } }

@@ -360,9 +360,19 @@ pub fn capability_ok(cap: Capability) -> bool {
 }
 
 pub fn capabilities_ok(caps: Vec<Capability>) -> bool {
-    if caps.len() > MAX_CAPABILITIES { return false }
-    for cap in caps {
+    let n: u64 = caps.len()
+    if n > MAX_CAPABILITIES { return false }
+    for cap in caps.clone() {
         if !capability_ok(cap) { return false }
+    }
+    // (kind, name) is the server_capability primary key; reject duplicates before SQL so a
+    // malformed hello is a protocol error instead of a store/PK failure.
+    for i in 0u64..n {
+        for j in 0u64..n {
+            if i < j && caps[i].kind == caps[j].kind && caps[i].name == caps[j].name {
+                return false
+            }
+        }
     }
     true
 }
