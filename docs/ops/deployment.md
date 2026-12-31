@@ -135,11 +135,16 @@ automatic migration runner: apply `db/migrations/0001_control_plane.sql` through
   Stripe/session ids or secrets. **Proxy logging must be query-free (mandatory):** never log
   request lines/query strings (`$request`, `$request_uri`, `$args`, `$http_referer`) and never log
   bodies, headers or cookies. OAuth callback `code`/`state` and Stripe query values must never
-  reach disk or journald logs. The examples disable proxy access logging and discard request-
-  bearing error logs (nginx `access_log off` + `error_log /dev/null`, with the OAuth callback
-  location restricted further and the HTTP redirect dropping its query; Caddy `log { output
-  discard }` for access and `log default { output discard }` for runtime/error logs) because the
-  app already logs route/status only. Do not replace these with `$request`/default formats.
+  reach disk or journald logs. The examples disable proxy access logging and keep error logs
+  query-free: nginx uses `access_log off` + `error_log /dev/null` (OAuth callback location
+  restricted further to `emerg`), and its port-80 redirect uses a `map` over raw
+  `$request_uri` to drop only the query while preserving percent-encoding (never decoded `$uri`,
+  which would allow `%0d%0a` header injection and corrupt encoded paths); Caddy discards site
+  access logs (`log { output discard }`) and keeps the default runtime/certificate-issuance/error
+  logger with a `format filter` that strips `?query` from `request>uri` via `regexp` and deletes
+  `request>headers`. Check Caddy certificate issuance/renewal diagnostics via `journalctl -u caddy`
+  (or the configured log output); they remain visible without request query strings. Do not
+  replace these with `$request`/`$request_uri`/unfiltered default formats.
 - **Metadata-only storage (`ADR-0001`):** Postgres stores metadata only (no transcripts, diffs,
   logs, prompts-with-source, session content, card data, customer email/PII, raw webhook bodies or
   secret values). Raw webhook bodies are discarded after processing. Backups inherit this boundary:

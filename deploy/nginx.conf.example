@@ -15,15 +15,25 @@
 # placeholders for certbot (or a managed certificate mount). Validate with:
 #   nginx -t && systemctl reload nginx
 #
-# Prerequisites: nginx with TLS; put this server block in an http {} context.
-# For certbot HTTP-01, issue certificates with `certbot certonly --webroot`
-# (or your ACME client) before enabling the 443 block.
+# Prerequisites: nginx with TLS; put this file (map and both server blocks) in
+# an http {} context. For certbot HTTP-01, issue certificates with
+# `certbot certonly --webroot` (or your ACME client) before enabling the 443
+# block.
 #
 # Logging is query-free by requirement: the app logs route/status only
 # (`weft-http route=N status=CODE`), so proxy access logs are disabled and
 # nginx error logs (which cannot be reformatted) are discarded for these
 # servers. OAuth callback `code`/`state` query values must never reach disk or
 # journal logs; never restore the default `access_log`/`$request` format here.
+
+# Keep the raw percent-encoded path for safe redirects. Never use `$uri` here:
+# nginx percent-decodes `$uri`, so `%0d%0a` would become response-header CRLF
+# injection and encoded paths such as `/a%20b%3Fc` would be corrupted. This map
+# keeps the encoded path and drops only the query string, so OAuth callback
+# `code`/`state` cannot leak via redirects or logs.
+map $request_uri $weft_redirect_path {
+    ~^(?<p>[^?]*) $p;
+}
 
 server {
     listen 80;
@@ -40,9 +50,10 @@ server {
         root /var/www/certbot;
     }
     location / {
-        # Drop the query string on redirect so `code`/`state` cannot leak via
-        # logs or upstream redirects.
-        return 301 https://$host$uri;
+        # Raw percent-encoded path with only the query string dropped; fixed
+        # `$server_name` avoids Host-header redirects and keeps encoding intact
+        # (never use decoded `$uri` here; see the map comment above).
+        return 301 https://$server_name$weft_redirect_path;
     }
 }
 

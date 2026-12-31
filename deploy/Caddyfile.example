@@ -23,18 +23,28 @@
 # is supported and enforced there. Do not remove the edge body cap.
 #
 # Logging is query-free by requirement: the app logs route/status only
-# (`weft-http route=N status=CODE`), so proxy access logs are disabled and the
-# Caddy default error log is discarded. Caddy's error logs include request URIs
-# with query strings (for example on upstream 502), which would leak OAuth
-# callback `code`/`state`; never send default Caddy logs to disk/journal here.
+# (`weft-http route=N status=CODE`), so proxy access logs are disabled. Caddy
+# runtime/error logs include request URIs with query strings (for example on
+# upstream 502), which would leak OAuth callback `code`/`state`; the default
+# logger keeps certificate-issuance and runtime error diagnostics but filters
+# every `request>uri` to strip its query string and removes request headers.
+# Never restore an unfiltered default logger or enable proxy access logs.
 
 {
     # Placeholder ACME contact; set ACME_EMAIL in the environment for production.
     email {$ACME_EMAIL:ops@example.com}
 
-    # Discard Caddy runtime/error logs (they can include request query strings).
+    # Keep default runtime/certificate-issuance/error diagnostics, but strip
+    # query strings from logged request URIs and drop request headers so OAuth
+    # `code`/`state` never reach logs.
     log default {
-        output discard
+        format filter {
+            wrap json
+            fields {
+                request>uri regexp "\?.*$" ""
+                request>headers delete
+            }
+        }
     }
 }
 
