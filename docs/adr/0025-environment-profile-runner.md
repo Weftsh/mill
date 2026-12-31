@@ -92,7 +92,7 @@ boundaries until the real rootless sandbox/OpenCode adapter and credential broke
   contain no secret refs/values. The shim profile is explicit and empty because profile
   script content is not stored in this slice; real worker checkout/default-branch fetch and
   secret value resolution remain pending.
-- **Tests/evidence:** offline Blood 390 tests (new `env_runner` 16
+- **Tests/evidence:** offline Blood 397 tests (new `env_runner` 16
   `env_runner_verify` 16 tests; `worker_job_verify` 5, `worker_shim_verify` 8, `worker_verify`
   6; existing counts updated), `postgres_schema.py` 26 checks (33 tables, 381 required columns,
   400 scanned columns; environment metadata coherence/trust/approval, secret-ref grammar,
