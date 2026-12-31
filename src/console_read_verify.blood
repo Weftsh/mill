@@ -1,0 +1,435 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.console_read
+
+// Offline verification for the pure console read policy: strict query parsing, limit/state/date
+// validation, metadata-only DTO validation and response field allowlists. The live HTTP +
+// Postgres path is exercised by scripts/testing/postgres_console_read.py.
+
+priv fn repeat_text(chunk: str, times: u64) -> str {
+    let out: str = ""
+    for _i: u64 in 0u64..times { out.push(chunk) }
+    out
+}
+
+priv fn sample_repo() -> RepoView {
+    RepoView { id: "repo_a", full_name: "Weftsh/mill", default_branch: "main" }
+}
+
+priv fn sample_project() -> ProjectView {
+    ProjectView {
+        id: "proj_a",
+        name: "Project A",
+        timezone: "UTC",
+        repos: [sample_repo()].to_vec(),
+    }
+}
+
+priv fn sample_projects() -> ProjectsResponse {
+    ProjectsResponse {
+        workspace_id: "ws_a",
+        projects: [sample_project()].to_vec(),
+    }
+}
+
+priv fn sample_issue_job() -> JobView {
+    JobView {
+        id: "job_1",
+        job_key: "Weftsh/mill:issue:1:builder:rule",
+        project_id: "proj_a",
+        repo_id: "repo_a",
+        kind: "issue",
+        number: Option.Some { value: 1u64 },
+        stage: "builder",
+        state: "queued",
+        head_sha: Option.None,
+        priority: "normal",
+        hold: false,
+        model: Option.None,
+        provider: Option.None,
+        error_class: Option.None,
+        failover_count: 0u64,
+        created_at: "2026-12-20 10:00:00+00",
+        updated_at: "2026-12-20 10:01:00+00",
+        queued_at: "2026-12-20 10:00:00+00",
+        started_at: Option.None,
+        finished_at: Option.None,
+    }
+}
+
+priv fn sample_jobs() -> JobsResponse {
+    JobsResponse {
+        workspace_id: "ws_a",
+        project_id: Option.None,
+        state: Option.None,
+        limit: DEFAULT_JOBS_LIMIT,
+        jobs: [sample_issue_job()].to_vec(),
+    }
+}
+
+priv fn sample_server() -> ServerView {
+    ServerView {
+        id: "srv_a",
+        name: "worker-a",
+        status: "ready",
+        channel: "stable",
+        delivery_mode: "automatic",
+        worker_version: Option.Some { value: "0.0.28" },
+        opencode_image: Option.Some { value: "ghcr.io/example/opencode@sha256:abc" },
+        current_version: Option.Some { value: "2026.12.1" },
+        previous_version: Option.None,
+        total_slots: 4u64,
+        leased_slots: 1u64,
+        reserved_slots: 0u64,
+        free_slots: 3u64,
+        last_heartbeat_at: Option.Some { value: "2026-12-20 10:00:00+00" },
+        created_at: "2026-12-20 09:00:00+00",
+        updated_at: "2026-12-20 10:00:00+00",
+    }
+}
+
+priv fn sample_servers() -> ServersResponse {
+    ServersResponse { workspace_id: "ws_a", servers: [sample_server()].to_vec() }
+}
+
+priv fn sample_totals() -> UsageTotals {
+    UsageTotals {
+        input_tokens: "1000",
+        cached_tokens: "100",
+        output_tokens: "500",
+        cost_micro_usd: "10000",
+        estimated: true,
+        records: 4u64,
+    }
+}
+
+priv fn sample_usage() -> UsageResponse {
+    UsageResponse {
+        workspace_id: "ws_a",
+        project_id: Option.None,
+        from: Option.None,
+        to: Option.None,
+        totals: sample_totals(),
+        breakdown: [UsageBreakdown {
+            project_id: "proj_a",
+            stage: "builder",
+            model: "glm-5",
+            input_tokens: "500",
+            cached_tokens: "50",
+            output_tokens: "250",
+            cost_micro_usd: "5000",
+            estimated: false,
+        }].to_vec(),
+        breakdown_limit: MAX_USAGE_BREAKDOWN,
+        breakdown_truncated: false,
+    }
+}
+
+priv fn sample_overview() -> OverviewResponse {
+    OverviewResponse {
+        workspace_id: "ws_a",
+        projects: 2u64,
+        servers: OverviewServers {
+            total: 2u64,
+            total_slots: 6u64,
+            leased_slots: 4u64,
+            reserved_slots: 1u64,
+        },
+        jobs_total: 2u64,
+        jobs_by_state: [
+            StateCount { state: "queued", count: 1u64 },
+            StateCount { state: "failed", count: 1u64 },
+        ].to_vec(),
+        usage_all_time: sample_totals(),
+        usage_last_24h: sample_totals(),
+    }
+}
+
+priv fn jobs_q(raw: str) -> JobsQuery {
+    match parse_jobs_query(raw) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => {
+            assert false
+            JobsQuery { project_id: Option.None, state: Option.None, limit: DEFAULT_JOBS_LIMIT }
+        }
+    }
+}
+
+priv fn usage_q(raw: str) -> UsageQuery {
+    match parse_usage_query(raw) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => {
+            assert false
+            UsageQuery { project_id: Option.None, from: Option.None, to: Option.None }
+        }
+    }
+}
+
+test "console query parser is strict about unknown, duplicate, empty and malformed params" {
+    assert parse_no_query("") == Result.Ok { value: () }
+    assert parse_no_query("limit=1") == Result.Err { error: QueryReject.UnknownParam }
+    let huge_no_query: str = "a"
+    for _i: u64 in 0u64..2049u64 { huge_no_query.push("a") }
+    assert parse_no_query(huge_no_query) == Result.Err { error: QueryReject.TooLong }
+    assert parse_jobs_query("limit=2&limit=3").is_err()
+    assert parse_jobs_query("bogus=1") == Result.Err { error: QueryReject.UnknownParam }
+    assert parse_jobs_query("limit=").is_err()
+    assert parse_jobs_query("limit=+5") == Result.Err { error: QueryReject.InvalidLimit }
+    assert parse_jobs_query("limit=-1") == Result.Err { error: QueryReject.InvalidLimit }
+    assert parse_jobs_query("limit=0") == Result.Err { error: QueryReject.InvalidLimit }
+    assert parse_jobs_query("limit=201") == Result.Err { error: QueryReject.InvalidLimit }
+    assert parse_jobs_query("limit=1.0") == Result.Err { error: QueryReject.InvalidLimit }
+    assert parse_jobs_query("limit=999999999999999999999999999") == Result.Err { error: QueryReject.InvalidLimit }
+    for malformed in [
+        "limit", "limit=1&", "&limit=1", "limit=1&&state=queued", "limit=%ZZ",
+        "state=queued%0A", "project_id=%00", "project_id=%C2%85", "project_id=%ff",
+        "=1", "a=1",
+    ] {
+        assert parse_jobs_query(malformed).is_err()
+    }
+    let long_query: str = "project_id="
+    for _i: u64 in 0u64..2050u64 { long_query.push("a") }
+    assert parse_jobs_query(long_query) == Result.Err { error: QueryReject.TooLong }
+}
+
+test "console query parser validates filters, limits and dates" {
+    let defaults: JobsQuery = jobs_q("")
+    assert defaults.project_id == Option.None
+    assert defaults.state == Option.None
+    assert defaults.limit == DEFAULT_JOBS_LIMIT
+    let full: JobsQuery = jobs_q("project_id=proj_a&state=environment_failed&limit=200")
+    assert full.project_id == Option.Some { value: "proj_a" }
+    assert full.state == Option.Some { value: "environment_failed" }
+    assert full.limit == 200u64
+    assert jobs_q("limit=1").limit == 1u64
+    assert jobs_q("limit=200").limit == 200u64
+    assert parse_jobs_query("state=QUEUED") == Result.Err { error: QueryReject.InvalidState }
+    assert parse_jobs_query("state=bogus") == Result.Err { error: QueryReject.InvalidState }
+    assert parse_jobs_query("project_id=bad%0Aid") == Result.Err { error: QueryReject.Malformed }
+    assert parse_jobs_query("project_id=").is_err()
+    for state in [
+        "queued", "leased", "running", "succeeded", "failed", "timed_out",
+        "cancelled", "skipped", "environment_failed",
+    ] {
+        assert job_state_ok(state)
+        assert jobs_q("state=${state}").state == Option.Some { value: state.clone() }
+    }
+    assert !job_state_ok("") && !job_state_ok("done")
+
+    let usage_default: UsageQuery = usage_q("")
+    assert usage_default.project_id == Option.None && usage_default.from == Option.None && usage_default.to == Option.None
+    let range: UsageQuery = usage_q("project_id=proj_a&from=2024-02-29&to=2024-02-29")
+    assert range.from == Option.Some { value: "2024-02-29" }
+    assert range.to == Option.Some { value: "2024-02-29" }
+    assert usage_q("from=2026-12-20").from == Option.Some { value: "2026-12-20" }
+    assert usage_q("to=2026-12-20").to == Option.Some { value: "2026-12-20" }
+    for bad_date in [
+        "2026-02-29", "2023-02-29", "2026-13-01", "2026-00-10", "2026-04-31",
+        "2026-2-3", "2026-02-30", "0000-01-01", "2026-12-20T00:00:00Z",
+    ] {
+        assert parse_usage_query("from=${bad_date}") == Result.Err { error: QueryReject.InvalidDate }
+        assert parse_usage_query("to=${bad_date}") == Result.Err { error: QueryReject.InvalidDate }
+    }
+    assert parse_usage_query("from=2026-12-21&to=2026-12-20") == Result.Err { error: QueryReject.InvalidDateRange }
+    assert parse_usage_query("from=2026-12-20&from=2026-12-20").is_err()
+    assert parse_usage_query("to=2026-12-20&to=2026-12-21").is_err()
+    assert parse_usage_query("state=queued").is_err()
+    assert usage_q("project_id=proj_b").project_id == Option.Some { value: "proj_b" }
+    assert !date_ok("2026-1-2") && date_ok("2000-02-29") && !date_ok("1900-02-29")
+}
+
+test "console DTO validators accept allowlisted metadata and reject malformed shapes" {
+    assert projects_response_ok(sample_projects())
+    let bad_repo = sample_repo()
+    bad_repo.full_name = "not-a-repo"
+    assert !repo_view_ok(bad_repo)
+    let bad_project = sample_project()
+    bad_project.repos = [RepoView { id: "repo_a", full_name: "Weftsh/mill\n", default_branch: "main" }].to_vec()
+    assert !project_view_ok(bad_project)
+    let bad_workspace = sample_projects()
+    bad_workspace.workspace_id = ""
+    assert !projects_response_ok(bad_workspace)
+
+    assert jobs_response_ok(sample_jobs())
+    let parsed = sample_jobs()
+    parsed.limit = 0u64
+    assert !jobs_response_ok(parsed)
+    let over_limit = sample_jobs()
+    over_limit.limit = 1u64
+    over_limit.jobs = [sample_issue_job(), sample_issue_job()].to_vec()
+    assert !jobs_response_ok(over_limit)
+    let mismatched = sample_jobs()
+    mismatched.project_id = Option.Some { value: "proj_other" }
+    assert !jobs_response_ok(mismatched)
+    let bad_state = sample_jobs()
+    bad_state.state = Option.Some { value: "queued" }
+    bad_state.jobs = [sample_issue_job()].to_vec()
+    bad_state.jobs[0u64].state = "done"
+    assert !jobs_response_ok(bad_state)
+    let bad_pr = sample_issue_job()
+    bad_pr.kind = "pr"
+    assert !job_view_ok(bad_pr)
+    let bad_issue = sample_issue_job()
+    bad_issue.head_sha = Option.Some { value: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    assert !job_view_ok(bad_issue)
+    let bad_schedule = sample_issue_job()
+    bad_schedule.kind = "schedule"
+    assert !job_view_ok(bad_schedule)
+    let pr = sample_issue_job()
+    pr.kind = "pr"
+    pr.head_sha = Option.Some { value: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    assert job_view_ok(pr)
+
+    assert servers_response_ok(sample_servers())
+    let bad_free = sample_server()
+    bad_free.free_slots = 2u64
+    assert !server_view_ok(bad_free)
+    let bad_status = sample_server()
+    bad_status.status = "paused"
+    assert !server_view_ok(bad_status)
+    let bad_channel = sample_server()
+    bad_channel.channel = "beta"
+    assert !server_view_ok(bad_channel)
+
+    assert usage_response_ok(sample_usage())
+    let bad_cost = sample_usage()
+    bad_cost.totals.cost_micro_usd = "10.5"
+    assert !usage_response_ok(bad_cost)
+    let bad_tokens = sample_usage()
+    bad_tokens.totals.input_tokens = "-1"
+    assert !usage_response_ok(bad_tokens)
+    let bad_limit = sample_usage()
+    bad_limit.breakdown_limit = 10u64
+    assert !usage_response_ok(bad_limit)
+    let bad_breakdown = sample_usage()
+    bad_breakdown.project_id = Option.Some { value: "proj_other" }
+    assert !usage_response_ok(bad_breakdown)
+    let unsorted = sample_usage()
+    unsorted.breakdown = [
+        UsageBreakdown {
+            project_id: "proj_b", stage: "builder", model: "m",
+            input_tokens: "1", cached_tokens: "0", output_tokens: "1",
+            cost_micro_usd: "1", estimated: false,
+        },
+        UsageBreakdown {
+            project_id: "proj_a", stage: "builder", model: "m",
+            input_tokens: "1", cached_tokens: "0", output_tokens: "1",
+            cost_micro_usd: "1", estimated: false,
+        },
+    ].to_vec()
+    assert !usage_response_ok(unsorted)
+    assert decimal_ok("0") && decimal_ok("9223372036854775807")
+    assert !decimal_ok("") && !decimal_ok("111111111111111111111111111111111111111") && !decimal_ok("1e3")
+
+    assert overview_response_ok(sample_overview())
+    let bad_total = sample_overview()
+    bad_total.jobs_total = 3u64
+    assert !overview_response_ok(bad_total)
+    let duplicate_state = sample_overview()
+    duplicate_state.jobs_by_state = [
+        StateCount { state: "queued", count: 1u64 },
+        StateCount { state: "queued", count: 1u64 },
+    ].to_vec()
+    assert !overview_response_ok(duplicate_state)
+    let out_of_order = sample_overview()
+    out_of_order.jobs_by_state = [
+        StateCount { state: "failed", count: 1u64 },
+        StateCount { state: "queued", count: 1u64 },
+    ].to_vec()
+    assert !overview_response_ok(out_of_order)
+    let bad_server = sample_overview()
+    bad_server.servers.total = 1_000_001u64
+    assert !overview_response_ok(bad_server)
+}
+
+test "console response JSON exposes only allowlisted metadata keys" {
+    let projects_json: str = std.json.encode(sample_projects())
+    assert projects_json.contains("\"workspace_id\"") && projects_json.contains("\"repos\"")
+    let jobs_json: str = std.json.encode(sample_jobs())
+    assert jobs_json.contains("\"job_key\"") && jobs_json.contains("\"state\"")
+    let servers_json: str = std.json.encode(sample_servers())
+    assert servers_json.contains("\"free_slots\"") && servers_json.contains("\"leased_slots\"")
+    let usage_json: str = std.json.encode(sample_usage())
+    assert usage_json.contains("\"cost_micro_usd\":\"10000\"")
+    let overview_json: str = std.json.encode(sample_overview())
+    assert overview_json.contains("\"jobs_by_state\"") && overview_json.contains("\"usage_last_24h\"")
+    for text in [projects_json, jobs_json, servers_json, usage_json, overview_json] {
+        let lowered: str = text.lower()
+        for forbidden in [
+            "transcript", "diff", "log", "prompt", "session", "cookie", "secret",
+            "password", "authorization", "credential", "metadata", "token_ref",
+        ] {
+            assert !lowered.contains(forbidden)
+        }
+    }
+    assert id_ok("ws_a") && !id_ok("") && text_ok("ok", 4u64) && !text_ok("", 4u64)
+    assert repo_full_name_ok("Weftsh/mill") && !repo_full_name_ok("a/b/c") && !repo_full_name_ok("noslash")
+    assert parse_u64_digits("123") == Option.Some { value: 123u64 }
+    assert parse_u64_digits("12a") == Option.None
+    assert parse_u64_digits("99999999999999999999999") == Option.None
+}
+
+test "console metadata validators match PostgreSQL character bounds and reject invalid UTF-8" {
+    let e150: str = repeat_text("é", 150u64)
+    let e200: str = repeat_text("é", 200u64)
+    let e201: str = repeat_text("é", 201u64)
+    let e128: str = repeat_text("é", 128u64)
+    let e129: str = repeat_text("é", 129u64)
+    let e64: str = repeat_text("é", 64u64)
+    let e256: str = repeat_text("é", 256u64)
+    let e1024: str = repeat_text("é", 1024u64)
+    let e1025: str = repeat_text("é", 1025u64)
+    assert e150.len() == 300u64 && std.text.char_count(e150) == 150u64
+    assert text_ok(e150, 200u64) && text_ok(e200, 200u64) && !text_ok(e201, 200u64)
+    assert id_ok(e128) && !id_ok(e129)
+    assert text_ok(e64, 64u64) && text_ok(e128, 128u64) && text_ok(e256, 256u64)
+    assert text_ok(e1024, 1024u64) && !text_ok(e1025, 1024u64)
+    let e4096: str = repeat_text("é", MAX_FREE_TEXT_CHARS)
+    let e4097: str = repeat_text("é", MAX_FREE_TEXT_CHARS + 1u64)
+    assert optional_text_ok(Option.Some { value: e4096.clone() }, MAX_FREE_TEXT_CHARS)
+    assert !optional_text_ok(Option.Some { value: e4097 }, MAX_FREE_TEXT_CHARS)
+    let emoji4096: str = repeat_text("😀", MAX_FREE_TEXT_CHARS)
+    let emoji4097: str = repeat_text("😀", MAX_FREE_TEXT_CHARS + 1u64)
+    assert emoji4096.len() == MAX_FREE_TEXT_BYTES
+    assert optional_text_ok(Option.Some { value: emoji4096 }, MAX_FREE_TEXT_CHARS)
+    assert !optional_text_ok(Option.Some { value: emoji4097 }, MAX_FREE_TEXT_CHARS)
+    assert repo_full_name_ok("Weftsh/${repeat_text("é", 120u64)}")
+    assert repo_full_name_ok("Weftsh/éclair")
+    assert !repo_full_name_ok("Weftsh/bad branch")
+    assert !repo_full_name_ok("Weftsh/bad\nname")
+    assert !repo_full_name_ok("Weftsh/${repeat_text("é", 4095u64)}")
+    // Schema bounds count Unicode characters; control scalars remain rejected in query input,
+    // while metadata validators match PostgreSQL character length (JSON encoding escapes them).
+    assert has_control_scalar("bad\nname") && has_control_scalar("bad\u{85}name")
+    assert !has_control_scalar("éclair")
+    assert text_ok("bad\nname", 20u64)
+    assert bytes_to_text([0xffu8, 0xfeu8]) == Option.None
+    assert bytes_to_text([0xc3u8, 0xa9u8]) == Option.Some { value: "é" }
+
+    let unicode_repo = RepoView { id: e128.clone(), full_name: "Weftsh/${repeat_text("é", 120u64)}", default_branch: e200.clone() }
+    assert repo_view_ok(unicode_repo)
+    let unicode_project = ProjectView { id: "proj_unicode", name: e150.clone(), timezone: e64.clone(), repos: [unicode_repo].to_vec() }
+    assert project_view_ok(unicode_project)
+    let unicode_projects = ProjectsResponse { workspace_id: "ws_a", projects: [unicode_project].to_vec() }
+    assert projects_response_ok(unicode_projects)
+    let unicode_job = sample_issue_job()
+    unicode_job.job_key = e1024.clone()
+    unicode_job.stage = e128.clone()
+    unicode_job.model = Option.Some { value: e1024.clone() }
+    unicode_job.provider = Option.Some { value: e1024.clone() }
+    unicode_job.error_class = Option.Some { value: e1024.clone() }
+    assert job_view_ok(unicode_job)
+    let unicode_jobs = sample_jobs()
+    unicode_jobs.jobs = [unicode_job].to_vec()
+    assert jobs_response_ok(unicode_jobs)
+    let unicode_server = sample_server()
+    unicode_server.name = e200.clone()
+    unicode_server.worker_version = Option.Some { value: e4096.clone() }
+    assert server_view_ok(unicode_server)
+    let unicode_usage = sample_usage()
+    unicode_usage.breakdown = [UsageBreakdown {
+        project_id: "proj_unicode", stage: e128.clone(), model: e256.clone(),
+        input_tokens: "1", cached_tokens: "0", output_tokens: "1",
+        cost_micro_usd: "1", estimated: false,
+    }].to_vec()
+    assert usage_response_ok(unicode_usage)
+}

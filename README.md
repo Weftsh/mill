@@ -35,7 +35,7 @@ Run the local gates (Blood check/lint/test/build smoke plus rule and tooling che
 ./scripts/gates.sh
 ```
 
-CI runs the `blood`, `rules` and `postgres` jobs on every pull request and push to `main`; the repository ruleset `main-protection` requires all three checks and `scripts/agents/merge_pr.py` requires them too. The `postgres` job uses an ephemeral `postgres:16` service container with CI-only trust auth (no production secrets) and runs all eight integration suites against it:
+CI runs the `blood`, `rules` and `postgres` jobs on every pull request and push to `main`; the repository ruleset `main-protection` requires all three checks and `scripts/agents/merge_pr.py` requires them too. The `postgres` job uses an ephemeral `postgres:16` service container with CI-only trust auth (no production secrets) and runs all nine integration suites against it:
 
 ```sh
 WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_schema.py
@@ -46,6 +46,7 @@ WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_s
 WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_auth.py
 WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_checkout.py
 WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_billing_portal.py
+WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_console_read.py
 ```
 
 Each script creates and drops its own temporary schema; credentials stay in the environment and output is redacted.
@@ -73,7 +74,13 @@ Hosted Stripe Checkout Session creation adds the authenticated owner-only `POST 
 
 Read-only billing status and Stripe Billing Portal sessions add member-readable `GET /api/workspaces/{workspace_id}/billing` (`{workspace_id, plan, billing_plan, status, server_quantity, current_period_end, cancel_at_period_end, has_subscription}` metadata only) and owner-only `POST /api/workspaces/{workspace_id}/billing/portal` (`{"url"}` metadata only) using the shared checkout Stripe config and auth CSRF policy (`src/billing_portal.blood`, `src/billing_portal_store.blood`); see [`docs/adr/0017-stripe-billing-portal-and-status.md`](docs/adr/0017-stripe-billing-portal-and-status.md). Missing customer/billing rows fail closed `409 {"error":"no_customer"}`; missing/invalid config fails `503 {"error":"billing_config"}`; upstream/malformed Stripe responses fail `502 {"error":"portal_failed"}` without leaking secrets or customer ids. Rate limiting, hosted plan server-limit enforcement and Stripe portal dashboard configuration remain pending.
 
-See [`docs/trd/03-control-plane.md`](docs/trd/03-control-plane.md) for the security boundary, routes, status mapping and pending production hardening. Protected gate files changed by the auth, checkout and billing portal slices (`.github/workflows/ci.yml`, `scripts/ci/check_rules.py`, `scripts/ci/test_check_rules.py`) require human owner approval on the current head (`ADR-0008`/`INV-GATE-1`/`R-14`); the merge guard does not enforce that approval itself.
+The hosted console metadata read API adds session-authenticated, workspace-member-scoped, metadata-only `GET` routes (`/api/workspaces/{id}/projects`, `/jobs` with optional `project_id`/`state`/`limit`, `/servers`, `/usage` with optional `project_id`/`from`/`to`, `/overview`). Non-members/unknown workspaces return non-enumerating `404`, invalid/expired/revoked sessions `401`, strict query errors `400`; every response carries `Cache-Control: no-store`/`X-Content-Type-Options: nosniff` and only allowlisted metadata fields (no source content, JSONB metadata/settings, credential refs or secrets). Text ordering uses `COLLATE "C"` matching byte-order response validation, and validators count bounded UTF-8 scalars against PostgreSQL character bounds. Local integration test:
+
+```sh
+WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_console_read.py
+```
+
+See [`docs/trd/03-control-plane.md`](docs/trd/03-control-plane.md) for the security boundary, routes, status mapping and pending production hardening. Protected gate files changed by the auth, checkout, billing portal and console read slices (`.github/workflows/ci.yml`, `scripts/ci/check_rules.py`, `scripts/ci/test_check_rules.py`) require human owner approval on the current head (`ADR-0008`/`INV-GATE-1`/`R-14`); the merge guard does not enforce that approval itself.
 
 ## Local budget/usage persistence test
 
