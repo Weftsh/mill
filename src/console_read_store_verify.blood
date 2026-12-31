@@ -96,10 +96,12 @@ test "console budget SQL selects explicit metadata allowlist read-only with dete
 }
 
 test "console release SQL selects explicit metadata allowlist with workspace-gated global releases and workspace-scoped rollouts" {
-    assert SQL_LIST_RELEASES.starts_with("SELECT r.id, r.version, r.channel, r.manifest_sha256, r.opencode_image, r.worker_version, r.min_compatible_version, r.published_at::text, r.created_at::text FROM release r")
+    assert SQL_LIST_RELEASES.starts_with("SELECT r.id, r.version, r.channel, r.manifest_sha256, r.opencode_image, r.worker_version, r.min_compatible_version, to_char(r.published_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(r.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') FROM release r")
     assert SQL_LIST_RELEASES.contains("EXISTS (SELECT 1 FROM workspace w WHERE w.id = $1)")
     assert SQL_LIST_RELEASES.contains("($2::text IS NULL OR r.channel = $2)")
     assert SQL_LIST_RELEASES.contains("ORDER BY r.published_at DESC NULLS LAST, r.created_at DESC, r.id COLLATE \"C\" ASC LIMIT $3::integer")
+    assert !SQL_LIST_RELEASES.contains("published_at::text") && !SQL_LIST_RELEASES.contains("created_at::text")
+    assert SQL_LIST_RELEASES.contains("AT TIME ZONE 'UTC'")
     assert !SQL_LIST_RELEASES.contains("*")
     let lowered: str = SQL_LIST_RELEASES.lower()
     assert !lowered.contains("changelog") && !lowered.contains("signature")
@@ -110,6 +112,8 @@ test "console release SQL selects explicit metadata allowlist with workspace-gat
     assert SQL_LIST_SERVER_RELEASES.contains("FROM server_release sr JOIN server s ON s.workspace_id = sr.workspace_id AND s.id = sr.server_id JOIN release r ON r.id = sr.release_id")
     assert SQL_LIST_SERVER_RELEASES.contains("WHERE sr.workspace_id = $1 AND ($2::text IS NULL OR sr.channel = $2)")
     assert SQL_LIST_SERVER_RELEASES.contains("ORDER BY sr.server_id COLLATE \"C\" ASC, sr.created_at DESC, sr.release_id COLLATE \"C\" ASC, sr.id ASC LIMIT $3::integer")
+    assert !SQL_LIST_SERVER_RELEASES.contains("created_at::text")
+    assert SQL_LIST_SERVER_RELEASES.contains("to_char(sr.created_at AT TIME ZONE 'UTC'")
     assert !SQL_LIST_SERVER_RELEASES.contains("*")
     let lowered_sr: str = SQL_LIST_SERVER_RELEASES.lower()
     assert !lowered_sr.contains("changelog") && !lowered_sr.contains("signature")

@@ -51,7 +51,7 @@ pub const MSG_INVALID_REQUEST: str = "The request is not valid."
 pub const MSG_UNAVAILABLE: str = "The service is temporarily unavailable."
 pub const MSG_OWNER_BILLING_NOTE: str = "Only the workspace owner can start checkout or manage billing."
 pub const MSG_BREAKDOWN_TRUNCATED: str = "Showing the first 200 breakdown rows; totals cover all matching usage."
-pub const MSG_ROLLOUTS_TRUNCATED: str = "Showing the first 200 server rollout rows; earlier workspace rollouts may be omitted."
+pub const MSG_ROLLOUTS_TRUNCATED: str = "Showing the first 200 server rollout rows ordered by server id; additional workspace rollouts may be omitted."
 
 pub fn local_url(path: str) -> html.Url {
     if !local_path_ok(path.clone()) { return html.Url.invalid() }

@@ -139,6 +139,17 @@ def sql_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def url_with_database(url: str, database: str) -> str:
+    match = re.match(r"^(postgres(?:ql)?://[^/]+/)([^/?]+)(.*)$", url)
+    if not match:
+        raise CheckFailure("WEFT_TEST_DATABASE_URL must include a database path segment")
+    return f"{match.group(1)}{database}{match.group(3)}"
+
+
+def iso_utc(value: str) -> str:
+    return value.replace(" ", "T") + (".000000Z" if "+00" in value else "")
+
+
 def session_digest(token: str) -> str:
     return hmac_hex(SESSION_SECRET, "weft-console-session-v1", token)
 
@@ -312,6 +323,8 @@ def main() -> int:
     psql: Psql | None = None
     created = False
     proc: subprocess.Popen[bytes] | None = None
+    proc_tz: subprocess.Popen[bytes] | None = None
+    tz_db = ""
     tmp_dir: tempfile.TemporaryDirectory[str] | None = None
     passed = 0
     failed = 0
@@ -1497,39 +1510,39 @@ FROM generate_series(1, 201) AS g(i);
                 "manifest_sha256": "c" * 64,
                 "opencode_image": "ghcr.io/weft/opencode@sha256:relcanary1",
                 "worker_version": "0.0.28", "min_compatible_version": "2026.12.2",
-                "published_at": "2026-12-21 10:00:00+00",
-                "created_at": "2026-12-21 09:00:00+00",
+                "published_at": "2026-12-21T10:00:00.000000Z",
+                "created_at": "2026-12-21T09:00:00.000000Z",
             },
             {
                 "id": "rel_stable_2", "version": "2026.12.2", "channel": "stable",
                 "manifest_sha256": "b" * 64,
                 "opencode_image": "ghcr.io/weft/opencode@sha256:relstable2",
                 "worker_version": "0.0.28", "min_compatible_version": None,
-                "published_at": "2026-12-20 10:00:00+00",
-                "created_at": "2026-12-20 09:00:00+00",
+                "published_at": "2026-12-20T10:00:00.000000Z",
+                "created_at": "2026-12-20T09:00:00.000000Z",
             },
             {
                 "id": "rel_stable_1", "version": "2026.12.1", "channel": "stable",
                 "manifest_sha256": "a" * 64,
                 "opencode_image": "ghcr.io/weft/opencode@sha256:relstable1",
                 "worker_version": "0.0.28", "min_compatible_version": "2026.11.0",
-                "published_at": "2026-12-10 10:00:00+00",
-                "created_at": "2026-12-10 09:00:00+00",
+                "published_at": "2026-12-10T10:00:00.000000Z",
+                "created_at": "2026-12-10T09:00:00.000000Z",
             },
             {
                 "id": "rel_web_hostile", "version": UI_RELEASE_VERSION, "channel": "stable",
                 "manifest_sha256": "e" * 64,
                 "opencode_image": "ghcr.io/weft/opencode@sha256:relweb",
                 "worker_version": "0.0.28", "min_compatible_version": None,
-                "published_at": "2026-12-05 10:00:00+00",
-                "created_at": "2026-12-05 09:00:00+00",
+                "published_at": "2026-12-05T10:00:00.000000Z",
+                "created_at": "2026-12-05T09:00:00.000000Z",
             },
             {
                 "id": "rel_canary_null", "version": "2026.12.4-canary", "channel": "canary",
                 "manifest_sha256": "d" * 64,
                 "opencode_image": "ghcr.io/weft/opencode@sha256:relcanarynull",
                 "worker_version": "0.0.28", "min_compatible_version": None,
-                "published_at": None, "created_at": "2026-12-22 09:00:00+00",
+                "published_at": None, "created_at": "2026-12-22T09:00:00.000000Z",
             },
         ]
         expected_a_rollouts = [
@@ -1538,45 +1551,45 @@ FROM generate_series(1, 201) AS g(i);
                 "release_id": "rel_canary_1", "release_version": "2026.12.3-canary",
                 "channel": "canary", "delivery_mode": "approve", "status": "failed",
                 "current_version": None, "previous_version": None,
-                "offered_at": "2026-12-21 11:00:00+00", "staged_at": None,
-                "activated_at": None, "failed_at": "2026-12-21 11:05:00+00",
+                "offered_at": "2026-12-21T11:00:00.000000Z", "staged_at": None,
+                "activated_at": None, "failed_at": "2026-12-21T11:05:00.000000Z",
                 "error_class": "healthcheck_failed",
-                "created_at": "2026-12-21 11:00:00+00",
-                "updated_at": "2026-12-21 11:05:00+00",
+                "created_at": "2026-12-21T11:00:00.000000Z",
+                "updated_at": "2026-12-21T11:05:00.000000Z",
             },
             {
                 "server_id": "srv_a_error", "server_name": "worker-b",
                 "release_id": "rel_canary_1", "release_version": "2026.12.3-canary",
                 "channel": "canary", "delivery_mode": "approve", "status": "pending",
                 "current_version": None, "previous_version": None,
-                "offered_at": "2026-12-21 10:00:00+00", "staged_at": None,
+                "offered_at": "2026-12-21T10:00:00.000000Z", "staged_at": None,
                 "activated_at": None, "failed_at": None, "error_class": None,
-                "created_at": "2026-12-21 10:00:00+00",
-                "updated_at": "2026-12-21 10:00:00+00",
+                "created_at": "2026-12-21T10:00:00.000000Z",
+                "updated_at": "2026-12-21T10:00:00.000000Z",
             },
             {
                 "server_id": "srv_a_ready", "server_name": "worker-a",
                 "release_id": "rel_stable_2", "release_version": "2026.12.2",
                 "channel": "stable", "delivery_mode": "automatic", "status": "active",
                 "current_version": "2026.12.2", "previous_version": "2026.12.1",
-                "offered_at": "2026-12-20 10:00:00+00",
-                "staged_at": "2026-12-20 10:05:00+00",
-                "activated_at": "2026-12-20 10:10:00+00",
+                "offered_at": "2026-12-20T10:00:00.000000Z",
+                "staged_at": "2026-12-20T10:05:00.000000Z",
+                "activated_at": "2026-12-20T10:10:00.000000Z",
                 "failed_at": None, "error_class": None,
-                "created_at": "2026-12-20 10:00:00+00",
-                "updated_at": "2026-12-20 10:10:00+00",
+                "created_at": "2026-12-20T10:00:00.000000Z",
+                "updated_at": "2026-12-20T10:10:00.000000Z",
             },
             {
                 "server_id": "srv_a_ready", "server_name": "worker-a",
                 "release_id": "rel_stable_1", "release_version": "2026.12.1",
                 "channel": "stable", "delivery_mode": "automatic", "status": "previous",
                 "current_version": "2026.12.1", "previous_version": None,
-                "offered_at": "2026-12-10 10:00:00+00",
-                "staged_at": "2026-12-10 10:05:00+00",
-                "activated_at": "2026-12-10 10:10:00+00",
+                "offered_at": "2026-12-10T10:00:00.000000Z",
+                "staged_at": "2026-12-10T10:05:00.000000Z",
+                "activated_at": "2026-12-10T10:10:00.000000Z",
                 "failed_at": None, "error_class": None,
-                "created_at": "2026-12-10 10:00:00+00",
-                "updated_at": "2026-12-10 10:10:00+00",
+                "created_at": "2026-12-10T10:00:00.000000Z",
+                "updated_at": "2026-12-10T10:10:00.000000Z",
             },
         ]
         status, headers, body, raw = get_json(f"/api/workspaces/{ws_a}/releases", token_owner)
@@ -2253,7 +2266,7 @@ FROM generate_series(1, 201) AS g(i);
             and "<code>2026.12.2</code>" in releases_html
             and "<code>0.0.28</code>" in releases_html
             and "<code>ghcr.io/weft/opencode@sha256:relstable2</code>" in releases_html
-            and "2026-12-20 10:00:00+00" in releases_html
+            and "2026-12-20T10:00:00.000000Z" in releases_html
             and "<span class=\"state\">active</span>" in releases_html
             and "<span class=\"state\">failed</span>" in releases_html
             and "healthcheck_failed" in releases_html
@@ -2400,7 +2413,7 @@ FROM generate_series(1, 201) AS g(i);
         )
         record(
             status == 200 and html_headers_ok(headers)
-            and "Showing the first 200 server rollout rows; earlier workspace rollouts may be omitted." in many_releases
+            and "Showing the first 200 server rollout rows ordered by server id; additional workspace rollouts may be omitted." in many_releases
             and "Workspace servers only, up to 200 rows." in many_releases
             and many_releases.count("srv_many_rel") >= 200,
             "releases page shows rollout truncation notice at the 200-row bound",
@@ -2672,6 +2685,157 @@ FROM generate_series(1, 201) AS g(i);
         record(log_ok, "service logs are route/status only with no cookie, token, query, id, marker or DB URL")
         proc = None
 
+        # Repeated DST hour regression under a non-UTC database session timezone:
+        # SQL orders instants correctly while naive ::text timestamps would compare
+        # incorrectly ("01:10:00-05" vs "01:30:00-04") and fail DTO ordering with 503.
+        token_tz = secrets.token_hex(32)
+        hints.append(token_tz)
+        tz_db = f"weft_console_read_tz_{os.getpid()}_{secrets.token_hex(4)}"
+        if not re.fullmatch(r"weft_console_read_tz_[a-z0-9_]{1,40}", tz_db):
+            raise CheckFailure("internal error: unsafe temporary database name")
+        tz_url = url_with_database(url, tz_db)
+        hints.append(tz_url)
+        psql.run(f'CREATE DATABASE "{tz_db}";', use_schema=False)
+        psql.run(
+            f'ALTER DATABASE "{tz_db}" SET timezone = \'America/New_York\';',
+            use_schema=False,
+        )
+        tz_psql = Psql(tz_url)
+        tz_psql.run(f'CREATE SCHEMA "{schema}";', use_schema=False)
+        tz_psql.schema = schema
+        for path in sorted(MIGRATIONS_DIR.glob("*.sql")):
+            tz_psql.run(path.read_text(encoding="utf-8"))
+        tz_digest = session_digest(token_tz)
+        tz_psql.run(f"""
+INSERT INTO workspace (id, name, plan) VALUES ('ws_tz', 'Timezone Workspace', 'hosted');
+INSERT INTO console_user (github_user_id, login) VALUES (9901, 'tzuser');
+INSERT INTO console_login_session (session_digest, github_user_id, expires_at) VALUES
+    ('{tz_digest}', 9901, now() + interval '1 day');
+INSERT INTO workspace_member (workspace_id, github_user_id, role) VALUES
+    ('ws_tz', 9901, 'owner');
+INSERT INTO release (id, version, channel, manifest_sha256, opencode_image, worker_version,
+    min_compatible_version, changelog, signature, published_at, created_at) VALUES
+    ('rel_tz_old', '2026.11.1', 'stable', '{"1" * 64}',
+     'ghcr.io/weft/opencode@sha256:tzold', '0.0.28', NULL,
+     'changelog-tz-old', 'signature-tz-old',
+     '2026-11-01 05:30:00+00', '2026-11-01 04:00:00+00'),
+    ('rel_tz_new', '2026.11.2', 'stable', '{"2" * 64}',
+     'ghcr.io/weft/opencode@sha256:tznew', '0.0.28', NULL,
+     'changelog-tz-new', 'signature-tz-new',
+     '2026-11-01 06:10:00+00', '2026-11-01 06:10:00+00');
+INSERT INTO server (id, workspace_id, name) VALUES ('srv_tz', 'ws_tz', 'worker-tz');
+INSERT INTO server_release (workspace_id, server_id, release_id, channel, delivery_mode,
+    status, current_version, previous_version, offered_at, staged_at, activated_at,
+    failed_at, error_class, created_at, updated_at) VALUES
+    ('ws_tz', 'srv_tz', 'rel_tz_old', 'stable', 'automatic', 'failed',
+     NULL, NULL, '2026-11-01 05:30:00+00', NULL, NULL, '2026-11-01 05:35:00+00',
+     'healthcheck_failed', '2026-11-01 05:30:00+00', '2026-11-01 05:35:00+00'),
+    ('ws_tz', 'srv_tz', 'rel_tz_new', 'stable', 'automatic', 'pending',
+     NULL, NULL, '2026-11-01 06:10:00+00', NULL, NULL, NULL, NULL,
+     '2026-11-01 06:10:00+00', '2026-11-01 06:10:00+00');
+""")
+        tz_zone = tz_psql.scalar("SHOW timezone;")
+        port_tz = free_port()
+        log_path_tz = tmp / "service_tz.log"
+        log_file_tz = log_path_tz.open("wb")
+        proc_tz = subprocess.Popen(
+            [str(binary)], cwd=str(ROOT),
+            env=service_env(tz_url, schema, port_tz),
+            stdout=subprocess.DEVNULL, stderr=log_file_tz,
+        )
+        log_file_tz.close()
+        browser_tz = Browser(port_tz)
+        wait_ready(browser_tz, proc_tz, log_path_tz, redact)
+        tz_status, tz_headers, tz_raw = browser_tz.raw(
+            "GET", "/api/workspaces/ws_tz/releases", token=token_tz,
+        )
+        try:
+            tz_body = json.loads(tz_raw.decode("utf-8")) if tz_raw else None
+        except Exception:  # noqa: BLE001
+            tz_body = None
+        expected_tz_releases = [
+            {
+                "id": "rel_tz_new",
+                "published_at": "2026-11-01T06:10:00.000000Z",
+                "created_at": "2026-11-01T06:10:00.000000Z",
+            },
+            {
+                "id": "rel_tz_old",
+                "published_at": "2026-11-01T05:30:00.000000Z",
+                "created_at": "2026-11-01T04:00:00.000000Z",
+            },
+        ]
+        expected_tz_rollouts = [
+            {
+                "release_id": "rel_tz_new",
+                "status": "pending",
+                "offered_at": "2026-11-01T06:10:00.000000Z",
+                "created_at": "2026-11-01T06:10:00.000000Z",
+                "updated_at": "2026-11-01T06:10:00.000000Z",
+            },
+            {
+                "release_id": "rel_tz_old",
+                "status": "failed",
+                "offered_at": "2026-11-01T05:30:00.000000Z",
+                "failed_at": "2026-11-01T05:35:00.000000Z",
+                "created_at": "2026-11-01T05:30:00.000000Z",
+                "updated_at": "2026-11-01T05:35:00.000000Z",
+            },
+        ]
+        record(
+            tz_zone == "America/New_York"
+            and tz_status == 200
+            and tz_headers.get("cache-control") == "no-store"
+            and tz_headers.get("x-content-type-options") == "nosniff"
+            and isinstance(tz_body, dict)
+            and [
+                (row["id"], row["published_at"], row["created_at"])
+                for row in tz_body.get("releases", [])
+            ] == [
+                (row["id"], row["published_at"], row["created_at"])
+                for row in expected_tz_releases
+            ]
+            and [
+                (row["release_id"], row["status"], row["offered_at"], row["created_at"],
+                 row["updated_at"], row["failed_at"])
+                for row in tz_body.get("server_releases", [])
+            ] == [
+                (row["release_id"], row["status"], row["offered_at"], row["created_at"],
+                 row["updated_at"], row.get("failed_at"))
+                for row in expected_tz_rollouts
+            ]
+            and b"changelog-tz" not in tz_raw and b"signature-tz" not in tz_raw
+            and b"rel_tz_new" in tz_raw
+            and assert_forbidden_keys(tz_body),
+            "releases API normalizes timestamps to UTC and orders repeated DST-hour rows correctly in America/New_York",
+        )
+        tz_page_status, tz_page_headers, tz_page_raw = browser_tz.raw(
+            "GET", "/w/ws_tz/releases", token=token_tz,
+        )
+        tz_page = tz_page_raw.decode("utf-8", errors="replace")
+        record(
+            tz_page_status == 200
+            and html_headers_ok(tz_page_headers)
+            and '<h1 class="page-heading">Updates</h1>' in tz_page
+            and "<code>2026.11.2</code>" in tz_page
+            and "<code>2026.11.1</code>" in tz_page
+            and "2026-11-01T06:10:00.000000Z" in tz_page
+            and "2026-11-01T05:30:00.000000Z" in tz_page
+            and "01:10:00-05" not in tz_page and "01:30:00-04" not in tz_page
+            and "changelog-tz" not in tz_page and "signature-tz" not in tz_page
+            and "changelog" not in tz_page.lower() and "signature" not in tz_page.lower(),
+            "releases page renders repeated DST-hour rows in normalized UTC under America/New_York",
+        )
+        proc_tz.terminate()
+        try:
+            proc_tz.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc_tz.kill()
+            proc_tz.wait(timeout=5)
+        proc_tz = None
+        psql.run(f'DROP DATABASE IF EXISTS "{tz_db}" WITH (FORCE);', use_schema=False)
+        tz_db = ""
+
         # Final DB marker and session-digest checks.
         marker_count = scalar(
             psql,
@@ -2716,6 +2880,21 @@ FROM generate_series(1, 201) AS g(i);
         print(f"FAIL: {message}")
         code = 1
     finally:
+        if proc_tz is not None and proc_tz.poll() is None:
+            proc_tz.terminate()
+            try:
+                proc_tz.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc_tz.kill()
+        if tz_db and psql is not None:
+            try:
+                psql.run(
+                    f'DROP DATABASE IF EXISTS "{tz_db}" WITH (FORCE);',
+                    use_schema=False, check=False, timeout=30,
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(f"FAIL cleanup temporary database: {redact_with(psql, hints, str(exc))}")
+                code = 1
         if proc is not None and proc.poll() is None:
             proc.terminate()
             try:

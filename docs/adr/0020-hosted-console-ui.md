@@ -81,7 +81,12 @@ decision uses the next free number, ADR-0020.
     Strict optional query keys are `channel` (`canary`|`stable`, filtering both lists) and `limit`
     (default 50, 1..200, bounding the release list); API rejects empty/unknown/duplicate/malformed
     values with `400`, while the page treats empty `channel`/`limit` filter fields as absent and
-    renders the release/rollout tables, filters, empty states and truncation notice.
+    renders the release/rollout tables, filters, empty states and truncation notice. All release
+    and rollout timestamps are emitted as fixed-width UTC ISO-8601 (`to_char(... AT TIME ZONE
+    'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`) so the response DTO string order check agrees with
+    SQL instant ordering under non-UTC session timezones (repeated DST-hour regression tested).
+    Release `opencode_image`/`worker_version` DTO validators are bounded and non-empty, stricter
+    than the current schema; future release writers must enforce the same bounds or add CHECKs.
   - `GET /billing`, `/billing/success`, `/billing/cancel`: fixed-copy landing pages with relative
     links. `/billing/success` and `/billing/cancel` never read, render or log `session_id`.
   - `GET /assets/console.css`, `/assets/console.js`: fixed trusted asset strings generated and
@@ -136,14 +141,14 @@ decision uses the next free number, ADR-0020.
   budgets/releases query and DTO validation), `src/console_read_store_verify.blood` (4 tests
   including budget/release SQL allowlist/scoping/order), `src/http_service_verify.blood`
   route/header/asset assertions (41 routes; hosted UI/budget/release ids 19-33 and 39-40) and the
-  extended `scripts/testing/postgres_console_read.py` (152 real-service checks: 82 read-API checks
+  extended `scripts/testing/postgres_console_read.py` (154 real-service checks: 83 read-API checks
   including budgets/releases auth/404/strict query/allowlist/exact-string/large-value/tenant/
-  project-filter/workspace-rollout checks plus 70 hosted-UI checks covering session/redirects,
+  project-filter/workspace-rollout checks plus 71 hosted-UI checks covering session/redirects,
   workspace list/create form, overview/projects/jobs/servers/usage/budgets/releases/billing
   auth/tenant/escaping/empty/missing-row checks, no-JS empty-filter pages rendering defaults while
   unknown/duplicate/unsupported empty filter keys stay fixed `400`, owner vs member billing
   buttons, `/billing/success` ignoring `session_id`, asset headers/CSP and billing error-mapping
-  order, releases metadata/rollout/truncation/filter/escaping checks, hostile metadata escaping
+  order, releases metadata/rollout/truncation/filter/escaping checks and repeated-DST-hour UTC ordering checks in a temporary `America/New_York` database, hostile metadata escaping
   (including U+061C/U+2028/U+2029 and the covered bidi/format controls), metadata-only logs and
   cleanup). No new `.Proved` model is claimed; these are contract/integration tests (`INV-META-1`,
   `INV-SEC-4`, `INV-UPD-1`/`INV-UPD-2` read-view inputs only). No new migration/index and no gate
