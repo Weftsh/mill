@@ -1,0 +1,461 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.console_read_store
+
+// Read-only, tenant-scoped, metadata-only Postgres queries for the hosted console read API
+// (TRD-03, TRD-08, TRD-11, TRD-12, ADR-0001, ADR-0009, PRD-7, PRD-29, PRD-38).
+//
+// Every SQL statement is a compile-time constant string with positional parameters ($1...).
+// Every query filters by `workspace_id = $1`; project-scoped reads also verify project
+// membership in that workspace and filter by `project_id`. Explicit allowlisted columns only:
+// no settings/credential/ref JSONB, repository installation metadata, server metadata JSONB,
+// prompts, transcripts, diffs, logs, session content or secret values are selected or returned.
+// Money and token totals are selected as bigint text (exact decimal strings, no floats).
+
+pub const SQL_PROJECT_EXISTS: str = "SELECT 1 FROM project WHERE workspace_id = $1 AND id = $2"
+pub const SQL_LIST_PROJECTS: str = "SELECT p.id, p.name, p.timezone, r.id, r.full_name, r.default_branch FROM project p LEFT JOIN project_repo pr ON pr.workspace_id = p.workspace_id AND pr.project_id = p.id LEFT JOIN repository r ON r.workspace_id = pr.workspace_id AND r.id = pr.repo_id WHERE p.workspace_id = $1 ORDER BY p.created_at ASC, p.id COLLATE \"C\" ASC, r.full_name COLLATE \"C\" ASC NULLS FIRST, r.id COLLATE \"C\" ASC NULLS FIRST"
+pub const SQL_LIST_JOBS_PAGE: str = "SELECT id, job_key, project_id, repo_id, kind, number::text, stage, state, head_sha, priority, hold, model, provider, error_class, failover_count::text, created_at::text, updated_at::text, queued_at::text, started_at::text, finished_at::text FROM job WHERE workspace_id = $1 AND ($2::text IS NULL OR project_id = $2) AND ($3::text IS NULL OR state = $3) ORDER BY updated_at DESC, created_at DESC, id COLLATE \"C\" ASC LIMIT $4::integer"
+pub const SQL_LIST_SERVERS: str = "SELECT id, name, status, channel, delivery_mode, worker_version, opencode_image, current_version, previous_version, total_slots::text, leased_slots::text, reserved_slots::text, last_heartbeat_at::text, created_at::text, updated_at::text FROM server WHERE workspace_id = $1 ORDER BY name COLLATE \"C\" ASC, id COLLATE \"C\" ASC"
+pub const SQL_USAGE_TOTALS: str = "SELECT COALESCE(SUM(input_tokens), 0)::text, COALESCE(SUM(cached_tokens), 0)::text, COALESCE(SUM(output_tokens), 0)::text, COALESCE(SUM(est_cost_micro_usd), 0)::text, COALESCE(BOOL_OR(estimated), false), COUNT(*)::text FROM job_usage WHERE workspace_id = $1 AND ($2::text IS NULL OR project_id = $2) AND ($3::date IS NULL OR (recorded_at AT TIME ZONE 'UTC')::date >= $3::date) AND ($4::date IS NULL OR (recorded_at AT TIME ZONE 'UTC')::date <= $4::date)"
+pub const SQL_USAGE_BREAKDOWN: str = "SELECT project_id, stage, model, SUM(input_tokens)::text, SUM(cached_tokens)::text, SUM(output_tokens)::text, SUM(est_cost_micro_usd)::text, BOOL_OR(estimated) FROM job_usage WHERE workspace_id = $1 AND ($2::text IS NULL OR project_id = $2) AND ($3::date IS NULL OR (recorded_at AT TIME ZONE 'UTC')::date >= $3::date) AND ($4::date IS NULL OR (recorded_at AT TIME ZONE 'UTC')::date <= $4::date) GROUP BY project_id, stage, model ORDER BY project_id COLLATE \"C\" ASC, stage COLLATE \"C\" ASC, model COLLATE \"C\" ASC LIMIT $5::integer"
+pub const SQL_OVERVIEW_PROJECT_COUNT: str = "SELECT COUNT(*)::text FROM project WHERE workspace_id = $1"
+pub const SQL_OVERVIEW_SERVERS: str = "SELECT COUNT(*)::text, COALESCE(SUM(total_slots), 0)::text, COALESCE(SUM(leased_slots), 0)::text, COALESCE(SUM(reserved_slots), 0)::text FROM server WHERE workspace_id = $1"
+pub const SQL_OVERVIEW_JOB_STATES: str = "SELECT state, COUNT(*)::text FROM job WHERE workspace_id = $1 GROUP BY state ORDER BY CASE state WHEN 'queued' THEN 0 WHEN 'leased' THEN 1 WHEN 'running' THEN 2 WHEN 'succeeded' THEN 3 WHEN 'failed' THEN 4 WHEN 'timed_out' THEN 5 WHEN 'cancelled' THEN 6 WHEN 'skipped' THEN 7 WHEN 'environment_failed' THEN 8 ELSE 9 END, state COLLATE \"C\" ASC"
+pub const SQL_OVERVIEW_USAGE_ALL_TIME: str = "SELECT COALESCE(SUM(input_tokens), 0)::text, COALESCE(SUM(cached_tokens), 0)::text, COALESCE(SUM(output_tokens), 0)::text, COALESCE(SUM(est_cost_micro_usd), 0)::text, COALESCE(BOOL_OR(estimated), false), COUNT(*)::text FROM job_usage WHERE workspace_id = $1"
+pub const SQL_OVERVIEW_USAGE_LAST_24H: str = "SELECT COALESCE(SUM(input_tokens), 0)::text, COALESCE(SUM(cached_tokens), 0)::text, COALESCE(SUM(output_tokens), 0)::text, COALESCE(SUM(est_cost_micro_usd), 0)::text, COALESCE(BOOL_OR(estimated), false), COUNT(*)::text FROM job_usage WHERE workspace_id = $1 AND recorded_at >= now() - interval '24 hours'"
+
+priv fn text_cell(cell: Option<Vec<u8>>) -> Option<str> {
+    match cell {
+        Option.Some { value: bytes } => mill.console_read.bytes_to_text(bytes.view_of()),
+        Option.None => Option.None,
+    }
+}
+
+priv fn text_or_empty(cell: Option<Vec<u8>>) -> str {
+    match text_cell(cell) {
+        Option.Some { value } => value,
+        Option.None => "",
+    }
+}
+
+priv fn bool_cell(cell: Option<Vec<u8>>) -> bool {
+    let text: str = text_or_empty(cell)
+    text == "t" || text == "true"
+}
+
+priv fn parse_u64_text(text: str) -> Option<u64> {
+    let digits: bool = text.len() > 0u64 && text.len() <= 20u64
+    if digits {
+        for i: u64 in 0u64..text.len() {
+            let b: u8 = text.byte(i)
+            if b < 48u8 || b > 57u8 { return Option.None }
+        }
+    } else {
+        return Option.None
+    }
+    let parsed: Option<u64> = try {
+        Option.Some { value: std.num.parse_u64(text)? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    parsed
+}
+
+priv fn u64_cell(cell: Option<Vec<u8>>, label: str) -> u64 fails { pg.Error } {
+    match parse_u64_text(text_or_empty(cell)) {
+        Option.Some { value } => value,
+        Option.None => fail pg.Error.Protocol(label.clone()),
+    }
+}
+
+priv fn opt_u64_cell(cell: Option<Vec<u8>>, label: str) -> Option<u64> fails { pg.Error } {
+    match text_cell(cell) {
+        Option.Some { value: text } => match parse_u64_text(text) {
+            Option.Some { value } => Option.Some { value: value },
+            Option.None => fail pg.Error.Protocol(label.clone()),
+        },
+        Option.None => Option.None,
+    }
+}
+
+priv fn opt_text_param(value: Option<str>) -> pg.Param {
+    match value {
+        Option.Some { value: text } => pg.Param.text(text),
+        Option.None => pg.Param.null(),
+    }
+}
+
+priv fn decode_totals(row: Vec<Option<Vec<u8>>>) -> mill.console_read.UsageTotals fails { pg.Error } {
+    if row.len() < 6u64 { fail pg.Error.Protocol("usage totals row is short") }
+    let input_tokens: str = text_or_empty(row[0u64].clone())
+    let cached_tokens: str = text_or_empty(row[1u64].clone())
+    let output_tokens: str = text_or_empty(row[2u64].clone())
+    let cost: str = text_or_empty(row[3u64].clone())
+    let estimated: bool = bool_cell(row[4u64].clone())
+    let records: u64 = u64_cell(row[5u64].clone(), "usage record count is invalid")?
+    if !mill.console_read.decimal_ok(input_tokens.clone())
+        || !mill.console_read.decimal_ok(cached_tokens.clone())
+        || !mill.console_read.decimal_ok(output_tokens.clone())
+        || !mill.console_read.decimal_ok(cost.clone()) {
+        fail pg.Error.Protocol("usage totals are not integer micro-USD/token digit strings")
+    }
+    mill.console_read.UsageTotals {
+        input_tokens: input_tokens,
+        cached_tokens: cached_tokens,
+        output_tokens: output_tokens,
+        cost_micro_usd: cost,
+        estimated: estimated,
+        records: records,
+    }
+}
+
+priv fn project_in_workspace(
+    mut conn: pg.Conn,
+    workspace_id: str,
+    project_id: str,
+) -> bool needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !mill.console_read.id_ok(workspace_id) || !mill.console_read.id_ok(project_id) {
+        return false
+    }
+    let res: pg.QueryResult = conn.query(SQL_PROJECT_EXISTS, [
+        pg.Param.text(workspace_id),
+        pg.Param.text(project_id),
+    ], 0u64, pg.PrepareMode.None)?
+    res.rows.len() > 0u64
+}
+
+/// Workspace projects with explicitly allowlisted repository metadata (id/full_name/default
+/// branch only). Settings and credential-reference JSONB columns are never selected.
+pub fn projects(mut conn: pg.Conn, workspace_id: str) -> Option<mill.console_read.ProjectsResponse> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !mill.console_read.id_ok(workspace_id) { return Option.None }
+    let res: pg.QueryResult = conn.query(SQL_LIST_PROJECTS, [
+        pg.Param.text(workspace_id.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    let projects: Vec<mill.console_read.ProjectView> = Vec.new()
+    let current_id: str = ""
+    let current_name: str = ""
+    let current_timezone: str = ""
+    let current_repos: Vec<mill.console_read.RepoView> = Vec.new()
+    for row in res.rows {
+        let id: str = text_or_empty(row[0u64].clone())
+        let name: str = text_or_empty(row[1u64].clone())
+        let timezone: str = text_or_empty(row[2u64].clone())
+        if !mill.console_read.id_ok(id.clone()) || !mill.console_read.text_ok(name.clone(), 200u64)
+            || !mill.console_read.text_ok(timezone.clone(), 64u64) {
+            fail pg.Error.Protocol("project metadata row is invalid")
+        }
+        if current_id.len() == 0u64 || id != current_id {
+            if current_id.len() > 0u64 {
+                let done_repos: Vec<mill.console_read.RepoView> = current_repos.clone()
+                current_repos = Vec.new()
+                projects.push(mill.console_read.ProjectView {
+                    id: current_id.clone(),
+                    name: current_name.clone(),
+                    timezone: current_timezone.clone(),
+                    repos: done_repos,
+                })
+            }
+            current_id = id.clone()
+            current_name = name.clone()
+            current_timezone = timezone.clone()
+        }
+        match text_cell(row[3u64].clone()) {
+            Option.Some { value: repo_id } => {
+                let .Some { value: full_name } = text_cell(row[4u64].clone()) else {
+                    fail pg.Error.Protocol("repository full_name is missing")
+                }
+                let .Some { value: default_branch } = text_cell(row[5u64].clone()) else {
+                    fail pg.Error.Protocol("repository default_branch is missing")
+                }
+                if !mill.console_read.id_ok(repo_id.clone())
+                    || !mill.console_read.repo_full_name_ok(full_name.clone())
+                    || !mill.console_read.text_ok(default_branch.clone(), 200u64) {
+                    fail pg.Error.Protocol("repository metadata row is invalid")
+                }
+                current_repos.push(mill.console_read.RepoView {
+                    id: repo_id,
+                    full_name: full_name,
+                    default_branch: default_branch,
+                })
+            }
+            Option.None => (),
+        }
+    }
+    if current_id.len() > 0u64 {
+        let done_repos: Vec<mill.console_read.RepoView> = current_repos.clone()
+        projects.push(mill.console_read.ProjectView {
+            id: current_id,
+            name: current_name,
+            timezone: current_timezone,
+            repos: done_repos,
+        })
+    }
+    let response: mill.console_read.ProjectsResponse = mill.console_read.ProjectsResponse {
+        workspace_id: workspace_id.clone(),
+        projects: projects,
+    }
+    if !mill.console_read.projects_response_ok(response) {
+        fail pg.Error.Protocol("projects response failed DTO validation")
+    }
+    Option.Some { value: response }
+}
+
+/// Workspace-scoped metadata-only job list with optional project/state filters and a strict
+/// limit (1..=200). Returns None when a supplied project_id does not belong to the workspace
+/// so callers fail closed (404) without revealing cross-tenant existence.
+pub fn list_jobs(
+    mut conn: pg.Conn,
+    workspace_id: str,
+    project_id: Option<str>,
+    state: Option<str>,
+    limit: u64,
+) -> Option<mill.console_read.JobsResponse> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !mill.console_read.id_ok(workspace_id)
+        || limit < mill.console_read.MIN_JOBS_LIMIT
+        || limit > mill.console_read.MAX_JOBS_LIMIT {
+        return Option.None
+    }
+    match state.clone() {
+        Option.Some { value: value } => if !mill.console_read.job_state_ok(value) { return Option.None },
+        Option.None => (),
+    }
+    match project_id.clone() {
+        Option.Some { value: value } => {
+            if !project_in_workspace(mut conn, workspace_id.clone(), value)? {
+                return Option.None
+            }
+        }
+        Option.None => (),
+    }
+    let res: pg.QueryResult = conn.query(SQL_LIST_JOBS_PAGE, [
+        pg.Param.text(workspace_id.clone()),
+        opt_text_param(project_id.clone()),
+        opt_text_param(state.clone()),
+        pg.Param.text("${limit}"),
+    ], 0u64, pg.PrepareMode.None)?
+    let jobs: Vec<mill.console_read.JobView> = Vec.new()
+    for row in res.rows {
+        let number: Option<u64> = opt_u64_cell(row[5u64].clone(), "job number is invalid")?
+        let failovers: u64 = u64_cell(row[14u64].clone(), "job failover_count is invalid")?
+        jobs.push(mill.console_read.JobView {
+            id: text_or_empty(row[0u64].clone()),
+            job_key: text_or_empty(row[1u64].clone()),
+            project_id: text_or_empty(row[2u64].clone()),
+            repo_id: text_or_empty(row[3u64].clone()),
+            kind: text_or_empty(row[4u64].clone()),
+            number: number,
+            stage: text_or_empty(row[6u64].clone()),
+            state: text_or_empty(row[7u64].clone()),
+            head_sha: text_cell(row[8u64].clone()),
+            priority: text_or_empty(row[9u64].clone()),
+            hold: bool_cell(row[10u64].clone()),
+            model: text_cell(row[11u64].clone()),
+            provider: text_cell(row[12u64].clone()),
+            error_class: text_cell(row[13u64].clone()),
+            failover_count: failovers,
+            created_at: text_or_empty(row[15u64].clone()),
+            updated_at: text_or_empty(row[16u64].clone()),
+            queued_at: text_or_empty(row[17u64].clone()),
+            started_at: text_cell(row[18u64].clone()),
+            finished_at: text_cell(row[19u64].clone()),
+        })
+    }
+    let response: mill.console_read.JobsResponse = mill.console_read.JobsResponse {
+        workspace_id: workspace_id.clone(),
+        project_id: project_id.clone(),
+        state: state.clone(),
+        limit: limit,
+        jobs: jobs,
+    }
+    if !mill.console_read.jobs_response_ok(response) {
+        fail pg.Error.Protocol("jobs response failed DTO validation")
+    }
+    Option.Some { value: response }
+}
+
+/// Workspace server metadata without arbitrary `metadata` JSONB or token/secret reference
+/// columns. Free slots are computed metadata via the slot core.
+pub fn servers(mut conn: pg.Conn, workspace_id: str) -> Option<mill.console_read.ServersResponse> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !mill.console_read.id_ok(workspace_id) { return Option.None }
+    let res: pg.QueryResult = conn.query(SQL_LIST_SERVERS, [
+        pg.Param.text(workspace_id.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    let servers: Vec<mill.console_read.ServerView> = Vec.new()
+    for row in res.rows {
+        let total_slots: u64 = u64_cell(row[9u64].clone(), "server total_slots is invalid")?
+        let leased_slots: u64 = u64_cell(row[10u64].clone(), "server leased_slots is invalid")?
+        let reserved_slots: u64 = u64_cell(row[11u64].clone(), "server reserved_slots is invalid")?
+        servers.push(mill.console_read.ServerView {
+            id: text_or_empty(row[0u64].clone()),
+            name: text_or_empty(row[1u64].clone()),
+            status: text_or_empty(row[2u64].clone()),
+            channel: text_or_empty(row[3u64].clone()),
+            delivery_mode: text_or_empty(row[4u64].clone()),
+            worker_version: text_cell(row[5u64].clone()),
+            opencode_image: text_cell(row[6u64].clone()),
+            current_version: text_cell(row[7u64].clone()),
+            previous_version: text_cell(row[8u64].clone()),
+            total_slots: total_slots,
+            leased_slots: leased_slots,
+            reserved_slots: reserved_slots,
+            free_slots: mill.slots.free_slots(total_slots, leased_slots),
+            last_heartbeat_at: text_cell(row[12u64].clone()),
+            created_at: text_or_empty(row[13u64].clone()),
+            updated_at: text_or_empty(row[14u64].clone()),
+        })
+    }
+    let response: mill.console_read.ServersResponse = mill.console_read.ServersResponse {
+        workspace_id: workspace_id.clone(),
+        servers: servers,
+    }
+    if !mill.console_read.servers_response_ok(response) {
+        fail pg.Error.Protocol("servers response failed DTO validation")
+    }
+    Option.Some { value: response }
+}
+
+/// Aggregated usage metadata from `job_usage` only (no prompts/content; ledger/budget writes not
+/// needed). Money and token totals stay exact bigint decimal strings. Breakdown is bounded to
+/// `MAX_USAGE_BREAKDOWN` rows with a truncation flag. Returns None when a supplied project_id is
+/// not in the workspace.
+pub fn usage(
+    mut conn: pg.Conn,
+    workspace_id: str,
+    project_id: Option<str>,
+    from: Option<str>,
+    to: Option<str>,
+) -> Option<mill.console_read.UsageResponse> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !mill.console_read.id_ok(workspace_id) { return Option.None }
+    match project_id.clone() {
+        Option.Some { value: value } => {
+            if !mill.console_read.id_ok(value.clone()) { return Option.None }
+            if !project_in_workspace(mut conn, workspace_id.clone(), value)? { return Option.None }
+        }
+        Option.None => (),
+    }
+    match from.clone() {
+        Option.Some { value: value } => if !mill.console_read.date_ok(value) { return Option.None },
+        Option.None => (),
+    }
+    match to.clone() {
+        Option.Some { value: value } => if !mill.console_read.date_ok(value) { return Option.None },
+        Option.None => (),
+    }
+    match (from.clone(), to.clone()) {
+        (Option.Some { value: start }, Option.Some { value: end }) => {
+            if start > end { return Option.None }
+        }
+        _ => (),
+    }
+    let totals_res: pg.QueryResult = conn.query(SQL_USAGE_TOTALS, [
+        pg.Param.text(workspace_id.clone()),
+        opt_text_param(project_id.clone()),
+        opt_text_param(from.clone()),
+        opt_text_param(to.clone()),
+    ], 0u64, pg.PrepareMode.None)?
+    if totals_res.rows.len() == 0u64 { fail pg.Error.Protocol("usage totals returned no row") }
+    let totals: mill.console_read.UsageTotals = decode_totals(totals_res.rows[0u64].clone())?
+    let limit: u64 = mill.console_read.MAX_USAGE_BREAKDOWN + 1u64
+    let bk_res: pg.QueryResult = conn.query(SQL_USAGE_BREAKDOWN, [
+        pg.Param.text(workspace_id.clone()),
+        opt_text_param(project_id.clone()),
+        opt_text_param(from.clone()),
+        opt_text_param(to.clone()),
+        pg.Param.text("${limit}"),
+    ], 0u64, pg.PrepareMode.None)?
+    let breakdown: Vec<mill.console_read.UsageBreakdown> = Vec.new()
+    let truncated: bool = false
+    for i: u64 in 0u64..bk_res.rows.len() {
+        if i >= mill.console_read.MAX_USAGE_BREAKDOWN {
+            truncated = true
+        } else {
+            let row = bk_res.rows[i]
+            breakdown.push(mill.console_read.UsageBreakdown {
+                project_id: text_or_empty(row[0u64].clone()),
+                stage: text_or_empty(row[1u64].clone()),
+                model: text_or_empty(row[2u64].clone()),
+                input_tokens: text_or_empty(row[3u64].clone()),
+                cached_tokens: text_or_empty(row[4u64].clone()),
+                output_tokens: text_or_empty(row[5u64].clone()),
+                cost_micro_usd: text_or_empty(row[6u64].clone()),
+                estimated: bool_cell(row[7u64].clone()),
+            })
+        }
+    }
+    let response: mill.console_read.UsageResponse = mill.console_read.UsageResponse {
+        workspace_id: workspace_id.clone(),
+        project_id: project_id.clone(),
+        from: from.clone(),
+        to: to.clone(),
+        totals: totals,
+        breakdown: breakdown,
+        breakdown_limit: mill.console_read.MAX_USAGE_BREAKDOWN,
+        breakdown_truncated: truncated,
+    }
+    if !mill.console_read.usage_response_ok(response) {
+        fail pg.Error.Protocol("usage response failed DTO validation")
+    }
+    Option.Some { value: response }
+}
+
+/// Compact workspace overview from workspace-scoped counts and aggregates only: projects,
+/// servers/slots, jobs by state and all-time plus rolling 24-hour usage totals.
+pub fn overview(mut conn: pg.Conn, workspace_id: str) -> Option<mill.console_read.OverviewResponse> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !mill.console_read.id_ok(workspace_id) { return Option.None }
+    let ws: [pg.Param] = [pg.Param.text(workspace_id.clone())]
+    let projects_res: pg.QueryResult = conn.query(SQL_OVERVIEW_PROJECT_COUNT, ws, 0u64, pg.PrepareMode.None)?
+    if projects_res.rows.len() == 0u64 { fail pg.Error.Protocol("project count returned no row") }
+    let projects: u64 = u64_cell(projects_res.rows[0u64][0u64].clone(), "project count is invalid")?
+    let servers_res: pg.QueryResult = conn.query(SQL_OVERVIEW_SERVERS, [pg.Param.text(workspace_id.clone())], 0u64, pg.PrepareMode.None)?
+    if servers_res.rows.len() == 0u64 { fail pg.Error.Protocol("server aggregate returned no row") }
+    let srow = servers_res.rows[0u64]
+    let servers: mill.console_read.OverviewServers = mill.console_read.OverviewServers {
+        total: u64_cell(srow[0u64].clone(), "server count is invalid")?,
+        total_slots: u64_cell(srow[1u64].clone(), "server total_slots sum is invalid")?,
+        leased_slots: u64_cell(srow[2u64].clone(), "server leased_slots sum is invalid")?,
+        reserved_slots: u64_cell(srow[3u64].clone(), "server reserved_slots sum is invalid")?,
+    }
+    let states_res: pg.QueryResult = conn.query(SQL_OVERVIEW_JOB_STATES, [pg.Param.text(workspace_id.clone())], 0u64, pg.PrepareMode.None)?
+    let jobs_by_state: Vec<mill.console_read.StateCount> = Vec.new()
+    let jobs_total: u64 = 0u64
+    for row in states_res.rows {
+        let state: str = text_or_empty(row[0u64].clone())
+        if !mill.console_read.job_state_ok(state.clone()) {
+            fail pg.Error.Protocol("job state aggregate is invalid")
+        }
+        let count: u64 = u64_cell(row[1u64].clone(), "job state count is invalid")?
+        jobs_total += count
+        jobs_by_state.push(mill.console_read.StateCount { state: state, count: count })
+    }
+    let all_res: pg.QueryResult = conn.query(SQL_OVERVIEW_USAGE_ALL_TIME, [pg.Param.text(workspace_id.clone())], 0u64, pg.PrepareMode.None)?
+    if all_res.rows.len() == 0u64 { fail pg.Error.Protocol("usage aggregate returned no row") }
+    let all_time: mill.console_read.UsageTotals = decode_totals(all_res.rows[0u64].clone())?
+    let day_res: pg.QueryResult = conn.query(SQL_OVERVIEW_USAGE_LAST_24H, [pg.Param.text(workspace_id.clone())], 0u64, pg.PrepareMode.None)?
+    if day_res.rows.len() == 0u64 { fail pg.Error.Protocol("24h usage aggregate returned no row") }
+    let last_24h: mill.console_read.UsageTotals = decode_totals(day_res.rows[0u64].clone())?
+    let response: mill.console_read.OverviewResponse = mill.console_read.OverviewResponse {
+        workspace_id: workspace_id.clone(),
+        projects: projects,
+        servers: servers,
+        jobs_total: jobs_total,
+        jobs_by_state: jobs_by_state,
+        usage_all_time: all_time,
+        usage_last_24h: last_24h,
+    }
+    if !mill.console_read.overview_response_ok(response) {
+        fail pg.Error.Protocol("overview response failed DTO validation")
+    }
+    Option.Some { value: response }
+}

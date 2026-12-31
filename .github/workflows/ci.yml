@@ -85,4 +85,5 @@ jobs:
           python3 scripts/testing/postgres_auth.py
           python3 scripts/testing/postgres_checkout.py
           python3 scripts/testing/postgres_billing_portal.py
+          python3 scripts/testing/postgres_console_read.py
           python3 scripts/testing/postgres_worker.py

@@ -35,7 +35,7 @@ Run the local gates (Blood check/lint/test/build smoke plus rule and tooling che
 ./scripts/gates.sh
 ```
 
-CI runs the `blood`, `rules` and `postgres` jobs on every pull request and push to `main`; the repository ruleset `main-protection` requires all three checks and `scripts/agents/merge_pr.py` requires them too. The `postgres` job uses an ephemeral `postgres:16` service container with CI-only trust auth (no production secrets) and runs all nine integration suites against it:
+CI runs the `blood`, `rules` and `postgres` jobs on every pull request and push to `main`; the repository ruleset `main-protection` requires all three checks and `scripts/agents/merge_pr.py` requires them too. The `postgres` job uses an ephemeral `postgres:16` service container with CI-only trust auth (no production secrets) and runs all ten integration suites against it:
 
 ```sh
 WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_schema.py
@@ -46,6 +46,7 @@ WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_s
 WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_auth.py
 WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_checkout.py
 WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_billing_portal.py
+WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_console_read.py
 WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_worker.py
 ```
 
@@ -74,6 +75,12 @@ Hosted Stripe Checkout Session creation adds the authenticated owner-only `POST 
 
 Read-only billing status and Stripe Billing Portal sessions add member-readable `GET /api/workspaces/{workspace_id}/billing` (`{workspace_id, plan, billing_plan, status, server_quantity, current_period_end, cancel_at_period_end, has_subscription}` metadata only) and owner-only `POST /api/workspaces/{workspace_id}/billing/portal` (`{"url"}` metadata only) using the shared checkout Stripe config and auth CSRF policy (`src/billing_portal.blood`, `src/billing_portal_store.blood`); see [`docs/adr/0017-stripe-billing-portal-and-status.md`](docs/adr/0017-stripe-billing-portal-and-status.md). Missing customer/billing rows fail closed `409 {"error":"no_customer"}`; missing/invalid config fails `503 {"error":"billing_config"}`; upstream/malformed Stripe responses fail `502 {"error":"portal_failed"}` without leaking secrets or customer ids. Rate limiting, hosted plan server-limit enforcement and Stripe portal dashboard configuration remain pending.
 
+The hosted console metadata read API adds session-authenticated, workspace-member-scoped, metadata-only `GET` routes (`/api/workspaces/{id}/projects`, `/jobs` with optional `project_id`/`state`/`limit`, `/servers`, `/usage` with optional `project_id`/`from`/`to`, `/overview`). Non-members/unknown workspaces return non-enumerating `404`, invalid/expired/revoked sessions `401`, strict query errors `400`; every response carries `Cache-Control: no-store`/`X-Content-Type-Options: nosniff` and only allowlisted metadata fields (no source content, JSONB metadata/settings, credential refs or secrets). Text ordering uses `COLLATE "C"` matching byte-order response validation, and validators count bounded UTF-8 scalars against PostgreSQL character bounds. Local integration test:
+
+```sh
+WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_console_read.py
+```
+
 The worker runtime v1 slice adds a separate loopback WebSocket gateway `mill.worker_gateway.main` (`src/worker_gateway.blood`) and an outbound client shim `mill.worker_shim.main` (`src/worker_shim.blood`) with schema `0006_worker_runtime.sql` and pure protocol/session helpers in `src/worker.blood`; see [`docs/adr/0018-worker-runtime-websocket-protocol.md`](docs/adr/0018-worker-runtime-websocket-protocol.md). Local gateway env: `WEFT_DATABASE_URL` (loopback only), optional `WEFT_DATABASE_SCHEMA`, `WEFT_WORKER_WS_PORT` (default `8788`), `WEFT_WORKER_MAX_CONNS`, `WEFT_WORKER_AUTH_SECRET` (>=32 bytes; missing fails closed). Worker credential digests are HMAC-SHA256 via audited `crypto.awslc`; raw credentials, headers, frame bodies and transcripts are never stored or logged. Shim config uses `WEFT_WORKER_URL` (production `wss://`, loopback `ws://` only with `WEFT_DEV_LOCAL=1`), `WEFT_WORKER_SERVER_ID`, `WEFT_WORKER_CREDENTIAL` or `WEFT_WORKER_CREDENTIAL_FILE`, `WEFT_WORKER_ID`, `WEFT_WORKER_VERSION`, `WEFT_WORKER_OPENCODE_IMAGE`, and explicit `WEFT_WORKER_RUNTIME_SUPPORTED` (default false so unsupported hosts lease nothing). Local integration test:
 
 ```sh
@@ -82,7 +89,7 @@ WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_w
 
 The real sandbox/OpenCode adapter, credential broker, secret refs, environment profile runner, budget reservation payload, durable worker state/reconnect reconciliation, enrollment API and owner pause/remove flow remain pending.
 
-See [`docs/trd/03-control-plane.md`](docs/trd/03-control-plane.md) for the security boundary, routes, status mapping and pending production hardening. Protected gate files changed by the auth, checkout and billing portal slices (`.github/workflows/ci.yml`, `scripts/ci/check_rules.py`, `scripts/ci/test_check_rules.py`) require human owner approval on the current head (`ADR-0008`/`INV-GATE-1`/`R-14`); the merge guard does not enforce that approval itself.
+See [`docs/trd/03-control-plane.md`](docs/trd/03-control-plane.md) for the security boundary, routes, status mapping and pending production hardening. Protected gate files changed by the auth, checkout, billing portal and console read slices (`.github/workflows/ci.yml`, `scripts/ci/check_rules.py`, `scripts/ci/test_check_rules.py`) require human owner approval on the current head (`ADR-0008`/`INV-GATE-1`/`R-14`); the merge guard does not enforce that approval itself.
 
 ## Local budget/usage persistence test
 
