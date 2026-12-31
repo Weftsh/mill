@@ -232,12 +232,15 @@ impl mill.env_runner.Runtime for SpyRuntime {
 
 /// Builds the explicit (possibly empty) environment plan carried by one granted work item.
 /// Profile script content is not stored in this slice; the plan validates the explicit empty
-/// profile, trust/source metadata, and the union of project/token/profile secret names as the
-/// job injection plan (names only, never values).
+/// profile, trust/source metadata, both wire secret-ref lists, and uses only the filtered
+/// explicit `environment_secret_refs` as the profile injection plan (names only, never
+/// values). Any ref also present in the project model/review/QA token list is dropped
+/// fail-closed.
 pub fn work_item_env_plan(item: WorkItem) -> Result<mill.env_runner.EnvPlan, mill.env_runner.PlanError> {
     // Each granted list is validated/sorted/deduped by protocol v3 and capped at 64 names of
-    // up to 256 bytes; the combined injection plan is their union (cap 128) and is validated
-    // with the same canonical secret-ref grammar here.
+    // up to 256 bytes. Both lists are validated with the canonical secret-ref grammar here;
+    // only explicit environment refs not present in the model/token list enter the profile
+    // injection plan (normalized/sorted, cap 128).
     if item.secret_refs.len() > mill.worker_job.MAX_SECRET_REFS
         || item.environment_secret_refs.len() > mill.worker_job.MAX_SECRET_REFS {
         return Result.Err { error: mill.env_runner.PlanError.InvalidSecretName }

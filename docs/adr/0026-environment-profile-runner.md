@@ -122,10 +122,13 @@ boundaries until the real rootless sandbox/OpenCode adapter and credential broke
   contain no secret refs/values. The shim profile is explicit and empty because profile
   script content is not stored in this slice; real worker checkout/default-branch fetch and
   secret value resolution remain pending.
-- **Tests/evidence:** offline Blood 408 tests (new `env_runner_verify` 19 tests,
-  `worker_shim_verify` 10 tests, `worker_job_verify` 5, `worker_verify` 6; existing counts
-  updated), `postgres_schema.py` 26 checks (33 tables, 382 required columns, 401 scanned
-  columns; legacy 0008->0009 upgrade/backfill normalization, environment metadata
+- **Tests/evidence:** offline Blood 408 tests (new `env_runner_verify` 19 tests —
+  including arbitrary-overlap + UTF-8-boundary-safe truncation scrub regressions —
+  `worker_shim_verify` 10 tests — including model/review/QA token refs filtered out of
+  `environment_secret_refs` in the profile injection plan while safe env refs remain —
+  `worker_job_verify` 5, `worker_verify` 6; existing counts updated), `postgres_schema.py`
+  26 checks (33 tables, 382 required columns, 401 scanned columns; populated legacy
+  0008->0009 upgrade/backfill normalization, environment metadata
   coherence/trust/approval/`pr_from_fork`, secret-ref grammar, composite FK/cascade), and
   `postgres_worker.py` 157 checks (133 v2-era updated to v3 + 24 new: default-branch
   source/trust/approval/ordered sorted env refs including a 256-byte ref, approved PR-head
@@ -137,8 +140,8 @@ boundaries until the real rootless sandbox/OpenCode adapter and credential broke
   slot/reservation/no-start/no-model/idempotency, live shim ordering + env prepare/timeout/
   cancel failure cleanup and success cleanup once, live TCP-drop resume rebuild ordering
   (disconnect cleanup -> workspace prepare -> env prepare/healthcheck -> runtime start, no
-  lease_start) plus failure-on-rebuild environment_failed cleanup, partial-overlap scrub
-  regression, legacy 0008->0009 upgrade, metadata-only schema contract).
+  lease_start) plus failure-on-rebuild environment_failed cleanup, metadata-only env log/DB
+  scans).
 
 ## Consequence / limitations
 

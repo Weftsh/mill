@@ -35,7 +35,7 @@ decision uses the next free number, ADR-0020.
   U+061C, U+180E, covered bidi/format scalars (U+200B–U+200F, U+202A–U+202E, U+2060–U+206F, U+FEFF, U+FFF9–U+FFFB, U+E0000–U+E007F; not every Unicode `Cf` scalar) and invalid UTF-8
   tails with an ellipsis bound) and then HTML escaping in strict data/attribute contexts. No inline scripts, handlers or styles are emitted;
   assets are served from `/assets/console.css` and `/assets/console.js`.
-- **Routes and authorization.** `src/http_service.blood` adds `GET /w/{id}/budgets`, `GET /api/workspaces/{id}/budgets`, `GET /w/{id}/releases`, `GET /api/workspaces/{id}/releases` and the other hosted UI routes (41 total on this branch; budgets API/page use ids 32-33 and releases API/page use ids 39-40 to keep existing ids stable):
+- **Routes and authorization.** `src/http_service.blood` adds `GET /w/{id}/budgets`, `GET /api/workspaces/{id}/budgets`, `GET /w/{id}/releases`, `GET /api/workspaces/{id}/releases` and the other hosted UI routes (42 total on this branch including server registration id 41; budgets API/page use ids 32-33 and releases API/page use ids 39-40 to keep existing ids stable):
   - `GET /`: signed-out GitHub sign-in page with a plain `<a href="/auth/github/login">Sign in with
     GitHub</a>` (no consumer Claude/ChatGPT OAuth); a live session redirects `303` to `/workspaces`.
   - `GET /workspaces`: sign-in required (`401` HTML page), lists only member workspaces
