@@ -12,27 +12,20 @@ namespace mill.console_read_store
 // Money and token totals are selected as bigint text (exact decimal strings, no floats).
 
 pub const SQL_PROJECT_EXISTS: str = "SELECT 1 FROM project WHERE workspace_id = $1 AND id = $2"
-pub const SQL_LIST_PROJECTS: str = "SELECT p.id, p.name, p.timezone, r.id, r.full_name, r.default_branch FROM project p LEFT JOIN project_repo pr ON pr.workspace_id = p.workspace_id AND pr.project_id = p.id LEFT JOIN repository r ON r.workspace_id = pr.workspace_id AND r.id = pr.repo_id WHERE p.workspace_id = $1 ORDER BY p.created_at ASC, p.id ASC, r.full_name ASC NULLS FIRST, r.id ASC NULLS FIRST"
-pub const SQL_LIST_JOBS_PAGE: str = "SELECT id, job_key, project_id, repo_id, kind, number::text, stage, state, head_sha, priority, hold, model, provider, error_class, failover_count::text, created_at::text, updated_at::text, queued_at::text, started_at::text, finished_at::text FROM job WHERE workspace_id = $1 AND ($2::text IS NULL OR project_id = $2) AND ($3::text IS NULL OR state = $3) ORDER BY updated_at DESC, created_at DESC, id ASC LIMIT $4::integer"
-pub const SQL_LIST_SERVERS: str = "SELECT id, name, status, channel, delivery_mode, worker_version, opencode_image, current_version, previous_version, total_slots::text, leased_slots::text, reserved_slots::text, last_heartbeat_at::text, created_at::text, updated_at::text FROM server WHERE workspace_id = $1 ORDER BY name ASC, id ASC"
+pub const SQL_LIST_PROJECTS: str = "SELECT p.id, p.name, p.timezone, r.id, r.full_name, r.default_branch FROM project p LEFT JOIN project_repo pr ON pr.workspace_id = p.workspace_id AND pr.project_id = p.id LEFT JOIN repository r ON r.workspace_id = pr.workspace_id AND r.id = pr.repo_id WHERE p.workspace_id = $1 ORDER BY p.created_at ASC, p.id COLLATE \"C\" ASC, r.full_name COLLATE \"C\" ASC NULLS FIRST, r.id COLLATE \"C\" ASC NULLS FIRST"
+pub const SQL_LIST_JOBS_PAGE: str = "SELECT id, job_key, project_id, repo_id, kind, number::text, stage, state, head_sha, priority, hold, model, provider, error_class, failover_count::text, created_at::text, updated_at::text, queued_at::text, started_at::text, finished_at::text FROM job WHERE workspace_id = $1 AND ($2::text IS NULL OR project_id = $2) AND ($3::text IS NULL OR state = $3) ORDER BY updated_at DESC, created_at DESC, id COLLATE \"C\" ASC LIMIT $4::integer"
+pub const SQL_LIST_SERVERS: str = "SELECT id, name, status, channel, delivery_mode, worker_version, opencode_image, current_version, previous_version, total_slots::text, leased_slots::text, reserved_slots::text, last_heartbeat_at::text, created_at::text, updated_at::text FROM server WHERE workspace_id = $1 ORDER BY name COLLATE \"C\" ASC, id COLLATE \"C\" ASC"
 pub const SQL_USAGE_TOTALS: str = "SELECT COALESCE(SUM(input_tokens), 0)::text, COALESCE(SUM(cached_tokens), 0)::text, COALESCE(SUM(output_tokens), 0)::text, COALESCE(SUM(est_cost_micro_usd), 0)::text, COALESCE(BOOL_OR(estimated), false), COUNT(*)::text FROM job_usage WHERE workspace_id = $1 AND ($2::text IS NULL OR project_id = $2) AND ($3::date IS NULL OR (recorded_at AT TIME ZONE 'UTC')::date >= $3::date) AND ($4::date IS NULL OR (recorded_at AT TIME ZONE 'UTC')::date <= $4::date)"
-pub const SQL_USAGE_BREAKDOWN: str = "SELECT project_id, stage, model, SUM(input_tokens)::text, SUM(cached_tokens)::text, SUM(output_tokens)::text, SUM(est_cost_micro_usd)::text, BOOL_OR(estimated) FROM job_usage WHERE workspace_id = $1 AND ($2::text IS NULL OR project_id = $2) AND ($3::date IS NULL OR (recorded_at AT TIME ZONE 'UTC')::date >= $3::date) AND ($4::date IS NULL OR (recorded_at AT TIME ZONE 'UTC')::date <= $4::date) GROUP BY project_id, stage, model ORDER BY project_id ASC, stage ASC, model ASC LIMIT $5::integer"
+pub const SQL_USAGE_BREAKDOWN: str = "SELECT project_id, stage, model, SUM(input_tokens)::text, SUM(cached_tokens)::text, SUM(output_tokens)::text, SUM(est_cost_micro_usd)::text, BOOL_OR(estimated) FROM job_usage WHERE workspace_id = $1 AND ($2::text IS NULL OR project_id = $2) AND ($3::date IS NULL OR (recorded_at AT TIME ZONE 'UTC')::date >= $3::date) AND ($4::date IS NULL OR (recorded_at AT TIME ZONE 'UTC')::date <= $4::date) GROUP BY project_id, stage, model ORDER BY project_id COLLATE \"C\" ASC, stage COLLATE \"C\" ASC, model COLLATE \"C\" ASC LIMIT $5::integer"
 pub const SQL_OVERVIEW_PROJECT_COUNT: str = "SELECT COUNT(*)::text FROM project WHERE workspace_id = $1"
 pub const SQL_OVERVIEW_SERVERS: str = "SELECT COUNT(*)::text, COALESCE(SUM(total_slots), 0)::text, COALESCE(SUM(leased_slots), 0)::text, COALESCE(SUM(reserved_slots), 0)::text FROM server WHERE workspace_id = $1"
-pub const SQL_OVERVIEW_JOB_STATES: str = "SELECT state, COUNT(*)::text FROM job WHERE workspace_id = $1 GROUP BY state ORDER BY CASE state WHEN 'queued' THEN 0 WHEN 'leased' THEN 1 WHEN 'running' THEN 2 WHEN 'succeeded' THEN 3 WHEN 'failed' THEN 4 WHEN 'timed_out' THEN 5 WHEN 'cancelled' THEN 6 WHEN 'skipped' THEN 7 WHEN 'environment_failed' THEN 8 ELSE 9 END, state"
+pub const SQL_OVERVIEW_JOB_STATES: str = "SELECT state, COUNT(*)::text FROM job WHERE workspace_id = $1 GROUP BY state ORDER BY CASE state WHEN 'queued' THEN 0 WHEN 'leased' THEN 1 WHEN 'running' THEN 2 WHEN 'succeeded' THEN 3 WHEN 'failed' THEN 4 WHEN 'timed_out' THEN 5 WHEN 'cancelled' THEN 6 WHEN 'skipped' THEN 7 WHEN 'environment_failed' THEN 8 ELSE 9 END, state COLLATE \"C\" ASC"
 pub const SQL_OVERVIEW_USAGE_ALL_TIME: str = "SELECT COALESCE(SUM(input_tokens), 0)::text, COALESCE(SUM(cached_tokens), 0)::text, COALESCE(SUM(output_tokens), 0)::text, COALESCE(SUM(est_cost_micro_usd), 0)::text, COALESCE(BOOL_OR(estimated), false), COUNT(*)::text FROM job_usage WHERE workspace_id = $1"
 pub const SQL_OVERVIEW_USAGE_LAST_24H: str = "SELECT COALESCE(SUM(input_tokens), 0)::text, COALESCE(SUM(cached_tokens), 0)::text, COALESCE(SUM(output_tokens), 0)::text, COALESCE(SUM(est_cost_micro_usd), 0)::text, COALESCE(BOOL_OR(estimated), false), COUNT(*)::text FROM job_usage WHERE workspace_id = $1 AND recorded_at >= now() - interval '24 hours'"
 
 priv fn text_cell(cell: Option<Vec<u8>>) -> Option<str> {
     match cell {
-        Option.Some { value: bytes } => {
-            let parsed: Option<str> = try {
-                Option.Some { value: std.bytes.to_str(bytes.view_of())? }
-            } catch {
-                std.Malformed { .. } => Option.None,
-            }
-            parsed
-        }
+        Option.Some { value: bytes } => mill.console_read.bytes_to_text(bytes.view_of()),
         Option.None => Option.None,
     }
 }

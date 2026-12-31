@@ -246,10 +246,14 @@ def job_dict(
     created_at: str,
     head_sha: str | None = None,
     schedule_slot: str | None = None,
+    job_key: str | None = None,
+    model: str = "glm-5",
+    provider: str = "vercel",
+    error_class: str | None = None,
 ) -> dict[str, Any]:
     return {
         "id": job_id,
-        "job_key": f"{repo_id}:{kind}:{number if number is not None else schedule_slot}:{stage}:{job_id}",
+        "job_key": job_key if job_key is not None else f"{repo_id}:{kind}:{number if number is not None else schedule_slot}:{stage}:{job_id}",
         "project_id": project_id,
         "repo_id": repo_id,
         "kind": kind,
@@ -259,9 +263,9 @@ def job_dict(
         "head_sha": head_sha,
         "priority": "normal",
         "hold": False,
-        "model": "glm-5",
-        "provider": "vercel",
-        "error_class": None,
+        "model": model,
+        "provider": provider,
+        "error_class": error_class,
         "failover_count": 0,
         "created_at": created_at,
         "updated_at": updated_at,
@@ -302,8 +306,11 @@ def main() -> int:
     token_expired = secrets.token_hex(32)
     token_revoked = secrets.token_hex(32)
     token_many = secrets.token_hex(32)
+    token_locale = secrets.token_hex(32)
+    token_unicode = secrets.token_hex(32)
     hints.extend([
-        token_owner, token_admin, token_member, token_b, token_expired, token_revoked, token_many,
+        token_owner, token_admin, token_member, token_b, token_expired, token_revoked,
+        token_many, token_locale, token_unicode,
         CLIENT_SECRET, SESSION_SECRET, HOOK_TOKEN,
         MARKER_SETTINGS, MARKER_PROJECT_CREDS, MARKER_REPO_META, MARKER_SERVER_META,
     ])
@@ -349,14 +356,16 @@ def main() -> int:
     def insert_job_sql(job: dict[str, Any], workspace: str) -> str:
         number = "NULL" if job["number"] is None else str(job["number"])
         head_sha = "NULL" if job["head_sha"] is None else sql_literal(job["head_sha"])
+        error_class = "NULL" if job["error_class"] is None else sql_literal(job["error_class"])
         return (
             "INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage, "
-            "head_sha, state, priority, hold, model, provider, failover_count, created_at, "
-            "updated_at, queued_at) VALUES "
+            "head_sha, state, priority, hold, model, provider, error_class, failover_count, "
+            "created_at, updated_at, queued_at) VALUES "
             f"({sql_literal(job['id'])}, {sql_literal(workspace)}, {sql_literal(job['project_id'])}, "
             f"{sql_literal(job['repo_id'])}, {sql_literal(job['job_key'])}, {sql_literal(job['kind'])}, "
             f"{number}, {sql_literal(job['stage'])}, {head_sha}, {sql_literal(job['state'])}, "
-            f"'normal', false, 'glm-5', 'vercel', 0, {sql_literal(job['created_at'])}::timestamptz, "
+            f"'normal', false, {sql_literal(job['model'])}, {sql_literal(job['provider'])}, "
+            f"{error_class}, 0, {sql_literal(job['created_at'])}::timestamptz, "
             f"{sql_literal(job['updated_at'])}::timestamptz, {sql_literal(job['created_at'])}::timestamptz);"
         )
 
@@ -369,22 +378,46 @@ def main() -> int:
         for path in sorted(MIGRATIONS_DIR.glob("*.sql")):
             psql.run(path.read_text(encoding="utf-8"))
 
+        e32 = "é" * 32
+        e64 = "é" * 64
+        e120 = "é" * 120
+        e128 = "é" * 128
+        e150 = "é" * 150
+        e200 = "é" * 200
+        e256 = "é" * 256
+        e1024 = "é" * 1024
+        unicode_repo_name = "Weftsh/" + e120
+        locale_usage = [
+            ("Review", "review-model"),
+            ("builder", "gpt-4o"),
+            ("builder", "gpt-4-mini"),
+            ("builder", "gpt-5.1"),
+            ("builder", "gpt-5-mini"),
+            ("builder", "claude-sonnet-4.1"),
+            ("builder", "claude-sonnet-4-5"),
+            ("builder", "éclair"),
+            ("builder", "zebra"),
+        ]
         seed_sql = f"""
 INSERT INTO workspace (id, name, plan, settings, build_token_ref) VALUES
     ('ws_console_a', 'Console Workspace A', 'hosted',
      '{{"fixture":"{MARKER_SETTINGS}"}}'::jsonb, '{MARKER_SETTINGS}'),
     ('ws_console_b', 'Console Workspace B', 'hosted', '{{}}'::jsonb, NULL),
-    ('ws_console_many', 'Console Workspace Many', 'hosted', '{{}}'::jsonb, NULL);
+    ('ws_console_many', 'Console Workspace Many', 'hosted', '{{}}'::jsonb, NULL),
+    ('ws_console_locale', 'Console Workspace Locale', 'hosted', '{{}}'::jsonb, NULL),
+    ('ws_console_unicode', 'Console Workspace Unicode', 'hosted', '{{}}'::jsonb, NULL);
 
 INSERT INTO console_user (github_user_id, login) VALUES
     (1001, 'alice'), (1002, 'adminuser'), (1003, 'memberuser'), (2001, 'bob'),
-    (2002, 'carol');
+    (2002, 'carol'), (2003, 'erin'), (2004, 'dave');
 INSERT INTO console_login_session (session_digest, github_user_id, expires_at) VALUES
     ('{session_digest(token_owner)}', 1001, now() + interval '1 day'),
     ('{session_digest(token_admin)}', 1002, now() + interval '1 day'),
     ('{session_digest(token_member)}', 1003, now() + interval '1 day'),
     ('{session_digest(token_b)}', 2001, now() + interval '1 day'),
-    ('{session_digest(token_many)}', 2002, now() + interval '1 day');
+    ('{session_digest(token_many)}', 2002, now() + interval '1 day'),
+    ('{session_digest(token_locale)}', 2003, now() + interval '1 day'),
+    ('{session_digest(token_unicode)}', 2004, now() + interval '1 day');
 INSERT INTO console_login_session (session_digest, github_user_id, created_at, expires_at) VALUES
     ('{session_digest(token_expired)}', 1001, now() - interval '2 days', now() - interval '1 hour');
 INSERT INTO console_login_session (session_digest, github_user_id, expires_at, revoked_at) VALUES
@@ -394,7 +427,9 @@ INSERT INTO workspace_member (workspace_id, github_user_id, role) VALUES
     ('ws_console_a', 1002, 'admin'),
     ('ws_console_a', 1003, 'member'),
     ('ws_console_b', 2001, 'owner'),
-    ('ws_console_many', 2002, 'owner');
+    ('ws_console_many', 2002, 'owner'),
+    ('ws_console_locale', 2003, 'owner'),
+    ('ws_console_unicode', 2004, 'owner');
 
 INSERT INTO project (id, workspace_id, name, timezone, model_credential_refs, created_at, updated_at) VALUES
     ('proj_a1', 'ws_console_a', 'Project A1', 'UTC',
@@ -405,7 +440,13 @@ INSERT INTO project (id, workspace_id, name, timezone, model_credential_refs, cr
     ('proj_b1', 'ws_console_b', 'Project B1', 'UTC', '{{}}'::jsonb,
      '2026-12-01 00:00:00+00', '2026-12-01 00:00:00+00'),
     ('proj_many', 'ws_console_many', 'Project Many', 'UTC', '{{}}'::jsonb,
-     '2026-12-01 00:00:00+00', '2026-12-01 00:00:00+00');
+     '2026-12-01 00:00:00+00', '2026-12-01 00:00:00+00'),
+    ('proj_locale', 'ws_console_locale', 'Project Locale', 'UTC', '{{}}'::jsonb,
+     '2026-12-01 00:00:00+00', '2026-12-01 00:00:00+00'),
+    ('proj_unicode', 'ws_console_unicode', {sql_literal(e150)}, 'UTC', '{{}}'::jsonb,
+     '2026-12-01 00:00:00+00', '2026-12-01 00:00:00+00'),
+    ('proj_unicode_max', 'ws_console_unicode', {sql_literal(e200)}, {sql_literal(e64)}, '{{}}'::jsonb,
+     '2026-12-02 00:00:00+00', '2026-12-02 00:00:00+00');
 
 INSERT INTO repository (id, workspace_id, full_name, default_branch, installation_id, metadata, created_at, updated_at) VALUES
     ('repo_a1', 'ws_console_a', 'Weftsh/console-a1', 'main', 'inst-a1',
@@ -418,6 +459,10 @@ INSERT INTO repository (id, workspace_id, full_name, default_branch, installatio
     ('repo_b1', 'ws_console_b', 'Weftsh/console-b', 'main', NULL, '{{}}'::jsonb,
      '2026-12-01 00:00:00+00', '2026-12-01 00:00:00+00'),
     ('repo_many', 'ws_console_many', 'Weftsh/console-many', 'main', NULL, '{{}}'::jsonb,
+     '2026-12-01 00:00:00+00', '2026-12-01 00:00:00+00'),
+    ('repo_locale', 'ws_console_locale', 'Weftsh/locale', 'main', NULL, '{{}}'::jsonb,
+     '2026-12-01 00:00:00+00', '2026-12-01 00:00:00+00'),
+    ('repo_unicode', 'ws_console_unicode', {sql_literal(unicode_repo_name)}, {sql_literal(e200)}, NULL, '{{}}'::jsonb,
      '2026-12-01 00:00:00+00', '2026-12-01 00:00:00+00');
 
 INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
@@ -425,7 +470,9 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
     ('ws_console_a', 'proj_a1', 'repo_a2'),
     ('ws_console_a', 'proj_a2', 'repo_a3'),
     ('ws_console_b', 'proj_b1', 'repo_b1'),
-    ('ws_console_many', 'proj_many', 'repo_many');
+    ('ws_console_many', 'proj_many', 'repo_many'),
+    ('ws_console_locale', 'proj_locale', 'repo_locale'),
+    ('ws_console_unicode', 'proj_unicode', 'repo_unicode');
 
 INSERT INTO server (id, workspace_id, name, status, channel, delivery_mode, worker_version,
     opencode_image, current_version, previous_version, total_slots, leased_slots,
@@ -439,6 +486,13 @@ INSERT INTO server (id, workspace_id, name, status, channel, delivery_mode, work
      '2026-12-01 00:00:00+00', '2026-12-20 12:00:00+00'),
     ('srv_b_ready', 'ws_console_b', 'worker-c', 'ready', 'stable', 'automatic', NULL,
      NULL, NULL, NULL, 8, 0, 0, NULL, '{{}}'::jsonb,
+     '2026-12-01 00:00:00+00', '2026-12-20 12:00:00+00'),
+    ('srv_locale', 'ws_console_locale', 'worker-locale', 'ready', 'stable', 'automatic', NULL,
+     NULL, NULL, NULL, 1, 0, 0, NULL, '{{}}'::jsonb,
+     '2026-12-01 00:00:00+00', '2026-12-20 12:00:00+00'),
+    ('srv_unicode', 'ws_console_unicode', {sql_literal(e200)}, 'ready', 'stable', 'automatic',
+     {sql_literal(e64)}, {sql_literal(e128)}, {sql_literal(e64)}, {sql_literal(e32)},
+     1, 0, 0, NULL, '{{}}'::jsonb,
      '2026-12-01 00:00:00+00', '2026-12-20 12:00:00+00');
 """
         for job in main_jobs:
@@ -454,6 +508,19 @@ INSERT INTO server (id, workspace_id, name, status, channel, delivery_mode, work
                      number=1, stage="builder", state="succeeded",
                      updated_at="2026-12-18 00:00:00+00", created_at="2026-12-18 00:00:00+00"),
             "ws_console_many",
+        ) + "\n"
+        seed_sql += insert_job_sql(
+            job_dict("job_locale", project_id="proj_locale", repo_id="repo_locale", kind="issue",
+                     number=1, stage="builder", state="succeeded",
+                     updated_at="2026-12-18 00:00:00+00", created_at="2026-12-18 00:00:00+00"),
+            "ws_console_locale",
+        ) + "\n"
+        seed_sql += insert_job_sql(
+            job_dict("job_unicode", project_id="proj_unicode", repo_id="repo_unicode", kind="issue",
+                     number=1, stage=e128, state="succeeded",
+                     updated_at="2026-12-18 00:00:00+00", created_at="2026-12-18 00:00:00+00",
+                     job_key=e1024, model=e1024, provider=e1024, error_class=e1024),
+            "ws_console_unicode",
         ) + "\n"
         # 55 older terminal jobs in proj_a2 to exercise default-limit 50 and max-limit 200.
         seed_sql += """
@@ -490,6 +557,23 @@ SELECT 'job_many', 1, 'ws_console_many', 'proj_many', 'repo_many', 'builder',
     'model-' || lpad(i::text, 3, '0'), 1, 0, 1, 1, 'api', 'price-v1', 1, false,
     TIMESTAMPTZ '2026-12-18 00:00:00+00'
 FROM generate_series(1, 205) AS g(i);
+"""
+        for stage, model in locale_usage:
+            seed_sql += f"""
+INSERT INTO job_usage (run_id, attempt, workspace_id, project_id, repo_id, stage, model,
+    input_tokens, cached_tokens, output_tokens, est_cost_micro_usd, billing_kind,
+    price_table_version, report_seq, estimated, recorded_at) VALUES
+    ('job_locale', 1, 'ws_console_locale', 'proj_locale', 'repo_locale',
+     {sql_literal(stage)}, {sql_literal(model)}, 1, 0, 1, 1, 'api', 'price-v1', 1, false,
+     {sql_literal(day1_ts)}::timestamptz);
+"""
+        seed_sql += f"""
+INSERT INTO job_usage (run_id, attempt, workspace_id, project_id, repo_id, stage, model,
+    input_tokens, cached_tokens, output_tokens, est_cost_micro_usd, billing_kind,
+    price_table_version, report_seq, estimated, recorded_at) VALUES
+    ('job_unicode', 1, 'ws_console_unicode', 'proj_unicode', 'repo_unicode',
+     {sql_literal(e128)}, {sql_literal(e256)}, 1, 0, 1, 1, 'api', 'price-v1', 1, false,
+     {sql_literal(day1_ts)}::timestamptz);
 """
         psql.run(seed_sql)
 
@@ -611,6 +695,8 @@ FROM generate_series(1, 205) AS g(i);
             f"/api/workspaces/{ws_a}/jobs?unknown=1",
             f"/api/workspaces/{ws_a}/jobs?project_id=",
             f"/api/workspaces/{ws_a}/jobs?project_id=bad%0Aid",
+            f"/api/workspaces/{ws_a}/jobs?project_id=%ff",
+            f"/api/workspaces/{ws_a}/jobs?project_id=bad%C2%85id",
             f"/api/workspaces/{ws_a}/jobs?limit=1&&state=queued",
             f"/api/workspaces/{ws_a}/usage?from=2026-02-30",
             f"/api/workspaces/{ws_a}/usage?from=2026-12-21&to=2026-12-20",
@@ -937,6 +1023,102 @@ FROM generate_series(1, 205) AS g(i);
             "usage breakdown is bounded to 200 rows with a truncation flag",
         )
 
+        # Locale-sensitive ordering regression: COLLATE "C" byte order matches validator byte order.
+        status, headers, body, raw = get_json("/api/workspaces/ws_console_locale/usage", token_locale)
+        expected_locale = [
+            ("Review", "review-model"),
+            ("builder", "claude-sonnet-4-5"),
+            ("builder", "claude-sonnet-4.1"),
+            ("builder", "gpt-4-mini"),
+            ("builder", "gpt-4o"),
+            ("builder", "gpt-5-mini"),
+            ("builder", "gpt-5.1"),
+            ("builder", "zebra"),
+            ("builder", "éclair"),
+        ]
+        record(
+            status == 200 and headers.get("cache-control") == "no-store"
+            and isinstance(body, dict)
+            and body.get("totals") == {
+                "input_tokens": "9", "cached_tokens": "0", "output_tokens": "9",
+                "cost_micro_usd": "9", "estimated": False, "records": 9,
+            }
+            and [(row["stage"], row["model"]) for row in body.get("breakdown", [])] == expected_locale
+            and assert_forbidden_keys(body),
+            "usage breakdown uses COLLATE C byte order matching validator on locale-sensitive names",
+        )
+
+        # Multibyte schema-valid metadata at/near PostgreSQL character bounds must not 503.
+        status, _, body, raw = get_json("/api/workspaces/ws_console_unicode/projects", token_unicode)
+        record(
+            status == 200 and isinstance(body, dict) and len(body.get("projects", [])) == 2
+            and body["projects"][0]["id"] == "proj_unicode"
+            and body["projects"][0]["name"] == e150
+            and body["projects"][0]["repos"] == [{
+                "id": "repo_unicode", "full_name": unicode_repo_name, "default_branch": e200,
+            }]
+            and body["projects"][1]["id"] == "proj_unicode_max"
+            and body["projects"][1]["name"] == e200
+            and body["projects"][1]["timezone"] == e64
+            and body["projects"][1]["repos"] == []
+            and assert_forbidden_keys(body),
+            "projects accept multibyte names/timezone/repo/branch near PostgreSQL character bounds",
+        )
+        status, _, body, raw = get_json(
+            "/api/workspaces/ws_console_unicode/jobs?project_id=proj_unicode", token_unicode,
+        )
+        record(
+            status == 200 and isinstance(body, dict) and len(body.get("jobs", [])) == 1
+            and body["jobs"][0]["job_key"] == e1024
+            and body["jobs"][0]["stage"] == e128
+            and body["jobs"][0]["model"] == e1024
+            and body["jobs"][0]["provider"] == e1024
+            and body["jobs"][0]["error_class"] == e1024
+            and assert_forbidden_keys(body),
+            "jobs accept multibyte job_key/stage/model/provider/error_class near bounds",
+        )
+        status, _, body, raw = get_json("/api/workspaces/ws_console_unicode/servers", token_unicode)
+        record(
+            status == 200 and isinstance(body, dict) and len(body.get("servers", [])) == 1
+            and body["servers"][0]["id"] == "srv_unicode"
+            and body["servers"][0]["name"] == e200
+            and body["servers"][0]["worker_version"] == e64
+            and body["servers"][0]["opencode_image"] == e128
+            and body["servers"][0]["current_version"] == e64
+            and body["servers"][0]["previous_version"] == e32
+            and body["servers"][0]["free_slots"] == 1
+            and assert_forbidden_keys(body),
+            "servers accept multibyte name/version/image metadata near bounds",
+        )
+        status, _, body, raw = get_json("/api/workspaces/ws_console_unicode/usage", token_unicode)
+        record(
+            status == 200 and isinstance(body, dict)
+            and body.get("totals") == {
+                "input_tokens": "1", "cached_tokens": "0", "output_tokens": "1",
+                "cost_micro_usd": "1", "estimated": False, "records": 1,
+            }
+            and body.get("breakdown") == [{
+                "project_id": "proj_unicode", "stage": e128, "model": e256,
+                "input_tokens": "1", "cached_tokens": "0", "output_tokens": "1",
+                "cost_micro_usd": "1", "estimated": False,
+            }]
+            and assert_forbidden_keys(body),
+            "usage accepts multibyte stage/model near PostgreSQL character bounds",
+        )
+        status, _, body, raw = get_json("/api/workspaces/ws_console_unicode/overview", token_unicode)
+        record(
+            status == 200 and isinstance(body, dict)
+            and body.get("workspace_id") == "ws_console_unicode"
+            and body.get("projects") == 2
+            and body.get("servers") == {
+                "total": 1, "total_slots": 1, "leased_slots": 0, "reserved_slots": 0,
+            }
+            and body.get("jobs_total") == 1
+            and body.get("usage_all_time", {}).get("records") == 1
+            and assert_forbidden_keys(body),
+            "overview succeeds for multibyte workspace metadata",
+        )
+
         # Overview counts and metadata-only shape.
         status, headers, body, raw = get_json(f"/api/workspaces/{ws_a}/overview", token_owner)
         expected_states = [
@@ -1037,8 +1219,12 @@ FROM generate_series(1, 205) AS g(i);
             "SELECT count(*) FROM workspace WHERE settings::text LIKE '%fixture-settings-marker%';",
         )
         record(marker_count == "1", "fixture JSONB markers were isolated to DB fixtures and never emitted")
+        all_tokens = (
+            token_owner, token_admin, token_member, token_b, token_expired, token_revoked,
+            token_many, token_locale, token_unicode,
+        )
         raw_tokens_in_db = 0
-        for token in (token_owner, token_admin, token_member, token_b, token_expired, token_revoked, token_many):
+        for token in all_tokens:
             raw_tokens_in_db += int(scalar(
                 psql,
                 "SELECT count(*) FROM console_login_session WHERE session_digest = "
@@ -1047,8 +1233,8 @@ FROM generate_series(1, 205) AS g(i);
         record(
             raw_tokens_in_db == 0
             and scalar(psql, "SELECT count(*) FROM console_login_session WHERE session_digest !~ '^[0-9a-f]{64}$';") == "0"
-            and scalar(psql, "SELECT count(*) FROM console_login_session;") == "7"
-            and scalar(psql, "SELECT count(*) FROM console_login_session WHERE session_digest IN (" + ",".join(sql_literal(session_digest(t)) for t in (token_owner, token_admin, token_member, token_b, token_expired, token_revoked, token_many)) + ");") == "7",
+            and scalar(psql, "SELECT count(*) FROM console_login_session;") == str(len(all_tokens))
+            and scalar(psql, "SELECT count(*) FROM console_login_session WHERE session_digest IN (" + ",".join(sql_literal(session_digest(t)) for t in all_tokens) + ");") == str(len(all_tokens)),
             "DB stores only keyed HMAC session digests; raw session tokens are absent",
         )
 

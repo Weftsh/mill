@@ -23,6 +23,8 @@ pub const MIN_JOBS_LIMIT: u64 = 1u64
 pub const MAX_JOBS_LIMIT: u64 = 200u64
 pub const MAX_USAGE_BREAKDOWN: u64 = 200u64
 pub const MAX_DECIMAL_DIGITS: u64 = 38u64
+pub const MAX_FREE_TEXT_CHARS: u64 = 4096u64
+pub const MAX_FREE_TEXT_BYTES: u64 = MAX_FREE_TEXT_CHARS * 4u64
 
 @derive(Copy, Eq, Show)
 pub enum QueryReject {
@@ -191,37 +193,65 @@ pub struct OverviewResponse {
     pub usage_last_24h: UsageTotals,
 }
 
-pub fn id_ok(value: str) -> bool {
+/// Decodes database text bytes without panicking; invalid UTF-8 returns None (the store then
+/// rejects the row as protocol-invalid and the HTTP handler fails closed).
+pub fn bytes_to_text(bytes: [u8]) -> Option<str> {
+    let parsed: Option<str> = try {
+        Option.Some { value: std.bytes.to_str(bytes)? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    parsed
+}
+
+/// Counts UTF-8 scalars (Unicode code points) with a byte cap of max_chars * 4 so scanning is
+/// bounded. PostgreSQL `length(text)` counts characters, not bytes: schema-valid multibyte names
+/// (e.g. 200 characters of `é` = 400 bytes) must validate against the same character bounds.
+priv fn scalar_text_ok(value: str, max_chars: u64, allow_empty: bool) -> bool {
+    if max_chars == 0u64 || max_chars > MAX_FREE_TEXT_CHARS { return false }
+    let max_bytes: u64 = max_chars * 4u64
+    if value.len() > max_bytes { return false }
+    if value.len() == 0u64 { return allow_empty }
     let n: u64 = value.len()
-    if n == 0u64 || n > MAX_ID_LEN { return false }
-    for i: u64 in 0u64..n {
-        let b: u8 = value.byte(i)
-        if b < 0x20u8 || b == 0x7fu8 { return false }
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    while at < n {
+        let d: std.text.Decoded = std.text.decode_char_bounded(value, at, n)
+        if d.len == 0u64 { return false }
+        count += 1u64
+        if count > max_chars { return false }
+        at += d.len
     }
     true
 }
 
-pub fn text_ok(value: str, max_len: u64) -> bool {
+pub fn has_control_scalar(value: str) -> bool {
     let n: u64 = value.len()
-    if n == 0u64 || n > max_len { return false }
-    for i: u64 in 0u64..n {
-        let b: u8 = value.byte(i)
-        if b < 0x20u8 || b == 0x7fu8 { return false }
+    let at: u64 = 0u64
+    while at < n {
+        let d: std.text.Decoded = std.text.decode_char_bounded(value, at, n)
+        if d.len == 0u64 { return true }
+        let cp: u32 = d.c
+        if cp <= 0x1fu32 || (cp >= 0x7fu32 && cp <= 0x9fu32) { return true }
+        at += d.len
     }
-    true
+    false
+}
+
+/// Matches PostgreSQL schema character bounds (length()) rather than byte length. Control bytes
+/// are still rejected in query inputs; metadata response values are schema-valid UTF-8 and JSON
+/// encoding escapes controls instead of failing the whole list.
+pub fn id_ok(value: str) -> bool {
+    scalar_text_ok(value, MAX_ID_LEN, false)
+}
+
+pub fn text_ok(value: str, max_len: u64) -> bool {
+    scalar_text_ok(value, max_len, false)
 }
 
 pub fn optional_text_ok(value: Option<str>, max_len: u64) -> bool {
     match value {
-        Option.Some { value: text } => {
-            let n: u64 = text.len()
-            if n > max_len { return false }
-            for i: u64 in 0u64..n {
-                let b: u8 = text.byte(i)
-                if b < 0x20u8 || b == 0x7fu8 { return false }
-            }
-            true
-        }
+        Option.Some { value: text } => scalar_text_ok(text, max_len, true),
         Option.None => true,
     }
 }
@@ -293,17 +323,32 @@ pub fn delivery_mode_ok(value: str) -> bool {
     value == "automatic" || value == "approve"
 }
 
+priv fn unicode_space(cp: u32) -> bool {
+    cp == 0xa0u32 || cp == 0x1680u32 || (cp >= 0x2000u32 && cp <= 0x200au32)
+        || cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x202fu32 || cp == 0x205fu32
+        || cp == 0x3000u32
+}
+
+/// Repo full_name matches the schema regex (`^[^/[:space:]]+/[^/[:space:]]+$`) with a bounded
+/// 4096-scalar/16 KiB DoS cap (schema has no explicit length bound) and supports non-ASCII names.
 pub fn repo_full_name_ok(value: str) -> bool {
-    if value.len() == 0u64 || value.len() > 1024u64 { return false }
-    let slash: u64 = 0u64
-    for i: u64 in 0u64..value.len() {
-        let b: u8 = value.byte(i)
-        if b <= 0x20u8 || b >= 0x7fu8 { return false }
-        if b == 47u8 { slash += 1u64 }
-    }
-    if slash != 1u64 { return false }
+    if value.len() == 0u64 || value.len() > MAX_FREE_TEXT_BYTES { return false }
     if value.byte(0u64) == 47u8 || value.byte(value.len() - 1u64) == 47u8 { return false }
-    true
+    let n: u64 = value.len()
+    let at: u64 = 0u64
+    let scalars: u64 = 0u64
+    let slash: u64 = 0u64
+    while at < n {
+        let d: std.text.Decoded = std.text.decode_char_bounded(value, at, n)
+        if d.len == 0u64 { return false }
+        let cp: u32 = d.c
+        if cp <= 0x20u32 || (cp >= 0x7fu32 && cp <= 0x9fu32) || unicode_space(cp) { return false }
+        if cp == 47u32 { slash += 1u64 }
+        scalars += 1u64
+        if scalars > MAX_FREE_TEXT_CHARS { return false }
+        at += d.len
+    }
+    slash == 1u64
 }
 
 pub fn date_ok(value: str) -> bool {
@@ -402,6 +447,7 @@ priv fn parse_pairs(raw: str) -> Result<Vec<(str, str)>, QueryReject> {
             let b: u8 = val.byte(i)
             if b < 0x20u8 || b == 0x7fu8 { return Result.Err { error: QueryReject.Malformed } }
         }
+        if has_control_scalar(val.clone()) { return Result.Err { error: QueryReject.Malformed } }
         if val.len() == 0u64 { return Result.Err { error: QueryReject.EmptyValue } }
         out.push((key, val))
         if amp >= n { break }
@@ -528,9 +574,9 @@ pub fn job_view_ok(value: JobView) -> bool {
         || !kind_ok(value.kind) || !text_ok(value.stage, 128u64)
         || !job_state_ok(value.state) || !priority_ok(value.priority)
         || !optional_head_sha_ok(value.head_sha)
-        || !optional_text_ok(value.model, 1024u64)
-        || !optional_text_ok(value.provider, 1024u64)
-        || !optional_text_ok(value.error_class, 1024u64)
+        || !optional_text_ok(value.model, MAX_FREE_TEXT_CHARS)
+        || !optional_text_ok(value.provider, MAX_FREE_TEXT_CHARS)
+        || !optional_text_ok(value.error_class, MAX_FREE_TEXT_CHARS)
         || !timestamp_ok(value.created_at) || !timestamp_ok(value.updated_at)
         || !timestamp_ok(value.queued_at)
         || !optional_timestamp_ok(value.started_at)
@@ -581,10 +627,10 @@ pub fn server_view_ok(value: ServerView) -> bool {
     if !id_ok(value.id) || !text_ok(value.name, 200u64)
         || !server_status_ok(value.status) || !channel_ok(value.channel)
         || !delivery_mode_ok(value.delivery_mode)
-        || !optional_text_ok(value.worker_version, 512u64)
-        || !optional_text_ok(value.opencode_image, 1024u64)
-        || !optional_text_ok(value.current_version, 512u64)
-        || !optional_text_ok(value.previous_version, 512u64)
+        || !optional_text_ok(value.worker_version, MAX_FREE_TEXT_CHARS)
+        || !optional_text_ok(value.opencode_image, MAX_FREE_TEXT_CHARS)
+        || !optional_text_ok(value.current_version, MAX_FREE_TEXT_CHARS)
+        || !optional_text_ok(value.previous_version, MAX_FREE_TEXT_CHARS)
         || !optional_timestamp_ok(value.last_heartbeat_at)
         || !timestamp_ok(value.created_at) || !timestamp_ok(value.updated_at) {
         return false

@@ -5,6 +5,12 @@ namespace mill.console_read
 // validation, metadata-only DTO validation and response field allowlists. The live HTTP +
 // Postgres path is exercised by scripts/testing/postgres_console_read.py.
 
+priv fn repeat_text(chunk: str, times: u64) -> str {
+    let out: str = ""
+    for _i: u64 in 0u64..times { out.push(chunk) }
+    out
+}
+
 priv fn sample_repo() -> RepoView {
     RepoView { id: "repo_a", full_name: "Weftsh/mill", default_branch: "main" }
 }
@@ -175,7 +181,8 @@ test "console query parser is strict about unknown, duplicate, empty and malform
     assert parse_jobs_query("limit=999999999999999999999999999") == Result.Err { error: QueryReject.InvalidLimit }
     for malformed in [
         "limit", "limit=1&", "&limit=1", "limit=1&&state=queued", "limit=%ZZ",
-        "state=queued%0A", "project_id=%00", "=1", "a=1",
+        "state=queued%0A", "project_id=%00", "project_id=%C2%85", "project_id=%ff",
+        "=1", "a=1",
     ] {
         assert parse_jobs_query(malformed).is_err()
     }
@@ -354,9 +361,75 @@ test "console response JSON exposes only allowlisted metadata keys" {
             assert !lowered.contains(forbidden)
         }
     }
-    assert id_ok("ws_a") && !id_ok("") && !id_ok("bad\nid") && text_ok("ok", 4u64) && !text_ok("", 4u64)
+    assert id_ok("ws_a") && !id_ok("") && text_ok("ok", 4u64) && !text_ok("", 4u64)
     assert repo_full_name_ok("Weftsh/mill") && !repo_full_name_ok("a/b/c") && !repo_full_name_ok("noslash")
     assert parse_u64_digits("123") == Option.Some { value: 123u64 }
     assert parse_u64_digits("12a") == Option.None
     assert parse_u64_digits("99999999999999999999999") == Option.None
+}
+
+test "console metadata validators match PostgreSQL character bounds and reject invalid UTF-8" {
+    let e150: str = repeat_text("é", 150u64)
+    let e200: str = repeat_text("é", 200u64)
+    let e201: str = repeat_text("é", 201u64)
+    let e128: str = repeat_text("é", 128u64)
+    let e129: str = repeat_text("é", 129u64)
+    let e64: str = repeat_text("é", 64u64)
+    let e256: str = repeat_text("é", 256u64)
+    let e1024: str = repeat_text("é", 1024u64)
+    let e1025: str = repeat_text("é", 1025u64)
+    assert e150.len() == 300u64 && std.text.char_count(e150) == 150u64
+    assert text_ok(e150, 200u64) && text_ok(e200, 200u64) && !text_ok(e201, 200u64)
+    assert id_ok(e128) && !id_ok(e129)
+    assert text_ok(e64, 64u64) && text_ok(e128, 128u64) && text_ok(e256, 256u64)
+    assert text_ok(e1024, 1024u64) && !text_ok(e1025, 1024u64)
+    let e4096: str = repeat_text("é", MAX_FREE_TEXT_CHARS)
+    let e4097: str = repeat_text("é", MAX_FREE_TEXT_CHARS + 1u64)
+    assert optional_text_ok(Option.Some { value: e4096.clone() }, MAX_FREE_TEXT_CHARS)
+    assert !optional_text_ok(Option.Some { value: e4097 }, MAX_FREE_TEXT_CHARS)
+    let emoji4096: str = repeat_text("😀", MAX_FREE_TEXT_CHARS)
+    let emoji4097: str = repeat_text("😀", MAX_FREE_TEXT_CHARS + 1u64)
+    assert emoji4096.len() == MAX_FREE_TEXT_BYTES
+    assert optional_text_ok(Option.Some { value: emoji4096 }, MAX_FREE_TEXT_CHARS)
+    assert !optional_text_ok(Option.Some { value: emoji4097 }, MAX_FREE_TEXT_CHARS)
+    assert repo_full_name_ok("Weftsh/${repeat_text("é", 120u64)}")
+    assert repo_full_name_ok("Weftsh/éclair")
+    assert !repo_full_name_ok("Weftsh/bad branch")
+    assert !repo_full_name_ok("Weftsh/bad\nname")
+    assert !repo_full_name_ok("Weftsh/${repeat_text("é", 4095u64)}")
+    // Schema bounds count Unicode characters; control scalars remain rejected in query input,
+    // while metadata validators match PostgreSQL character length (JSON encoding escapes them).
+    assert has_control_scalar("bad\nname") && has_control_scalar("bad\u{85}name")
+    assert !has_control_scalar("éclair")
+    assert text_ok("bad\nname", 20u64)
+    assert bytes_to_text([0xffu8, 0xfeu8]) == Option.None
+    assert bytes_to_text([0xc3u8, 0xa9u8]) == Option.Some { value: "é" }
+
+    let unicode_repo = RepoView { id: e128.clone(), full_name: "Weftsh/${repeat_text("é", 120u64)}", default_branch: e200.clone() }
+    assert repo_view_ok(unicode_repo)
+    let unicode_project = ProjectView { id: "proj_unicode", name: e150.clone(), timezone: e64.clone(), repos: [unicode_repo].to_vec() }
+    assert project_view_ok(unicode_project)
+    let unicode_projects = ProjectsResponse { workspace_id: "ws_a", projects: [unicode_project].to_vec() }
+    assert projects_response_ok(unicode_projects)
+    let unicode_job = sample_issue_job()
+    unicode_job.job_key = e1024.clone()
+    unicode_job.stage = e128.clone()
+    unicode_job.model = Option.Some { value: e1024.clone() }
+    unicode_job.provider = Option.Some { value: e1024.clone() }
+    unicode_job.error_class = Option.Some { value: e1024.clone() }
+    assert job_view_ok(unicode_job)
+    let unicode_jobs = sample_jobs()
+    unicode_jobs.jobs = [unicode_job].to_vec()
+    assert jobs_response_ok(unicode_jobs)
+    let unicode_server = sample_server()
+    unicode_server.name = e200.clone()
+    unicode_server.worker_version = Option.Some { value: e4096.clone() }
+    assert server_view_ok(unicode_server)
+    let unicode_usage = sample_usage()
+    unicode_usage.breakdown = [UsageBreakdown {
+        project_id: "proj_unicode", stage: e128.clone(), model: e256.clone(),
+        input_tokens: "1", cached_tokens: "0", output_tokens: "1",
+        cost_micro_usd: "1", estimated: false,
+    }].to_vec()
+    assert usage_response_ok(unicode_usage)
 }

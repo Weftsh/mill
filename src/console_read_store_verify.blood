@@ -44,7 +44,7 @@ test "console read SQL is constant, parameterized and always workspace-scoped" {
     assert SQL_PROJECT_EXISTS.contains("workspace_id = $1") && SQL_PROJECT_EXISTS.contains("id = $2")
     assert SQL_LIST_PROJECTS.contains("p.workspace_id = $1")
     assert SQL_LIST_PROJECTS.contains("r.full_name") && SQL_LIST_PROJECTS.contains("default_branch")
-    assert SQL_LIST_PROJECTS.contains("ORDER BY p.created_at ASC, p.id ASC")
+    assert SQL_LIST_PROJECTS.contains("ORDER BY p.created_at ASC, p.id COLLATE \"C\" ASC, r.full_name COLLATE \"C\" ASC NULLS FIRST, r.id COLLATE \"C\" ASC NULLS FIRST")
     assert !SQL_LIST_PROJECTS.contains("r.metadata")
 }
 
@@ -52,7 +52,7 @@ test "console read SQL scopes project filters, bounds results and keeps exact in
     for sql in [SQL_LIST_JOBS_PAGE, SQL_USAGE_TOTALS, SQL_USAGE_BREAKDOWN] {
         assert sql.contains("($2::text IS NULL OR project_id = $2)")
     }
-    assert SQL_LIST_JOBS_PAGE.contains("ORDER BY updated_at DESC, created_at DESC, id ASC")
+    assert SQL_LIST_JOBS_PAGE.contains("ORDER BY updated_at DESC, created_at DESC, id COLLATE \"C\" ASC")
     assert SQL_LIST_JOBS_PAGE.contains("LIMIT $4::integer")
     assert SQL_LIST_JOBS_PAGE.contains("number::text") && SQL_LIST_JOBS_PAGE.contains("failover_count::text")
     assert !SQL_LIST_JOBS_PAGE.contains("delivery_id") && !SQL_LIST_JOBS_PAGE.contains("schedule_slot")
@@ -60,15 +60,18 @@ test "console read SQL scopes project filters, bounds results and keeps exact in
     assert SQL_USAGE_TOTALS.contains("($3::date IS NULL OR (recorded_at AT TIME ZONE 'UTC')::date >= $3::date)")
     assert SQL_USAGE_TOTALS.contains("($4::date IS NULL OR (recorded_at AT TIME ZONE 'UTC')::date <= $4::date)")
     assert SQL_USAGE_BREAKDOWN.contains("GROUP BY project_id, stage, model")
-    assert SQL_USAGE_BREAKDOWN.contains("ORDER BY project_id ASC, stage ASC, model ASC")
+    assert SQL_USAGE_BREAKDOWN.contains("ORDER BY project_id COLLATE \"C\" ASC, stage COLLATE \"C\" ASC, model COLLATE \"C\" ASC")
     assert SQL_USAGE_BREAKDOWN.contains("LIMIT $5::integer")
     assert SQL_USAGE_TOTALS.contains("BOOL_OR(estimated)") && SQL_USAGE_BREAKDOWN.contains("BOOL_OR(estimated)")
-    assert SQL_LIST_SERVERS.contains("ORDER BY name ASC, id ASC")
+    assert SQL_LIST_SERVERS.contains("ORDER BY name COLLATE \"C\" ASC, id COLLATE \"C\" ASC")
     assert SQL_LIST_SERVERS.contains("total_slots::text") && SQL_LIST_SERVERS.contains("leased_slots::text")
     assert SQL_LIST_SERVERS.contains("reserved_slots::text")
     assert !SQL_LIST_SERVERS.contains("current_release_id") && !SQL_LIST_SERVERS.contains("previous_release_id")
     assert SQL_OVERVIEW_JOB_STATES.contains("GROUP BY state")
-    assert SQL_OVERVIEW_JOB_STATES.contains("ORDER BY CASE state")
+    assert SQL_OVERVIEW_JOB_STATES.contains("ORDER BY CASE state") && SQL_OVERVIEW_JOB_STATES.contains("state COLLATE \"C\" ASC")
+    for sql in [SQL_LIST_PROJECTS, SQL_LIST_JOBS_PAGE, SQL_LIST_SERVERS, SQL_USAGE_BREAKDOWN, SQL_OVERVIEW_JOB_STATES] {
+        assert sql.contains("COLLATE \"C\"")
+    }
     assert SQL_OVERVIEW_USAGE_LAST_24H.contains("recorded_at >= now() - interval '24 hours'")
     assert SQL_OVERVIEW_PROJECT_COUNT.contains("FROM project WHERE workspace_id = $1")
     assert SQL_OVERVIEW_SERVERS.contains("FROM server WHERE workspace_id = $1")
