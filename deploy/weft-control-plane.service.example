@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: FSL-1.1-ALv2
+#
+# systemd unit template for the Weft Factory control-plane HTTP service.
+# See docs/ops/deployment.md. No secrets are inline: all configuration and
+# secrets come from EnvironmentFile=/etc/weft/control-plane.env.
+#
+# Install (example; adjust paths for your host):
+#   useradd --system --home /opt/weft --shell /usr/sbin/nologin weft
+#   install -d -o root -g root -m 0755 /opt/weft/bin /etc/weft
+#   install -o root -g root -m 0755 mill-http /opt/weft/bin/mill-http
+#   install -o root -g root -m 0600 /etc/weft/control-plane.env
+#   install -o root -g root -m 0644 weft-control-plane.service /etc/systemd/system/
+#   systemctl daemon-reload
+#   systemctl enable --now weft-control-plane.service
+#
+# The service binds 127.0.0.1:8787 only (plaintext loopback). Terminate TLS at
+# Caddy/nginx/Cloudflare (R-13) and expose only 443/80 on the edge.
+
+[Unit]
+Description=Weft Factory control plane (Blood HTTP service)
+Documentation=file:/opt/weft/docs/ops/deployment.md
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=weft
+Group=weft
+WorkingDirectory=/opt/weft
+# Root-owned 0600 file; never commit it. systemd reads it before dropping
+# privileges and never logs its contents.
+EnvironmentFile=/etc/weft/control-plane.env
+ExecStart=/opt/weft/bin/mill-http
+Restart=on-failure
+RestartSec=2
+KillSignal=SIGTERM
+TimeoutStopSec=15
+UMask=0077
+
+# Least-privilege hardening: no root, no capabilities, read-only system,
+# private tmp/devices/home, no new privileges, restricted address families.
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target
