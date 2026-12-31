@@ -115,9 +115,9 @@ audited `crypto.awslc`/`tls.awslc` boundary (`R-13`).
   `APPROVED` review (owner self-approval requires pinned login `hkd987` with admin permission).
 - Pending work: checkout/portal/status rate limiting and abuse controls, subscription
   update/cancel beyond Stripe's Customer Portal (`ADR-0017` implements read-only billing status
-  and owner-only portal sessions), enforcing the hosted plan server limit from
-  `workspace_billing.server_quantity`/`plan` at server registration, persisting or reconciling
-  pending Checkout Sessions and abandoned checkouts, end-to-end checkout-to-webhook integration
-  testing beyond the local mock, tax/receipt flows, portal dashboard configuration and
-  production HTTPS termination. Config validation errors are intentionally collapsed to the
+  and owner-only portal sessions), persisting or reconciling pending Checkout Sessions and
+  abandoned checkouts, end-to-end checkout-to-webhook integration testing beyond the local
+  mock, tax/receipt flows, portal dashboard configuration and production HTTPS termination.
+  Hosted plan server-limit enforcement is implemented at server registration by `ADR-0025`
+  (`POST /api/workspaces/{id}/servers`). Config validation errors are intentionally collapsed to the
   fixed `billing_config` code; structured operability metrics remain pending.

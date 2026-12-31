@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.server_register_store
+
+// Offline verification for the server registration store SQL contract and row decoders:
+// compile-time parameterized constants, workspace scoping and lock order, metadata-only select
+// allowlists (no Stripe id values, JSONB, credential columns or secrets), insert defaults, and
+// fail-closed protocol validation of context/returned rows. Live Postgres behavior is exercised
+// by scripts/testing/postgres_server_register.py.
+
+priv fn all_sql() -> Vec<str> {
+    [
+        SQL_LOCK_WORKSPACE,
+        SQL_REGISTER_CONTEXT,
+        SQL_COUNT_SERVERS,
+        SQL_SERVER_NAME_EXISTS,
+        SQL_INSERT_SERVER,
+    ].to_vec()
+}
+
+priv fn cell(text: str) -> Option<Vec<u8>> {
+    let bytes: [u8] = text
+    Option.Some { value: bytes.to_vec() }
+}
+
+priv fn context_row(
+    plan: str,
+    role: str,
+    billing_plan: Option<str>,
+    billing_status: Option<str>,
+    quantity: Option<str>,
+    has_sub: str,
+) -> Vec<Option<Vec<u8>>> {
+    let billing_plan_cell: Option<Vec<u8>> = match billing_plan {
+        Option.Some { value } => cell(value),
+        Option.None => Option.None,
+    }
+    let billing_status_cell: Option<Vec<u8>> = match billing_status {
+        Option.Some { value } => cell(value),
+        Option.None => Option.None,
+    }
+    let quantity_cell: Option<Vec<u8>> = match quantity {
+        Option.Some { value } => cell(value),
+        Option.None => Option.None,
+    }
+    [
+        cell(plan),
+        cell(role),
+        billing_plan_cell,
+        billing_status_cell,
+        quantity_cell,
+        cell(has_sub),
+    ].to_vec()
+}
+
+priv fn server_row(
+    id: str,
+    name: str,
+    status: str,
+    total: str,
+    leased: str,
+    reserved: str,
+) -> Vec<Option<Vec<u8>>> {
+    [
+        cell(id),
+        cell(name),
+        cell(status),
+        cell("stable"),
+        cell("automatic"),
+        Option.None,
+        Option.None,
+        Option.None,
+        Option.None,
+        cell(total),
+        cell(leased),
+        cell(reserved),
+        Option.None,
+        cell("2026-12-31 00:00:00+00"),
+        cell("2026-12-31 00:00:00+00"),
+    ].to_vec()
+}
+
+test "server register store SQL is parameterized, workspace-scoped, locked and metadata-only" {
+    for sql in all_sql() {
+        assert sql.contains("$1")
+        assert !sql.contains("$${")
+        assert !sql.contains("ws_a") && !sql.contains("ws_b")
+        let lowered: str = sql.lower()
+        assert !lowered.contains("drop table")
+        for forbidden in [
+            "metadata", "settings", "secret", "password", "token", "cookie", "bearer",
+            "connect_digest", "connection_epoch", "runtime_supported", "client_secret",
+            "private_key", "raw_body", "payload",
+        ] {
+            // Only SQL_INSERT_SERVER writes the literal metadata default; no other statement
+            // mentions metadata/settings/credential columns.
+            if sql == SQL_INSERT_SERVER && forbidden == "metadata" { continue }
+            assert !lowered.contains(forbidden)
+        }
+    }
+    assert SQL_LOCK_WORKSPACE == "SELECT id FROM workspace WHERE id = $1 FOR NO KEY UPDATE"
+    assert !SQL_LOCK_WORKSPACE.contains("JOIN")
+    assert SQL_LOCK_WORKSPACE.starts_with("SELECT id FROM workspace WHERE id = $1 FOR NO KEY UPDATE")
+
+    assert SQL_REGISTER_CONTEXT.contains("FROM workspace w JOIN workspace_member wm ON wm.workspace_id = w.id AND wm.github_user_id = $2::bigint LEFT JOIN workspace_billing b ON b.workspace_id = w.id WHERE w.id = $1")
+    assert SQL_REGISTER_CONTEXT.contains("SELECT w.plan, wm.role, b.plan, b.status, b.server_quantity::text, (b.stripe_subscription_id IS NOT NULL)")
+    assert SQL_REGISTER_CONTEXT.contains("wm.github_user_id = $2::bigint")
+    assert !SQL_REGISTER_CONTEXT.contains("stripe_customer_id")
+    assert !SQL_REGISTER_CONTEXT.contains("SELECT b.stripe_subscription_id")
+    assert !SQL_REGISTER_CONTEXT.contains("current_period_end")
+    assert !SQL_REGISTER_CONTEXT.contains("cancel_at_period_end")
+    assert !SQL_REGISTER_CONTEXT.contains("jsonb")
+    assert !SQL_REGISTER_CONTEXT.contains("*")
+
+    assert SQL_COUNT_SERVERS == "SELECT count(*)::text FROM server WHERE workspace_id = $1"
+    assert !SQL_COUNT_SERVERS.contains("status")
+    assert !SQL_COUNT_SERVERS.contains("LIMIT")
+    assert SQL_SERVER_NAME_EXISTS == "SELECT 1 FROM server WHERE workspace_id = $1 AND name = $2"
+    assert SQL_SERVER_NAME_EXISTS.contains("workspace_id = $1")
+    assert SQL_SERVER_NAME_EXISTS.contains("name = $2")
+    assert !SQL_SERVER_NAME_EXISTS.contains("server_id") && !SQL_SERVER_NAME_EXISTS.contains("AND id =")
+
+    assert SQL_INSERT_SERVER.starts_with("INSERT INTO server (id, workspace_id, name, status, channel, delivery_mode, total_slots, leased_slots, reserved_slots, metadata) VALUES ($1, $2, $3, 'offline', 'stable', 'automatic', 1, 0, 0, '{}'::jsonb) RETURNING ")
+    for col in [
+        "connect_digest", "connect_digest_issued_at", "connect_revoked_at", "connection_epoch",
+        "runtime_supported", "reported_cores", "reported_mem_gb", "reported_disk_gb",
+        "current_release_id", "previous_release_id",
+    ] {
+        assert !SQL_INSERT_SERVER.lower().contains(col)
+    }
+    assert SQL_INSERT_SERVER.contains("RETURNING id, name, status, channel, delivery_mode, worker_version, opencode_image, current_version, previous_version, total_slots::text, leased_slots::text, reserved_slots::text, last_heartbeat_at::text, created_at::text, updated_at::text")
+    assert SQL_INSERT_SERVER.ends_with("updated_at::text")
+    assert SQL_INSERT_SERVER.contains("'{}'::jsonb")
+}
+
+test "server register store context and row decoders fail closed on malformed metadata" {
+    // Valid hosted row with a live subscription.
+    let live = context_row(
+        "hosted",
+        "owner",
+        Option.Some { value: "hosted" },
+        Option.Some { value: "active" },
+        Option.Some { value: "4" },
+        "t",
+    )
+    match decode_context(live) {
+        Option.Some { value: ctx } => {
+            assert ctx.plan == "hosted" && ctx.role == "owner"
+            assert ctx.billing_plan == Option.Some { value: "hosted" }
+            assert ctx.billing_status == Option.Some { value: "active" }
+            assert ctx.has_subscription_id
+            assert ctx.server_quantity == Option.Some { value: 4u64 }
+            assert mill.server_register.effective_server_limit(
+                ctx.plan.clone(),
+                ctx.billing_plan.clone(),
+                ctx.billing_status.clone(),
+                ctx.has_subscription_id,
+                ctx.server_quantity,
+            ) == mill.server_register.PlanLimit.Limited { max_servers: 4u64 }
+        }
+        Option.None => assert false,
+    }
+    // Valid self-host row with no billing row.
+    let self_host = context_row(
+        "self_host",
+        "admin",
+        Option.None,
+        Option.None,
+        Option.None,
+        "f",
+    )
+    match decode_context(self_host) {
+        Option.Some { value: ctx } => {
+            assert ctx.plan == "self_host" && ctx.role == "admin"
+            assert ctx.billing_plan.is_none() && ctx.billing_status.is_none()
+            assert !ctx.has_subscription_id && ctx.server_quantity.is_none()
+            assert mill.server_register.effective_server_limit(
+                ctx.plan.clone(),
+                ctx.billing_plan.clone(),
+                ctx.billing_status.clone(),
+                ctx.has_subscription_id,
+                ctx.server_quantity,
+            ) == mill.server_register.PlanLimit.Unlimited
+        }
+        Option.None => assert false,
+    }
+    // Canceled/active-without-subscription decode fine and fall back to the base limit.
+    let canceled = context_row(
+        "hosted",
+        "member",
+        Option.Some { value: "hosted" },
+        Option.Some { value: "canceled" },
+        Option.Some { value: "5" },
+        "t",
+    )
+    match decode_context(canceled) {
+        Option.Some { value: ctx } => {
+            assert mill.server_register.effective_server_limit(
+                ctx.plan.clone(),
+                Option.Some { value: "hosted" },
+                Option.Some { value: "canceled" },
+                true,
+                Option.Some { value: 5u64 },
+            ) == mill.server_register.PlanLimit.Limited { max_servers: 2u64 }
+        }
+        Option.None => assert false,
+    }
+
+    for bad in [
+        context_row("bogus", "owner", Option.None, Option.None, Option.None, "f"),
+        context_row("hosted", "bogus", Option.None, Option.None, Option.None, "f"),
+        context_row("hosted", "owner", Option.None, Option.Some { value: "active" }, Option.None, "f"),
+        context_row("hosted", "owner", Option.None, Option.None, Option.Some { value: "4" }, "f"),
+        context_row("hosted", "owner", Option.None, Option.None, Option.None, "t"),
+        context_row("hosted", "owner", Option.Some { value: "bogus" }, Option.Some { value: "active" }, Option.Some { value: "4" }, "t"),
+        context_row("hosted", "owner", Option.Some { value: "hosted" }, Option.Some { value: "bogus" }, Option.Some { value: "4" }, "t"),
+        context_row("hosted", "owner", Option.Some { value: "hosted" }, Option.None, Option.Some { value: "4" }, "t"),
+        context_row("hosted", "owner", Option.Some { value: "hosted" }, Option.Some { value: "active" }, Option.None, "t"),
+        context_row("hosted", "owner", Option.Some { value: "hosted" }, Option.Some { value: "active" }, Option.Some { value: "0" }, "t"),
+        context_row("hosted", "owner", Option.Some { value: "hosted" }, Option.Some { value: "active" }, Option.Some { value: "100001" }, "t"),
+        context_row("hosted", "owner", Option.Some { value: "hosted" }, Option.Some { value: "active" }, Option.Some { value: "abc" }, "t"),
+    ] {
+        assert decode_context(bad) is Option.None
+    }
+    let short: Vec<Option<Vec<u8>>> = [cell("hosted"), cell("owner")].to_vec()
+    assert decode_context(short) is Option.None
+
+    // Inserted row decoding computes free_slots and validates the ServerView allowlist.
+    let valid = server_row(
+        "srv_0123456789abcdef0123456789abcdef",
+        "worker-one",
+        "offline",
+        "1",
+        "0",
+        "0",
+    )
+    match decode_server_cells(valid) {
+        Option.Some { value: view } => {
+            assert view.id == "srv_0123456789abcdef0123456789abcdef"
+            assert view.name == "worker-one"
+            assert view.status == "offline" && view.channel == "stable"
+            assert view.delivery_mode == "automatic"
+            assert view.total_slots == 1u64 && view.leased_slots == 0u64
+            assert view.reserved_slots == 0u64 && view.free_slots == 1u64
+            assert view.worker_version.is_none() && view.last_heartbeat_at.is_none()
+            assert view.created_at == "2026-12-31 00:00:00+00"
+            assert mill.console_read.server_view_ok(view)
+        }
+        Option.None => assert false,
+    }
+    for bad_row in [
+        server_row("", "worker-one", "offline", "1", "0", "0"),
+        server_row("srv_0123456789abcdef0123456789abcdef", "", "offline", "1", "0", "0"),
+        server_row("srv_0123456789abcdef0123456789abcdef", "worker-one", "bogus", "1", "0", "0"),
+        server_row("srv_0123456789abcdef0123456789abcdef", "worker-one", "offline", "one", "0", "0"),
+        server_row("srv_0123456789abcdef0123456789abcdef", "worker-one", "offline", "1", "-1", "0"),
+        server_row("srv_0123456789abcdef0123456789abcdef", "worker-one", "offline", "1", "0", "x"),
+    ] {
+        assert decode_server_cells(bad_row) is Option.None
+    }
+    let too_short: Vec<Option<Vec<u8>>> = [cell("srv_0123456789abcdef0123456789abcdef")].to_vec()
+    assert decode_server_cells(too_short) is Option.None
+}

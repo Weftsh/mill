@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.server_register
+
+// Pure server registration policy (ADR-0025, TRD-03, TRD-11, PRD-2, PRD-7, PRD-38).
+//
+// No sockets, Postgres or environment reads live here; the effectful HTTP handler is in
+// `src/http_service.blood`, the transactional store in `src/server_register_store.blood` and
+// offline tests in `src/server_register_verify.blood`.
+//
+// Security contract:
+// - Callers can only register a metadata-only server name; the workspace, plan, role, status,
+//   channel, delivery mode, slot counts, metadata JSONB and credential fields are chosen by the
+//   server, never by the request body. Extra JSON fields are ignored.
+// - Hosted workspaces are limited to the included two servers unless a live active/past_due
+//   hosted billing subscription with a stored subscription id raises the limit to the paid
+//   quantity (floor 2). Self-host and enterprise workspaces are uncapped. Missing, canceled,
+//   incomplete, non-hosted or malformed billing state falls back to the base limit (fail
+//   closed to 2); invalid workspace plans fail closed to 2.
+// - Server names are valid UTF-8, 1..200 Unicode scalars, contain no C0/C1 control scalar and at
+//   least one non-whitespace scalar. Names are never silently trimmed.
+
+pub const MAX_SERVER_REGISTER_BODY: u64 = 8192u64
+pub const HOSTED_INCLUDED_SERVERS: u64 = 2u64
+pub const MAX_SERVER_NAME_CHARS: u64 = 200u64
+pub const SERVER_ID_PREFIX: str = "srv_"
+pub const SERVER_LIMIT_ERROR: str = "server_limit"
+pub const SERVER_NAME_TAKEN_ERROR: str = "server_name_taken"
+
+@derive(Copy, Eq, Show)
+pub enum PlanLimit {
+    Unlimited,
+    Limited { max_servers: u64 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegisterDecision {
+    Allowed,
+    ForbiddenRole,
+    ServerLimit { limit: u64 },
+}
+
+priv fn unicode_space(cp: u32) -> bool {
+    cp == 0x20u32 || cp == 0xa0u32 || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200au32)
+        || cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x202fu32 || cp == 0x205fu32
+        || cp == 0x3000u32
+}
+
+/// Effective server limit for a workspace. Self-host and enterprise are uncapped. Hosted
+/// starts at 2 included servers and only a live hosted billing subscription (active or
+/// past_due, with a stored subscription id and paid quantity > 2) raises the limit to that
+/// quantity. `cancel_at_period_end` is intentionally not an input and never raises/lowers the
+/// granted quantity. Unknown plans and missing/canceled/incomplete/non-hosted billing rows fail
+/// closed to the included 2.
+pub fn effective_server_limit(
+    workspace_plan: str,
+    billing_plan: Option<str>,
+    billing_status: Option<str>,
+    has_subscription_id: bool,
+    server_quantity: Option<u64>,
+) -> PlanLimit {
+    if workspace_plan == "self_host" || workspace_plan == "enterprise" {
+        return PlanLimit.Unlimited
+    }
+    if workspace_plan != "hosted" {
+        return PlanLimit.Limited { max_servers: HOSTED_INCLUDED_SERVERS }
+    }
+    match (billing_plan, billing_status, server_quantity) {
+        (
+            Option.Some { value: plan },
+            Option.Some { value: status },
+            Option.Some { value: quantity },
+        ) => {
+            let live_status: bool = status == "active" || status == "past_due"
+            if has_subscription_id && plan == "hosted" && live_status
+                && quantity > HOSTED_INCLUDED_SERVERS {
+                PlanLimit.Limited { max_servers: quantity }
+            } else {
+                PlanLimit.Limited { max_servers: HOSTED_INCLUDED_SERVERS }
+            }
+        }
+        _ => PlanLimit.Limited { max_servers: HOSTED_INCLUDED_SERVERS },
+    }
+}
+
+/// Server name rule: valid UTF-8 (checked by the bounded decoder returning a zero length on
+/// malformed input), 1..200 Unicode scalars (byte cap 800 keeps decoding bounded), no C0/C1
+/// control scalar (0x00..0x1f, 0x7f..0x9f) and at least one non-whitespace scalar. The value is
+/// never trimmed or normalized.
+pub fn server_name_ok(name: str) -> bool {
+    let n: u64 = name.len()
+    if n == 0u64 || n > MAX_SERVER_NAME_CHARS * 4u64 { return false }
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    let visible: bool = false
+    while at < n {
+        let d: std.text.Decoded = std.text.decode_char_bounded(name, at, n)
+        if d.len == 0u64 { return false }
+        let cp: u32 = d.c
+        if cp <= 0x1fu32 || (cp >= 0x7fu32 && cp <= 0x9fu32) { return false }
+        count += 1u64
+        if count > MAX_SERVER_NAME_CHARS { return false }
+        if !unicode_space(cp) { visible = true }
+        at += d.len
+    }
+    visible
+}
+
+/// Server id rule: `srv_` followed by exactly 32 lowercase hex characters (random_token_hex(16)).
+pub fn server_id_ok(value: str) -> bool {
+    if value.len() != 36u64 { return false }
+    if !value.starts_with("srv_") { return false }
+    for i: u64 in 4u64..36u64 {
+        let b: u8 = value.byte(i)
+        let digit: bool = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !digit { return false }
+    }
+    true
+}
+
+/// Parses the POST /api/workspaces/{id}/servers JSON body. Only the validated `name` string is
+/// accepted; extra fields (including `id`, `workspace_id`, `plan`, `role`, `status`, `channel`,
+/// `delivery_mode`, slot counts, `metadata`, credential fields and other server-owned fields)
+/// are ignored. Malformed JSON, duplicate `name`, non-object bodies, missing/non-string `name`
+/// and invalid names return None.
+pub fn parse_register_body(body: [u8]) -> Option<str> {
+    if body.len() == 0u64 || body.len() > MAX_SERVER_REGISTER_BODY { return Option.None }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => return Option.None,
+    }
+    let root = doc.root()
+    if !root.is_object() { return Option.None }
+    let fields = root.fields()
+    let name: Option<str> = Option.None
+    let seen_name: bool = false
+    loop {
+        match fields.next(root) {
+            Option.Some { value: f } => {
+                let key: str = f.key_str()
+                if key == "name" {
+                    if seen_name { return Option.None }
+                    seen_name = true
+                    match f.value.as_str() {
+                        Option.Some { value: text } => {
+                            if !server_name_ok(text.clone()) { return Option.None }
+                            name = Option.Some { value: text }
+                        }
+                        Option.None => return Option.None,
+                    }
+                }
+            }
+            Option.None => break,
+        }
+    }
+    name
+}
+
+/// Registration gate: owner/admin may register while under the effective limit; any other role
+/// (member/unknown) is forbidden. A limited plan at or above its cap returns ServerLimit with
+/// the relevant cap.
+pub fn evaluate_register(role: str, limit: PlanLimit, current_count: u64) -> RegisterDecision {
+    if !mill.auth.role_at_least(role, "admin") {
+        return RegisterDecision.ForbiddenRole
+    }
+    match limit {
+        PlanLimit.Unlimited => RegisterDecision.Allowed,
+        PlanLimit.Limited { max_servers } => {
+            if current_count >= max_servers {
+                RegisterDecision.ServerLimit { limit: max_servers }
+            } else {
+                RegisterDecision.Allowed
+            }
+        }
+    }
+}

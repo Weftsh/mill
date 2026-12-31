@@ -525,6 +525,12 @@ test "reply mapping and metadata-only response bodies" {
     assert !portal_json.contains("cus_") && !portal_json.contains("secret")
     assert error_body_code("no_customer").error == "no_customer"
     assert error_body_code("portal_failed").error == "portal_failed"
+    let limit_body: ServerLimitBody = server_limit_body(4u64)
+    assert limit_body.error == "server_limit"
+    assert limit_body.limit == 4u64
+    let limit_json: str = std.json.encode(limit_body)
+    assert limit_json == "{\"error\":\"server_limit\",\"limit\":4}"
+    assert !limit_json.contains("secret") && !limit_json.contains("stripe")
 
     let health_json: str = std.json.encode(health_body())
     assert health_json.contains("\"status\":\"ok\"")

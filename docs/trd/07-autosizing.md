@@ -12,6 +12,17 @@ depends_on: [ADR-0003, TRD-04, PRD-05]
 
 Hosted includes 2 registered servers; extra servers cost $3/month each (prorated). Team is not priced or built. Self-hosted has no plan cap. The control plane refuses registration above the limit and names the limit.
 
+Server registration (`POST /api/workspaces/{id}/servers`, `ADR-0025`) enforces the effective
+limit under a workspace row lock before inserting a metadata-only offline server:
+`self_host`/`enterprise` are uncapped; Hosted defaults to the included 2 and only raises to the
+paid `workspace_billing.server_quantity` when the billing plan is `hosted`, status is `active`
+or `past_due`, a subscription id is stored and quantity is above 2 (floor 2). Missing, canceled,
+incomplete, no-subscription-id, non-hosted or malformed billing rows and unknown plans fail
+closed to 2; `cancel_at_period_end` is ignored. All existing server rows count regardless of
+status. Owner/admin registrations only; duplicate name in the same workspace returns `409
+server_name_taken`; an over-limit request returns `409 {"error":"server_limit","limit":N}` with
+no mutation and existing rows untouched.
+
 ## Capacity formula (corrected)
 
 Each server reports logical cores, **total** memory and **total** disk on the worktree volume on registration and heartbeat. Capacity is computed from totals minus fixed reserves, never from momentary free/available memory or disk (`ADR-0003`):
