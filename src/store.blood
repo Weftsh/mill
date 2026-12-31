@@ -10,12 +10,13 @@ namespace mill.store
 // and numeric lease epochs only, so this slice stores metadata only. JSONB validation for other
 // tables and budget reservation persistence remain pending.
 
-pub const SQL_ADVISORY_LOCK_DELIVERY: str = "SELECT pg_advisory_xact_lock(hashtext($1 || ':' || $2)::bigint)"
+pub const SQL_ADVISORY_LOCK_DELIVERY: str = "SELECT pg_advisory_xact_lock(hashtext($1 || ':' || $2 || ':' || $3)::bigint)"
 pub const SQL_ADVISORY_LOCK_ORDERING: str = "SELECT pg_advisory_xact_lock(hashtext($1 || ':' || $2)::bigint)"
-pub const SQL_FIND_DELIVERY: str = "SELECT d.job_id, COALESCE(j.job_key, d.event_key, '') FROM delivery d LEFT JOIN job j ON j.workspace_id = d.workspace_id AND j.project_id = d.project_id AND j.repo_id = d.repository_id AND j.id = d.job_id WHERE d.workspace_id = $1 AND d.delivery_id = $2 FOR UPDATE OF d"
+pub const SQL_VERIFY_PROJECT_REPO: str = "SELECT 1 FROM project_repo WHERE workspace_id = $1 AND project_id = $2 AND repo_id = $3"
+pub const SQL_FIND_DELIVERY: str = "SELECT d.job_id, COALESCE(j.job_key, d.event_key, '') FROM delivery d LEFT JOIN job j ON j.workspace_id = d.workspace_id AND j.project_id = d.project_id AND j.repo_id = d.repository_id AND j.id = d.job_id WHERE d.workspace_id = $1 AND d.scope_repo_id = $2 AND d.delivery_id = $3 FOR UPDATE OF d"
 pub const SQL_FIND_ACTIVE_JOB: str = "SELECT id, project_id, repo_id FROM job WHERE workspace_id = $1 AND job_key = $2 AND state IN ('queued', 'leased', 'running') FOR UPDATE"
 pub const SQL_INSERT_JOB: str = "INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage, head_sha, schedule_slot, state, delivery_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'queued', $11) ON CONFLICT (workspace_id, job_key) WHERE state IN ('queued', 'leased', 'running') DO NOTHING RETURNING id"
-pub const SQL_INSERT_DELIVERY: str = "INSERT INTO delivery (delivery_id, workspace_id, project_id, repository_id, source, event_kind, event_key, status, job_id, processed_at) VALUES ($1, $2, $3, $4, 'github', $5, $6, 'processed', $7, now()) ON CONFLICT (workspace_id, delivery_id) DO NOTHING RETURNING delivery_id"
+pub const SQL_INSERT_DELIVERY: str = "INSERT INTO delivery (delivery_id, workspace_id, project_id, repository_id, source, event_kind, event_key, status, job_id, processed_at) VALUES ($1, $2, $3, $4, 'github', $5, $6, 'processed', $7, now()) ON CONFLICT (workspace_id, scope_repo_id, delivery_id) DO NOTHING RETURNING delivery_id"
 pub const SQL_INSERT_OUTBOX: str = "INSERT INTO outbox (workspace_id, project_id, aggregate_type, aggregate_id, event_type, event_key, ordering_key, payload) VALUES ($1, $2, 'job', $3, $4, $5, $6, $7::jsonb) RETURNING id"
 pub const SQL_SELECT_JOB_FOR_LEASE: str = "SELECT job_key, state, requeue_count FROM job WHERE workspace_id = $1 AND project_id = $2 AND id = $3 FOR UPDATE"
 pub const SQL_NEXT_EPOCH: str = "SELECT COALESCE(MAX(l.attempt), 0) + 1 FROM lease l JOIN job j ON j.workspace_id = l.workspace_id AND j.project_id = l.project_id AND j.id = l.job_id WHERE j.workspace_id = $1 AND j.job_key = $2"
@@ -36,6 +37,7 @@ pub const SQL_CLAIM_OUTBOX: str = "WITH heads AS (SELECT DISTINCT ON (COALESCE(o
 pub const SQL_DISPATCH_OUTBOX: str = "UPDATE outbox SET dispatched_at = now() WHERE workspace_id = $1 AND id = $2 AND dispatched_at IS NULL"
 pub const SQL_JOB_ORDER: str = "SELECT repo_id, kind, number FROM job WHERE workspace_id = $1 AND project_id = $2 AND id = $3"
 pub const SQL_JOB_STATE_ONE: str = "SELECT state FROM job WHERE workspace_id = $1 AND project_id = $2 AND id = $3"
+pub const SQL_LIST_JOBS: str = "SELECT id, job_key, state, stage, kind, number, repo_id, created_at::text, updated_at::text FROM job WHERE workspace_id = $1 AND project_id = $2 ORDER BY created_at DESC, id ASC LIMIT 100"
 
 pub const SQL_SET_SCHEMA: str ="SELECT set_config('search_path', $1, false)"
 pub const SQL_CURRENT_SCHEMA: str ="SELECT current_schema()"
@@ -51,6 +53,7 @@ pub enum RejectReason {
     InvalidKindShape,
     InvalidHeadSha,
     InvalidScheduleSlot,
+    UnauthorizedRepo,
 }
 
 @derive(Eq, Show)
@@ -136,6 +139,20 @@ pub struct OutboxRow {
     pub ordering_key: Option<str>,
     pub payload: str,
     pub attempts: i32,
+}
+
+/// Metadata-only job listing row. Contains no transcript, diff, log, prompt or secret fields.
+@derive(Eq, Show)
+pub struct JobRow {
+    pub id: str,
+    pub job_key: str,
+    pub state: str,
+    pub stage: str,
+    pub kind: str,
+    pub number: Option<u64>,
+    pub repo_id: str,
+    pub created_at: str,
+    pub updated_at: str,
 }
 
 pub fn kind_name(kind: mill.jobs.JobKind) -> str {
@@ -447,17 +464,29 @@ priv fn insert_outbox(
     }
 }
 
-priv fn find_delivery(mut conn: pg.Conn, workspace_id: str, delivery_id: str) -> Option<(str, str)> needs {
+priv fn find_delivery(mut conn: pg.Conn, workspace_id: str, repo_id: str, delivery_id: str) -> Option<(str, str)> needs {
     std.sys.Net, std.sys.Poll, tls.Tls,
 } fails { pg.Error } {
     let res: pg.QueryResult = conn.query(SQL_FIND_DELIVERY, [
         pg.Param.text(workspace_id),
+        pg.Param.text(repo_id),
         pg.Param.text(delivery_id),
     ], 0u64, pg.PrepareMode.None)?
     if res.rows.len() == 0u64 { return Option.None }
     let job_id: str = text_or_empty(res.rows[0u64][0u64].clone())
     let job_key: str = text_or_empty(res.rows[0u64][1u64].clone())
     Option.Some { value: (job_id, job_key) }
+}
+
+priv fn repo_owned_by_project(mut conn: pg.Conn, workspace_id: str, project_id: str, repo_id: str) -> bool needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    let res: pg.QueryResult = conn.query(SQL_VERIFY_PROJECT_REPO, [
+        pg.Param.text(workspace_id),
+        pg.Param.text(project_id),
+        pg.Param.text(repo_id),
+    ], 0u64, pg.PrepareMode.None)?
+    res.rows.len() > 0u64
 }
 
 priv fn record_delivery(
@@ -493,13 +522,21 @@ pub fn accept_trigger_in_tx(mut conn: pg.Conn, req: TriggerRequest) -> AcceptRes
         Option.None => {}
     }
 
-    // Serializes concurrent intakes of the same workspace+delivery ID before dedupe lookup.
+    // Authorize the caller's project/repo binding against the current mapping before any
+    // delivery lookup or mutation. Intake uniqueness stays workspace-keyed for job_key, while
+    // delivery dedupe is scoped to the authenticated repository (see SQL_FIND_DELIVERY).
+    if !repo_owned_by_project(mut conn, req.workspace_id.clone(), req.project_id.clone(), req.repo_id.clone())? {
+        return AcceptResult.Rejected { reason: RejectReason.UnauthorizedRepo }
+    }
+
+    // Serializes concurrent intakes of the same workspace+repo+delivery ID before dedupe lookup.
     let _ = conn.query(SQL_ADVISORY_LOCK_DELIVERY, [
         pg.Param.text(req.workspace_id.clone()),
+        pg.Param.text(req.repo_id.clone()),
         pg.Param.text(req.delivery_id.clone()),
     ], 0u64, pg.PrepareMode.None)?
 
-    match find_delivery(mut conn, req.workspace_id.clone(), req.delivery_id.clone())? {
+    match find_delivery(mut conn, req.workspace_id.clone(), req.repo_id.clone(), req.delivery_id.clone())? {
         Option.Some { value: recorded } => {
             let (job_id, job_key) = recorded
             return AcceptResult.Existing { job_id: job_id, job_key: job_key }
@@ -527,7 +564,7 @@ pub fn accept_trigger_in_tx(mut conn: pg.Conn, req: TriggerRequest) -> AcceptRes
             existing_id.clone(),
         )?
         if !inserted {
-            match find_delivery(mut conn, req.workspace_id.clone(), req.delivery_id.clone())? {
+            match find_delivery(mut conn, req.workspace_id.clone(), req.repo_id.clone(), req.delivery_id.clone())? {
                 Option.Some { value: recorded } => {
                     let (job_id, job_key) = recorded
                     return AcceptResult.Existing { job_id: job_id, job_key: job_key }
@@ -585,7 +622,7 @@ pub fn accept_trigger_in_tx(mut conn: pg.Conn, req: TriggerRequest) -> AcceptRes
             existing_id.clone(),
         )?
         if !inserted {
-            match find_delivery(mut conn, req.workspace_id.clone(), req.delivery_id.clone())? {
+            match find_delivery(mut conn, req.workspace_id.clone(), req.repo_id.clone(), req.delivery_id.clone())? {
                 Option.Some { value: recorded } => {
                     let (job_id, job_key) = recorded
                     return AcceptResult.Existing { job_id: job_id, job_key: job_key }
@@ -604,7 +641,7 @@ pub fn accept_trigger_in_tx(mut conn: pg.Conn, req: TriggerRequest) -> AcceptRes
         req.job_id.clone(),
     )?
     if !inserted {
-        match find_delivery(mut conn, req.workspace_id.clone(), req.delivery_id.clone())? {
+        match find_delivery(mut conn, req.workspace_id.clone(), req.repo_id.clone(), req.delivery_id.clone())? {
             Option.Some { value: recorded } => {
                 let (job_id, job_key) = recorded
                 return AcceptResult.Existing { job_id: job_id, job_key: job_key }
@@ -1121,4 +1158,48 @@ pub fn job_state(mut conn: pg.Conn, workspace_id: str, project_id: str, job_id: 
     )?
     if res.rows.len() == 0u64 { return Option.None }
     parse_state(text_or_empty(res.rows[0u64][0u64].clone()))
+}
+
+
+/// Lists up to 100 metadata-only jobs for one authorized workspace/project pair, newest first.
+pub fn list_jobs(mut conn: pg.Conn, workspace_id: str, project_id: str) -> Vec<JobRow> needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    if !text_ok(workspace_id, 128u64) || !text_ok(project_id, 128u64) {
+        return []
+    }
+    let res: pg.QueryResult = conn.query(
+        SQL_LIST_JOBS,
+        [pg.Param.text(workspace_id), pg.Param.text(project_id)],
+        0u64,
+        pg.PrepareMode.None,
+    )?
+    let rows: Vec<JobRow> = []
+    for row in res.rows {
+        let number_text: Option<str> = text_cell(row[5u64].clone())
+        let number: Option<u64> = match number_text {
+            Option.Some { value } => {
+                let parsed: Option<u64> = try {
+                    Option.Some { value: std.num.parse_u64(value)? }
+                } catch {
+                    std.Malformed { .. } => Option.None,
+                    std.Overflow { .. } => Option.None,
+                }
+                parsed
+            }
+            Option.None => Option.None,
+        }
+        rows.push(JobRow {
+            id: text_or_empty(row[0u64].clone()),
+            job_key: text_or_empty(row[1u64].clone()),
+            state: text_or_empty(row[2u64].clone()),
+            stage: text_or_empty(row[3u64].clone()),
+            kind: text_or_empty(row[4u64].clone()),
+            number: number,
+            repo_id: text_or_empty(row[6u64].clone()),
+            created_at: text_or_empty(row[7u64].clone()),
+            updated_at: text_or_empty(row[8u64].clone()),
+        })
+    }
+    rows
 }

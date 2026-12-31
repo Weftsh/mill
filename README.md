@@ -13,7 +13,7 @@ Weft Factory turns the 16-agent factory that builds Weft into a reusable product
 
 ## Status
 
-Documentation baseline. No implementation code yet. See [`docs/STATUS.md`](docs/STATUS.md).
+Implementation has started (Blood `0.0.28`). See [`docs/STATUS.md`](docs/STATUS.md) for the current slices and pending work.
 
 ## Read this first
 
@@ -26,6 +26,25 @@ Documentation baseline. No implementation code yet. See [`docs/STATUS.md`](docs/
 | Agreed decisions | [`docs/adr/`](docs/adr/0001-metadata-only-console.md) |
 | Invariants and verification targets | [`docs/invariants/README.md`](docs/invariants/README.md) |
 | One-page task packets | [`docs/context/README.md`](docs/context/README.md) |
+
+## Local control-plane HTTP service
+
+The minimal Blood control-plane HTTP service slice (`mill.http_service.main`) exposes `GET /healthz`, authenticated `POST /api/job-hook` (configurable via `WEFT_HOOK_PATH`, default `/api/job-hook`) and authenticated metadata-only `GET /api/jobs`. It binds `127.0.0.1` only, accepts only loopback Postgres hosts (`localhost`/`127.0.0.1`/`::1`; non-loopback URLs fail closed), and is local/dev HTTP; terminate TLS at Caddy/nginx/Cloudflare in production (no hand-written TLS). Configure it with env only (`FACTORY_HOOK_TOKEN`, `WEFT_HOOK_WORKSPACE_ID`, `WEFT_HOOK_PROJECT_ID`, `WEFT_HOOK_REPO_ID`, `WEFT_HOOK_REPO`, `WEFT_DATABASE_URL`, optional `WEFT_DATABASE_SCHEMA`, `WEFT_HTTP_PORT` default `8787`):
+
+```sh
+WEFT_DATABASE_URL='<local-postgres-url>' FACTORY_HOOK_TOKEN='<test-token>' \
+WEFT_HOOK_WORKSPACE_ID=ws_a WEFT_HOOK_PROJECT_ID=proj_a \
+WEFT_HOOK_REPO_ID=repo_a WEFT_HOOK_REPO=Weftsh/mill \
+blood run mill.http_service.main
+```
+
+Local integration test (needs a disposable local Postgres; credentials stay in env and output is redacted):
+
+```sh
+WEFT_TEST_DATABASE_URL='<local-postgres-url>' python3 scripts/testing/postgres_http.py
+```
+
+See [`docs/trd/03-control-plane.md`](docs/trd/03-control-plane.md) for the security boundary, routes, status mapping and pending production hardening.
 
 ## Licensing
 

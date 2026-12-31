@@ -4,9 +4,10 @@ namespace mill.job_hook
 // Control-plane side of the opencode-github-triggers v0.2.0 job-hook contract
 // (docs/adr/0013-reuse-opencode-webhook-plugins.md, docs/trd/03-control-plane.md, INV-JOB-4).
 //
-// Pure contract validation and acceptance state only; the HTTP endpoint and Postgres store are
-// not built yet. The receiver stores metadata only: the delivery ID, the derived job key, the
-// job ID and the job state. It never stores payload text, titles, bodies, diffs or secrets.
+// Pure contract validation and acceptance state only; the Postgres store lives in `src/store.blood`
+// and the local HTTP endpoint in `src/http_api.blood`/`src/http_service.blood`. The receiver
+// stores metadata only: the delivery ID, the derived job key, the job ID and the job state. It
+// never stores payload text, titles, bodies, diffs or secrets.
 //
 // Field rules (documented contract):
 // - `version` must be `1`.
@@ -42,7 +43,7 @@ pub enum HookKind {
     PullRequest,
 }
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Payload {
     pub version: u64,
     pub delivery_id: str,
@@ -153,13 +154,39 @@ pub fn head_sha_ok(kind: HookKind, sha: str) -> bool {
     }
 }
 
+// Bounded to the HTTP server's 8 KiB head limit so normal comparisons take fixed work and do
+// not exit on the first differing byte.
+priv const MAX_BEARER_COMPARE_BYTES: u64 = 8192u64
+
+priv fn fixed_work_eq(a: str, b: str) -> bool {
+    let an: u64 = a.len()
+    let bn: u64 = b.len()
+    let n: u64 = if an > MAX_BEARER_COMPARE_BYTES {
+        an
+    } else if bn > MAX_BEARER_COMPARE_BYTES {
+        bn
+    } else {
+        MAX_BEARER_COMPARE_BYTES
+    }
+    let diff: u64 = an ^ bn
+    for i: u64 in 0u64..n {
+        let av: u64 = if i < an { a.byte(i).to_u64() } else { 0u64 }
+        let bv: u64 = if i < bn { b.byte(i).to_u64() } else { 0u64 }
+        diff = diff | (av ^ bv)
+    }
+    diff == 0u64
+}
+
 /// Compares the bearer header with the configured env secret. Missing configuration or header
-/// is `Missing`; a wrong scheme/token is `Invalid`. The token itself is never stored.
+/// is `Missing`; a wrong scheme/token is `Invalid`. The token itself is never stored. Comparison
+/// is a bounded fixed-work byte loop with no early exit and uses no cryptographic primitive or
+/// unaudited crypto library (`std.crypto`/`crypto.Unaudited` are not on this path).
 pub fn authorize(configured: Option<str>, header: Option<str>) -> Auth {
     let .Some { value: want } = configured else { return Auth.Missing }
     if want.is_empty() { return Auth.Missing }
     let .Some { value: raw } = header else { return Auth.Missing }
-    if raw == "Bearer ${want}" { Auth.Authorized } else { Auth.Invalid }
+    let expected: str = "Bearer ${want}"
+    if fixed_work_eq(raw, expected) { Auth.Authorized } else { Auth.Invalid }
 }
 
 /// Validates a trigger and derives its control-plane job key. Pure and deterministic.

@@ -1,0 +1,436 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.http_api
+
+// Pure request/response policy for the minimal control-plane HTTP slice
+// (docs/trd/03-control-plane.md, INV-JOB-4). No sockets, Postgres or environment reads here:
+// the effectful server lives in `src/http_service.blood` and the offline tests in
+// `src/http_api_verify.blood`.
+//
+// Security boundary: one bearer secret (`FACTORY_HOOK_TOKEN`) authenticates the process's
+// configured (workspace, project, repo) binding. The binding comes only from explicit server
+// configuration, never from the request payload or unauthenticated headers; the payload `repo`
+// must match the configured full name, and the store re-checks current project/repo ownership
+// before delivery lookup. Delivery dedupe is repo-scoped, so separate bindings in one workspace
+// do not leak job metadata or block each other. Only loopback database hosts are accepted
+// because the local entrypoint uses test-only crypto/TLS layers; multiple bindings need separate
+// processes/ports until a multi-tenant credential registry exists.
+
+pub const MAX_HOOK_BODY: u64 = 65536u64
+pub const DEFAULT_HOOK_PATH: str = "/api/job-hook"
+pub const DEFAULT_HTTP_PORT: u16 = 8787u16
+pub const JOBS_LIMIT: u64 = 100u64
+
+@derive(Eq, Show)
+pub struct RawEnv {
+    pub hook_token: Option<str>,
+    pub workspace_id: Option<str>,
+    pub project_id: Option<str>,
+    pub repo_id: Option<str>,
+    pub repo_full_name: Option<str>,
+    pub database_url: Option<str>,
+    pub database_schema: Option<str>,
+    pub http_port: Option<str>,
+    pub hook_path: Option<str>,
+}
+
+// Secret fields deliberately have no `Show` derive: logs and error paths must never format a
+// config value containing the bearer token or database URL.
+@derive(Eq)
+pub struct ServiceConfig {
+    pub hook_token: Option<str>,
+    pub workspace_id: str,
+    pub project_id: str,
+    pub repo_id: str,
+    pub repo_full_name: str,
+    pub database_url: str,
+    pub database_schema: Option<str>,
+    pub http_port: u16,
+    pub hook_path: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConfigError {
+    MissingWorkspace,
+    MissingProject,
+    MissingRepoId,
+    MissingRepo,
+    MissingDatabaseUrl,
+    InvalidWorkspace,
+    InvalidProject,
+    InvalidRepoId,
+    InvalidRepo,
+    InvalidDatabaseUrl,
+    NonLoopbackDatabase,
+    InvalidDatabaseSchema,
+    InvalidPort,
+    InvalidHookPath,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HealthBody {
+    pub status: str,
+    pub service: str,
+    pub metadata_only: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HookBody {
+    pub status: str,
+    pub job_id: str,
+    pub job_key: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ErrorBody {
+    pub error: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct JobView {
+    pub id: str,
+    pub job_key: str,
+    pub state: str,
+    pub stage: str,
+    pub kind: str,
+    pub number: Option<u64>,
+    pub repo_id: str,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct JobsResponse {
+    pub project_id: str,
+    pub jobs: Vec<JobView>,
+}
+
+@derive(Eq, Show)
+pub enum HookDecision {
+    Unauthorized,
+    TooLarge,
+    Malformed,
+    Invalid { status: u16 },
+    Forbidden,
+    Trigger { trigger: mill.store.TriggerRequest },
+}
+
+@derive(Eq, Show)
+pub struct HookReply {
+    pub http_status: u16,
+    pub status: str,
+    pub job_id: str,
+    pub job_key: str,
+}
+
+priv fn id_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > 128u64 { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+    }
+    true
+}
+
+pub fn hook_path_ok(path: str) -> bool {
+    let n: u64 = path.len()
+    if n == 0u64 || n > 128u64 { return false }
+    if path.byte(0u64) != 47u8 { return false }
+    if path == "/" || path == "/healthz" || path == "/api/jobs" { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = path.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 47u8 || b == 45u8 || b == 95u8 || b == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn parse_database_url(url: str) -> Option<pg.Config> {
+    let n: u64 = url.len()
+    if n == 0u64 || n > 4096u64 { return Option.None }
+    if !(url.starts_with("postgres://") || url.starts_with("postgresql://")) { return Option.None }
+    for i: u64 in 0u64..n {
+        let b: u8 = url.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 { return Option.None }
+    }
+    let parsed: Option<pg.Config> = try {
+        Option.Some { value: pg.Config.from_url(url)? }
+    } catch {
+        pg.Error.Config { .. } | pg.Error.Io { .. } | pg.Error.Protocol { .. }
+        | pg.Error.Auth { .. } | pg.Error.Tls { .. } | pg.Error.Server { .. }
+        | pg.Error.Codec { .. } | pg.Error.Closed | pg.Error.Unsupported { .. } => Option.None,
+    }
+    parsed
+}
+
+/// Local-only service guard: the runnable entrypoint provides test-only plaintext
+/// `crypto.Unaudited`/`tls.Disabled`, so only loopback database hosts are accepted. Query-string
+/// connection overrides (for example `host=`) are rejected by `pg.Config.from_url`.
+pub fn loopback_db_host(host: str) -> bool {
+    host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+pub fn database_url_loopback(url: str) -> bool {
+    match parse_database_url(url) {
+        Option.Some { value: cfg } => loopback_db_host(cfg.host),
+        Option.None => false,
+    }
+}
+
+priv fn normalize_token(move token: Option<str>) -> Option<str> {
+    match token {
+        Option.Some { value } => if value.is_empty() { Option.None } else { Option.Some { value: value } },
+        Option.None => Option.None,
+    }
+}
+
+pub fn parse_config(move env: RawEnv) -> Result<ServiceConfig, ConfigError> {
+    let workspace_id: str = match env.workspace_id {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: ConfigError.MissingWorkspace },
+    }
+    if !id_ok(workspace_id) { return Result.Err { error: ConfigError.InvalidWorkspace } }
+
+    let project_id: str = match env.project_id {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: ConfigError.MissingProject },
+    }
+    if !id_ok(project_id) { return Result.Err { error: ConfigError.InvalidProject } }
+
+    let repo_id: str = match env.repo_id {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: ConfigError.MissingRepoId },
+    }
+    if !id_ok(repo_id) { return Result.Err { error: ConfigError.InvalidRepoId } }
+
+    let repo_full_name: str = match env.repo_full_name {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: ConfigError.MissingRepo },
+    }
+    if !mill.job_hook.repo_ok(repo_full_name) { return Result.Err { error: ConfigError.InvalidRepo } }
+
+    let database_url: str = match env.database_url {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: ConfigError.MissingDatabaseUrl },
+    }
+    let db_config: pg.Config = match parse_database_url(database_url) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: ConfigError.InvalidDatabaseUrl },
+    }
+    if !loopback_db_host(db_config.host) {
+        return Result.Err { error: ConfigError.NonLoopbackDatabase }
+    }
+
+    let database_schema: Option<str> = match env.database_schema {
+        Option.Some { value } => {
+            if value.is_empty() { return Result.Err { error: ConfigError.InvalidDatabaseSchema } }
+            if !mill.store.schema_ident_ok(value) { return Result.Err { error: ConfigError.InvalidDatabaseSchema } }
+            Option.Some { value: value }
+        }
+        Option.None => Option.None,
+    }
+
+    let http_port: u16 = match env.http_port {
+        Option.Some { value } => {
+            let parsed: u64 = try {
+                std.num.parse_u64(value)?
+            } catch {
+                std.Malformed { .. } => return Result.Err { error: ConfigError.InvalidPort },
+                std.Overflow { .. } => return Result.Err { error: ConfigError.InvalidPort },
+            }
+            if parsed < 1u64 || parsed > 65535u64 {
+                return Result.Err { error: ConfigError.InvalidPort }
+            }
+            parsed.to_u16()
+        }
+        Option.None => DEFAULT_HTTP_PORT,
+    }
+
+    let hook_path: str = match env.hook_path {
+        Option.Some { value } => {
+            if !hook_path_ok(value) { return Result.Err { error: ConfigError.InvalidHookPath } }
+            value
+        }
+        Option.None => DEFAULT_HOOK_PATH,
+    }
+
+    Result.Ok { value: ServiceConfig {
+        hook_token: normalize_token(env.hook_token),
+        workspace_id: workspace_id,
+        project_id: project_id,
+        repo_id: repo_id,
+        repo_full_name: repo_full_name,
+        database_url: database_url,
+        database_schema: database_schema,
+        http_port: http_port,
+        hook_path: hook_path,
+    } }
+}
+
+pub fn authorized(cfg: ServiceConfig, header: Option<str>) -> bool {
+    mill.job_hook.authorize(cfg.hook_token, header) == mill.job_hook.Auth.Authorized
+}
+
+priv fn push_hex_u64(mut out: str, value: u64) {
+    let bytes: [u8; 8] = [
+        ((value >> 56u64) & 0xffu64).to_u8(),
+        ((value >> 48u64) & 0xffu64).to_u8(),
+        ((value >> 40u64) & 0xffu64).to_u8(),
+        ((value >> 32u64) & 0xffu64).to_u8(),
+        ((value >> 24u64) & 0xffu64).to_u8(),
+        ((value >> 16u64) & 0xffu64).to_u8(),
+        ((value >> 8u64) & 0xffu64).to_u8(),
+        (value & 0xffu64).to_u8(),
+    ]
+    let slice: [u8] = bytes
+    out.push(std.enc.hex_str(slice))
+}
+
+/// Deterministic metadata-only job ID derived from the workspace and opaque delivery ID with
+/// non-cryptographic wyhash mixing + hex encoding, bounded to the 128-char job id limit even for
+/// a maximum-length delivery ID. Uses no crypto primitive and no hand-written cryptography.
+pub fn derive_job_id(workspace_id: str, project_id: str, repo_id: str, delivery_id: str) -> str {
+    let material: str = "${workspace_id}:${project_id}:${repo_id}:${delivery_id}"
+    let bytes: [u8] = material
+    let out: str = "job_"
+    push_hex_u64(mut out, std.hash.wyhash(bytes, 0u64))
+    push_hex_u64(mut out, std.hash.wyhash(bytes, 0x9e3779b97f4a7c15u64))
+    push_hex_u64(mut out, std.hash.wyhash(bytes, 0xbf58476d1ce4e5b9u64))
+    push_hex_u64(mut out, std.hash.wyhash(bytes, 0x94d049bb133111ebu64))
+    out
+}
+
+/// Authenticates, bounds, parses, validates and binds one job-hook request. Authentication runs
+/// before body inspection; malformed JSON is 400, invalid trigger fields follow
+/// `mill.job_hook.status` (400/422), and a repo outside the server's configured binding is 403.
+pub fn evaluate_hook(cfg: ServiceConfig, header: Option<str>, body: [u8]) -> HookDecision {
+    if !authorized(cfg, header) { return HookDecision.Unauthorized }
+    if body.len() > MAX_HOOK_BODY { return HookDecision.TooLarge }
+
+    let text_opt: Option<str> = try {
+        Option.Some { value: std.bytes.to_str(body)? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    let .Some { value: text } = text_opt else { return HookDecision.Malformed }
+
+    let payload: mill.job_hook.Payload = try {
+        std.json.decode<mill.job_hook.Payload>(text)?
+    } catch {
+        std.json.Bad { .. } => return HookDecision.Malformed,
+    }
+
+    let valid: mill.job_hook.ValidTrigger = match mill.job_hook.validate(payload) {
+        Result.Ok { value } => value,
+        Result.Err { error: reject } => {
+            let code: u16 = mill.job_hook.status(mill.job_hook.Response.Rejected { reject: reject })
+            return HookDecision.Invalid { status: code }
+        }
+    }
+
+    if payload.repo != cfg.repo_full_name.clone() { return HookDecision.Forbidden }
+
+    let kind: mill.jobs.JobKind = if payload.kind == "issue" {
+        mill.jobs.JobKind.Issue
+    } else {
+        mill.jobs.JobKind.Pr
+    }
+    let head_sha: Option<str> = if payload.kind == "issue" {
+        Option.None
+    } else {
+        Option.Some { value: payload.head_sha.clone() }
+    }
+    let job_id: str = derive_job_id(cfg.workspace_id, cfg.project_id, cfg.repo_id, payload.delivery_id)
+
+    HookDecision.Trigger { trigger: mill.store.TriggerRequest {
+        workspace_id: cfg.workspace_id.clone(),
+        project_id: cfg.project_id.clone(),
+        repo_id: cfg.repo_id.clone(),
+        delivery_id: payload.delivery_id.clone(),
+        job_id: job_id,
+        job_key: valid.job_key,
+        kind: kind,
+        number: Option.Some { value: payload.number },
+        stage: payload.agent.clone(),
+        head_sha: head_sha,
+        schedule_slot: Option.None,
+    } }
+}
+
+pub fn reply_for_accept(result: mill.store.AcceptResult) -> Result<HookReply, u16> {
+    match result {
+        mill.store.AcceptResult.Created { job_id, job_key } => Result.Ok { value: HookReply {
+            http_status: 201u16,
+            status: "created",
+            job_id: job_id.clone(),
+            job_key: job_key.clone(),
+        } },
+        mill.store.AcceptResult.Existing { job_id, job_key } => Result.Ok { value: HookReply {
+            http_status: 200u16,
+            status: "existing",
+            job_id: job_id.clone(),
+            job_key: job_key.clone(),
+        } },
+        mill.store.AcceptResult.Conflict { job_id, job_key } => Result.Ok { value: HookReply {
+            http_status: 409u16,
+            status: "conflict",
+            job_id: job_id.clone(),
+            job_key: job_key.clone(),
+        } },
+        mill.store.AcceptResult.Rejected { reason } => match reason {
+            mill.store.RejectReason.UnauthorizedRepo => Result.Err { error: 403u16 },
+            _ => Result.Err { error: 422u16 },
+        },
+    }
+}
+
+pub fn health_body() -> HealthBody {
+    HealthBody { status: "ok", service: "weft-control-plane", metadata_only: true }
+}
+
+pub fn hook_body(move reply: HookReply) -> HookBody {
+    HookBody { status: reply.status, job_id: reply.job_id, job_key: reply.job_key }
+}
+
+pub fn error_code(status: u16) -> str {
+    match status {
+        400u16 => "bad_request",
+        401u16 => "unauthorized",
+        403u16 => "forbidden",
+        409u16 => "conflict",
+        413u16 => "payload_too_large",
+        422u16 => "invalid_trigger",
+        500u16 => "internal_error",
+        503u16 => "store_unavailable",
+        _ => "error",
+    }
+}
+
+pub fn error_body(status: u16) -> ErrorBody {
+    ErrorBody { error: error_code(status) }
+}
+
+pub fn job_view(move row: mill.store.JobRow) -> JobView {
+    JobView {
+        id: row.id,
+        job_key: row.job_key,
+        state: row.state,
+        stage: row.stage,
+        kind: row.kind,
+        number: row.number,
+        repo_id: row.repo_id,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
+}
+
+pub fn jobs_response(project_id: str, move rows: Vec<mill.store.JobRow>) -> JobsResponse {
+    let jobs: Vec<JobView> = Vec.new<JobView>()
+    for row in move rows {
+        jobs.push(job_view(row))
+    }
+    JobsResponse { project_id: project_id.clone(), jobs: jobs }
+}

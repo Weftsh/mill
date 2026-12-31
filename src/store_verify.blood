@@ -264,6 +264,7 @@ test "schema identifier validation rejects injection" {
 test "every tenant SQL statement is parameterized and workspace scoped" {
     let queries: Vec<str> = [
         SQL_FIND_DELIVERY,
+        SQL_VERIFY_PROJECT_REPO,
         SQL_FIND_ACTIVE_JOB,
         SQL_INSERT_JOB,
         SQL_INSERT_DELIVERY,
@@ -287,6 +288,7 @@ test "every tenant SQL statement is parameterized and workspace scoped" {
         SQL_DISPATCH_OUTBOX,
         SQL_JOB_ORDER,
         SQL_JOB_STATE_ONE,
+        SQL_LIST_JOBS,
     ].to_vec()
     for sql in queries {
         assert sql.contains("workspace_id")
@@ -295,7 +297,16 @@ test "every tenant SQL statement is parameterized and workspace scoped" {
     }
     assert SQL_ADVISORY_LOCK_DELIVERY.contains("$1")
         && SQL_ADVISORY_LOCK_DELIVERY.contains("$2")
+        && SQL_ADVISORY_LOCK_DELIVERY.contains("$3")
         && SQL_ADVISORY_LOCK_DELIVERY.contains("pg_advisory_xact_lock")
+    assert SQL_FIND_DELIVERY.contains("workspace_id = $1")
+        && SQL_FIND_DELIVERY.contains("scope_repo_id = $2")
+        && SQL_FIND_DELIVERY.contains("delivery_id = $3")
+        && SQL_FIND_DELIVERY.contains("FOR UPDATE OF d")
+    assert SQL_INSERT_DELIVERY.contains("ON CONFLICT (workspace_id, scope_repo_id, delivery_id)")
+    assert SQL_VERIFY_PROJECT_REPO.contains("workspace_id = $1")
+        && SQL_VERIFY_PROJECT_REPO.contains("project_id = $2")
+        && SQL_VERIFY_PROJECT_REPO.contains("repo_id = $3")
     assert SQL_ADVISORY_LOCK_ORDERING.contains("$1")
         && SQL_ADVISORY_LOCK_ORDERING.contains("$2")
         && SQL_ADVISORY_LOCK_ORDERING.contains("pg_advisory_xact_lock")
@@ -309,4 +320,8 @@ test "every tenant SQL statement is parameterized and workspace scoped" {
     assert !SQL_SET_SCHEMA.contains("search_path =") && SQL_SET_SCHEMA.contains("$1")
     assert SQL_CURRENT_SCHEMA == "SELECT current_schema()"
     assert !SQL_INSERT_OUTBOX.contains("transcript") && !SQL_INSERT_OUTBOX.contains("payload text")
+    assert SQL_LIST_JOBS.contains("workspace_id = $1") && SQL_LIST_JOBS.contains("project_id = $2")
+    assert SQL_LIST_JOBS.contains("LIMIT 100")
+    assert !SQL_LIST_JOBS.contains("transcript") && !SQL_LIST_JOBS.contains("diff")
+    assert !SQL_LIST_JOBS.contains("payload") && !SQL_LIST_JOBS.contains("secret")
 }
