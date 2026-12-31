@@ -147,6 +147,7 @@ MINIMAL_FILES = {
         'ASSOC_SNAKE = "author_association"\n'
         'EDITED = "includesCreatedEdit"\n'
         'PERM = "collaborators"\n'
+        'OWNER_LOGINS = "hkd987"\n'
         'SELF = "cannot self-approve"\n'
         'STALE = "stale/conflicting owner-approval"\n'
     ),
@@ -174,7 +175,6 @@ MINIMAL_FILES = {
         "def test_owner_approval_indented_or_quoted_blocks(): pass\n"
         "def test_edited_owner_approval_comment_blocks(): pass\n"
         "def test_owner_approval_requires_write_permission(): pass\n"
-        "def test_pr_author_non_owner_self_approval_blocks(): pass\n"
         "def test_stale_approval_with_current_review_blocks(): pass\n"
         "def test_missing_changed_files_count_fails_closed(): pass\n"
         "def test_testing_scripts_are_protected(): pass\n"
@@ -183,6 +183,11 @@ MINIMAL_FILES = {
         "def test_real_github_rest_comment_shape_end_to_end_allows_owner_authored_pr(): pass\n"
         "def test_real_rest_comment_edit_updated_at_later_blocks_end_to_end(): pass\n"
         "def test_stale_approval_comment_blocks_later_head_until_deleted(): pass\n"
+        "def test_owner_admin_self_approval_with_member_association_end_to_end(): pass\n"
+        "def test_non_owner_member_self_approval_blocks(): pass\n"
+        "def test_non_admin_owner_login_self_approval_blocks(): pass\n"
+        "def test_fetch_state_non_object_comment_entry_fails_closed(): pass\n"
+        "def test_rest_untrusted_author_with_rest_shape_blocks(): pass\n"
     ),
     ".opencode/agents/reviewer.md": REVIEWER,
     ".opencode/agents/qa.md": QA,
@@ -812,6 +817,8 @@ class CheckRulesTests(unittest.TestCase):
             "author_association",
             "includesCreatedEdit",
             "collaborators",
+            "OWNER_LOGINS",
+            "hkd987",
             "cannot self-approve",
             "stale/conflicting owner-approval",
         )
@@ -834,7 +841,6 @@ class CheckRulesTests(unittest.TestCase):
             "test_owner_approval_indented_or_quoted_blocks",
             "test_edited_owner_approval_comment_blocks",
             "test_owner_approval_requires_write_permission",
-            "test_pr_author_non_owner_self_approval_blocks",
             "test_stale_approval_with_current_review_blocks",
             "test_missing_changed_files_count_fails_closed",
             "test_testing_scripts_are_protected",
@@ -843,6 +849,11 @@ class CheckRulesTests(unittest.TestCase):
             "test_real_github_rest_comment_shape_end_to_end_allows_owner_authored_pr",
             "test_real_rest_comment_edit_updated_at_later_blocks_end_to_end",
             "test_stale_approval_comment_blocks_later_head_until_deleted",
+            "test_owner_admin_self_approval_with_member_association_end_to_end",
+            "test_non_owner_member_self_approval_blocks",
+            "test_non_admin_owner_login_self_approval_blocks",
+            "test_fetch_state_non_object_comment_entry_fails_closed",
+            "test_rest_untrusted_author_with_rest_shape_blocks",
         ):
             with self.subTest(test_name=test_name):
                 bad = MINIMAL_FILES["scripts/agents/test_merge_pr.py"].replace(

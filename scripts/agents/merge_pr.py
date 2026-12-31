@@ -17,8 +17,9 @@ A pull request may merge only when:
   `Owner approval for the protected gate-file change on \\`<full 40-hex head SHA>\\``
   with only an optional single trailing period, from a trusted `OWNER`/`MEMBER`/
   `COLLABORATOR` human (never a bot or `weftybot`) with collaborator write access
-  (admin/write/maintain). A PR author may self-approve only with the repo `OWNER`
-  association.
+  (admin/write/maintain). A PR author may self-approve only when they are a pinned
+  repo owner login (`hkd987`) with collaborator `admin` permission; org repos report
+  the owner as `MEMBER`, so `OWNER` association is neither required nor sufficient.
 
 A signed comment whose first non-empty line is not a valid verdict is malformed and
 blocks the merge. Untrusted authors cannot approve a pull request. Protected-path
@@ -96,6 +97,7 @@ OWNER_APPROVAL_LINE = re.compile(
     r"^Owner approval for the protected gate-file change on `([0-9a-f]{40})`\.?$"
 )
 WRITE_PERMISSIONS = frozenset({"admin", "write", "maintain"})
+OWNER_LOGINS = frozenset({"hkd987"})
 NON_HUMAN_LOGINS = frozenset(
     {
         "weftybot",
@@ -328,6 +330,21 @@ def _permission_allows_write(entry: Any) -> bool:
     return False
 
 
+def _permission_allows_admin(entry: Any) -> bool:
+    if isinstance(entry, str):
+        return entry.strip().lower() == "admin"
+    if isinstance(entry, dict):
+        for key in ("permission", "role_name", "role"):
+            value = entry.get(key)
+            if isinstance(value, str) and value.strip().lower() == "admin":
+                return True
+    return False
+
+
+def _self_approval_allowed(login: str, entry: Any) -> bool:
+    return login.lower() in OWNER_LOGINS and _permission_allows_admin(entry)
+
+
 def _parse_timestamp(value: Any) -> datetime | None:
     if not isinstance(value, str) or not value.strip():
         return None
@@ -422,16 +439,6 @@ def _latest_review_approval(
         assert login is not None
         if _review_commit(review) != head:
             continue
-        if (
-            pr_author is not None
-            and login.lower() == pr_author.lower()
-            and association != "OWNER"
-        ):
-            reasons.append(
-                f"PR author {login!r} cannot self-approve their own protected gate-file "
-                "change by review unless OWNER; failing closed"
-            )
-            continue
         entry = _permission_entry(permissions, login)
         if entry is None:
             reasons.append(
@@ -439,6 +446,17 @@ def _latest_review_approval(
             )
             continue
         if not _permission_allows_write(entry):
+            continue
+        if (
+            pr_author is not None
+            and login.lower() == pr_author.lower()
+            and not _self_approval_allowed(login, entry)
+        ):
+            reasons.append(
+                f"PR author {login!r} cannot self-approve their own protected gate-file "
+                "change by review unless pinned repo owner login with admin collaborator "
+                "permission; failing closed"
+            )
             continue
         if state == "APPROVED":
             approved = True
@@ -495,16 +513,6 @@ def _owner_approval_reasons(
             continue
         login = _author_login(comment)
         assert login is not None
-        if (
-            pr_author is not None
-            and login.lower() == pr_author.lower()
-            and association != "OWNER"
-        ):
-            reasons.append(
-                f"PR author {login!r} cannot self-approve their own protected gate-file "
-                "change by comment unless OWNER; failing closed"
-            )
-            continue
         entry = _permission_entry(permissions, login)
         if entry is None:
             reasons.append(
@@ -514,6 +522,17 @@ def _owner_approval_reasons(
         if not _permission_allows_write(entry):
             reasons.append(
                 f"approver {login!r} lacks collaborator write access; failing closed"
+            )
+            continue
+        if (
+            pr_author is not None
+            and login.lower() == pr_author.lower()
+            and not _self_approval_allowed(login, entry)
+        ):
+            reasons.append(
+                f"PR author {login!r} cannot self-approve their own protected gate-file "
+                "change by comment unless pinned repo owner login with admin collaborator "
+                "permission; failing closed"
             )
             continue
         approval_shas.append(match.group(1))

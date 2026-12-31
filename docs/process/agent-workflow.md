@@ -117,7 +117,7 @@ In a session where custom agent IDs are not selectable, launch `general` subagen
    closed, so the merger/guard must run with a token allowed to read collaborator permissions
    (push/admin, e.g. owner `hkd987`), never the pull-only `weftybot` token. Logins ending in
    `[bot]`, bot-marked authors, `weftybot`, configured automations and untrusted authors fail
-   closed. PR-author self-approval is allowed only with `OWNER` association. Any stale approval
+   closed. PR-author self-approval is allowed only when the author is the pinned repo owner login `hkd987` with collaborator `admin` permission; `Weftsh/mill` is org-owned and reports `hkd987` as `MEMBER`, so `OWNER` association is neither required nor sufficient, and non-owner `MEMBER` or non-admin `hkd987` self-approval fails closed. Any stale approval
    comment blocks every later head **until the owner deletes that stale comment** (even alongside
    a current-head approval comment or `APPROVED` review); duplicates, malformed/mid-text approvals
    and conflicting current-head `CHANGES_REQUESTED` reviews fail closed. A real GitHub `APPROVED`

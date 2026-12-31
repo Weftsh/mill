@@ -1070,17 +1070,74 @@ class MergeGuardTests(unittest.TestCase):
             permissions_map=permissions("hkd987", permission="admin"),
         )
 
-    def test_pr_author_non_owner_self_approval_blocks(self) -> None:
+    def test_non_admin_owner_login_self_approval_blocks(self) -> None:
         files = [{"filename": "RULES.md"}]
         pr = changed_pr(files, author={"login": "hkd987"})
+        for permission in ("write", "maintain"):
+            with self.subTest(permission=permission):
+                self.assert_blocked_for(
+                    "cannot self-approve",
+                    pr,
+                    good_checks(),
+                    good_comments()
+                    + [owner_approval(association="MEMBER", login="hkd987")],
+                    files,
+                    permissions_map=permissions("hkd987", permission=permission),
+                )
+        self.assert_blocked_for(
+            "cannot self-approve",
+            pr,
+            good_checks(),
+            good_comments(),
+            files,
+            [approved_review(login="hkd987", association="MEMBER")],
+            permissions_map=permissions("hkd987", permission="write"),
+        )
+
+    def test_non_owner_member_self_approval_blocks(self) -> None:
+        files = [{"filename": "RULES.md"}]
+        pr = changed_pr(files, author={"login": "member-human"})
         self.assert_blocked_for(
             "cannot self-approve",
             pr,
             good_checks(),
             good_comments()
+            + [
+                owner_approval(
+                    association="MEMBER", login="member-human", created_at=CREATED
+                )
+            ],
+            files,
+            permissions_map=permissions("member-human", permission="write"),
+        )
+        self.assert_blocked_for(
+            "cannot self-approve",
+            pr,
+            good_checks(),
+            good_comments(),
+            files,
+            [approved_review(login="member-human", association="MEMBER")],
+            permissions_map=permissions("member-human", permission="write"),
+        )
+
+    def test_owner_admin_self_approval_with_member_association_passes(self) -> None:
+        files = [{"filename": "RULES.md"}]
+        pr = changed_pr(files, author={"login": "hkd987"})
+        self.assert_allowed(
+            pr,
+            good_checks(),
+            good_comments()
             + [owner_approval(association="MEMBER", login="hkd987")],
             files,
-            permissions_map=permissions("hkd987"),
+            permissions_map=permissions("hkd987", permission="admin"),
+        )
+        self.assert_allowed(
+            pr,
+            good_checks(),
+            good_comments(),
+            files,
+            [approved_review(login="hkd987", association="MEMBER")],
+            permissions_map=permissions("hkd987", permission="admin"),
         )
 
     def test_owner_approval_trailing_period_passes(self) -> None:
@@ -1333,6 +1390,22 @@ class MergeGuardTests(unittest.TestCase):
                     files,
                     permissions_map=permissions("hkd987", "human-collab"),
                 )
+
+    def test_rest_untrusted_author_with_rest_shape_blocks(self) -> None:
+        files = [{"filename": "RULES.md"}]
+        comment = rest_comment(
+            f"Owner approval for the protected gate-file change on `{HEAD}`\n",
+            login="outsider",
+            association="NONE",
+        )
+        self.assert_blocked_for(
+            "untrusted or bot author",
+            changed_pr(files),
+            good_checks(),
+            good_comments() + [comment],
+            files,
+            permissions_map=permissions("outsider", permission="admin"),
+        )
 
     def test_owner_approval_missing_author_login_blocks(self) -> None:
         files = [{"filename": "RULES.md"}]
@@ -1789,15 +1862,15 @@ class MergeGuardTests(unittest.TestCase):
 
     def test_review_self_approval_non_owner_blocks(self) -> None:
         files = [{"filename": "RULES.md"}]
-        pr = changed_pr(files, author={"login": "hkd987"})
+        pr = changed_pr(files, author={"login": "member-human"})
         self.assert_blocked_for(
             "cannot self-approve",
             pr,
             good_checks(),
             good_comments(),
             files,
-            [approved_review(association="MEMBER")],
-            permissions_map=permissions("hkd987", permission="admin"),
+            [approved_review(login="member-human", association="MEMBER")],
+            permissions_map=permissions("member-human", permission="admin"),
         )
 
     def test_owner_approval_does_not_bypass_other_guard_rules(self) -> None:
@@ -1932,6 +2005,51 @@ class MergeGuardTests(unittest.TestCase):
             run.call_args_list[4].args[0][4],
         )
 
+    def test_owner_admin_self_approval_with_member_association_end_to_end(
+        self,
+    ) -> None:
+        files = [{"filename": "RULES.md", "status": "modified"}]
+        view = real_gh_pr_view(author="hkd987", head=HEAD, changed_files=1)
+        review_comment = rest_comment(
+            f"VERDICT: PASS\nCommit `{HEAD}`\n\nReviewed.\nRules impact: sound\n"
+            "— Reviewer",
+            login="reviewer-1",
+            association="MEMBER",
+        )
+        qa_comment = rest_comment(
+            f"TEST VERDICT: PASS\nCommit `{HEAD}`\n\nTested.\n— QA",
+            login="qa-1",
+            association="MEMBER",
+        )
+        approval_comment = rest_comment(
+            f"Owner approval for the protected gate-file change on `{HEAD}`\n",
+            login="hkd987",
+            association="MEMBER",
+            created_at=CREATED,
+            updated_at=CREATED,
+        )
+        responses = self._fetch_responses(
+            view=view,
+            checks=good_checks(),
+            files_pages=[files],
+            reviews_pages=[[]],
+            comments_pages=[[review_comment, qa_comment, approval_comment]],
+            permission={"permission": "admin", "role_name": "admin"},
+        )
+        with mock.patch.object(merge_pr, "_run", side_effect=responses):
+            pr, checks, fetched_files, reviews, permissions_map = merge_pr.fetch_state(
+                38
+            )
+            reasons = merge_pr.evaluate(
+                pr,
+                checks,
+                pr["comments"],
+                fetched_files,
+                reviews,
+                permissions=permissions_map,
+            )
+        self.assertEqual([], reasons)
+
     def test_real_rest_comment_edit_updated_at_later_blocks_end_to_end(self) -> None:
         files = [{"filename": "RULES.md", "status": "modified"}]
         view = real_gh_pr_view(author="hkd987", head=HEAD, changed_files=1)
@@ -2001,6 +2119,22 @@ class MergeGuardTests(unittest.TestCase):
         with mock.patch.object(merge_pr, "_run", side_effect=responses):
             with self.assertRaises(RuntimeError):
                 merge_pr.fetch_state(42)
+
+    def test_fetch_state_non_object_comment_entry_fails_closed(self) -> None:
+        view = real_gh_pr_view(changed_files=0)
+        for bad_entry in ("not-a-dict", 7, None, ["nested"]):
+            with self.subTest(bad_entry=bad_entry):
+                responses = self._fetch_responses(
+                    view=view,
+                    checks=[],
+                    files_pages=[[]],
+                    reviews_pages=[[]],
+                    comments_pages=[[bad_entry]],
+                    permission={},
+                )
+                with mock.patch.object(merge_pr, "_run", side_effect=responses):
+                    with self.assertRaises(RuntimeError):
+                        merge_pr.fetch_state(42)
 
     def test_fetch_state_permission_failure_fails_closed(self) -> None:
         view = real_gh_pr_view(changed_files=0)
