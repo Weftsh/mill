@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.repo_checkout_it
+
+// Local driver for the repository checkout, used by scripts/testing/repo_checkout.py against a
+// real Docker daemon. Never started by `blood test` or a production binary. It starts one job
+// sandbox, checks a repository out into it and prints one `key=value` line per observation; the
+// script decides pass or fail and removes the containers.
+
+pub struct Settings {
+    pub source: str,
+    pub sandbox_image: str,
+    pub fetch_image: str,
+    pub network: str,
+    pub base: str,
+    pub repo: str,
+    pub branch: str,
+    pub kind: str,
+    pub sha: str,
+    pub fork: str,
+    pub job: str,
+    pub max_files: str,
+    pub max_bytes: str,
+    pub tmp_mb: str,
+    pub timeout_secs: str,
+}
+
+priv fn number(value: str, fallback: u64) -> u64 {
+    if value.is_empty() || value.len() > 12u64 { return fallback }
+    let out: u64 = 0u64
+    for i: u64 in 0u64..value.len() {
+        let b: u8 = value.byte(i)
+        if b < 48u8 || b > 57u8 { return fallback }
+        out = out * 10u64 + (b - 48u8).to_u64()
+    }
+    out
+}
+
+pub fn config(s: Settings) -> mill.repo_checkout.CheckoutConfig {
+    let base: mill.repo_checkout.CheckoutConfig =
+        mill.repo_checkout.default_config(s.fetch_image.clone())
+    mill.repo_checkout.CheckoutConfig {
+        image: base.image.clone(),
+        network: if s.network.is_empty() { base.network.clone() } else { s.network.clone() },
+        remote: if s.base.is_empty() {
+            mill.repo_checkout.Remote.GitHub
+        } else {
+            mill.repo_checkout.Remote.Dev { base: s.base.clone() }
+        },
+        memory_mb: 1024u64, tmp_mb: number(s.tmp_mb.clone(), 512u64), pids: base.pids,
+        timeout_secs: number(s.timeout_secs.clone(), 120u64),
+        max_files: number(s.max_files.clone(), base.max_files),
+        max_bytes: number(s.max_bytes.clone(), base.max_bytes),
+        // OrbStack is rootful; the rootless requirement has its own tests.
+        require_rootless: false,
+    }
+}
+
+pub fn request(s: Settings) -> mill.repo_checkout.CheckoutRequest {
+    mill.repo_checkout.CheckoutRequest {
+        job_id: s.job.clone(), attempt: 1u64, repo: s.repo.clone(),
+        default_branch: s.branch.clone(), kind: s.kind.clone(),
+        head_sha: if s.sha.is_empty() { Option.None } else { Option.Some { value: s.sha.clone() } },
+        from_fork: if s.fork == "true" {
+            Option.Some { value: true }
+        } else if s.fork == "false" {
+            Option.Some { value: false }
+        } else {
+            Option.None
+        },
+    }
+}
+
+fn say(line: str) -> () needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}
+
+fn drive(s: Settings) -> u8
+    needs { std.sys.Stdio, mill.docker_runtime.DockerCli, mill.repo_checkout.TreeRelay,
+        mill.checkout_token.CheckoutToken } {
+    let sandbox: str = mill.docker_runtime.sandbox_name(s.job.clone(), 1u64) ?? ""
+    let cfg: mill.docker_runtime.DockerConfig =
+        mill.docker_runtime.default_config(s.sandbox_image.clone())
+    let made: mill.docker_runtime.CliResult = mill.docker_runtime.DockerCli.run(
+        mill.docker_runtime.create_invocation(cfg, sandbox.clone(), "none"))
+    let started: mill.docker_runtime.CliResult = mill.docker_runtime.DockerCli.run(
+        mill.docker_runtime.start_invocation(sandbox))
+    say("sandbox=${made.code},${started.code}")
+    match mill.repo_checkout.checkout(config(s.clone()), request(s)) {
+        Result.Ok { value } => {
+            say("outcome=ok")
+            say("sha=${value.sha}")
+            say("files=${value.files}")
+            say("bytes=${value.bytes}")
+            say("symlinks=${value.symlinks}")
+            say("submodules=${value.submodules}")
+        }
+        Result.Err { error } => say("outcome=${error}"),
+    }
+    0u8
+}
+
+fn setting(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? ""
+}
+
+fn settings() -> Settings needs { std.sys.Env } {
+    Settings {
+        source: setting("WEFT_CHECKOUT_IT_SOURCE"),
+        sandbox_image: setting("WEFT_CHECKOUT_IT_SANDBOX_IMAGE"),
+        fetch_image: setting("WEFT_CHECKOUT_IT_FETCH_IMAGE"),
+        network: setting("WEFT_CHECKOUT_IT_NETWORK"),
+        base: setting("WEFT_CHECKOUT_IT_BASE"),
+        repo: setting("WEFT_CHECKOUT_IT_REPO"),
+        branch: setting("WEFT_CHECKOUT_IT_BRANCH"),
+        kind: setting("WEFT_CHECKOUT_IT_KIND"),
+        sha: setting("WEFT_CHECKOUT_IT_SHA"),
+        fork: setting("WEFT_CHECKOUT_IT_FORK"),
+        job: setting("WEFT_CHECKOUT_IT_JOB"),
+        max_files: setting("WEFT_CHECKOUT_IT_MAX_FILES"),
+        max_bytes: setting("WEFT_CHECKOUT_IT_MAX_BYTES"),
+        tmp_mb: setting("WEFT_CHECKOUT_IT_TMP_MB"),
+        timeout_secs: setting("WEFT_CHECKOUT_IT_TIMEOUT_SECS"),
+    }
+}
+
+pub fn main() -> u8 {
+    let source: str = ""
+    provide { std.sys.Host } {
+        source = setting("WEFT_CHECKOUT_IT_SOURCE")
+    }
+    if source == "dev" {
+        provide { std.sys.Host, mill.docker_runtime.DockerCli.Live, mill.repo_checkout.TreeRelay.Live,
+            mill.checkout_token.CheckoutToken.DevEnv } {
+            drive(settings())
+        }
+    } else {
+        provide { std.sys.Host, mill.docker_runtime.DockerCli.Live, mill.repo_checkout.TreeRelay.Live,
+            mill.checkout_token.CheckoutToken.Production } {
+            drive(settings())
+        }
+    }
+}

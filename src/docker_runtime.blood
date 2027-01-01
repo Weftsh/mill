@@ -676,7 +676,7 @@ pub service DockerCli {
     fn run(inv: Invocation) -> CliResult;
 }
 
-priv const HOST_ENV: [str; 6] = ["PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "XDG_RUNTIME_DIR"]
+pub const HOST_ENV: [str; 6] = ["PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "XDG_RUNTIME_DIR"]
 
 /// The only names besides `HOST_ENV` allowed into the CLI process environment.
 pub fn secret_alias_ok(key: str) -> bool {

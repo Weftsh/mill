@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.checkout_token
+
+// Where the worker-side repository checkout gets its read credential (ADR-0033, INV-SEC-3).
+//
+// Only a development source exists: a token from the worker's own environment, refused unless a
+// separate dev flag is set. Production GitHub App installation-token minting is not implemented
+// (it needs an audited KMS/RSA signer, ADR-0021) and `Production` always fails closed.
+
+pub const DEV_FLAG_VAR: str = "WEFT_DEV_ALLOW_ENV_TOKEN"
+pub const DEV_TOKEN_VAR: str = "WEFT_DEV_CHECKOUT_TOKEN"
+pub const MIN_TOKEN_LEN: u64 = 20u64
+pub const MAX_TOKEN_LEN: u64 = 1024u64
+
+/// A repository credential. Deliberately neither `Show` nor serializable.
+@derive(Eq)
+pub struct RepoToken {
+    priv value: str,
+}
+
+/// The only reader. Callers may place the result in a child process environment, nowhere else.
+pub fn expose(token: RepoToken) -> str {
+    token.value.clone()
+}
+
+@derive(Eq, Show)
+pub struct TokenRequest {
+    pub job_id: str,
+    pub attempt: u64,
+    pub repo: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TokenError {
+    DevModeDisabled,
+    Missing,
+    Malformed,
+    ProductionUnavailable,
+}
+
+/// Rejects anything that could break out of the git credential protocol, which is line based.
+pub fn parse_token(value: str) -> Result<RepoToken, TokenError> {
+    let n: u64 = value.len()
+    if n < MIN_TOKEN_LEN || n > MAX_TOKEN_LEN { return Result.Err { error: TokenError.Malformed } }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 45u8 || b == 46u8
+        if !ok { return Result.Err { error: TokenError.Malformed } }
+    }
+    Result.Ok { value: RepoToken { value: value.clone() } }
+}
+
+/// The development decision: the flag must be exactly `1` before the token is even looked at.
+pub fn dev_token(flag: Option<str>, value: Option<str>) -> Result<RepoToken, TokenError> {
+    if flag != (Option.Some { value: "1" }) { return Result.Err { error: TokenError.DevModeDisabled } }
+    let .Some { value: raw } = value else { return Result.Err { error: TokenError.Missing } }
+    parse_token(raw)
+}
+
+pub service CheckoutToken {
+    fn token(req: TokenRequest) -> Result<RepoToken, TokenError>;
+}
+
+pub layer CheckoutToken.Production: CheckoutToken {
+    fn token(req: TokenRequest) -> Result<RepoToken, TokenError> {
+        Result.Err { error: TokenError.ProductionUnavailable }
+    }
+}
+
+pub layer CheckoutToken.DevEnv: CheckoutToken needs { std.sys.Env } {
+    fn token(req: TokenRequest) -> Result<RepoToken, TokenError> {
+        dev_token(std.sys.Env.var(DEV_FLAG_VAR), std.sys.Env.var(DEV_TOKEN_VAR))
+    }
+}
