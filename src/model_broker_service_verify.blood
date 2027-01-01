@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.model_broker_service
+
+// Offline tests for the broker service boundary (R-08): settings, the outbound request, the
+// admin client and log shapes. Live behavior: scripts/testing/model_broker.py.
+
+priv const ADMIN: str = "admin-token-0123456789-0123456789-abcd"
+
+priv fn raw() -> RawSettings {
+    RawSettings {
+        models: Option.Some { value: "[{\"provider\":\"p\",\"model\":\"m\",\"base_url\":\"https://a.example/v1\",\"key_env\":\"WEFT_UPSTREAM_KEY_P\",\"input_rate\":1,\"cached_rate\":1,\"output_rate\":1,\"max_output_tokens\":8}]" },
+        admin_token: Option.Some { value: ADMIN.clone() },
+        dev_loopback: Option.None, listen: Option.None, port: Option.None, admin_port: Option.None,
+        upstream_timeout_ms: Option.None, idle_timeout_ms: Option.None,
+    }
+}
+
+priv fn error_of(r: RawSettings, key: str) -> Option<SettingsError> {
+    match parse_settings(r, |name: str| -> Option<str> {
+        if name == "WEFT_UPSTREAM_KEY_P" { Option.Some { value: key.clone() } } else { Option.None }
+    }) {
+        Result.Ok { .. } => Option.None,
+        Result.Err { error } => Option.Some { value: error },
+    }
+}
+
+test "settings fail closed on a missing key, weak admin token or bad number" {
+    let key: str = "sk-0123456789"
+    assert error_of(raw(), key) == Option.None
+    assert error_of(raw(), "") == Option.Some { value: SettingsError.Key }
+    assert error_of(raw(), "short") == Option.Some { value: SettingsError.Key }
+    assert error_of(raw(), "has a space in it") == Option.Some { value: SettingsError.Key }
+    let weak: RawSettings = raw()
+    weak.admin_token = Option.Some { value: "short" }
+    assert error_of(weak, key) == Option.Some { value: SettingsError.AdminToken }
+    let same: RawSettings = raw()
+    same.port = Option.Some { value: "8081" }
+    assert error_of(same, key) == Option.Some { value: SettingsError.Port }
+    let zero: RawSettings = raw()
+    zero.upstream_timeout_ms = Option.Some { value: "0" }
+    assert error_of(zero, key) == Option.Some { value: SettingsError.Timeout }
+    let none: RawSettings = raw()
+    none.models = Option.None
+    assert error_of(none, key) == Option.Some { value: SettingsError.Models }
+}
+
+test "the upstream request is built from the allowlist alone" {
+    let admission: mill.model_broker.Admission = mill.model_broker.Admission {
+        flight: 1u64, provider: "p", base_url: "https://a.example/v1/", key_env: "WEFT_UPSTREAM_KEY_P",
+        body: "{}",
+    }
+    assert chat_url(admission.base_url.clone()) == "https://a.example/v1/chat/completions"
+    assert upstream_request(admission.clone(), "sk-0123456789", 1000u64, 1000u64) is .Some(_)
+    assert upstream_request(admission, "bad\nkey-0123456789", 1000u64, 1000u64) is .None
+    assert key_value([KeyEntry { name: "A", value: "v" }].to_vec(), "B") == ""
+}
+
+priv fn reply(code: u64, out: str) -> mill.docker_runtime.CliResult {
+    mill.docker_runtime.CliResult { code: code, out: out.clone(), timed_out: false, overflow: false }
+}
+
+test "the admin client keeps the token out of argv and checks the status" {
+    let inv: mill.docker_runtime.Invocation = admin_invocation("weft-broker-1", 8081u16, "POST",
+        "/admin/jobs", "{}", ADMIN)
+    for arg in inv.args.clone() { assert !arg.contains(ADMIN) }
+    assert inv.secrets.len() == 2u64
+    assert admin_body(reply(0u64, "{}\n200")) == Result.Ok { value: "{}" }
+    assert admin_body(reply(0u64, "{}\n401")) == Result.Err { error: AdminError.Unauthorized }
+    assert admin_body(reply(0u64, "{}\n409")) == Result.Err { error: AdminError.Refused }
+    assert admin_body(reply(7u64, "")) == Result.Err { error: AdminError.Unavailable }
+    assert admin_body(reply(0u64, "x")) == Result.Err { error: AdminError.Protocol }
+}
+
+test "the model route uses the first chain entry and the grant token" {
+    let reg: mill.model_broker.Registration = mill.model_broker.Registration {
+        job_id: "j", attempt: 1u64,
+        chain: [mill.model_broker.ChainEntry { provider: "p", model: "m" }].to_vec(),
+        max_tokens: 1u64, max_time_seconds: 1u64, budget_micro_usd: 0u64, ttl_seconds: 1u64,
+    }
+    match route_for(reg, 8080u16, Grant { token: "wbt_x", expires_in: 1u64 }) {
+        Option.Some { value } => {
+            assert value.model_id == "m" && value.provider_id == "p" && value.port == 8080u64
+            assert value.token == "wbt_x"
+        }
+        Option.None => assert false,
+    }
+}

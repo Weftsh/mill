@@ -1,0 +1,1000 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.model_broker
+
+// Pure policy of the worker model-credential broker (ADR-0032, ADR-0002, TRD-04, INV-SEC-2):
+// job grants, admission against per-job caps, request rewriting, upstream response metering and
+// relay. No I/O; `mill.model_broker_service` owns sockets, the clock, randomness and keys.
+// GitHub and review/QA token policy stays in `mill.broker`.
+
+pub const MAX_BODY_BYTES: u64 = 4194304u64
+pub const MAX_RESPONSE_BYTES: u64 = 16777216u64
+pub const MAX_SSE_LINE_BYTES: u64 = 1048576u64
+pub const MAX_JOBS: u64 = 4096u64
+pub const MAX_INFLIGHT_PER_JOB: u64 = 4u64
+pub const MAX_CALLS_PER_JOB: u64 = 500u64
+pub const MIN_ADMIN_TOKEN_BYTES: u64 = 32u64
+/// Default allowance for tokens the upstream adds to a request (chat template, hidden preamble).
+pub const DEFAULT_INPUT_OVERHEAD: u64 = 1024u64
+pub const EVICT_AFTER_SECS: u64 = 86400u64
+pub const KEY_ENV_PREFIX: str = "WEFT_UPSTREAM_KEY_"
+pub const CHAT_PATH: str = "/v1/chat/completions"
+
+// ---------------------------------------------------------------------------
+// Upstream allowlist.
+
+/// One allowlisted `(provider, model)`. Rates are micro-USD per million tokens; `key_env` names
+/// the worker environment variable holding the upstream key, never the key itself.
+@derive(Eq, Show)
+pub struct ModelConfig {
+    pub provider: str,
+    pub model: str,
+    pub base_url: str,
+    pub key_env: str,
+    pub input_rate: u64,
+    pub cached_rate: u64,
+    pub output_rate: u64,
+    pub max_output_tokens: u64,
+    pub input_overhead_tokens: u64,
+    /// Overrides the request's `reasoning_effort` when non-empty.
+    pub reasoning_effort: str,
+}
+
+priv fn host_of(authority: str) -> str {
+    if authority.starts_with("[") {
+        let end: u64 = authority.find("]") ?? authority.len()
+        return if end < authority.len() { authority[0u64..(end + 1u64)].clone() } else { "" }
+    }
+    let colon: u64 = authority.find(":") ?? authority.len()
+    authority[0u64..colon].clone()
+}
+
+pub fn loopback_host(host: str) -> bool {
+    host == "127.0.0.1" || host == "localhost" || host == "[::1]"
+}
+
+/// Production upstreams are HTTPS and never loopback (the HTTP client additionally refuses
+/// private addresses). Dev-loopback mode reaches loopback only, where plain HTTP is allowed.
+pub fn upstream_ok(url: str, dev_loopback: bool) -> bool {
+    if url.len() > 512u64 { return false }
+    for i: u64 in 0u64..url.len() {
+        let b: u8 = url.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == 63u8 || b == 35u8 || b == 64u8 || b == 92u8 { return false }
+    }
+    let secure: bool = url.starts_with("https://")
+    if !secure && !url.starts_with("http://") { return false }
+    let rest: str = url[(if secure { 8u64 } else { 7u64 })..url.len()].clone()
+    let slash: u64 = rest.find("/") ?? rest.len()
+    let host: str = host_of(rest[0u64..slash].clone())
+    if host.is_empty() { return false }
+    if dev_loopback { return loopback_host(host) }
+    secure && !loopback_host(host)
+}
+
+pub fn key_env_ok(name: str) -> bool {
+    let start: u64 = KEY_ENV_PREFIX.len()
+    if !name.starts_with(KEY_ENV_PREFIX) || name.len() <= start || name.len() > 128u64 { return false }
+    for i: u64 in start..name.len() {
+        let b: u8 = name.byte(i)
+        if !((b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8) { return false }
+    }
+    true
+}
+
+pub fn model_config_ok(m: ModelConfig, dev_loopback: bool) -> bool {
+    mill.worker_job.provider_name_ok(m.provider.clone())
+        && mill.worker_job.model_name_ok(m.model.clone())
+        && upstream_ok(m.base_url.clone(), dev_loopback)
+        && (key_env_ok(m.key_env.clone()) || (dev_loopback && m.key_env.is_empty()))
+        && m.input_rate <= mill.usage.MAX_RATE_PER_MILLION
+        && m.cached_rate <= mill.usage.MAX_RATE_PER_MILLION
+        && m.output_rate <= mill.usage.MAX_RATE_PER_MILLION
+        && m.max_output_tokens >= 1u64 && m.max_output_tokens <= 1000000u64
+        && m.input_overhead_tokens <= 1000000u64
+        && (m.reasoning_effort.is_empty() || m.reasoning_effort == "low"
+            || m.reasoning_effort == "medium" || m.reasoning_effort == "high")
+}
+
+priv fn unique_keys(v: std.json.Value) -> bool {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let seen: std.Set<str> = std.Set.new<str>()
+            for i: u64 in 0u64..keys.len() {
+                if !seen.insert(keys[i].clone()) { return false }
+                if !unique_keys(values[i]) { return false }
+            }
+            true
+        }
+        std.json.Value.List { items } => {
+            for i: u64 in 0u64..items.len() {
+                if !unique_keys(items[i]) { return false }
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+priv fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            for i: u64 in 0u64..keys.len() {
+                if keys[i] == key { return Option.Some { value: values[i].clone() } }
+            }
+            Option.None
+        }
+        _ => Option.None,
+    }
+}
+
+priv fn str_field(v: std.json.Value, key: str) -> Option<str> {
+    match field(v, key) {
+        Option.Some { value } => value.as_str(),
+        Option.None => Option.None,
+    }
+}
+
+priv fn u64_field(v: std.json.Value, key: str) -> Option<u64> {
+    match field(v, key) {
+        Option.Some { value } => value.as_u64(),
+        Option.None => Option.None,
+    }
+}
+
+/// Parses `WEFT_BROKER_MODELS`: a non-empty array of model objects with no unknown keys.
+pub fn parse_models(text: str, dev_loopback: bool) -> Option<Vec<ModelConfig>> {
+    let root: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return Option.None,
+    }
+    if !unique_keys(root.clone()) { return Option.None }
+    let out: Vec<ModelConfig> = Vec.new<ModelConfig>()
+    match root {
+        std.json.Value.List { items } => {
+            for i: u64 in 0u64..items.len() {
+                let item: std.json.Value = items[i].clone()
+                match item.clone() {
+                    std.json.Value.Object { keys, values } => {
+                        for k: u64 in 0u64..keys.len() {
+                            let key: str = keys[k].clone()
+                            if !(key == "provider" || key == "model" || key == "base_url"
+                                || key == "key_env" || key == "input_rate" || key == "cached_rate"
+                                || key == "output_rate" || key == "max_output_tokens"
+                                || key == "reasoning_effort" || key == "input_overhead_tokens") {
+                                return Option.None
+                            }
+                        }
+                    }
+                    _ => return Option.None,
+                }
+                let .Some { value: provider } = str_field(item.clone(), "provider") else { return Option.None }
+                let .Some { value: model } = str_field(item.clone(), "model") else { return Option.None }
+                let .Some { value: base_url } = str_field(item.clone(), "base_url") else { return Option.None }
+                let .Some { value: input_rate } = u64_field(item.clone(), "input_rate") else { return Option.None }
+                let .Some { value: cached_rate } = u64_field(item.clone(), "cached_rate") else { return Option.None }
+                let .Some { value: output_rate } = u64_field(item.clone(), "output_rate") else { return Option.None }
+                let .Some { value: max_out } = u64_field(item.clone(), "max_output_tokens") else { return Option.None }
+                let entry: ModelConfig = ModelConfig {
+                    provider: provider, model: model, base_url: base_url,
+                    key_env: str_field(item.clone(), "key_env") ?? "",
+                    input_rate: input_rate, cached_rate: cached_rate, output_rate: output_rate,
+                    max_output_tokens: max_out,
+                    input_overhead_tokens: u64_field(item.clone(), "input_overhead_tokens")
+                        ?? DEFAULT_INPUT_OVERHEAD,
+                    reasoning_effort: str_field(item.clone(), "reasoning_effort") ?? "",
+                }
+                if !model_config_ok(entry.clone(), dev_loopback) { return Option.None }
+                if model_config(out.clone(), entry.provider.clone(), entry.model.clone()) is .Some(_) {
+                    return Option.None
+                }
+                out.push(entry)
+            }
+        }
+        _ => return Option.None,
+    }
+    if out.is_empty() { Option.None } else { Option.Some { value: out } }
+}
+
+pub fn model_config(models: Vec<ModelConfig>, provider: str, model: str) -> Option<ModelConfig> {
+    for m in models {
+        if m.provider == provider && m.model == model { return Option.Some { value: m.clone() } }
+    }
+    Option.None
+}
+
+// ---------------------------------------------------------------------------
+// Job grants and metering.
+
+/// What the worker registers for one leased attempt, taken from the `lease_granted` payload.
+@derive(Eq, Show, std.Json)
+pub struct ChainEntry {
+    pub provider: str,
+    pub model: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Registration {
+    pub job_id: str,
+    pub attempt: u64,
+    pub chain: Vec<ChainEntry>,
+    pub max_tokens: u64,
+    pub max_time_seconds: u64,
+    pub budget_micro_usd: u64,
+    /// Remaining lease lifetime; the grant never outlives it.
+    pub ttl_seconds: u64,
+}
+
+/// Cumulative broker-measured usage of one `(provider, model)` in one attempt. `input_tokens`
+/// excludes cached tokens. Estimated calls were charged their full reservation.
+@derive(Eq, Show, std.Json)
+pub struct ModelMeter {
+    pub provider: str,
+    pub model: str,
+    pub calls: u64,
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_micro_usd: u64,
+    pub estimated_calls: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Meter {
+    pub revoked: bool,
+    pub locked: bool,
+    pub calls: u64,
+    pub in_flight: u64,
+    pub tokens_used: u64,
+    pub tokens_held: u64,
+    pub cost_used_micro_usd: u64,
+    pub cost_held_micro_usd: u64,
+    pub models: Vec<ModelMeter>,
+}
+
+@derive(Eq, Show)
+pub struct Job {
+    pub job_id: str,
+    pub attempt: u64,
+    /// Keyed digest of the job token; the token itself is not stored.
+    pub digest: str,
+    pub chain: Vec<ChainEntry>,
+    pub max_tokens: u64,
+    pub budget_micro_usd: u64,
+    pub deadline: u64,
+    pub revoked: bool,
+    /// Set when a response could not be metered; no further calls are admitted.
+    pub locked: bool,
+    pub calls: u64,
+    pub tokens_used: u64,
+    pub cost_used: u64,
+    pub models: Vec<ModelMeter>,
+}
+
+/// Bytes and usage of one upstream response on its way to the sandbox.
+@derive(Eq)
+pub struct Relay {
+    pub status: u16,
+    pub streaming: bool,
+    pub total: u64,
+    /// Bytes held back: the whole body unless streaming, else a possible partial key.
+    pub held: Vec<u8>,
+    pub line: Vec<u8>,
+    pub usage: Option<TokenUsage>,
+    pub done_seen: bool,
+    pub bad: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct TokenUsage {
+    pub input: u64,
+    pub cached: u64,
+    pub output: u64,
+}
+
+/// One admitted upstream call and the reservation it holds.
+@derive(Eq)
+pub struct Flight {
+    pub id: u64,
+    pub request_id: u64,
+    pub job_id: str,
+    pub attempt: u64,
+    pub provider: str,
+    pub model: str,
+    pub key_env: str,
+    pub input_bound: u64,
+    pub output_limit: u64,
+    pub cost_held: u64,
+    pub input_rate: u64,
+    pub cached_rate: u64,
+    pub output_rate: u64,
+    pub opened: u64,
+    pub relay: Relay,
+}
+
+@derive(Eq)
+pub struct Core {
+    pub jobs: Vec<Job>,
+    pub flights: Vec<Flight>,
+    pub next_flight: u64,
+}
+
+pub fn new_core() -> Core {
+    Core { jobs: Vec.new<Job>(), flights: Vec.new<Flight>(), next_flight: 1u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    InvalidRegistration,
+    ModelNotConfigured,
+    AlreadyRegistered,
+    Full,
+}
+
+priv fn id_ok(value: str) -> bool {
+    mill.docker_runtime.sandbox_name(value, 1u64) is .Some(_)
+}
+
+priv fn job_index(core: Core, job_id: str, attempt: u64) -> Option<u64> {
+    for i: u64 in 0u64..core.jobs.len() {
+        if core.jobs[i].job_id == job_id && core.jobs[i].attempt == attempt {
+            return Option.Some { value: i }
+        }
+    }
+    Option.None
+}
+
+priv fn has_flight(core: Core, job_id: str, attempt: u64) -> bool {
+    for f in core.flights {
+        if f.job_id == job_id && f.attempt == attempt { return true }
+    }
+    false
+}
+
+/// Drops grants that expired long ago, so a full table recovers without forgetting live meters.
+priv fn evict(mut core: Core, now: u64) {
+    let kept: Vec<Job> = Vec.new<Job>()
+    for j in core.jobs.clone() {
+        if j.deadline + EVICT_AFTER_SECS > now || has_flight(core, j.job_id.clone(), j.attempt) {
+            kept.push(j.clone())
+        }
+    }
+    core.jobs = kept
+}
+
+/// Grant lifetime: the shortest of the lease remainder, the job's time cap and one hour.
+pub fn grant_ttl(reg: Registration) -> u64 {
+    std.num.min(std.num.min(reg.ttl_seconds, reg.max_time_seconds), mill.broker.MAX_TOKEN_TTL_SECS)
+}
+
+pub fn register(mut core: Core, models: Vec<ModelConfig>, reg: Registration, digest: str,
+    now: u64) -> Option<RegisterError> {
+    let n: u64 = reg.chain.len()
+    if !id_ok(reg.job_id.clone()) || reg.attempt < 1u64 || reg.attempt > 1000000u64
+        || n == 0u64 || n > mill.worker_job.MAX_MODEL_CHAIN || digest.len() != 64u64
+        || reg.max_tokens == 0u64 || reg.max_tokens > mill.worker_job.MAX_JOB_CAP
+        || reg.max_time_seconds == 0u64 || reg.max_time_seconds > mill.worker_job.MAX_JOB_CAP
+        || reg.budget_micro_usd > mill.worker_job.MAX_MICRO_USD || reg.ttl_seconds == 0u64 {
+        return Option.Some { value: RegisterError.InvalidRegistration }
+    }
+    for entry in reg.chain {
+        if model_config(models, entry.provider.clone(), entry.model.clone()) is .None {
+            return Option.Some { value: RegisterError.ModelNotConfigured }
+        }
+    }
+    // A second registration would reset the meter, so an attempt is registered once.
+    if job_index(core, reg.job_id.clone(), reg.attempt) is .Some(_) {
+        return Option.Some { value: RegisterError.AlreadyRegistered }
+    }
+    if core.jobs.len() >= MAX_JOBS { evict(mut core, now) }
+    if core.jobs.len() >= MAX_JOBS { return Option.Some { value: RegisterError.Full } }
+    core.jobs.push(Job {
+        job_id: reg.job_id.clone(), attempt: reg.attempt, digest: digest.clone(),
+        chain: reg.chain.clone(), max_tokens: reg.max_tokens,
+        budget_micro_usd: reg.budget_micro_usd, deadline: now + grant_ttl(reg),
+        revoked: false, locked: false, calls: 0u64, tokens_used: 0u64, cost_used: 0u64,
+        models: Vec.new<ModelMeter>(),
+    })
+    Option.None
+}
+
+pub fn revoke(mut core: Core, job_id: str, attempt: u64) -> bool {
+    let .Some { value: i } = job_index(core, job_id, attempt) else { return false }
+    let job: Job = core.jobs[i].clone()
+    job.revoked = true
+    core.jobs[i] = job
+    true
+}
+
+@derive(Copy, Eq, Show)
+pub enum Deny {
+    Unauthorized,
+    Revoked,
+    Expired,
+    Locked,
+    CallLimit,
+    Busy,
+    BadRequest,
+    ModelNotAllowed,
+    TokenCap,
+    SpendCap,
+}
+
+pub fn deny_status(deny: Deny) -> u16 {
+    match deny {
+        Deny.Unauthorized | Deny.Revoked | Deny.Expired => 401u16,
+        Deny.Locked | Deny.TokenCap | Deny.SpendCap | Deny.ModelNotAllowed | Deny.CallLimit => 403u16,
+        Deny.Busy => 429u16,
+        Deny.BadRequest => 400u16,
+    }
+}
+
+pub fn deny_code(deny: Deny) -> str {
+    match deny {
+        Deny.Unauthorized => "unauthorized",
+        Deny.Revoked => "token_revoked",
+        Deny.Expired => "token_expired",
+        Deny.Locked => "job_locked_unmetered",
+        Deny.CallLimit => "job_call_limit",
+        Deny.Busy => "job_busy",
+        Deny.BadRequest => "invalid_request",
+        Deny.ModelNotAllowed => "model_not_allowed",
+        Deny.TokenCap => "job_token_cap",
+        Deny.SpendCap => "job_spend_cap",
+    }
+}
+
+/// The job a token digest may act for right now.
+pub fn authenticate(core: Core, digest: str, now: u64) -> Result<Job, Deny> {
+    for j in core.jobs {
+        if !mill.worker.digest_eq(j.digest, digest) { continue }
+        if j.revoked { return Result.Err { error: Deny.Revoked } }
+        if now >= j.deadline { return Result.Err { error: Deny.Expired } }
+        return Result.Ok { value: j.clone() }
+    }
+    Result.Err { error: Deny.Unauthorized }
+}
+
+priv fn add_sat(a: u64, b: u64) -> u64 {
+    if a >= u64.MAX - b { u64.MAX } else { a + b }
+}
+
+priv fn left(cap: u64, spent: u64) -> u64 {
+    if spent >= cap { 0u64 } else { cap - spent }
+}
+
+priv fn held_tokens(core: Core, job_id: str, attempt: u64) -> u64 {
+    let total: u64 = 0u64
+    for f in core.flights {
+        if f.job_id == job_id && f.attempt == attempt {
+            total = add_sat(total, add_sat(f.input_bound, f.output_limit))
+        }
+    }
+    total
+}
+
+priv fn held_cost(core: Core, job_id: str, attempt: u64) -> u64 {
+    let total: u64 = 0u64
+    for f in core.flights {
+        if f.job_id == job_id && f.attempt == attempt { total = add_sat(total, f.cost_held) }
+    }
+    total
+}
+
+priv fn in_flight(core: Core, job_id: str, attempt: u64) -> u64 {
+    let total: u64 = 0u64
+    for f in core.flights {
+        if f.job_id == job_id && f.attempt == attempt { total += 1u64 }
+    }
+    total
+}
+
+pub fn meter(core: Core, job_id: str, attempt: u64) -> Option<Meter> {
+    let .Some { value: i } = job_index(core, job_id.clone(), attempt) else { return Option.None }
+    let j: Job = core.jobs[i].clone()
+    Option.Some { value: Meter {
+        revoked: j.revoked, locked: j.locked, calls: j.calls,
+        in_flight: in_flight(core, job_id.clone(), attempt),
+        tokens_used: j.tokens_used, tokens_held: held_tokens(core, job_id.clone(), attempt),
+        cost_used_micro_usd: j.cost_used, cost_held_micro_usd: held_cost(core, job_id, attempt),
+        models: j.models.clone(),
+    } }
+}
+
+/// A sandbox request after allowlisting. `body` holds the retained fields, already encoded.
+@derive(Eq)
+pub struct Request {
+    pub model: str,
+    pub stream: bool,
+    pub requested_output: Option<u64>,
+    pub output_field: str,
+    pub effort: str,
+    pub body: str,
+}
+
+priv const KEPT: [str; 11] = [
+    "messages", "tools", "tool_choice", "temperature", "top_p", "stop", "frequency_penalty",
+    "presence_penalty", "seed", "response_format", "parallel_tool_calls",
+]
+
+priv fn role_ok(role: str) -> bool {
+    role == "system" || role == "developer" || role == "user" || role == "assistant" || role == "tool"
+}
+
+/// Messages carry text only: images, audio and files would cost tokens the byte bound misses.
+priv fn messages_ok(v: std.json.Value) -> bool {
+    match v {
+        std.json.Value.List { items } => {
+            if items.len() == 0u64 { return false }
+            for i: u64 in 0u64..items.len() {
+                let message: std.json.Value = items[i].clone()
+                if !role_ok(str_field(message.clone(), "role") ?? "") { return false }
+                match field(message, "content") {
+                    Option.None => (),
+                    Option.Some { value: content } => match content {
+                        std.json.Value.Null | std.json.Value.Str { .. } => (),
+                        std.json.Value.List { items: parts } => {
+                            for p: u64 in 0u64..parts.len() {
+                                if (str_field(parts[p], "type") ?? "") != "text" { return false }
+                            }
+                        }
+                        _ => return false,
+                    },
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Only client-executed function tools; hosted tool types would act or bill outside the meter.
+priv fn tools_ok(v: std.json.Value) -> bool {
+    match v {
+        std.json.Value.List { items } => {
+            for i: u64 in 0u64..items.len() {
+                if (str_field(items[i], "type") ?? "") != "function" { return false }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Parses a chat completion request. Duplicate keys anywhere are refused, and only allowlisted
+/// top-level fields are forwarded, so the upstream reads the same request the broker checked.
+pub fn parse_request(bytes: [u8]) -> Option<Request> {
+    if bytes.len() > MAX_BODY_BYTES { return Option.None }
+    let root: std.json.Value = try {
+        std.json.Value.parse_bytes(bytes)?
+    } catch {
+        std.json.Bad { .. } => return Option.None,
+    }
+    if !unique_keys(root.clone()) { return Option.None }
+    let .Some { value: model } = str_field(root.clone(), "model") else { return Option.None }
+    let .Some { value: messages } = field(root.clone(), "messages") else { return Option.None }
+    if !messages_ok(messages) { return Option.None }
+    match field(root.clone(), "tools") {
+        Option.Some { value } => { if !tools_ok(value) { return Option.None } }
+        Option.None => (),
+    }
+    let stream: bool = match field(root.clone(), "stream") {
+        Option.None => false,
+        Option.Some { value } => match value {
+            std.json.Value.Bool { value: flag } => flag,
+            _ => return Option.None,
+        },
+    }
+    let requested: Option<u64> = Option.None
+    let output_field: str = "max_tokens"
+    for name: str in ["max_tokens", "max_completion_tokens"] {
+        match field(root, name) {
+            Option.None => (),
+            Option.Some { value } => {
+                if value.is_null() { continue }
+                let .Some { value: n } = value.as_u64() else { return Option.None }
+                if n == 0u64 { return Option.None }
+                requested = Option.Some { value: std.num.min(n, requested ?? n) }
+                output_field = name.clone()
+            }
+        }
+    }
+    let body: str = ""
+    for name: str in KEPT {
+        match field(root, name) {
+            Option.Some { value } => body.push(",\"${name}\":${value.encode()}"),
+            Option.None => (),
+        }
+    }
+    Option.Some { value: Request {
+        model: model, stream: stream, requested_output: requested, output_field: output_field,
+        effort: str_field(root, "reasoning_effort") ?? "", body: body,
+    } }
+}
+
+/// The body sent upstream: allowlisted model, clamped output, and usage forced on for streams.
+pub fn upstream_body(req: Request, output_limit: u64, effort_override: str) -> str {
+    let out: str = "{\"model\":${mill.github_app_manifest.json_escape(req.model.clone())}"
+    out.push(req.body.clone())
+    out.push(",\"${req.output_field}\":${output_limit},\"stream\":${req.stream}")
+    if req.stream { out.push(",\"stream_options\":{\"include_usage\":true}") }
+    let effort: str = if effort_override.is_empty() { req.effort.clone() } else { effort_override.clone() }
+    if effort == "low" || effort == "medium" || effort == "high" {
+        out.push(",\"reasoning_effort\":\"${effort}\"")
+    }
+    out.push("}")
+    out
+}
+
+@derive(Eq)
+pub struct Admission {
+    pub flight: u64,
+    pub provider: str,
+    pub base_url: str,
+    pub key_env: str,
+    pub body: str,
+}
+
+priv fn empty_relay(streaming: bool) -> Relay {
+    Relay {
+        status: 0u16, streaming: streaming, total: 0u64, held: Vec.new<u8>(), line: Vec.new<u8>(),
+        usage: Option.None, done_seen: false, bad: false,
+    }
+}
+
+priv fn rate_cost(m: ModelConfig, input: u64, output: u64) -> u64 {
+    add_sat(mill.usage.token_cost(input, std.num.max(m.input_rate, m.cached_rate)),
+        mill.usage.token_cost(output, m.output_rate))
+}
+
+/// Admits one call and reserves its worst case, so concurrent calls cannot jointly pass a cap.
+/// The input bound is the upstream body size in bytes (a token covers at least one byte) plus the
+/// model's allowance for tokens the upstream adds.
+pub fn admit(mut core: Core, models: Vec<ModelConfig>, digest: str, req: Request,
+    request_id: u64, now: u64) -> Result<Admission, Deny> {
+    let job: Job = authenticate(core, digest, now)?
+    if job.locked { return Result.Err { error: Deny.Locked } }
+    if job.calls >= MAX_CALLS_PER_JOB { return Result.Err { error: Deny.CallLimit } }
+    if in_flight(core, job.job_id.clone(), job.attempt) >= MAX_INFLIGHT_PER_JOB {
+        return Result.Err { error: Deny.Busy }
+    }
+    let chosen: Option<ModelConfig> = Option.None
+    for entry in job.chain {
+        if entry.model == req.model && chosen is .None {
+            chosen = model_config(models, entry.provider.clone(), entry.model.clone())
+        }
+    }
+    let .Some { value: model } = chosen else { return Result.Err { error: Deny.ModelNotAllowed } }
+    let input_bound: u64 = upstream_body(req, model.max_output_tokens, model.reasoning_effort.clone()).len()
+        + model.input_overhead_tokens
+    let room: u64 = left(job.max_tokens,
+        add_sat(job.tokens_used, held_tokens(core, job.job_id.clone(), job.attempt)))
+    if room <= input_bound || input_bound > mill.usage.MAX_TOKENS {
+        return Result.Err { error: Deny.TokenCap }
+    }
+    let output: u64 = std.num.min(std.num.min(req.requested_output ?? model.max_output_tokens,
+        model.max_output_tokens), room - input_bound)
+    let cost: u64 = rate_cost(model, input_bound, output)
+    let money: u64 = left(job.budget_micro_usd,
+        add_sat(job.cost_used, held_cost(core, job.job_id.clone(), job.attempt)))
+    if cost > money { return Result.Err { error: Deny.SpendCap } }
+    let id: u64 = core.next_flight
+    core.next_flight = id + 1u64
+    core.flights.push(Flight {
+        id: id, request_id: request_id, job_id: job.job_id.clone(), attempt: job.attempt,
+        provider: model.provider.clone(), model: model.model.clone(), key_env: model.key_env.clone(),
+        input_bound: input_bound, output_limit: output, cost_held: cost,
+        input_rate: model.input_rate, cached_rate: model.cached_rate,
+        output_rate: model.output_rate, opened: now, relay: empty_relay(req.stream),
+    })
+    match job_index(core, job.job_id.clone(), job.attempt) {
+        Option.Some { value: i } => {
+            let next: Job = core.jobs[i].clone()
+            next.calls += 1u64
+            core.jobs[i] = next
+        }
+        Option.None => (),
+    }
+    Result.Ok { value: Admission {
+        flight: id, provider: model.provider.clone(), base_url: model.base_url.clone(),
+        key_env: model.key_env.clone(),
+        body: upstream_body(req, output, model.reasoning_effort.clone()),
+    } }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Settlement {
+    /// The upstream reported usage the broker could read.
+    Measured { usage: TokenUsage },
+    /// The upstream refused the call, so nothing was generated.
+    Released,
+    /// Outcome unknown: the whole reservation is charged.
+    Estimated,
+    /// A successful response that could not be metered: charged in full and the job is locked.
+    Unmetered,
+}
+
+priv fn add_meter(mut job: Job, flight: Flight, input: u64, cached: u64, output: u64, cost: u64,
+    estimated: bool) {
+    let extra: u64 = if estimated { 1u64 } else { 0u64 }
+    for i: u64 in 0u64..job.models.len() {
+        let m: ModelMeter = job.models[i].clone()
+        if m.provider == flight.provider && m.model == flight.model {
+            m.calls += 1u64
+            m.input_tokens = add_sat(m.input_tokens, input)
+            m.cached_tokens = add_sat(m.cached_tokens, cached)
+            m.output_tokens = add_sat(m.output_tokens, output)
+            m.cost_micro_usd = add_sat(m.cost_micro_usd, cost)
+            m.estimated_calls += extra
+            job.models[i] = m
+            return
+        }
+    }
+    job.models.push(ModelMeter {
+        provider: flight.provider.clone(), model: flight.model.clone(), calls: 1u64,
+        input_tokens: input, cached_tokens: cached, output_tokens: output, cost_micro_usd: cost,
+        estimated_calls: extra,
+    })
+}
+
+pub fn flight_index(core: Core, id: u64) -> Option<u64> {
+    for i: u64 in 0u64..core.flights.len() {
+        if core.flights[i].id == id { return Option.Some { value: i } }
+    }
+    Option.None
+}
+
+pub fn flight_for_request(core: Core, request_id: u64) -> Option<u64> {
+    for f in core.flights {
+        if f.request_id == request_id { return Option.Some { value: f.id } }
+    }
+    Option.None
+}
+
+/// Ends a flight exactly once. Returns false if it was already settled.
+pub fn settle(mut core: Core, id: u64, how: Settlement) -> bool {
+    let .Some { value: at } = flight_index(core, id) else { return false }
+    let flight: Flight = core.flights[at].clone()
+    let kept: Vec<Flight> = Vec.new<Flight>()
+    for f in core.flights.clone() {
+        if f.id != id { kept.push(f.clone()) }
+    }
+    core.flights = kept
+    let .Some { value: i } = job_index(core, flight.job_id.clone(), flight.attempt) else { return true }
+    let job: Job = core.jobs[i].clone()
+    match how {
+        Settlement.Measured { usage } => {
+            let cost: u64 = add_sat(add_sat(
+                mill.usage.token_cost(usage.input, flight.input_rate),
+                mill.usage.token_cost(usage.cached, flight.cached_rate)),
+                mill.usage.token_cost(usage.output, flight.output_rate))
+            job.tokens_used = add_sat(job.tokens_used,
+                add_sat(add_sat(usage.input, usage.cached), usage.output))
+            job.cost_used = add_sat(job.cost_used, cost)
+            add_meter(mut job, flight, usage.input, usage.cached, usage.output, cost, false)
+        }
+        Settlement.Released => (),
+        Settlement.Estimated | Settlement.Unmetered => {
+            job.tokens_used = add_sat(job.tokens_used,
+                add_sat(flight.input_bound, flight.output_limit))
+            job.cost_used = add_sat(job.cost_used, flight.cost_held)
+            add_meter(mut job, flight, flight.input_bound, 0u64, flight.output_limit,
+                flight.cost_held, true)
+            if how == Settlement.Unmetered { job.locked = true }
+        }
+    }
+    core.jobs[i] = job
+    true
+}
+
+/// Charges flights whose transport never reported an end (older than the upstream deadline).
+pub fn sweep(mut core: Core, now: u64, max_age: u64) {
+    let stale: Vec<u64> = Vec.new<u64>()
+    for f in core.flights {
+        if f.opened + max_age < now { stale.push(f.id) }
+    }
+    for id in stale { let _ = settle(mut core, id, Settlement.Estimated) }
+}
+
+// ---------------------------------------------------------------------------
+// Upstream response.
+
+/// The status the sandbox sees. Upstream redirects, auth failures and error bodies stay here.
+pub fn downstream_status(upstream: u16) -> u16 {
+    if upstream == 200u16 || upstream == 400u16 || upstream == 413u16 || upstream == 429u16
+        || upstream == 503u16 || upstream == 504u16 {
+        upstream
+    } else {
+        502u16
+    }
+}
+
+pub fn refused_settlement(upstream: u16) -> Settlement {
+    if upstream >= 400u16 && upstream < 500u16 && upstream != 408u16 && upstream != 409u16 {
+        Settlement.Released
+    } else {
+        Settlement.Estimated
+    }
+}
+
+/// OpenAI-compatible usage. `prompt_tokens` includes cached tokens; a total above the two parts
+/// (separately counted reasoning) is charged as output.
+pub fn usage_of(root: std.json.Value) -> Option<TokenUsage> {
+    let .Some { value: usage } = field(root, "usage") else { return Option.None }
+    let .Some { value: prompt } = u64_field(usage.clone(), "prompt_tokens") else { return Option.None }
+    let .Some { value: completion } = u64_field(usage.clone(), "completion_tokens") else {
+        return Option.None
+    }
+    let cached: u64 = match field(usage.clone(), "prompt_tokens_details") {
+        Option.Some { value: details } => u64_field(details, "cached_tokens") ?? 0u64,
+        Option.None => 0u64,
+    }
+    if prompt == 0u64 || cached > prompt || prompt > mill.usage.MAX_TOKENS
+        || completion > mill.usage.MAX_TOKENS {
+        return Option.None
+    }
+    let total: u64 = u64_field(usage, "total_tokens") ?? 0u64
+    if total > mill.usage.MAX_TOKENS { return Option.None }
+    let output: u64 = if total > prompt + completion { total - prompt } else { completion }
+    Option.Some { value: TokenUsage { input: prompt - cached, cached: cached, output: output } }
+}
+
+priv fn take_line(mut relay: Relay) {
+    let line: str = std.text.from_utf8_lossy(relay.line.view_of())
+    relay.line = Vec.new<u8>()
+    if !line.starts_with("data:") { return }
+    let data: str = line[5u64..line.len()].trim().clone()
+    if data == "[DONE]" {
+        relay.done_seen = true
+        return
+    }
+    let root: std.json.Value = try {
+        std.json.Value.parse(data)?
+    } catch {
+        std.json.Bad { .. } => {
+            relay.bad = true
+            return
+        }
+    }
+    match field(root.clone(), "usage") {
+        Option.None => (),
+        Option.Some { value } => {
+            if value.is_null() { return }
+            match usage_of(root) {
+                Option.Some { value: found } => relay.usage = Option.Some { value: found },
+                Option.None => relay.bad = true,
+            }
+        }
+    }
+}
+
+priv fn scan_sse(mut relay: Relay, chunk: [u8]) {
+    for i: u64 in 0u64..chunk.len() {
+        if chunk[i] == 10u8 {
+            take_line(mut relay)
+        } else if relay.line.len() < MAX_SSE_LINE_BYTES {
+            relay.line.push(chunk[i])
+        } else {
+            relay.bad = true
+        }
+    }
+}
+
+pub fn contains_bytes(haystack: [u8], needle: str) -> bool {
+    let n: u64 = needle.len()
+    if n == 0u64 || haystack.len() < n { return false }
+    for i: u64 in 0u64..(haystack.len() - n + 1u64) {
+        let j: u64 = 0u64
+        while j < n && haystack[i + j] == needle.byte(j) { j += 1u64 }
+        if j == n { return true }
+    }
+    false
+}
+
+priv fn stream_usage(relay: Relay) -> Settlement {
+    match relay.usage {
+        Option.Some { value } => if relay.done_seen && !relay.bad {
+            Settlement.Measured { usage: value }
+        } else {
+            Settlement.Unmetered
+        },
+        Option.None => Settlement.Unmetered,
+    }
+}
+
+priv fn body_usage(body: [u8]) -> Settlement {
+    let root: std.json.Value = try {
+        std.json.Value.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => return Settlement.Unmetered,
+    }
+    if !unique_keys(root.clone()) { return Settlement.Unmetered }
+    match usage_of(root) {
+        Option.Some { value } => Settlement.Measured { usage: value },
+        Option.None => Settlement.Unmetered,
+    }
+}
+
+@derive(Eq)
+pub enum Step {
+    /// Forward these bytes (possibly none) and continue.
+    Forward { bytes: Vec<u8> },
+    /// Forward the last bytes, then settle.
+    Finish { bytes: Vec<u8>, settlement: Settlement },
+    /// Cut the response off and settle.
+    Abort { settlement: Settlement },
+}
+
+pub fn generic_error(code: str) -> str {
+    "{\"error\":{\"message\":\"${code}\",\"type\":\"weft_broker\",\"code\":\"${code}\"}}"
+}
+
+/// Feeds one upstream chunk. The key never reaches the sandbox even if the upstream echoes it,
+/// a non-streaming body is released only once it has been metered, and a grant that was revoked
+/// or expired stops the stream.
+pub fn relay_chunk(mut core: Core, id: u64, chunk: [u8], done: bool, key: str, now: u64) -> Step {
+    let .Some { value: at } = flight_index(core, id) else {
+        return Step.Abort { settlement: Settlement.Estimated }
+    }
+    let flight: Flight = core.flights[at].clone()
+    let live: bool = match job_index(core, flight.job_id.clone(), flight.attempt) {
+        Option.Some { value: i } => !core.jobs[i].revoked && now < core.jobs[i].deadline,
+        Option.None => false,
+    }
+    let relay: Relay = flight.relay.clone()
+    relay.total = add_sat(relay.total, chunk.len())
+    if relay.status != 200u16 {
+        let how: Settlement = refused_settlement(relay.status)
+        if !done {
+            if relay.total > MAX_RESPONSE_BYTES { return Step.Abort { settlement: how } }
+            flight.relay = relay
+            core.flights[at] = flight
+            return Step.Forward { bytes: Vec.new<u8>() }
+        }
+        return Step.Finish { bytes: std.bytes.of_str(generic_error("upstream_error")), settlement: how }
+    }
+    if !live || relay.total > MAX_RESPONSE_BYTES { return Step.Abort { settlement: Settlement.Estimated } }
+    for i: u64 in 0u64..chunk.len() { relay.held.push(chunk[i]) }
+    if !key.is_empty() && contains_bytes(relay.held.view_of(), key) {
+        return Step.Abort { settlement: Settlement.Estimated }
+    }
+    if relay.streaming {
+        scan_sse(mut relay, chunk)
+        if done {
+            if !relay.line.is_empty() { take_line(mut relay) }
+            let how: Settlement = stream_usage(relay)
+            if how == Settlement.Unmetered { return Step.Abort { settlement: how } }
+            return Step.Finish { bytes: relay.held.clone(), settlement: how }
+        }
+        let keep: u64 = if key.is_empty() { 0u64 } else { std.num.min(key.len() - 1u64, relay.held.len()) }
+        let cut: u64 = relay.held.len() - keep
+        let out: Vec<u8> = relay.held.slice(0u64, cut)
+        relay.held = relay.held.slice(cut, relay.held.len())
+        flight.relay = relay
+        core.flights[at] = flight
+        return Step.Forward { bytes: out }
+    }
+    if done {
+        let how: Settlement = body_usage(relay.held.view_of())
+        if how == Settlement.Unmetered { return Step.Abort { settlement: how } }
+        return Step.Finish { bytes: relay.held.clone(), settlement: how }
+    }
+    flight.relay = relay
+    core.flights[at] = flight
+    Step.Forward { bytes: Vec.new<u8>() }
+}
+
+/// Records the upstream status line. Returns false for a flight that is gone.
+pub fn relay_head(mut core: Core, id: u64, status: u16) -> bool {
+    let .Some { value: at } = flight_index(core, id) else { return false }
+    let flight: Flight = core.flights[at].clone()
+    flight.relay.status = status
+    core.flights[at] = flight
+    true
+}
+
+/// How to charge a flight whose connection ended before its response did.
+pub fn close_settlement(core: Core, id: u64) -> Settlement {
+    let .Some { value: at } = flight_index(core, id) else { return Settlement.Estimated }
+    let status: u16 = core.flights[at].relay.status
+    if status == 0u16 || status == 200u16 { Settlement.Estimated } else { refused_settlement(status) }
+}
