@@ -23,7 +23,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 10002 --user-group --no-create-home broker \
-    && install -d /workspace
+    && install -d /workspace \
+    && install -d -o broker -g broker /var/lib/weft-broker
 COPY --from=build /out/weft-model-broker /usr/local/bin/weft-model-broker
 USER 10002:10002
 ENTRYPOINT ["/usr/local/bin/weft-model-broker"]

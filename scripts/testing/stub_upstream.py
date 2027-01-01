@@ -58,7 +58,7 @@ class Handler(BaseHTTPRequestHandler):
         summary = {k: body.get(k) for k in ("model", "stream", "max_tokens", "max_completion_tokens",
                                              "reasoning_effort", "n", "stream_options")}
         summary.update(path=self.path, keyed=keyed, fields=sorted(body),
-                       forwarded_cookie=self.headers.get("cookie"), ask=ask[:20])
+                       forwarded_cookie=self.headers.get("cookie"), ask=ask[:20], smuggled=b"smuggle" in raw)
         print("call " + json.dumps(summary), file=sys.stderr, flush=True)
         if not keyed:
             self.reply(401, b'{"error":"bad key"}')
@@ -82,15 +82,20 @@ class Handler(BaseHTTPRequestHandler):
                 "function": {"name": "shell", "arguments": arguments},
             }]}
             finish = "tool_calls"
-        if ask == "echo-key":
+        if ask in ("echo-key", "echo-key-escaped"):
             delta = {"role": "assistant", "content": f"the key is {key}"}
+        # The same key with every hyphen written as a JSON escape.
+        hidden = key.replace("-", "\\u002d") if ask == "echo-key-escaped" else key
         usage = None if ask == "nousage" else USAGE
         if not body.get("stream"):
             reply = {"id": "stub", "object": "chat.completion", "model": body.get("model"),
                      "choices": [{"index": 0, "message": delta, "finish_reason": finish}]}
             if usage:
                 reply["usage"] = usage
-            self.reply(200, json.dumps(reply).encode())
+            status = int(ask.split()[1]) if ask.startswith("status ") else 200
+            if ask.startswith("slow "):
+                time.sleep(float(ask.split()[1]))
+            self.reply(status, json.dumps(reply).replace(key, hidden).encode())
             return
         base = {"id": "stub", "object": "chat.completion.chunk", "created": 1, "model": body.get("model")}
         try:
@@ -101,7 +106,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("connection", "close")
             self.end_headers()
             self.close_connection = True
-            self.event({**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]})
+            first = {**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+            self.chunk(f"data: {json.dumps(first).replace(key, hidden)}\n\n".encode())
             if ask.startswith("slow "):
                 for _ in range(int(float(ask.split()[1]) * 2)):
                     time.sleep(0.5)

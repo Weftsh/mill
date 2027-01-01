@@ -65,7 +65,8 @@ struct JobModel {
     pub bug: u8,
 }
 
-/// `used` and `held` count calls. `broken` records the property an admission violated.
+/// `used` and `held` count calls. The last four fields are ghosts: a record of what happened,
+/// kept from the actions alone and never by the transition under test.
 @derive(Copy, Eq, Hash)
 struct JobState {
     pub registered: bool,
@@ -74,7 +75,12 @@ struct JobState {
     pub locked: bool,
     pub used: u8,
     pub held: u8,
-    pub broken: u8,
+    /// Charges that should be on the meter.
+    pub owed: u8,
+    pub was_unmetered: bool,
+    pub was_revoked: bool,
+    /// Set when a call was admitted that should have been refused.
+    pub admitted_wrongly: u8,
 }
 
 @derive(Copy, Eq, Hash)
@@ -100,12 +106,12 @@ priv fn acts() -> [JobAct; 10] {
 priv fn initial() -> JobState {
     JobState {
         registered: false, revoked: false, expired: false, locked: false, used: 0u8, held: 0u8,
-        broken: 0u8,
+        owed: 0u8, was_unmetered: false, was_revoked: false, admitted_wrongly: 0u8,
     }
 }
 
-/// Independent restatement. Bugs: 1 ignores revocation, 2 expiry, 3 the lock, 4 the chain,
-/// 5 the token, 6 ignores reservations in the cap, 7 ignores the cap, 8 lets a second
+/// Independent restatement of the broker. Bugs: 1 ignores revocation, 2 expiry, 3 the lock, 4 the
+/// chain, 5 the token, 6 ignores reservations in the cap, 7 ignores the cap, 8 lets a second
 /// registration reset the meter, 9 charges a settled call twice, 10 does not lock on unmetered.
 priv fn m_step(bug: u8, s: JobState, a: JobAct) -> Option<JobState> {
     let n: JobState = s
@@ -115,7 +121,6 @@ priv fn m_step(bug: u8, s: JobState, a: JobAct) -> Option<JobState> {
                 n.registered = true
             } else if bug == 8u8 {
                 n.used = 0u8
-                if s.used > 0u8 { n.broken = 8u8 }
             }
             Option.Some { value: n }
         }
@@ -128,31 +133,20 @@ priv fn m_step(bug: u8, s: JobState, a: JobAct) -> Option<JobState> {
             if a == JobAct.AdmitOutsideChain && bug != 4u8 { return Option.Some { value: n } }
             let counted: u8 = if bug == 6u8 { s.used } else { s.used + s.held }
             if counted >= 2u8 && bug != 7u8 { return Option.Some { value: n } }
-            // The walk keeps at most two outstanding calls so the state space stays finite.
-            if s.held >= 2u8 || s.used + s.held >= 4u8 { return Option.None }
+            // Bounds the walk over mutants that admit without limit.
+            if s.held >= 3u8 || s.used + s.held >= 4u8 { return Option.None }
             n.held = s.held + 1u8
-            if a == JobAct.AdmitWrongToken { n.broken = 5u8 }
-            if a == JobAct.AdmitOutsideChain { n.broken = 4u8 }
-            if s.revoked { n.broken = 1u8 }
-            if s.expired { n.broken = 2u8 }
-            if s.locked { n.broken = 3u8 }
-            if n.used + n.held > 2u8 { n.broken = if bug == 6u8 { 6u8 } else if bug == 7u8 { 7u8 } else { n.broken } }
             Option.Some { value: n }
         }
         JobAct.Measured | JobAct.Released | JobAct.Unmetered => {
             if s.held == 0u8 { return Option.None }
             n.held = s.held - 1u8
             if a != JobAct.Released { n.used = s.used + 1u8 }
-            if a == JobAct.Unmetered {
-                if bug != 10u8 { n.locked = true } else { n.broken = 10u8 }
-            }
+            if a == JobAct.Unmetered && bug != 10u8 { n.locked = true }
             Option.Some { value: n }
         }
         JobAct.SettleAgain => {
-            if bug == 9u8 && s.used > 0u8 && s.used < 4u8 {
-                n.used = s.used + 1u8
-                n.broken = 9u8
-            }
+            if bug == 9u8 && s.used > 0u8 && s.used < 4u8 { n.used = s.used + 1u8 }
             Option.Some { value: n }
         }
         JobAct.Revoke => {
@@ -164,6 +158,40 @@ priv fn m_step(bug: u8, s: JobState, a: JobAct) -> Option<JobState> {
             Option.Some { value: n }
         }
     }
+}
+
+/// Updates the ghosts from the action and the state before and after it.
+priv fn record(before: JobState, a: JobAct, after: JobState) -> JobState {
+    let n: JobState = after
+    if (a == JobAct.Measured || a == JobAct.Unmetered) && before.held > 0u8 {
+        n.owed = before.owed + 1u8
+    }
+    if a == JobAct.Unmetered && before.held > 0u8 { n.was_unmetered = true }
+    if a == JobAct.Revoke && before.registered { n.was_revoked = true }
+    if after.held > before.held {
+        if before.was_revoked { n.admitted_wrongly = 1u8 }
+        if before.expired { n.admitted_wrongly = 2u8 }
+        if before.was_unmetered { n.admitted_wrongly = 3u8 }
+        if a == JobAct.AdmitOutsideChain { n.admitted_wrongly = 4u8 }
+        if a == JobAct.AdmitWrongToken { n.admitted_wrongly = 5u8 }
+    }
+    n
+}
+
+/// The broker's properties, read from a state. None of them knows which mutant is running.
+priv fn violation(s: JobState) -> str {
+    if s.admitted_wrongly == 1u8 { return "revoked-token-admitted" }
+    if s.admitted_wrongly == 2u8 { return "expired-token-admitted" }
+    if s.admitted_wrongly == 3u8 { return "locked-job-admitted" }
+    if s.admitted_wrongly == 4u8 { return "unlisted-model-admitted" }
+    if s.admitted_wrongly == 5u8 { return "wrong-token-admitted" }
+    // The job has room for two calls, charged and reserved together.
+    if s.used < s.owed { return "meter-lost-a-charge" }
+    if s.used > s.owed { return "charged-twice" }
+    if s.used + s.held > 2u8 { return "cap-exceeded" }
+    if s.was_unmetered && !s.locked { return "unmetered-not-locked" }
+    if s.was_revoked && !s.revoked { return "revocation-undone" }
+    ""
 }
 
 impl verify.Named<JobAct> for JobModel {
@@ -193,21 +221,16 @@ impl verify.Model<JobState, JobAct> for JobModel {
     }
 
     fn step(m: Self, s: JobState, a: JobAct) -> Option<JobState> {
-        if s.broken != 0u8 { return Option.None }
-        m_step(m.bug, s, a)
+        if !violation(s).is_empty() { return Option.None }
+        let .Some { value: next } = m_step(m.bug, s, a) else { return Option.None }
+        Option.Some { value: record(s, a, next) }
     }
 
     fn check(_m: Self, s: JobState, mut broken: Vec<verify.FailureId>) {
-        if s.broken == 1u8 { broken.push(verify.FailureId.invariant("INV-SEC-2", verify.FailureKind.Custom("revoked-token-admitted"))) }
-        if s.broken == 2u8 { broken.push(verify.FailureId.invariant("INV-SEC-2", verify.FailureKind.Custom("expired-token-admitted"))) }
-        if s.broken == 3u8 { broken.push(verify.FailureId.invariant("INV-SEC-2", verify.FailureKind.Custom("locked-job-admitted"))) }
-        if s.broken == 4u8 { broken.push(verify.FailureId.invariant("INV-SEC-2", verify.FailureKind.Custom("unlisted-model-admitted"))) }
-        if s.broken == 5u8 { broken.push(verify.FailureId.invariant("INV-SEC-2", verify.FailureKind.Custom("wrong-token-admitted"))) }
-        if s.broken == 6u8 { broken.push(verify.FailureId.invariant("INV-SEC-2", verify.FailureKind.Custom("reservation-ignored"))) }
-        if s.broken == 7u8 { broken.push(verify.FailureId.invariant("INV-SEC-2", verify.FailureKind.Custom("cap-ignored"))) }
-        if s.broken == 8u8 { broken.push(verify.FailureId.invariant("INV-SEC-2", verify.FailureKind.Custom("meter-reset"))) }
-        if s.broken == 9u8 { broken.push(verify.FailureId.invariant("INV-SEC-2", verify.FailureKind.Custom("charged-twice"))) }
-        if s.broken == 10u8 { broken.push(verify.FailureId.invariant("INV-SEC-2", verify.FailureKind.Custom("unmetered-not-locked"))) }
+        let found: str = violation(s)
+        if !found.is_empty() {
+            broken.push(verify.FailureId.invariant("INV-SEC-2", verify.FailureKind.Custom(found)))
+        }
     }
 }
 
@@ -230,9 +253,9 @@ test "INV-SEC-2 mutations: every token, allowlist, cap and metering mutant is ca
         job_break("locked-job-admitted", 3u8),
         job_break("unlisted-model-admitted", 4u8),
         job_break("wrong-token-admitted", 5u8),
-        job_break("reservation-ignored", 6u8),
-        job_break("cap-ignored", 7u8),
-        job_break("meter-reset", 8u8),
+        job_break("cap-exceeded", 6u8),
+        job_break("cap-exceeded", 7u8),
+        job_break("meter-lost-a-charge", 8u8),
         job_break("charged-twice", 9u8),
         job_break("unmetered-not-locked", 10u8),
     ])
@@ -301,12 +324,13 @@ priv fn agrees(w: World, s: JobState) -> bool {
 priv fn walk(mut path: Vec<JobAct>, s: JobState, depth: u64, mut checked: u64) -> bool {
     if depth == 0u64 { return true }
     for a in acts() {
-        let .Some { value: next } = m_step(0u8, s, a) else { continue }
+        let .Some { value: moved } = m_step(0u8, s, a) else { continue }
+        let next: JobState = record(s, a, moved)
         path.push(a)
         let w: World = world()
         for step in path.clone() { apply(mut w, step) }
         checked += 1u64
-        if next.broken != 0u8 || !agrees(w, next) { return false }
+        if !violation(next).is_empty() || !agrees(w, next) { return false }
         if !walk(mut path, next, depth - 1u64, mut checked) { return false }
         let _ = path.pop() ?? JobAct.Register
     }
@@ -325,9 +349,9 @@ priv fn reach_body(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check
     let s: JobState = initial()
     for _i: u64 in 0u64..48u64 {
         let a: JobAct = acts()[t.pick(10u64)]
-        let .Some { value: next } = m_step(0u8, s, a) else { continue }
+        let .Some { value: moved } = m_step(0u8, s, a) else { continue }
         apply(mut w, a)
-        s = next
+        s = record(s, a, moved)
         if !agrees(w, s) {
             return verify.Check.fail("model_grant_reach", verify.FailureKind.Custom("grant-drift"), "implementation/model disagree")
         }
@@ -625,10 +649,11 @@ test "the upstream key never reaches the sandbox, even split across chunks" {
 
     // Held-back bytes are delivered at the end.
     let clean: Core = flight_of(true)
-    let text: str = "${USAGE_EVENT}data: [DONE]\n\n"
+    let text: str = "${USAGE_EVENT}${USAGE_EVENT}data: [DONE]\n\n"
+    assert text.len() > key.len() * 8u64
     let a: str = sent(feed(mut clean, text, false, key))
     let b: str = sent(feed(mut clean, "", true, key))
-    assert a.len() == text.len() - (key.len() - 1u64)
+    assert a.len() == text.len() - key.len() * 8u64
     assert "${a}${b}" == text
 }
 
@@ -642,6 +667,21 @@ test "upstream errors and redirects never reach the sandbox" {
     assert refused_settlement(429u16) == Settlement.Released
     assert refused_settlement(500u16) == Settlement.Estimated
     assert refused_settlement(302u16) == Settlement.Estimated
+    for code: u16 in [201u16, 204u16, 206u16] {
+        assert refused_settlement(code) == Settlement.Unmetered
+    }
+    for code: u16 in [201u16, 204u16, 206u16] {
+        let other: Core = flight_of(false)
+        let _ = relay_head(mut other, 1u64, code)
+        let cut: Step = feed(mut other, "", true, "")
+        let .Some { value: how } = outcome(cut) else {
+            assert false
+            return
+        }
+        assert how == Settlement.Unmetered
+        assert settle(mut other, 1u64, how)
+        assert deny_of(mut other, DIGEST, "m", 0u64) == Option.Some { value: Deny.Locked }
+    }
     assert refused_settlement(408u16) == Settlement.Estimated
 
     let core: Core = flight_of(true)
@@ -671,4 +711,96 @@ test "revocation, expiry and oversize cut a running response" {
 priv fn grown(move flight: Flight) -> Flight {
     flight.relay.total = MAX_RESPONSE_BYTES
     flight
+}
+
+test "nested fields outside the allowlist are never forwarded" {
+    let .Some { value: req } = parsed("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"audio\":{\"id\":\"smuggle1\"},\"content\":[{\"type\":\"text\",\"text\":\"x\",\"image_url\":{\"url\":\"smuggle2\"},\"image\":\"smuggle3\"}]},{\"role\":\"assistant\",\"content\":null,\"extra\":\"smuggle4\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"x\":\"smuggle5\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\",\"y\":\"smuggle6\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"done\"}],\"tools\":[{\"type\":\"function\",\"z\":\"smuggle7\",\"function\":{\"name\":\"f\",\"w\":\"smuggle8\",\"parameters\":{\"type\":\"object\"}}}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"f\",\"v\":\"smuggle9\"}},\"response_format\":{\"type\":\"text\",\"u\":\"smuggle10\"}}") else {
+        assert false
+        return
+    }
+    let body: str = upstream_body(req, 7u64, "")
+    assert !body.contains("smuggle")
+    assert body.contains("\"tool_call_id\":\"c1\"")
+    assert body.contains("\"arguments\":\"{}\"")
+    assert body.contains("\"parameters\":{\"type\":\"object\"}")
+    let msg: str = "\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]"
+    for bad: str in [
+        "{\"model\":\"m\",${msg},\"temperature\":{\"a\":1}}",
+        "{\"model\":\"m\",${msg},\"stop\":[{}]}",
+        "{\"model\":\"m\",${msg},\"tool_choice\":\"web\"}",
+        "{\"model\":\"m\",${msg},\"response_format\":{\"type\":\"grammar\"}}",
+        "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":{}}]}]}",
+    ] {
+        assert parsed(bad) is .None
+    }
+}
+
+test "a key echoed with JSON escapes is still caught" {
+    let key: str = "sk-ab/cd-9"
+    for echo: str in [
+        "sk-ab/cd-9", "sk\\u002dab/cd-9", "sk-ab\\/cd-9", "\\u0073\\u006B-ab\\u002Fcd\\u002D9",
+        "sk\\\\u002dab/cd-9",
+    ] {
+        let bytes: Vec<u8> = std.bytes.of_str("{\"content\":\"${echo}\"}")
+        assert echoes_key(bytes.view_of(), key)
+        let core: Core = flight_of(false)
+        assert sent(feed(mut core, "{\"k\":\"${echo}\"}", true, key)) == "<abort>"
+    }
+    for clean: str in ["sk-ab/cd-8", "sk\\u002e", "\\u00", "\\", ""] {
+        let bytes: Vec<u8> = std.bytes.of_str(clean)
+        assert !echoes_key(bytes.view_of(), key)
+    }
+    let split: Core = flight_of(true)
+    assert !sent(feed(mut split, "data: {\"x\":\"sk\\u002dab\\u00", false, key)).contains("sk")
+    assert sent(feed(mut split, "2fcd-9\"}\n\n", false, key)) == "<abort>"
+}
+
+test "a production broker serves one attempt and none after a restart" {
+    assert job_limit(true, false) == 1u64
+    assert job_limit(true, true) == MAX_JOBS
+    assert job_limit(false, false) == 0u64
+    assert job_limit(false, true) == 0u64
+    let one: Core = new_core_limited(job_limit(true, false))
+    assert register(mut one, models(), reg("job-1", 5u64, 5u64), DIGEST, 0u64) == Option.None
+    assert register(mut one, models(), reg("job-1", 5u64, 5u64), OTHER, 0u64)
+        == Option.Some { value: RegisterError.AlreadyRegistered }
+    assert register(mut one, models(), reg("job-2", 5u64, 5u64), OTHER, 0u64)
+        == Option.Some { value: RegisterError.InUse }
+    // Long after the grant is gone, the broker still takes no second attempt.
+    assert register(mut one, models(), reg("job-2", 5u64, 5u64), OTHER, 1000000u64)
+        == Option.Some { value: RegisterError.InUse }
+    let restarted: Core = new_core_limited(job_limit(false, false))
+    assert register(mut restarted, models(), reg("job-1", 5u64, 5u64), DIGEST, 0u64)
+        == Option.Some { value: RegisterError.Restarted }
+    assert restarted.jobs.len() == 0u64
+}
+
+test "uploads are bounded per job and overall before a body is read" {
+    let core: Core = new_core()
+    for i: u64 in 0u64..MAX_UPLOADS_PER_JOB {
+        assert reserve_upload(mut core, "a", 1u64, i.to_u32(), 100u64 + i, 10u64, 0u64)
+    }
+    assert !reserve_upload(mut core, "a", 1u64, 10u32, 200u64, 10u64, 0u64)
+    assert reserve_upload(mut core, "b", 1u64, 11u32, 201u64, 10u64, 0u64)
+    // A finished, replaced or overdue upload gives its slot back.
+    finish_upload(mut core, 100u64)
+    assert reserve_upload(mut core, "a", 1u64, 12u32, 202u64, 10u64, 0u64)
+    assert reserve_upload(mut core, "a", 1u64, 1u32, 203u64, 10u64, 0u64)
+    assert !reserve_upload(mut core, "a", 1u64, 13u32, 204u64, 10u64, READ_DEADLINE_SECS)
+    assert reserve_upload(mut core, "a", 1u64, 13u32, 204u64, 10u64, READ_DEADLINE_SECS + 1u64)
+
+    let big: Core = new_core()
+    assert reserve_upload(mut big, "a", 1u64, 0u32, 1u64, MAX_BODY_BYTES, 0u64)
+    assert reserve_upload(mut big, "a", 1u64, 1u32, 2u64, MAX_BODY_BYTES, 0u64)
+    assert !reserve_upload(mut big, "a", 1u64, 2u32, 3u64, 1u64, 0u64)
+    assert reserve_upload(mut big, "b", 1u64, 3u32, 4u64, MAX_BODY_BYTES, 0u64)
+    assert reserve_upload(mut big, "b", 1u64, 4u32, 5u64, MAX_BODY_BYTES, 0u64)
+    assert !reserve_upload(mut big, "c", 1u64, 5u32, 6u64, 1u64, 0u64)
+
+    assert declared_bytes(Option.Some { value: "12" }, false) == 12u64
+    assert declared_bytes(Option.None, false) == 0u64
+    assert declared_bytes(Option.None, true) == MAX_BODY_BYTES
+    assert declared_bytes(Option.Some { value: "1" }, true) == MAX_BODY_BYTES
+    assert declared_bytes(Option.Some { value: "99999999999" }, false) == MAX_BODY_BYTES
+    assert declared_bytes(Option.Some { value: "x" }, false) == MAX_BODY_BYTES
 }

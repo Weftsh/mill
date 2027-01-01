@@ -12,6 +12,12 @@ pub const MAX_SSE_LINE_BYTES: u64 = 1048576u64
 pub const MAX_JOBS: u64 = 4096u64
 pub const MAX_INFLIGHT_PER_JOB: u64 = 4u64
 pub const MAX_CALLS_PER_JOB: u64 = 500u64
+/// Request bodies being received, checked from the head before any of the body is buffered.
+pub const MAX_UPLOADS_PER_JOB: u64 = 4u64
+pub const MAX_UPLOAD_BYTES_PER_JOB: u64 = 8388608u64
+pub const MAX_UPLOAD_BYTES: u64 = 16777216u64
+/// A whole request must arrive within this, so an upload slot can be reclaimed after it.
+pub const READ_DEADLINE_SECS: u64 = 30u64
 pub const MIN_ADMIN_TOKEN_BYTES: u64 = 32u64
 /// Default allowance for tokens the upstream adds to a request (chat template, hidden preamble).
 pub const DEFAULT_INPUT_OVERHEAD: u64 = 1024u64
@@ -311,15 +317,94 @@ pub struct Flight {
     pub relay: Relay,
 }
 
+/// A request whose head was accepted and whose body has not been handled yet.
+@derive(Eq)
+pub struct Upload {
+    pub slot: u32,
+    pub conn: u64,
+    pub job_id: str,
+    pub attempt: u64,
+    pub bytes: u64,
+    pub expires: u64,
+}
+
 @derive(Eq)
 pub struct Core {
     pub jobs: Vec<Job>,
     pub flights: Vec<Flight>,
+    pub uploads: Vec<Upload>,
     pub next_flight: u64,
+    /// Attempts this broker may ever register: 1 in production, 0 after a restart.
+    pub job_limit: u64,
+    pub registered: u64,
 }
 
 pub fn new_core() -> Core {
-    Core { jobs: Vec.new<Job>(), flights: Vec.new<Flight>(), next_flight: 1u64 }
+    new_core_limited(MAX_JOBS)
+}
+
+pub fn new_core_limited(job_limit: u64) -> Core {
+    Core {
+        jobs: Vec.new<Job>(), flights: Vec.new<Flight>(), uploads: Vec.new<Upload>(),
+        next_flight: 1u64, job_limit: job_limit, registered: 0u64,
+    }
+}
+
+/// One attempt per broker keeps a hostile sandbox's connections away from every other job.
+/// Dev-loopback mode shares one broker for tests. A restarted broker has lost its meters and
+/// registers nothing.
+pub fn job_limit(fresh: bool, dev_loopback: bool) -> u64 {
+    if !fresh { 0u64 } else if dev_loopback { MAX_JOBS } else { 1u64 }
+}
+
+/// Takes an upload slot for connection `conn` before its body is read. A connection slot carries
+/// one request at a time, so an older entry on the same slot is dead, as is any past the read
+/// deadline.
+pub fn reserve_upload(mut core: Core, job_id: str, attempt: u64, slot: u32, conn: u64, bytes: u64,
+    now: u64) -> bool {
+    let kept: Vec<Upload> = Vec.new<Upload>()
+    let jobs: u64 = 0u64
+    let job_bytes: u64 = 0u64
+    let total: u64 = 0u64
+    for u in core.uploads.clone() {
+        if u.slot == slot || now >= u.expires { continue }
+        total = add_sat(total, u.bytes)
+        if u.job_id == job_id && u.attempt == attempt {
+            jobs += 1u64
+            job_bytes = add_sat(job_bytes, u.bytes)
+        }
+        kept.push(u.clone())
+    }
+    core.uploads = kept
+    if jobs >= MAX_UPLOADS_PER_JOB || add_sat(job_bytes, bytes) > MAX_UPLOAD_BYTES_PER_JOB
+        || add_sat(total, bytes) > MAX_UPLOAD_BYTES {
+        return false
+    }
+    core.uploads.push(Upload {
+        slot: slot, conn: conn, job_id: job_id.clone(), attempt: attempt, bytes: bytes,
+        expires: now + READ_DEADLINE_SECS + 1u64,
+    })
+    true
+}
+
+pub fn finish_upload(mut core: Core, conn: u64) {
+    let kept: Vec<Upload> = Vec.new<Upload>()
+    for u in core.uploads.clone() {
+        if u.conn != conn { kept.push(u.clone()) }
+    }
+    core.uploads = kept
+}
+
+/// The bytes a request head commits the broker to buffering.
+pub fn declared_bytes(content_length: Option<str>, chunked: bool) -> u64 {
+    if chunked { return MAX_BODY_BYTES }
+    let .Some { value: text } = content_length else { return 0u64 }
+    try {
+        std.num.min(std.num.parse_u64(text)?, MAX_BODY_BYTES)
+    } catch {
+        std.Malformed { .. } => MAX_BODY_BYTES,
+        std.Overflow { .. } => MAX_BODY_BYTES,
+    }
 }
 
 @derive(Copy, Eq, Show)
@@ -328,6 +413,10 @@ pub enum RegisterError {
     ModelNotConfigured,
     AlreadyRegistered,
     Full,
+    /// The broker already holds the one attempt it serves.
+    InUse,
+    /// The broker restarted and lost its meters.
+    Restarted,
 }
 
 priv fn id_ok(value: str) -> bool {
@@ -385,6 +474,10 @@ pub fn register(mut core: Core, models: Vec<ModelConfig>, reg: Registration, dig
     if job_index(core, reg.job_id.clone(), reg.attempt) is .Some(_) {
         return Option.Some { value: RegisterError.AlreadyRegistered }
     }
+    if core.job_limit == 0u64 { return Option.Some { value: RegisterError.Restarted } }
+    if core.registered >= core.job_limit && core.job_limit < MAX_JOBS {
+        return Option.Some { value: RegisterError.InUse }
+    }
     if core.jobs.len() >= MAX_JOBS { evict(mut core, now) }
     if core.jobs.len() >= MAX_JOBS { return Option.Some { value: RegisterError.Full } }
     core.jobs.push(Job {
@@ -394,6 +487,7 @@ pub fn register(mut core: Core, models: Vec<ModelConfig>, reg: Registration, dig
         revoked: false, locked: false, calls: 0u64, tokens_used: 0u64, cost_used: 0u64,
         models: Vec.new<ModelMeter>(),
     })
+    core.registered = add_sat(core.registered, 1u64)
     Option.None
 }
 
@@ -511,53 +605,261 @@ pub struct Request {
     pub body: str,
 }
 
-priv const KEPT: [str; 11] = [
-    "messages", "tools", "tool_choice", "temperature", "top_p", "stop", "frequency_penalty",
-    "presence_penalty", "seed", "response_format", "parallel_tool_calls",
-]
-
 priv fn role_ok(role: str) -> bool {
     role == "system" || role == "developer" || role == "user" || role == "assistant" || role == "tool"
 }
 
-/// Messages carry text only: images, audio and files would cost tokens the byte bound misses.
-priv fn messages_ok(v: std.json.Value) -> bool {
-    match v {
-        std.json.Value.List { items } => {
-            if items.len() == 0u64 { return false }
-            for i: u64 in 0u64..items.len() {
-                let message: std.json.Value = items[i].clone()
-                if !role_ok(str_field(message.clone(), "role") ?? "") { return false }
-                match field(message, "content") {
-                    Option.None => (),
-                    Option.Some { value: content } => match content {
-                        std.json.Value.Null | std.json.Value.Str { .. } => (),
-                        std.json.Value.List { items: parts } => {
-                            for p: u64 in 0u64..parts.len() {
-                                if (str_field(parts[p], "type") ?? "") != "text" { return false }
-                            }
-                        }
-                        _ => return false,
-                    },
-                }
-            }
+/// Adds `"name":<encoded>` to an object under construction.
+priv fn put(mut out: str, name: str, encoded: str) {
+    if !out.is_empty() { out.push(",") }
+    out.push("\"${name}\":${encoded}")
+}
+
+priv fn object(members: str) -> str {
+    "{${members}}"
+}
+
+priv fn list(items: Vec<str>) -> str {
+    let out: str = "["
+    for i: u64 in 0u64..items.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(items[i].clone())
+    }
+    out.push("]")
+    out
+}
+
+priv fn string_member(mut out: str, from: std.json.Value, name: str) -> bool {
+    match field(from, name) {
+        Option.None => true,
+        Option.Some { value } => {
+            if value.is_null() { return true }
+            if value.as_str() is .None { return false }
+            put(mut out, name, value.encode())
             true
         }
-        _ => false,
+    }
+}
+
+/// Text only: images, audio and files would cost tokens the byte bound misses.
+priv fn clean_content(content: std.json.Value) -> Option<str> {
+    match content.clone() {
+        std.json.Value.Null | std.json.Value.Str { .. } => Option.Some { value: content.encode() },
+        std.json.Value.List { items } => {
+            let parts: Vec<str> = Vec.new<str>()
+            for i: u64 in 0u64..items.len() {
+                let part: std.json.Value = items[i].clone()
+                if (str_field(part.clone(), "type") ?? "") != "text" { return Option.None }
+                let .Some { value: text } = field(part, "text") else { return Option.None }
+                if text.as_str() is .None { return Option.None }
+                parts.push("{\"type\":\"text\",\"text\":${text.encode()}}")
+            }
+            Option.Some { value: list(parts) }
+        }
+        _ => Option.None,
+    }
+}
+
+priv fn clean_tool_call(call: std.json.Value) -> Option<str> {
+    if (str_field(call.clone(), "type") ?? "function") != "function" { return Option.None }
+    let .Some { value: id } = str_field(call.clone(), "id") else { return Option.None }
+    let .Some { value: function } = field(call, "function") else { return Option.None }
+    let .Some { value: name } = str_field(function.clone(), "name") else { return Option.None }
+    let .Some { value: arguments } = str_field(function, "arguments") else { return Option.None }
+    let call_id: str = mill.github_app_manifest.json_escape(id)
+    let call_name: str = mill.github_app_manifest.json_escape(name)
+    let call_arguments: str = mill.github_app_manifest.json_escape(arguments)
+    Option.Some {
+        value: "{\"id\":${call_id},\"type\":\"function\",\"function\":{\"name\":${call_name},\"arguments\":${call_arguments}}}",
+    }
+}
+
+priv fn clean_message(message: std.json.Value) -> Option<str> {
+    let role: str = str_field(message.clone(), "role") ?? ""
+    if !role_ok(role) { return Option.None }
+    let out: str = ""
+    put(mut out, "role", mill.github_app_manifest.json_escape(role.clone()))
+    match field(message.clone(), "content") {
+        Option.None => (),
+        Option.Some { value } => {
+            let .Some { value: content } = clean_content(value) else { return Option.None }
+            put(mut out, "content", content)
+        }
+    }
+    if !string_member(mut out, message.clone(), "name") { return Option.None }
+    if role == "tool" && !string_member(mut out, message.clone(), "tool_call_id") { return Option.None }
+    if role == "assistant" {
+        if !string_member(mut out, message.clone(), "reasoning_content") { return Option.None }
+        match field(message, "tool_calls") {
+            Option.None => (),
+            Option.Some { value } => match value {
+                std.json.Value.Null => (),
+                std.json.Value.List { items } => {
+                    let calls: Vec<str> = Vec.new<str>()
+                    for i: u64 in 0u64..items.len() {
+                        let .Some { value: call } = clean_tool_call(items[i].clone()) else {
+                            return Option.None
+                        }
+                        calls.push(call)
+                    }
+                    put(mut out, "tool_calls", list(calls))
+                }
+                _ => return Option.None,
+            },
+        }
+    }
+    Option.Some { value: object(out) }
+}
+
+priv fn clean_messages(v: std.json.Value) -> Option<str> {
+    match v {
+        std.json.Value.List { items } => {
+            if items.len() == 0u64 { return Option.None }
+            let out: Vec<str> = Vec.new<str>()
+            for i: u64 in 0u64..items.len() {
+                let .Some { value: message } = clean_message(items[i].clone()) else { return Option.None }
+                out.push(message)
+            }
+            Option.Some { value: list(out) }
+        }
+        _ => Option.None,
     }
 }
 
 /// Only client-executed function tools; hosted tool types would act or bill outside the meter.
-priv fn tools_ok(v: std.json.Value) -> bool {
+priv fn clean_tools(v: std.json.Value) -> Option<str> {
     match v {
         std.json.Value.List { items } => {
+            let out: Vec<str> = Vec.new<str>()
             for i: u64 in 0u64..items.len() {
-                if (str_field(items[i], "type") ?? "") != "function" { return false }
+                let tool: std.json.Value = items[i].clone()
+                if (str_field(tool.clone(), "type") ?? "") != "function" { return Option.None }
+                let .Some { value: function } = field(tool, "function") else { return Option.None }
+                let .Some { value: name } = str_field(function.clone(), "name") else { return Option.None }
+                let members: str = ""
+                put(mut members, "name", mill.github_app_manifest.json_escape(name))
+                if !string_member(mut members, function.clone(), "description") { return Option.None }
+                // A JSON schema: its shape is open by design.
+                match field(function.clone(), "parameters") {
+                    Option.Some { value } => put(mut members, "parameters", value.encode()),
+                    Option.None => (),
+                }
+                match field(function, "strict") {
+                    Option.Some { value } => match value {
+                        std.json.Value.Bool { .. } => put(mut members, "strict", value.encode()),
+                        _ => return Option.None,
+                    },
+                    Option.None => (),
+                }
+                out.push("{\"type\":\"function\",\"function\":{${members}}}")
             }
-            true
+            Option.Some { value: list(out) }
         }
-        _ => false,
+        _ => Option.None,
     }
+}
+
+priv fn clean_tool_choice(v: std.json.Value) -> Option<str> {
+    match v.as_str() {
+        Option.Some { value } => if value == "auto" || value == "none" || value == "required" {
+            Option.Some { value: v.encode() }
+        } else {
+            Option.None
+        },
+        Option.None => {
+            if (str_field(v.clone(), "type") ?? "") != "function" { return Option.None }
+            let .Some { value: function } = field(v, "function") else { return Option.None }
+            let .Some { value: name } = str_field(function, "name") else { return Option.None }
+            let escaped: str = mill.github_app_manifest.json_escape(name)
+            Option.Some { value: "{\"type\":\"function\",\"function\":{\"name\":${escaped}}}" }
+        }
+    }
+}
+
+priv fn clean_response_format(v: std.json.Value) -> Option<str> {
+    let kind: str = str_field(v.clone(), "type") ?? ""
+    if kind == "text" || kind == "json_object" {
+        return Option.Some { value: "{\"type\":\"${kind}\"}" }
+    }
+    if kind != "json_schema" { return Option.None }
+    let .Some { value: schema } = field(v, "json_schema") else { return Option.None }
+    let members: str = ""
+    if !string_member(mut members, schema.clone(), "name") { return Option.None }
+    if !string_member(mut members, schema.clone(), "description") { return Option.None }
+    for name: str in ["schema", "strict"] {
+        match field(schema, name) {
+            Option.Some { value } => put(mut members, name, value.encode()),
+            Option.None => (),
+        }
+    }
+    Option.Some { value: "{\"type\":\"json_schema\",\"json_schema\":{${members}}}" }
+}
+
+priv fn clean_stop(v: std.json.Value) -> Option<str> {
+    match v.clone() {
+        std.json.Value.Null | std.json.Value.Str { .. } => Option.Some { value: v.encode() },
+        std.json.Value.List { items } => {
+            for i: u64 in 0u64..items.len() {
+                if items[i].as_str() is .None { return Option.None }
+            }
+            Option.Some { value: v.encode() }
+        }
+        _ => Option.None,
+    }
+}
+
+/// The retained request fields, rebuilt member by member so that nothing unlisted is forwarded
+/// at any depth outside a tool's JSON schema.
+priv fn clean_fields(root: std.json.Value) -> Option<str> {
+    let out: str = ""
+    let .Some { value: messages } = field(root.clone(), "messages") else { return Option.None }
+    let .Some { value: cleaned } = clean_messages(messages) else { return Option.None }
+    put(mut out, "messages", cleaned)
+    match field(root.clone(), "tools") {
+        Option.Some { value } => {
+            let .Some { value: tools } = clean_tools(value) else { return Option.None }
+            put(mut out, "tools", tools)
+        }
+        Option.None => (),
+    }
+    match field(root.clone(), "tool_choice") {
+        Option.Some { value } => {
+            let .Some { value: choice } = clean_tool_choice(value) else { return Option.None }
+            put(mut out, "tool_choice", choice)
+        }
+        Option.None => (),
+    }
+    match field(root.clone(), "response_format") {
+        Option.Some { value } => {
+            let .Some { value: format } = clean_response_format(value) else { return Option.None }
+            put(mut out, "response_format", format)
+        }
+        Option.None => (),
+    }
+    match field(root.clone(), "stop") {
+        Option.Some { value } => {
+            let .Some { value: stop } = clean_stop(value) else { return Option.None }
+            put(mut out, "stop", stop)
+        }
+        Option.None => (),
+    }
+    for name: str in ["temperature", "top_p", "frequency_penalty", "presence_penalty", "seed"] {
+        match field(root, name) {
+            Option.Some { value } => {
+                if !value.is_number() && !value.is_null() { return Option.None }
+                put(mut out, name, value.encode())
+            }
+            Option.None => (),
+        }
+    }
+    match field(root, "parallel_tool_calls") {
+        Option.Some { value } => match value {
+            std.json.Value.Bool { .. } => put(mut out, "parallel_tool_calls", value.encode()),
+            _ => return Option.None,
+        },
+        Option.None => (),
+    }
+    Option.Some { value: ",${out}" }
 }
 
 /// Parses a chat completion request. Duplicate keys anywhere are refused, and only allowlisted
@@ -571,12 +873,7 @@ pub fn parse_request(bytes: [u8]) -> Option<Request> {
     }
     if !unique_keys(root.clone()) { return Option.None }
     let .Some { value: model } = str_field(root.clone(), "model") else { return Option.None }
-    let .Some { value: messages } = field(root.clone(), "messages") else { return Option.None }
-    if !messages_ok(messages) { return Option.None }
-    match field(root.clone(), "tools") {
-        Option.Some { value } => { if !tools_ok(value) { return Option.None } }
-        Option.None => (),
-    }
+    let .Some { value: body } = clean_fields(root.clone()) else { return Option.None }
     let stream: bool = match field(root.clone(), "stream") {
         Option.None => false,
         Option.Some { value } => match value {
@@ -596,13 +893,6 @@ pub fn parse_request(bytes: [u8]) -> Option<Request> {
                 requested = Option.Some { value: std.num.min(n, requested ?? n) }
                 output_field = name.clone()
             }
-        }
-    }
-    let body: str = ""
-    for name: str in KEPT {
-        match field(root, name) {
-            Option.Some { value } => body.push(",\"${name}\":${value.encode()}"),
-            Option.None => (),
         }
     }
     Option.Some { value: Request {
@@ -809,7 +1099,10 @@ pub fn downstream_status(upstream: u16) -> u16 {
 }
 
 pub fn refused_settlement(upstream: u16) -> Settlement {
-    if upstream >= 400u16 && upstream < 500u16 && upstream != 408u16 && upstream != 409u16 {
+    if upstream >= 200u16 && upstream < 300u16 {
+        // A success other than 200 may have generated output that cannot be metered.
+        Settlement.Unmetered
+    } else if upstream >= 400u16 && upstream < 500u16 && upstream != 408u16 && upstream != 409u16 {
         Settlement.Released
     } else {
         Settlement.Estimated
@@ -890,6 +1183,65 @@ pub fn contains_bytes(haystack: [u8], needle: str) -> bool {
     false
 }
 
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return Option.Some { value: b - 48u8 } }
+    let lower: u8 = b | 32u8
+    if lower >= 97u8 && lower <= 102u8 { Option.Some { value: lower - 87u8 } } else { Option.None }
+}
+
+/// The ASCII character a `\u00XX` escape at `i` stands for.
+priv fn unicode_ascii(bytes: [u8], i: u64) -> Option<u8> {
+    if i + 5u64 >= bytes.len() || bytes[i + 1u64] != 117u8 || bytes[i + 2u64] != 48u8
+        || bytes[i + 3u64] != 48u8 {
+        return Option.None
+    }
+    let .Some { value: high } = hex_digit(bytes[i + 4u64]) else { return Option.None }
+    let .Some { value: low } = hex_digit(bytes[i + 5u64]) else { return Option.None }
+    if high > 7u8 { Option.None } else { Option.Some { value: high * 16u8 + low } }
+}
+
+/// One level of JSON string unescaping over raw bytes.
+priv fn unescaped(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b == 92u8 && i + 1u64 < bytes.len() {
+            let next: u8 = bytes[i + 1u64]
+            if next == 34u8 || next == 47u8 || next == 92u8 {
+                out.push(next)
+                i += 2u64
+                continue
+            }
+            match unicode_ascii(bytes, i) {
+                Option.Some { value } => {
+                    out.push(value)
+                    i += 6u64
+                    continue
+                }
+                Option.None => (),
+            }
+        }
+        out.push(b)
+        i += 1u64
+    }
+    out
+}
+
+/// Whether `bytes` carry `key`, as sent or behind up to three levels of JSON escaping.
+pub fn echoes_key(bytes: [u8], key: str) -> bool {
+    if key.is_empty() { return false }
+    if contains_bytes(bytes, key) { return true }
+    let current: Vec<u8> = bytes.to_vec()
+    for _level: u64 in 0u64..3u64 {
+        let next: Vec<u8> = unescaped(current.view_of())
+        if next.len() == current.len() { return false }
+        if contains_bytes(next.view_of(), key) { return true }
+        current = next
+    }
+    false
+}
+
 priv fn stream_usage(relay: Relay) -> Settlement {
     match relay.usage {
         Option.Some { value } => if relay.done_seen && !relay.bad {
@@ -954,7 +1306,8 @@ pub fn relay_chunk(mut core: Core, id: u64, chunk: [u8], done: bool, key: str, n
     }
     if !live || relay.total > MAX_RESPONSE_BYTES { return Step.Abort { settlement: Settlement.Estimated } }
     for i: u64 in 0u64..chunk.len() { relay.held.push(chunk[i]) }
-    if !key.is_empty() && contains_bytes(relay.held.view_of(), key) {
+    // A whole body is released only at the end, so it is searched once, then.
+    if (relay.streaming || done) && echoes_key(relay.held.view_of(), key) {
         return Step.Abort { settlement: Settlement.Estimated }
     }
     if relay.streaming {
@@ -965,7 +1318,8 @@ pub fn relay_chunk(mut core: Core, id: u64, chunk: [u8], done: bool, key: str, n
             if how == Settlement.Unmetered { return Step.Abort { settlement: how } }
             return Step.Finish { bytes: relay.held.clone(), settlement: how }
         }
-        let keep: u64 = if key.is_empty() { 0u64 } else { std.num.min(key.len() - 1u64, relay.held.len()) }
+        // Long enough for a partial key in its longest escaped form.
+        let keep: u64 = std.num.min(key.len() * 8u64, relay.held.len())
         let cut: u64 = relay.held.len() - keep
         let out: Vec<u8> = relay.held.slice(0u64, cut)
         relay.held = relay.held.slice(cut, relay.held.len())

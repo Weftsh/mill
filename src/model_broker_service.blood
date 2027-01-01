@@ -23,6 +23,13 @@ pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 120000u64
 pub const MAX_ADMIN_BODY: u64 = 65536u64
 pub const MIN_KEY_BYTES: u64 = 8u64
 pub const ADMIN_TOKEN_ENV: str = "WEFT_BROKER_ADMIN_TOKEN"
+/// Model listener limits. A stalled or idle connection is closed at the read deadline.
+pub const MAX_CONNS: u64 = 32u64
+pub const READ_PROGRESS_MS: u64 = 10000u64
+pub const LINGER_MS: u64 = 500u64
+pub const LINGER_MAX_BYTES: u64 = 65536u64
+/// Must survive a restart: the container's writable layer or a per-attempt volume, never tmpfs.
+pub const DEFAULT_STATE_DIR: str = "/var/lib/weft-broker"
 
 // $1 port, $2 method, $3 path. The token reaches curl on stdin, never in argv.
 pub const ADMIN_SCRIPT: str = "printf 'header = \"Authorization: Bearer %s\"\\n' \"$$WEFT_ADMIN\" | curl -sS -K - --max-time 20 -X \"$$2\" -H 'content-type: application/json' --data-raw \"$${WEFT_BODY:-}\" -w '\\n%{http_code}' \"http://127.0.0.1:$$1$$3\" 2>/dev/null"
@@ -186,8 +193,34 @@ pub struct BrokerState {
     pub core: std.sync.Shared<std.sync.Mutex<mill.model_broker.Core>>,
 }
 
-pub fn state_new() -> BrokerState {
-    BrokerState { core: std.sync.Shared.new_mutex<mill.model_broker.Core>(mill.model_broker.new_core()) }
+pub fn state_new(job_limit: u64) -> BrokerState {
+    BrokerState {
+        core: std.sync.Shared.new_mutex<mill.model_broker.Core>(
+            mill.model_broker.new_core_limited(job_limit)),
+    }
+}
+
+/// True only the first time this state directory is used. Fails closed.
+pub fn first_start(state_dir: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.create_dir("${state_dir}/used")?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+}
+
+pub fn serve_options() -> http.ServeOptions {
+    http.ServeOptions {
+        config: http.Config {
+            max_body: mill.model_broker.MAX_BODY_BYTES,
+            idle_ms: mill.model_broker.READ_DEADLINE_SECS * 1000u64,
+            read_progress_ms: READ_PROGRESS_MS,
+            linger_ms: LINGER_MS,
+            linger_max_bytes: LINGER_MAX_BYTES,
+        },
+        max_conns: MAX_CONNS,
+    }
 }
 
 pub fn state_share(state: BrokerState) -> BrokerState {
@@ -282,8 +315,9 @@ layer ModelExchange(settings: Settings, state: BrokerState, process_key: Vec<u8>
         })?
     }
 
-    // Unauthenticated callers are refused before their body is buffered.
-    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+    // Unauthenticated callers, and a job with too many bodies in flight, are refused before their
+    // body is buffered.
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         if req.route_id() != ROUTE_CHAT { return http.ExchangeHeadVerdict.ProceedNoContinue }
         let now: u64 = now_secs()
         let token: str = mill.worker.bearer_credential(req.header("Authorization")) ?? ""
@@ -293,14 +327,25 @@ layer ModelExchange(settings: Settings, state: BrokerState, process_key: Vec<u8>
                 state.core, |mut core: mill.model_broker.Core| -> Result<mill.model_broker.Job, mill.model_broker.Deny> {
                     mill.model_broker.authenticate(core, digest.clone(), now)
                 })
-        match known {
-            Result.Ok { .. } => http.ExchangeHeadVerdict.Proceed,
-            Result.Err { error } => {
-                std.sys.Stdio.eprintln("weft-model-broker refused code=${mill.model_broker.deny_code(error)}")
-                http.ExchangeHeadVerdict.Reply(error_reply(mill.model_broker.deny_status(error),
-                    mill.model_broker.deny_code(error)))
+        let deny: mill.model_broker.Deny = match known {
+            Result.Ok { value: job } => {
+                let bytes: u64 = mill.model_broker.declared_bytes(req.header("Content-Length"),
+                    req.header("Transfer-Encoding") is .Some(_))
+                let slot: u32 = meta.conn_id.slot
+                let conn: u64 = meta.conn_id.raw()
+                let reserved: bool = std.sync.Shared.with_mutex<mill.model_broker.Core, bool>(state.core,
+                    |mut core: mill.model_broker.Core| -> bool {
+                        mill.model_broker.reserve_upload(mut core, job.job_id, job.attempt, slot, conn,
+                            bytes, now)
+                    })
+                if reserved { return http.ExchangeHeadVerdict.Proceed }
+                mill.model_broker.Deny.Busy
             }
+            Result.Err { error } => error,
         }
+        std.sys.Stdio.eprintln("weft-model-broker refused code=${mill.model_broker.deny_code(deny)}")
+        http.ExchangeHeadVerdict.Reply(error_reply(mill.model_broker.deny_status(deny),
+            mill.model_broker.deny_code(deny)))
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -310,6 +355,9 @@ layer ModelExchange(settings: Settings, state: BrokerState, process_key: Vec<u8>
         if req.route_id() != ROUTE_CHAT {
             return http.Outcome.Reply(error_reply(404u16, "not_found"))
         }
+        let conn: u64 = meta.conn_id.raw()
+        std.sync.Shared.with_mutex<mill.model_broker.Core, ()>(state.core,
+            |mut core: mill.model_broker.Core| { mill.model_broker.finish_upload(mut core, conn) })
         chat(settings, state, process_key.clone(), meta.request_id, req.header("Authorization"),
             req.body_bytes())
     }
@@ -429,6 +477,8 @@ priv fn register_reply(settings: Settings, state: BrokerState, process_key: Vec<
             mill.model_broker.RegisterError.ModelNotConfigured => error_reply(422u16, "model_not_configured"),
             mill.model_broker.RegisterError.AlreadyRegistered => error_reply(409u16, "already_registered"),
             mill.model_broker.RegisterError.Full => error_reply(503u16, "unavailable"),
+            mill.model_broker.RegisterError.InUse => error_reply(409u16, "broker_in_use"),
+            mill.model_broker.RegisterError.Restarted => error_reply(409u16, "broker_restarted"),
         },
         Option.None => {
             std.sys.Stdio.eprintln("weft-model-broker grant job=${reg.job_id} attempt=${reg.attempt}")
@@ -514,7 +564,7 @@ priv fn raw_settings() -> RawSettings needs { std.sys.Env } {
 
 pub fn main() -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock,
-    std.sys.Random, std.sys.TlsRoots,
+    std.sys.Random, std.sys.TlsRoots, std.sys.Fs,
 } {
     let keys: Vec<KeyEntry> = Vec.new<KeyEntry>()
     let raw: RawSettings = raw_settings()
@@ -551,7 +601,11 @@ pub fn main() -> u8 needs {
         .with_allow_http(settings.dev_loopback)
         .with_allow_private_ips(settings.dev_loopback)
         .with_max_idle_per_host(0u64)
-    let state: BrokerState = state_new()
+    let fresh: bool = first_start(std.sys.Env.var("WEFT_BROKER_STATE_DIR") ?? DEFAULT_STATE_DIR)
+    if !fresh {
+        std.sys.Stdio.eprintln("weft-model-broker restarted or state dir unwritable: registration refused")
+    }
+    let state: BrokerState = state_new(mill.model_broker.job_limit(fresh, settings.dev_loopback))
     let status: u8 = 0u8
     provide {
         std.tasks.Tasks = std.tasks.PoolTasks,
@@ -574,9 +628,7 @@ pub fn main() -> u8 needs {
                 }
                 defer { std.sys.Net.close(move listener) ?? () }
                 std.sys.Stdio.eprintln("weft-model-broker ready port=${settings.port} dev_loopback=${settings.dev_loopback}")
-                http.serve_exchange_on(listener, http.ServeOptions {
-                    config: http.Config { max_body: mill.model_broker.MAX_BODY_BYTES },
-                })?
+                http.serve_exchange_on(listener, serve_options())?
             } catch {
                 _ => {
                     std.sys.Stdio.eprintln("weft-model-broker model listener failed")

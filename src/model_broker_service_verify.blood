@@ -85,3 +85,11 @@ test "the model route uses the first chain entry and the grant token" {
         Option.None => assert false,
     }
 }
+
+test "the model listener bounds connections and closes stalled requests" {
+    let options: http.ServeOptions = serve_options()
+    assert options.max_conns == MAX_CONNS
+    assert options.config.idle_ms == mill.model_broker.READ_DEADLINE_SECS * 1000u64
+    assert options.config.read_progress_ms == READ_PROGRESS_MS
+    assert options.config.max_body == mill.model_broker.MAX_BODY_BYTES
+}
