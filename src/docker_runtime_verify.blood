@@ -59,7 +59,7 @@ priv fn brokered() -> DockerConfig {
         memory_mb: base.memory_mb, cpus_milli: 1500u64, pids: base.pids,
         workspace_mb: base.workspace_mb, home_mb: base.home_mb, tmp_mb: base.tmp_mb,
         wall_secs: base.wall_secs, step_timeout_secs: base.step_timeout_secs,
-        health_attempts: base.health_attempts, require_rootless: true,
+        health_attempts: base.health_attempts, require_rootless: true, owner: "",
     }
 }
 
@@ -134,7 +134,7 @@ test "configuration bounds fail closed" {
         memory_mb: base.memory_mb, cpus_milli: base.cpus_milli, pids: base.pids,
         workspace_mb: base.workspace_mb, home_mb: base.home_mb, tmp_mb: base.tmp_mb,
         wall_secs: base.wall_secs, step_timeout_secs: base.step_timeout_secs,
-        health_attempts: base.health_attempts, require_rootless: true,
+        health_attempts: base.health_attempts, require_rootless: true, owner: "",
     }
     assert config_check(bad_broker) == Option.Some { value: ConfigError.InvalidBroker }
     let unlimited: DockerConfig = DockerConfig {
@@ -142,7 +142,7 @@ test "configuration bounds fail closed" {
         memory_mb: 0u64, cpus_milli: base.cpus_milli, pids: base.pids,
         workspace_mb: base.workspace_mb, home_mb: base.home_mb, tmp_mb: base.tmp_mb,
         wall_secs: base.wall_secs, step_timeout_secs: base.step_timeout_secs,
-        health_attempts: base.health_attempts, require_rootless: true,
+        health_attempts: base.health_attempts, require_rootless: true, owner: "",
     }
     assert config_check(unlimited) == Option.Some { value: ConfigError.InvalidLimit }
 }
@@ -192,7 +192,7 @@ test "run argv hardens the container and mounts nothing from the host" {
     ] {
         assert !line.contains(banned)
     }
-    let create: str = joined(network_create_invocation("weft-net-x-a1"))
+    let create: str = joined(network_create_invocation("weft-net-x-a1", ""))
     assert create.contains("--internal")
     assert create.contains("gateway_mode_ipv4=isolated")
 }
@@ -466,4 +466,108 @@ test "direct exec kills the sandbox when its command times out" {
             assert (done.outcome == mill.env_runner.StepOutcome.TimedOut) == (code == 124u64)
         }
     }
+}
+
+/// `docker info` succeeds; the command containing `needle` hits the host deadline.
+priv layer DockerCli.Hung(move needle: str): DockerCli {
+    fn run(inv: Invocation) -> CliResult {
+        if inv.args[0u64] == "info" { return reply(0u64, info_with("", "")) }
+        if joined(inv.clone()).contains(needle) {
+            return CliResult { code: 137u64, out: "", timed_out: true, overflow: false }
+        }
+        cli_ok()
+    }
+}
+
+test "a timed out create is reported because the object may still appear" {
+    let offline: DockerConfig = default_config(IMAGE)
+    for cfg: DockerConfig in [brokered(), offline] {
+        provide { DockerCli.Hung("create --pull never") } {
+            let p: mill.env_runner.EnvPlan = plan("job-1") ?? { assert false; return }
+            let run: EnvRun = run_environment(cfg.clone(), p, values())
+            assert !ready(run) && run.cleanup_failed
+        }
+    }
+    provide { DockerCli.Hung("network create") } {
+        let p: mill.env_runner.EnvPlan = plan("job-1") ?? { assert false; return }
+        let run: EnvRun = run_environment(brokered(), p, values())
+        assert !ready(run) && run.cleanup_failed
+        assert count(run.clone(), "network rm") == 0u64
+    }
+    // A refused create left nothing to report.
+    provide { DockerCli.Scripted("network create", 1u64) } {
+        let p: mill.env_runner.EnvPlan = plan("job-1") ?? { assert false; return }
+        assert !run_environment(brokered(), p, values()).cleanup_failed
+    }
+}
+
+/// Every step times out in the sandbox and `kill` answers with `code` and `out`.
+priv layer DockerCli.Unkillable(move code: u64, move out: str): DockerCli {
+    fn run(inv: Invocation) -> CliResult {
+        if inv.args[0u64] == "exec" { return reply(124u64, "") }
+        if inv.args[0u64] == "kill" { return reply(code, out.clone()) }
+        cli_ok()
+    }
+}
+
+test "exec reports a kill that failed" {
+    provide { DockerCli.Unkillable(1u64, "permission denied") } {
+        let done: mill.env_runner.StepResult =
+            exec(brokered(), "job-1", 1u64, "sleep 9", Vec.new<mill.env.ResolvedEntry>())
+        assert done.failing_step_class == "kill_failed"
+        assert done.outcome == mill.env_runner.StepOutcome.TimedOut
+        assert done.logs.contains("sandbox kill failed")
+    }
+    for gone: str in [
+        "Error response from daemon: No such container: weft-job-job-1-a1",
+        "Error response from daemon: cannot kill container: x: container x is not running",
+    ] {
+        provide { DockerCli.Unkillable(1u64, gone.clone()) } {
+            let done: mill.env_runner.StepResult =
+                exec(brokered(), "job-1", 1u64, "sleep 9", Vec.new<mill.env.ResolvedEntry>())
+            assert done.failing_step_class == "exec"
+        }
+    }
+}
+
+test "owner labels mark both objects and only when configured" {
+    let unowned: str = joined(create_invocation(brokered(), "weft-job-x-a1", "none"))
+    assert !unowned.contains(OWNER_LABEL)
+    let owned: str = joined(network_create_invocation("weft-net-x-a1", "srv.worker"))
+    assert owned.contains("--label sh.weft.mill.owner=srv.worker weft-net-x-a1")
+}
+
+priv fn seeded(needle: str, code: u64) -> (bool, u64) {
+    let ok: bool = false
+    let prepared: u64 = 0u64
+    provide { DockerCli.Scripted(needle.clone(), code) } {
+        let p: mill.env_runner.EnvPlan = plan("job-1") ?? { return (false, 99u64) }
+        let drive: EnvDrive = env_drive(brokered(), p, values(),
+            [exec_invocation("weft-job-job-1-a1", Vec.new<mill.env.ResolvedEntry>(), "seed-step",
+                Vec.new<str>(), 5u64)].to_vec())
+        let order: Vec<str> = Vec.new<str>()
+        loop {
+            match env_next(drive) {
+                EnvNext.Run { inv } => {
+                    order.push(joined(inv.clone()))
+                    env_feed(mut drive, DockerCli.run(inv))
+                }
+                EnvNext.Done { outcome, .. } => {
+                    ok = outcome is .Ready { .. }
+                    break
+                }
+            }
+        }
+        for line in order.clone() {
+            if line.contains("step-one") { prepared += 1u64 }
+        }
+    }
+    (ok, prepared)
+}
+
+test "seed commands run before prepare and their failure fails the workspace" {
+    let (ok, prepared) = seeded("", 0u64)
+    assert ok && prepared == 1u64
+    let (failed_ok, failed_prepared) = seeded("seed-step", 1u64)
+    assert !failed_ok && failed_prepared == 0u64
 }

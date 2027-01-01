@@ -2,15 +2,20 @@
 namespace mill.worker_shim
 
 // Minimal outbound worker client shim (`mill.worker_shim.main`) for the worker runtime
-// protocol (ADR-0018, ADR-0024, ADR-0026, TRD-04/05). Connects with `http.WsConn.connect`/`connect_with_roots`, sends
-// hello/heartbeat/claim/ack/start/renew/complete and drives a `WorkerRuntime` trait stub.
+// protocol (ADR-0018, ADR-0024, ADR-0026, ADR-0031, TRD-04/05). Connects with
+// `http.WsConn.connect`/`connect_with_roots`, sends hello/heartbeat/claim/ack/start/renew/
+// complete and runs each leased job either in the spy runtime (tests, the default) or, with
+// `WEFT_WORKER_RUNTIME=docker`, in the per-job Docker sandbox.
 //
-// First slice only: the spy/stub runtime records prepare/start/cancel events and never runs a
-// real sandbox or OpenCode. Real sandbox/OpenCode adapter, credential broker, secret refs and
-// durable local state/reconnect reconciliation are explicitly pending. `runtime_supported` is
-// false unless explicitly configured, so unsupported hosts advertise no runtime and lease
-// nothing. The raw credential and Authorization headers are never logged; the shim logs only
-// metadata event names/results.
+// Lease upkeep during Docker commands is cooperative, on the one shim thread: each `docker` CLI
+// child is read in slices of at most 100 ms and `pump` services the socket between slices
+// (heartbeat, renewal, lease_renewed/lease_lost/error). `pump` only does protocol work, never
+// Docker. When it reports the lease gone the CLI child is killed and the sandbox removed.
+//
+// The credential broker, repository checkout, secret refs and durable lease state are pending.
+// `runtime_supported` is false unless explicitly configured and, for Docker, the host, image and
+// stage pass their checks, so unsupported hosts lease nothing. The raw credential and
+// Authorization headers are never logged; the shim logs only metadata event names/results.
 
 pub const DEFAULT_HEARTBEAT_SECS: u64 = 15u64
 pub const DEFAULT_RENEW_SECS: u64 = 30u64
@@ -372,6 +377,10 @@ pub struct ClientState {
     pub last_heartbeat_secs: u64,
     pub last_renew_secs: u64,
     pub last_claim_secs: u64,
+    /// When the unanswered `lease_claim` was sent. One claim may be outstanding.
+    pub claim_sent_secs: Option<u64>,
+    /// Send times of unanswered `lease_renew` frames, oldest first.
+    pub renew_sent: Vec<u64>,
 }
 
 pub fn client_new(worker_id: str) -> ClientState {
@@ -379,6 +388,7 @@ pub fn client_new(worker_id: str) -> ClientState {
         worker_id: worker_id.clone(), connection_epoch: 0u64, hello_acked: false,
         leases: Map.new<str, ClientLease>(), env_lifecycles: Map.new<str, mill.env.Lifecycle>(),
         last_heartbeat_secs: 0u64, last_renew_secs: 0u64, last_claim_secs: 0u64,
+        claim_sent_secs: Option.None, renew_sent: Vec.new<u64>(),
     }
 }
 
@@ -421,7 +431,43 @@ pub fn client_hello_refs(state: ClientState) -> Vec<mill.worker.ActiveLeaseRef> 
     out
 }
 
+/// Whether to send a `lease_claim` now: one job at a time, one claim outstanding.
+pub fn client_claim_due(state: ClientState, now: u64) -> bool {
+    state.hello_acked && state.leases.len() == 0u64 && state.claim_sent_secs is Option.None
+        && now >= state.last_claim_secs + 1u64
+}
+
+pub fn client_claim_sent(mut state: ClientState, now: u64) -> () {
+    state.claim_sent_secs = Option.Some { value: now }
+    state.last_claim_secs = now
+}
+
+/// Clears the outstanding claim and returns when it was sent: the server's lease began no
+/// earlier, so a deadline counted from it never outlasts the lease.
+pub fn client_claim_answered(mut state: ClientState, now: u64) -> u64 {
+    let sent: u64 = state.claim_sent_secs ?? now
+    state.claim_sent_secs = Option.None
+    sent
+}
+
+pub fn client_claim_overdue(state: ClientState, now: u64) -> bool {
+    match state.claim_sent_secs {
+        Option.Some { value: sent } => now >= sent + mill.worker_sandbox.CLAIM_TIMEOUT_SECS,
+        Option.None => false,
+    }
+}
+
+/// The send time of the oldest unanswered renewal, which its reply answers.
+pub fn client_renew_answered(mut state: ClientState, now: u64) -> u64 {
+    if state.renew_sent.len() == 0u64 { return now }
+    let sent: u64 = state.renew_sent[0u64]
+    state.renew_sent = state.renew_sent.slice(1u64, state.renew_sent.len())
+    sent
+}
+
+/// Records a granted lease. Refused while any lease is held: the worker runs one job at a time.
 pub fn client_grant(mut state: ClientState, granted: mill.worker.LeaseGranted, now: u64) -> bool {
+    if state.leases.len() > 0u64 { return false }
     let key: str = client_lease_key(granted.job_id.clone(), granted.attempt)
     if state.leases.contains(key.clone()) { return false }
     let item: WorkItem = WorkItem {
@@ -470,7 +516,7 @@ pub fn client_on_acked(mut state: ClientState, job_id: str, attempt: u64, now: u
             let item: WorkItem = lease.item.clone()
             state.leases.insert(key, ClientLease {
                 item: lease.item.clone(), phase: ClientLeasePhase.Acked,
-                deadline_secs: if lease.deadline_secs < now { now + 1u64 } else { lease.deadline_secs },
+                deadline_secs: lease.deadline_secs,
                 started_at_secs: lease.started_at_secs, resume_running: lease.resume_running,
                 completion: lease.completion.clone(),
             })
@@ -638,6 +684,8 @@ pub fn client_expired(mut state: ClientState, now: u64) -> Vec<WorkItem> {
 /// `active_leases`; callers cancel the runtime work immediately (abort) and re-prepare only if
 /// the server resumes the lease.
 pub fn client_suspend_all(mut state: ClientState) -> Vec<WorkItem> {
+    state.claim_sent_secs = Option.None
+    state.renew_sent = Vec.new<u64>()
     let out: Vec<WorkItem> = Vec.new<WorkItem>()
     let keys: Vec<str> = Vec.new<str>()
     for key in state.leases.keys_view() { keys.push(key.clone()) }
@@ -678,7 +726,10 @@ pub fn client_apply_hello_ack(mut state: ClientState, ack: mill.worker.HelloAck,
     state.hello_acked = true
     state.last_heartbeat_secs = now
     state.last_claim_secs = now
-    state.last_renew_secs = now
+    // Renew at once: a resume does not extend the server's lease.
+    state.last_renew_secs = 0u64
+    state.claim_sent_secs = Option.None
+    state.renew_sent = Vec.new<u64>()
     let resumed_work: Vec<WorkItem> = Vec.new<WorkItem>()
     let lost_work: Vec<WorkItem> = Vec.new<WorkItem>()
     let keys: Vec<str> = Vec.new<str>()
@@ -706,7 +757,7 @@ pub fn client_apply_hello_ack(mut state: ClientState, ack: mill.worker.HelloAck,
                         || (lease.completion is Option.Some { .. })
                     let updated: ClientLease = ClientLease {
                         item: lease.item.clone(), phase: ClientLeasePhase.Granted,
-                        deadline_secs: now + DEFAULT_LEASE_SECS, started_at_secs: 0u64,
+                        deadline_secs: lease.deadline_secs, started_at_secs: 0u64,
                         resume_running: was_running, completion: lease.completion.clone(),
                     }
                     state.leases.insert(key.clone(), move updated)
@@ -851,10 +902,11 @@ fn send_json<T: std.Json>(mut conn: http.WsConn, value: T) -> bool needs {
     send_text(mut conn, text)
 }
 
-fn default_capabilities(supported: bool) -> Vec<mill.worker.Capability> {
+// Provider and model stay stubs until the credential broker reports real ones.
+fn default_capabilities(supported: bool, runtime: str) -> Vec<mill.worker.Capability> {
     let status: str = if supported { "ready" } else { "unsupported" }
     [
-        mill.worker.Capability { kind: "runtime", name: "spy-runtime", status: status.clone() },
+        mill.worker.Capability { kind: "runtime", name: runtime.clone(), status: status.clone() },
         mill.worker.Capability { kind: "provider", name: "stub-provider", status: status.clone() },
         mill.worker.Capability { kind: "model", name: "stub-model", status: status.clone() },
     ].to_vec()
@@ -901,7 +953,7 @@ fn load_credential(env_cred: Option<str>, env_file: Option<str>) -> Option<str> 
 
 pub fn main() -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll,
-    std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process,
 } {
     let credential: Option<str> = load_credential(
         std.sys.Env.var("WEFT_WORKER_CREDENTIAL"),
@@ -926,7 +978,7 @@ pub fn main() -> u8 needs {
     }
     let heartbeat_secs: u64 = env_u64("WEFT_WORKER_HEARTBEAT_SECS", DEFAULT_HEARTBEAT_SECS)
     let renew_secs: u64 = env_u64("WEFT_WORKER_RENEW_SECS", DEFAULT_RENEW_SECS)
-    let lease_secs: u64 = DEFAULT_LEASE_SECS
+    let lease_secs: u64 = env_u64("WEFT_WORKER_LEASE_SECS", DEFAULT_LEASE_SECS)
     let cores: u64 = env_u64("WEFT_WORKER_CORES", 4u64)
     let mem_gb: u64 = env_u64("WEFT_WORKER_MEM_GB", 8u64)
     let disk_gb: u64 = env_u64("WEFT_WORKER_DISK_GB", 40u64)
@@ -960,14 +1012,46 @@ pub fn main() -> u8 needs {
         Option.Some { value: v } => mut_runtime.env_cancel_at = v,
         Option.None => (),
     }
-    let supported: bool = mut_runtime.supported()
-    let caps: Vec<mill.worker.Capability> = default_capabilities(supported)
+    let settings: Option<mill.worker_sandbox.SandboxSettings> = match mill.worker_sandbox.parse_settings(
+        mill.worker_sandbox.SandboxRawEnv {
+            runtime: std.sys.Env.var("WEFT_WORKER_RUNTIME"),
+            stage_command: std.sys.Env.var("WEFT_WORKER_SANDBOX_STAGE_COMMAND"),
+            rootful: std.sys.Env.var("WEFT_WORKER_SANDBOX_ROOTFUL"),
+            wall_secs: std.sys.Env.var("WEFT_WORKER_SANDBOX_WALL_SECS"),
+        },
+        cfg.opencode_image.clone(),
+        mill.worker_sandbox.owner_label(cfg.server_id.clone(), cfg.worker_id.clone()),
+        cfg.dev_local, cfg.runtime_supported) {
+        Result.Ok { value } => value,
+        Result.Err { error: e } => {
+            std.sys.Stdio.eprintln("weft-worker-shim config error: sandbox ${e}")
+            return 1u8
+        }
+    }
+    let use_docker: bool = settings is .Some(_)
+    let docker: DockerHost = match settings {
+        Option.None => docker_host_new(mill.worker_sandbox.SandboxSettings {
+            config: mill.docker_runtime.default_config(""), stage_command: Option.None }),
+        Option.Some { value } => docker_host_new(value.clone()),
+    }
+    let host: Host = Host { spy: mut_runtime, use_docker: use_docker, docker: docker }
+    if use_docker {
+        if !mill.worker.lease_seconds_ok(lease_secs) || renew_secs >= lease_secs {
+            std.sys.Stdio.eprintln("weft-worker-shim config error: invalid_lease_timing")
+            return 1u8
+        }
+        docker_boot(mut host.docker, cfg.runtime_supported)
+    }
+    // Capabilities follow the probe; a later dirty state is reported as runtime_supported.
+    let supported: bool = if use_docker { host.docker.probed } else { host_supported_now(host) }
+    let caps: Vec<mill.worker.Capability> = default_capabilities(
+        supported, if use_docker { "docker-sandbox" } else { "spy-runtime" })
     provide {
         crypto.awslc.Sys, crypto.awslc.Live,
         tls.awslc.Sys, tls.awslc.Live,
         http.DnsLookup,
     } {
-        run_shim(cfg, mut mut_runtime, heartbeat_secs, renew_secs, lease_secs, cores, mem_gb, disk_gb, caps)
+        run_shim(cfg, mut host, heartbeat_secs, renew_secs, lease_secs, cores, mem_gb, disk_gb, caps)
     }
 }
 
@@ -988,21 +1072,503 @@ fn dial_worker(cfg: mill.worker.WorkerConfig, credential: str, dial: http.WsDial
     out
 }
 
-fn cleanup_env_for_lease(mut runtime: SpyRuntime, mut state: ClientState, job_id: str, attempt: u64) -> () needs { std.sys.Stdio } {
-    let cleaned: bool = cleanup_lease_env(mut runtime, mut state, job_id.clone(), attempt)
-    if cleaned {
+/// Per-worker state of the Docker runtime. One job runs at a time.
+pub struct DockerHost {
+    pub settings: mill.worker_sandbox.SandboxSettings,
+    pub probed: bool,
+    /// Leftovers may remain; no new job is claimed until a sweep succeeds.
+    pub dirty: bool,
+    /// Set by every teardown: sweep once, while idle, before the next claim. It catches an
+    /// object the daemon created after its CLI was killed or timed out.
+    pub sweep_due: bool,
+    pub job_id: str,
+    pub attempt: u64,
+    pub last_sweep_secs: u64,
+    /// When the current job's sandbox was started, for its wall clock.
+    pub started_secs: u64,
+}
+
+/// The runtime the worker was configured with: the spy, or with `use_docker` the sandbox.
+pub struct Host {
+    pub spy: SpyRuntime,
+    pub use_docker: bool,
+    pub docker: DockerHost,
+}
+
+pub fn docker_host_new(settings: mill.worker_sandbox.SandboxSettings) -> DockerHost {
+    DockerHost {
+        settings: settings.clone(), probed: false, dirty: false, sweep_due: false, job_id: "", attempt: 0u64,
+        last_sweep_secs: 0u64, started_secs: 0u64,
+    }
+}
+
+pub fn host_supported_now(host: Host) -> bool {
+    if !host.use_docker { return host.spy.runtime_supported }
+    host.docker.probed && !host.docker.dirty
+}
+
+/// What `pump` needs to keep leases alive while a Docker command runs.
+pub struct Link {
+    pub connected: bool,
+    pub worker_id: str,
+    pub heartbeat_secs: u64,
+    pub renew_secs: u64,
+    pub lease_secs: u64,
+    pub cores: u64,
+    pub mem_gb: u64,
+    pub disk_gb: u64,
+    pub supported: bool,
+    pub caps: Vec<mill.worker.Capability>,
+    /// Frames read while a Docker command ran, handled by the main loop afterwards.
+    pub deferred: Vec<str>,
+}
+
+fn send_due(mut conn: http.WsConn, mut state: ClientState, link: Link, now: u64) -> () needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls,
+} {
+    if !state.hello_acked { return }
+    if now >= state.last_heartbeat_secs + link.heartbeat_secs {
+        let hb: mill.worker.Heartbeat = mill.worker.Heartbeat {
+            v: mill.worker.PROTOCOL_VERSION, r#type: "heartbeat",
+            worker_id: link.worker_id.clone(), connection_epoch: state.connection_epoch,
+            runtime_supported: link.supported, cores: link.cores, mem_gb: link.mem_gb,
+            disk_gb: link.disk_gb, capabilities: Option.Some { value: link.caps.clone() },
+        }
+        if send_json(mut conn, hb) { state.last_heartbeat_secs = now }
+    }
+    if now >= state.last_renew_secs + link.renew_secs {
+        let refs: Vec<mill.worker.ActiveLeaseRef> = client_hello_refs(state.clone())
+        if refs.len() > 0u64 {
+            let renew: mill.worker.LeaseRenew = mill.worker.LeaseRenew {
+                v: mill.worker.PROTOCOL_VERSION, r#type: "lease_renew",
+                worker_id: link.worker_id.clone(), connection_epoch: state.connection_epoch,
+                leases: refs, lease_seconds: link.lease_secs,
+            }
+            if send_json(mut conn, renew) {
+                state.last_renew_secs = now
+                state.renew_sent.push(now)
+            }
+        } else {
+            state.last_renew_secs = now
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum BusyVerdict {
+    Handled,
+    /// Kept for the main loop, which handles it when the Docker command has ended.
+    Deferred,
+    Disconnect,
+}
+
+/// Handles a frame received while a Docker command runs. Lease loss and renewal apply at once;
+/// no other frame is dropped.
+pub fn client_apply_busy(mut state: ClientState, msg: ServerMessage, now: u64,
+    lease_secs: u64) -> BusyVerdict {
+    match msg {
+        ServerMessage.LeaseRenewed { renewed } => {
+            let sent: u64 = client_renew_answered(mut state, now)
+            let _ = client_apply_renewed(
+                mut state, renewed.leases.clone(), renewed.lost.clone(), sent, lease_secs)
+            BusyVerdict.Handled
+        }
+        ServerMessage.LeaseLost { lost } => {
+            let _ = client_on_lost(mut state, lost.job_id.clone(), lost.attempt)
+            BusyVerdict.Handled
+        }
+        ServerMessage.ServerError { error } => {
+            if error.code == "invalid_state" {
+                if error.job_id.is_empty() {
+                    let _ = client_clear_all(mut state)
+                } else {
+                    let _ = client_on_lost(mut state, error.job_id.clone(), error.attempt)
+                }
+                return BusyVerdict.Disconnect
+            }
+            if error.code == "store_unavailable" || error.code == "stale_epoch"
+                || error.code == "revoked" {
+                return BusyVerdict.Disconnect
+            }
+            BusyVerdict.Deferred
+        }
+        ServerMessage.HeartbeatAck => BusyVerdict.Handled,
+        _ => BusyVerdict.Deferred,
+    }
+}
+
+/// Whether the worker may still work on this lease: present and inside its local deadline.
+pub fn client_holds(state: ClientState, job_id: str, attempt: u64, now: u64) -> bool {
+    match state.leases.lookup(client_lease_key(job_id, attempt)) {
+        Option.Some { value: lease } => lease.deadline_secs > now,
+        Option.None => false,
+    }
+}
+
+fn pump(mut conn: http.WsConn, mut state: ClientState, mut link: Link, job_id: str,
+    attempt: u64) -> bool needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls,
+} {
+    if !link.connected { return false }
+    let now: u64 = now_secs()
+    send_due(mut conn, mut state, link, now)
+    let dl: u64 = http.read_deadline(std.sys.Clock.now(), 1u64)
+    let ev: Result<Option<http.WsEvent>, http.WsConnError> = try {
+        Result.Ok { value: conn.next_event(dl)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match ev {
+        Result.Err { error: e } => match e {
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => (),
+            _ => link.connected = false,
+        },
+        Result.Ok { value: Option.None } => link.connected = false,
+        Result.Ok { value: Option.Some { value: event } } => match event {
+            http.WsEvent.Message(http.WsMessage.Text(text)) => {
+                match parse_server_message(text.clone()) {
+                    Option.None => (),
+                    Option.Some { value: msg } => {
+                        match client_apply_busy(mut state, msg, now, link.lease_secs) {
+                            BusyVerdict.Handled => (),
+                            BusyVerdict.Deferred => link.deferred.push(text.clone()),
+                            BusyVerdict.Disconnect => link.connected = false,
+                        }
+                    }
+                }
+            }
+            http.WsEvent.Closed(_) => link.connected = false,
+            _ => (),
+        },
+    }
+    link.connected && client_holds(state.clone(), job_id, attempt, now_secs())
+}
+
+/// Runs one `docker` command without a lease to keep alive (startup and idle sweeps).
+fn docker_run(inv: mill.docker_runtime.Invocation) -> mill.docker_runtime.CliResult needs {
+    std.sys.Process, std.sys.Env, std.sys.Clock,
+} {
+    match mill.docker_runtime.invocation_command(inv.clone()) {
+        Option.Some { value } => mill.docker_runtime.run_bounded(value, inv.limit_secs, inv.max_bytes),
+        Option.None => mill.docker_runtime.refused_command(),
+    }
+}
+
+/// Runs one `docker` command while keeping the lease alive. With `abortable`, returns None as
+/// soon as the lease is no longer held, after killing the CLI; the caller removes the sandbox.
+/// Without it the command (cleanup) always runs to its end.
+fn docker_run_leased(inv: mill.docker_runtime.Invocation, mut conn: http.WsConn,
+    mut state: ClientState, mut link: Link, job_id: str, attempt: u64,
+    abortable: bool) -> Option<mill.docker_runtime.CliResult> needs {
+    std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    tls.Tls,
+} {
+    let held: bool = pump(mut conn, mut state, mut link, job_id.clone(), attempt)
+    if abortable && !held { return Option.None }
+    let .Some { value: cmd } = mill.docker_runtime.invocation_command(inv.clone()) else {
+        return Option.Some { value: mill.docker_runtime.refused_command() }
+    }
+    try {
+        let running: mill.docker_runtime.Running =
+            mill.docker_runtime.start_running(cmd, inv.limit_secs, inv.max_bytes)?
+        let result: Option<mill.docker_runtime.CliResult> = loop {
+            let done: Option<mill.docker_runtime.CliResult> =
+                mill.docker_runtime.poll_running(mut running)
+            if done is .Some(_) { break done }
+            let kept: bool = pump(mut conn, mut state, mut link, job_id, attempt)
+            if abortable && !kept { break Option.None }
+        }
+        mill.docker_runtime.stop_running(move running)
+        result
+    } catch {
+        std.sys.IoError { kind, path } => Option.Some {
+            value: mill.docker_runtime.spawn_failure(kind == std.sys.IoKind.TimedOut),
+        },
+    }
+}
+
+/// Removes every object this worker created. Only called when it holds no sandbox of its own
+/// that should survive. Returns false if anything may remain.
+fn docker_sweep(docker: DockerHost) -> bool needs {
+    std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio,
+} {
+    let lists: Vec<str> = Vec.new<str>()
+    for inv in mill.worker_sandbox.owned_list_invocations(docker.settings.config.owner.clone()) {
+        let listed: mill.docker_runtime.CliResult = docker_run(inv)
+        if listed.code != 0u64 || listed.timed_out || listed.overflow { return false }
+        lists.push(listed.out.clone())
+    }
+    let ok: bool = true
+    let found: u64 = 0u64
+    for inv in mill.worker_sandbox.leftover_invocations(docker.settings.config.clone(),
+        lists[0u64].clone(), lists[1u64].clone()) {
+        found += 1u64
+        if !mill.docker_runtime.removed(inv.clone(), docker_run(inv)) { ok = false }
+    }
+    if found > 0u64 {
+        std.sys.Stdio.eprintln(shim_log("sandbox_sweep", if ok { "removed" } else { "failed" }))
+    }
+    ok
+}
+
+/// Startup checks and leftover removal. The host is supported only if `docker info` passes,
+/// the pinned image is present and a stage is configured.
+fn docker_boot(mut docker: DockerHost, enabled: bool) -> () needs {
+    std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio,
+} {
+    let info: mill.docker_runtime.CliResult = docker_run(mill.docker_runtime.info_invocation())
+    if info.code != 0u64 || info.timed_out {
+        std.sys.Stdio.eprintln(shim_log("sandbox_probe", "docker_unavailable"))
+        return
+    }
+    docker.dirty = !docker_sweep(docker)
+    let host_ok: bool = mill.docker_runtime.host_supported(
+        info.out.clone(), docker.settings.config.require_rootless)
+    let image_ok: bool = docker_run(mill.worker_sandbox.image_invocation(
+        docker.settings.config.image.clone())).code == 0u64
+    let stage_ok: bool = docker.settings.stage_command is .Some(_)
+    docker.probed = enabled && host_ok && image_ok && stage_ok
+    std.sys.Stdio.eprintln(shim_log("sandbox_probe",
+        if !enabled { "disabled" }
+        else if !host_ok { "unsupported_host" }
+        else if !image_ok { "image_missing" }
+        else if !stage_ok { "no_stage" }
+        else if docker.dirty { "leftovers" }
+        else { "ok" }))
+}
+
+/// Removes the current job's sandbox, renewing the lease meanwhile. A no-op when none exists.
+fn docker_teardown(mut docker: DockerHost, mut conn: http.WsConn, mut state: ClientState,
+    mut link: Link, job_id: str, attempt: u64) -> () needs {
+    std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, tls.Tls,
+} {
+    if docker.job_id != job_id || docker.attempt != attempt { return }
+    docker.job_id = ""
+    let .Some { value: name } = mill.docker_runtime.sandbox_name(job_id.clone(), attempt) else {
+        return
+    }
+    let .Some { value: network } = mill.docker_runtime.network_name(job_id.clone(), attempt) else {
+        return
+    }
+    let ok: bool = true
+    for inv in mill.docker_runtime.cleanup_invocations(docker.settings.config.clone(), name, network) {
+        match docker_run_leased(inv.clone(), mut conn, mut state, mut link, job_id, attempt,
+            false) {
+            Option.Some { value } => if !mill.docker_runtime.removed(inv, value) { ok = false },
+            Option.None => ok = false,
+        }
+    }
+    docker.sweep_due = true
+    if !ok { docker.dirty = true }
+    std.sys.Stdio.eprintln(shim_runtime_log(
+        "sandbox_cleanup", job_id, if ok { "ok" } else { "failed" }))
+}
+
+/// Workspace, prepare, start and healthcheck in the sandbox. None if the lease stopped being
+/// held, in which case the sandbox is already removed.
+fn docker_prepare_env(mut docker: DockerHost, mut conn: http.WsConn, mut state: ClientState,
+    mut link: Link, item: WorkItem) -> Option<EnvPrepareOutcome> needs {
+    std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, tls.Tls,
+} {
+    docker.job_id = item.job_id.clone()
+    docker.attempt = item.attempt
+    docker.started_secs = now_secs()
+    let plan: mill.env_runner.EnvPlan = match work_item_env_plan(item.clone()) {
+        Result.Ok { value: p } => p,
+        Result.Err { error: _ } => {
+            docker.job_id = ""
+            return Option.Some { value: EnvPrepareOutcome.Failed { completion: Completion {
+                outcome: "environment_failed", error_class: "environment_failed" } } }
+        }
+    }
+    let drive: mill.docker_runtime.EnvDrive = mill.docker_runtime.env_drive(
+        docker.settings.config.clone(), plan, Vec.new<mill.env.SecretValue>(),
+        mill.worker_sandbox.checkout_invocations(
+            item.job_id.clone(), item.attempt, item.repo_full_name.clone()))
+    loop {
+        match mill.docker_runtime.env_next(drive) {
+            mill.docker_runtime.EnvNext.Run { inv } => {
+                match docker_run_leased(inv, mut conn, mut state, mut link, item.job_id,
+                    item.attempt, true) {
+                    Option.Some { value } => mill.docker_runtime.env_feed(mut drive, value),
+                    Option.None => {
+                        std.sys.Stdio.eprintln(shim_runtime_log(
+                            "sandbox_abort", item.job_id.clone(), "lease_not_held"))
+                        docker_teardown(mut docker, mut conn, mut state, mut link,
+                            item.job_id.clone(), item.attempt)
+                        return Option.None
+                    }
+                }
+            }
+            mill.docker_runtime.EnvNext.Done { outcome, cleanup_failed } => {
+                let result: EnvPrepareOutcome = match outcome {
+                    mill.env_runner.RunOutcome.Ready { info } =>
+                        EnvPrepareOutcome.Ready { lifecycle: info.lifecycle },
+                    mill.env_runner.RunOutcome.EnvironmentFailed { failing_step_class, logs, lifecycle } => {
+                        std.sys.Stdio.eprintln(shim_runtime_log(
+                            "sandbox_step_failed", item.job_id.clone(), failing_step_class.clone()))
+                        EnvPrepareOutcome.Failed { completion: Completion {
+                            outcome: "environment_failed", error_class: "environment_failed" } }
+                    }
+                    mill.env_runner.RunOutcome.Cancelled { logs, lifecycle } =>
+                        EnvPrepareOutcome.Failed { completion: Completion {
+                            outcome: "cancelled", error_class: "cancelled" } },
+                }
+                if cleanup_failed || result is .Failed { .. } {
+                    docker_teardown(mut docker, mut conn, mut state, mut link,
+                        item.job_id.clone(), item.attempt)
+                }
+                return Option.Some { value: result }
+            }
+        }
+    }
+}
+
+/// Runs the stage to its end. None if the lease stopped being held: the sandbox is then
+/// already removed and nothing is reported.
+fn docker_stage(mut docker: DockerHost, mut conn: http.WsConn, mut state: ClientState,
+    mut link: Link, item: WorkItem) -> Option<Completion> needs {
+    std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, tls.Tls,
+} {
+    let .Some { value: inv } = mill.worker_sandbox.stage_invocation(docker.settings,
+        item.job_id.clone(), item.attempt, item.max_time_seconds,
+        now_secs() - docker.started_secs) else {
+        return Option.Some { value: Completion { outcome: "failed", error_class: "sandbox_failed" } }
+    }
+    std.sys.Stdio.eprintln(shim_runtime_log("stage", item.job_id.clone(), "running"))
+    match docker_run_leased(inv, mut conn, mut state, mut link, item.job_id.clone(), item.attempt,
+        true) {
+        Option.Some { value } => {
+            // The sandbox is removed before the completion is sent, which also kills
+            // whatever a timed out or flooding stage left behind.
+            let wall_expired: bool =
+                now_secs() - docker.started_secs >= docker.settings.config.wall_secs
+            let (outcome, error_class) = mill.worker_sandbox.stage_outcome(value, wall_expired)
+            std.sys.Stdio.eprintln(shim_runtime_log("stage", item.job_id.clone(), outcome.clone()))
+            Option.Some { value: Completion { outcome: outcome, error_class: error_class } }
+        }
+        Option.None => {
+            std.sys.Stdio.eprintln(shim_runtime_log(
+                "sandbox_abort", item.job_id.clone(), "lease_not_held"))
+            docker_teardown(mut docker, mut conn, mut state, mut link,
+                item.job_id.clone(), item.attempt)
+            Option.None
+        }
+    }
+}
+
+fn host_prepare(mut host: Host, item: WorkItem) -> bool {
+    if host.use_docker { return true }
+    host.spy.prepare(item)
+}
+
+fn host_prepare_env(mut host: Host, mut conn: http.WsConn, mut state: ClientState,
+    mut link: Link, item: WorkItem) -> Option<EnvPrepareOutcome> needs {
+    std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, tls.Tls,
+} {
+    if host.use_docker {
+        return docker_prepare_env(mut host.docker, mut conn, mut state, mut link, item)
+    }
+    Option.Some { value: prepare_item_environment(mut host.spy, item) }
+}
+
+fn host_start(mut host: Host, item: WorkItem) -> bool {
+    if host.use_docker {
+        return host.docker.job_id == item.job_id && host.docker.attempt == item.attempt
+    }
+    host.spy.start(item)
+}
+
+fn host_take_completion(mut host: Host, mut conn: http.WsConn, mut state: ClientState,
+    mut link: Link, item: WorkItem, elapsed_secs: u64) -> Option<Completion> needs {
+    std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, tls.Tls,
+} {
+    if host.use_docker {
+        return docker_stage(mut host.docker, mut conn, mut state, mut link, item)
+    }
+    host.spy.take_completion(item, elapsed_secs)
+}
+
+// Docker needs no cancel: every cancel is followed by cleanup_env_for_lease, which removes the
+// sandbox.
+fn host_cancel(mut host: Host, item: WorkItem) -> () {
+    if !host.use_docker { host.spy.cancel(item) }
+}
+
+fn cleanup_env_for_lease(mut host: Host, mut conn: http.WsConn, mut state: ClientState,
+    mut link: Link, job_id: str, attempt: u64) -> () needs {
+    std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, tls.Tls,
+} {
+    if host.use_docker {
+        let _ = client_take_env_lifecycle(mut state, job_id.clone(), attempt)
+        docker_teardown(mut host.docker, mut conn, mut state, mut link, job_id, attempt)
+    } else if cleanup_lease_env(mut host.spy, mut state, job_id.clone(), attempt) {
         std.sys.Stdio.eprintln(shim_runtime_log("env_cleanup", job_id, "ok"))
     }
 }
 
-fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_secs: u64,
+/// Cleans up an environment whose lease vanished while it was preparing.
+fn discard_env(mut host: Host, mut conn: http.WsConn, mut state: ClientState, mut link: Link,
+    item: WorkItem, lifecycle: mill.env.Lifecycle) -> () needs {
+    std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, tls.Tls,
+} {
+    if host.use_docker {
+        docker_teardown(mut host.docker, mut conn, mut state, mut link,
+            item.job_id.clone(), item.attempt)
+    } else {
+        let _ = mill.env_runner.cleanup_after_ready(
+            mut host.spy, item.job_id.clone(), item.attempt, lifecycle)
+    }
+}
+
+/// Sweeps after a job and retries a failed sweep, connected or not. Does nothing while this
+/// worker has a sandbox that should live.
+fn host_idle(mut host: Host) -> () needs {
+    std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+} {
+    if !host.use_docker { return }
+    let now: u64 = now_secs()
+    if !mill.worker_sandbox.sweep_wanted(!host.docker.job_id.is_empty(), host.docker.sweep_due,
+        host.docker.dirty, now, host.docker.last_sweep_secs) { return }
+    host.docker.sweep_due = false
+    host.docker.last_sweep_secs = now
+    host.docker.dirty = !docker_sweep(host.docker)
+}
+
+/// The reconnect delay, during which a failed sweep is still retried.
+fn backoff_wait(mut host: Host, ms: u64) -> () needs {
+    std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+} {
+    let left: u64 = ms
+    while true {
+        host_idle(mut host)
+        if left == 0u64 { break }
+        let step: u64 = std.num.min<u64>(left, 500u64)
+        sleep_ms(step)
+        left -= step
+    }
+}
+
+fn run_shim(cfg: mill.worker.WorkerConfig, mut host: Host, heartbeat_secs: u64,
     renew_secs: u64, lease_secs: u64, cores: u64, mem_gb: u64, disk_gb: u64,
     caps: Vec<mill.worker.Capability>) -> u8 needs {
     std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
-    std.sys.TlsRoots, tls.Tls, http.HostLookup,
+    std.sys.TlsRoots, tls.Tls, http.HostLookup, std.sys.Process, std.sys.Env,
 } {
     let mut_state: ClientState = client_new(cfg.worker_id.clone())
     let backoff_ms: u64 = RECONNECT_MIN_MS
+    let link: Link = Link {
+        connected: false, worker_id: cfg.worker_id.clone(), heartbeat_secs: heartbeat_secs,
+        renew_secs: renew_secs, lease_secs: lease_secs, cores: cores, mem_gb: mem_gb,
+        disk_gb: disk_gb, supported: false, caps: caps.clone(), deferred: Vec.new<str>(),
+    }
     std.sys.Stdio.eprintln(shim_log("start", "connecting"))
 
     let running: bool = true
@@ -1021,12 +1587,14 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
         let conn_opt: Option<http.WsConn> = dial_worker(cfg, cfg.credential, dial)
         let .Some { value: conn } = conn_opt else {
             std.sys.Stdio.eprintln(shim_log("connect", "failed"))
-            sleep_ms(backoff_ms)
+            backoff_wait(mut host, backoff_ms)
             backoff_ms = std.num.min<u64>(backoff_ms * 2u64, RECONNECT_MAX_MS)
             continue
         }
         backoff_ms = RECONNECT_MIN_MS
         std.sys.Stdio.eprintln(shim_log("connect", "ok"))
+        link.connected = true
+        link.deferred = Vec.new<str>()
         mut_state.hello_acked = false
         mut_state.connection_epoch = 0u64
         mut_state.last_heartbeat_secs = now_secs()
@@ -1036,7 +1604,7 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
         let hello: mill.worker.Hello = mill.worker.Hello {
             v: mill.worker.PROTOCOL_VERSION, r#type: "hello",
             worker_id: cfg.worker_id.clone(), worker_version: cfg.worker_version.clone(),
-            opencode_image: cfg.opencode_image.clone(), runtime_supported: runtime.supported(),
+            opencode_image: cfg.opencode_image.clone(), runtime_supported: host_supported_now(host),
             cores: cores, mem_gb: mem_gb, disk_gb: disk_gb, capabilities: caps.clone(),
             active_leases: client_hello_refs(mut_state.clone()),
         }
@@ -1045,12 +1613,22 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
             std.sys.Stdio.eprintln(shim_log("hello", "send_failed"))
         }
         while connected {
+            if !link.connected {
+                connected = false
+                break
+            }
+            link.supported = host_supported_now(host)
             let now: u64 = now_secs()
             // Local deadline self-fence: abort execution and report timeout completion.
-            let expired: Vec<WorkItem> = client_expired(mut mut_state, now)
+            // Only after hello_ack: before it there is no epoch to report under.
+            let expired: Vec<WorkItem> = if mut_state.hello_acked {
+                client_expired(mut mut_state, now)
+            } else {
+                Vec.new<WorkItem>()
+            }
             for item in expired {
-                runtime.cancel(item.clone())
-                cleanup_env_for_lease(mut runtime, mut mut_state, item.job_id.clone(), item.attempt)
+                host_cancel(mut host, item.clone())
+                cleanup_env_for_lease(mut host, mut conn, mut mut_state, mut link, item.job_id.clone(), item.attempt)
                 let frame: mill.worker.LeaseComplete = mill.worker.LeaseComplete {
                     v: mill.worker.PROTOCOL_VERSION, r#type: "lease_complete",
                     worker_id: cfg.worker_id.clone(), connection_epoch: mut_state.connection_epoch,
@@ -1067,12 +1645,13 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                     Option.Some { value: lease } => {
                         if lease.phase is ClientLeasePhase.Started {
                             let elapsed: u64 = client_started_elapsed(mut_state.clone(), lease.item.job_id.clone(), lease.item.attempt, now) ?? 0u64
-                            match runtime.take_completion(lease.item.clone(), elapsed) {
+                            match host_take_completion(mut host, mut conn, mut mut_state, mut link,
+                                lease.item.clone(), elapsed) {
                                 Option.Some { value: done } => {
                                     if client_on_completing(
                                         mut mut_state, lease.item.job_id.clone(), lease.item.attempt,
                                         done.clone()) {
-                                        cleanup_env_for_lease(mut runtime, mut mut_state,
+                                        cleanup_env_for_lease(mut host, mut conn, mut mut_state, mut link,
                                             lease.item.job_id.clone(), lease.item.attempt)
                                         let frame: mill.worker.LeaseComplete = mill.worker.LeaseComplete {
                                             v: mill.worker.PROTOCOL_VERSION, r#type: "lease_complete",
@@ -1090,42 +1669,34 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                     Option.None => (),
                 }
             }
-            if mut_state.hello_acked && now >= mut_state.last_heartbeat_secs + heartbeat_secs {
-                let hb: mill.worker.Heartbeat = mill.worker.Heartbeat {
-                    v: mill.worker.PROTOCOL_VERSION, r#type: "heartbeat",
-                    worker_id: cfg.worker_id.clone(), connection_epoch: mut_state.connection_epoch,
-                    runtime_supported: runtime.supported(), cores: cores, mem_gb: mem_gb, disk_gb: disk_gb,
-                    capabilities: Option.Some { value: caps.clone() },
-                }
-                if send_json(mut conn, hb) { mut_state.last_heartbeat_secs = now }
+            // A stage may have blocked above for longer than a lease period.
+            now = now_secs()
+            send_due(mut conn, mut mut_state, link, now)
+            if client_active_count(mut_state.clone()) == 0u64 { host_idle(mut host) }
+            if client_claim_overdue(mut_state.clone(), now) {
+                std.sys.Stdio.eprintln(shim_log("claim", "unanswered"))
+                connected = false
+                continue
             }
-            if mut_state.hello_acked && now >= mut_state.last_renew_secs + renew_secs {
-                let refs: Vec<mill.worker.ActiveLeaseRef> = client_hello_refs(mut_state.clone())
-                if refs.len() > 0u64 {
-                    let renew: mill.worker.LeaseRenew = mill.worker.LeaseRenew {
-                        v: mill.worker.PROTOCOL_VERSION, r#type: "lease_renew",
-                        worker_id: cfg.worker_id.clone(), connection_epoch: mut_state.connection_epoch,
-                        leases: refs, lease_seconds: lease_secs,
-                    }
-                    if send_json(mut conn, renew) { mut_state.last_renew_secs = now }
-                } else {
-                    mut_state.last_renew_secs = now
-                }
-            }
-            if mut_state.hello_acked && runtime.supported() && client_active_count(mut_state.clone()) == 0u64
-                && now >= mut_state.last_claim_secs + 1u64 {
+            if host_supported_now(host) && client_claim_due(mut_state.clone(), now) {
                 let claim: mill.worker.LeaseClaim = mill.worker.LeaseClaim {
                     v: mill.worker.PROTOCOL_VERSION, r#type: "lease_claim",
                     worker_id: cfg.worker_id.clone(), connection_epoch: mut_state.connection_epoch,
                     lease_seconds: lease_secs,
                 }
-                if send_json(mut conn, claim) { mut_state.last_claim_secs = now }
+                if send_json(mut conn, claim) { client_claim_sent(mut mut_state, now) }
             }
             let dl: u64 = http.read_deadline(std.sys.Clock.now(), POLL_TIMEOUT_MS)
-            let ev: Result<Option<http.WsEvent>, http.WsConnError> = try {
-                Result.Ok { value: conn.next_event(dl)? }
-            } catch {
-                e => Result.Err { error: e },
+            let ev: Result<Option<http.WsEvent>, http.WsConnError> = if link.deferred.len() > 0u64 {
+                let text: str = link.deferred[0u64].clone()
+                link.deferred = link.deferred.slice(1u64, link.deferred.len())
+                Result.Ok { value: Option.Some { value: http.WsEvent.Message(http.WsMessage.Text(text)) } }
+            } else {
+                try {
+                    Result.Ok { value: conn.next_event(dl)? }
+                } catch {
+                    e => Result.Err { error: e },
+                }
             }
             match ev {
                 Result.Err { error: e } => match e {
@@ -1141,8 +1712,8 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                                 ServerMessage.HelloAck { ack } => {
                                     let res: ConnResumeResult = client_apply_hello_ack(mut mut_state, ack, now)
                                     for item in res.lost {
-                                        runtime.cancel(item.clone())
-                                        cleanup_env_for_lease(mut runtime, mut mut_state, item.job_id.clone(), item.attempt)
+                                        host_cancel(mut host, item.clone())
+                                        cleanup_env_for_lease(mut host, mut conn, mut mut_state, mut link, item.job_id.clone(), item.attempt)
                                     }
                                     for item in res.resumed {
                                         // Re-acknowledge each resumed lease; prepare/start happens
@@ -1157,16 +1728,26 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                                 }
                                 ServerMessage.HeartbeatAck => (),
                                 ServerMessage.LeaseGranted { granted } => {
-                                    if client_grant(mut mut_state, granted.clone(), now) {
+                                    let sent: u64 = client_claim_answered(mut mut_state, now)
+                                    if client_grant(mut mut_state, granted.clone(), sent) {
                                         let ack: mill.worker.LeaseAck = mill.worker.LeaseAck {
                                             v: mill.worker.PROTOCOL_VERSION, r#type: "lease_ack",
                                             worker_id: cfg.worker_id.clone(), connection_epoch: mut_state.connection_epoch,
                                             job_id: granted.job_id.clone(), attempt: granted.attempt,
                                         }
                                         let _ = send_json(mut conn, ack)
+                                    } else if !mut_state.leases.contains(
+                                        client_lease_key(granted.job_id.clone(), granted.attempt)) {
+                                        // A second job. Reconnecting without it in
+                                        // active_leases makes the server release it.
+                                        std.sys.Stdio.eprintln(shim_runtime_log(
+                                            "unexpected_grant", granted.job_id.clone(), "reconnecting"))
+                                        connected = false
                                     }
                                 }
-                                ServerMessage.LeaseNone => (),
+                                ServerMessage.LeaseNone => {
+                                    let _ = client_claim_answered(mut mut_state, now)
+                                }
                                 ServerMessage.LeaseAcked { ack } => {
                                     let resumed_running: bool = client_resume_running(
                                         mut_state.clone(), ack.job_id.clone(), ack.attempt)
@@ -1179,7 +1760,7 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                                                 // A completion was already produced before a
                                                 // store_unavailable/drop; resend it idempotently
                                                 // instead of re-preparing/re-running the job.
-                                                cleanup_env_for_lease(mut runtime, mut mut_state,
+                                                cleanup_env_for_lease(mut host, mut conn, mut mut_state, mut link,
                                                     item.job_id.clone(), item.attempt)
                                                 let frame: mill.worker.LeaseComplete = mill.worker.LeaseComplete {
                                                     v: mill.worker.PROTOCOL_VERSION, r#type: "lease_complete",
@@ -1201,7 +1782,7 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                                                 // workspace + env prepare/services/healthcheck before
                                                 // locally re-starting runtime; never resend lease_start
                                                 // for an already-running server job.
-                                                let prepared: bool = runtime.prepare(item.clone())
+                                                let prepared: bool = host_prepare(mut host, item.clone())
                                                 std.sys.Stdio.eprintln(shim_runtime_log(
                                                     "runtime_prepare", item.job_id.clone(),
                                                     if prepared { "ok" } else { "failed" }))
@@ -1219,8 +1800,9 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                                                         if !send_json(mut conn, frame) { connected = false }
                                                     }
                                                 } else {
-                                                    match prepare_item_environment(mut runtime, item.clone()) {
-                                                        EnvPrepareOutcome.Failed { completion: env_done } => {
+                                                    match host_prepare_env(mut host, mut conn, mut mut_state, mut link, item.clone()) {
+                                                        Option.None => (),
+                                                        Option.Some { value: EnvPrepareOutcome.Failed { completion: env_done } } => {
                                                             std.sys.Stdio.eprintln(shim_runtime_log(
                                                                 "env_prepare", item.job_id.clone(),
                                                                 if env_done.error_class == "environment_failed" { "failed" } else { "cancelled" }))
@@ -1235,7 +1817,7 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                                                                 if !send_json(mut conn, frame) { connected = false }
                                                             }
                                                         }
-                                                        EnvPrepareOutcome.Ready { lifecycle } => {
+                                                        Option.Some { value: EnvPrepareOutcome.Ready { lifecycle } } => {
                                                             std.sys.Stdio.eprintln(shim_runtime_log(
                                                                 "env_prepare", item.job_id.clone(), "ok"))
                                                             if client_on_prepared(mut mut_state, item.job_id.clone(), item.attempt) {
@@ -1243,7 +1825,7 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                                                                     item.job_id.clone(), item.attempt, lifecycle)
                                                                 match client_on_started(mut mut_state, item.job_id.clone(), item.attempt, now) {
                                                                     Option.Some { value: started_item } => {
-                                                                        let started_ok: bool = runtime.start(started_item.clone())
+                                                                        let started_ok: bool = host_start(mut host, started_item.clone())
                                                                         std.sys.Stdio.eprintln(shim_runtime_log(
                                                                             "runtime_start", started_item.job_id.clone(),
                                                                             if started_ok { "ok" } else { "failed" }))
@@ -1253,7 +1835,7 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                                                                             if client_on_completing(
                                                                                 mut mut_state, started_item.job_id.clone(),
                                                                                 started_item.attempt, done.clone()) {
-                                                                                cleanup_env_for_lease(mut runtime, mut mut_state,
+                                                                                cleanup_env_for_lease(mut host, mut conn, mut mut_state, mut link,
                                                                                     started_item.job_id.clone(), started_item.attempt)
                                                                                 let frame: mill.worker.LeaseComplete = mill.worker.LeaseComplete {
                                                                                     v: mill.worker.PROTOCOL_VERSION, r#type: "lease_complete",
@@ -1266,13 +1848,13 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                                                                         }
                                                                     }
                                                                     Option.None => {
-                                                                        cleanup_env_for_lease(mut runtime, mut mut_state,
+                                                                        cleanup_env_for_lease(mut host, mut conn, mut mut_state, mut link,
                                                                             item.job_id.clone(), item.attempt)
                                                                     }
                                                                 }
                                                             } else {
-                                                                let _ = mill.env_runner.cleanup_after_ready(mut runtime,
-                                                                    item.job_id.clone(), item.attempt, lifecycle)
+                                                                discard_env(mut host, mut conn, mut mut_state, mut link,
+                                                                    item.clone(), lifecycle)
                                                             }
                                                         }
                                                     }
@@ -1280,7 +1862,7 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                                             } else {
                                                 // Workspace/sandbox prepare, then env prepare/services/
                                                 // start/healthcheck; lease_start only when env is Ready.
-                                                let prepared: bool = runtime.prepare(item.clone())
+                                                let prepared: bool = host_prepare(mut host, item.clone())
                                                 std.sys.Stdio.eprintln(shim_runtime_log(
                                                     "runtime_prepare", item.job_id.clone(),
                                                     if prepared { "ok" } else { "failed" }))
@@ -1298,8 +1880,9 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                                                         if !send_json(mut conn, frame) { connected = false }
                                                     }
                                                 } else {
-                                                    match prepare_item_environment(mut runtime, item.clone()) {
-                                                        EnvPrepareOutcome.Failed { completion: env_done } => {
+                                                    match host_prepare_env(mut host, mut conn, mut mut_state, mut link, item.clone()) {
+                                                        Option.None => (),
+                                                        Option.Some { value: EnvPrepareOutcome.Failed { completion: env_done } } => {
                                                             std.sys.Stdio.eprintln(shim_runtime_log(
                                                                 "env_prepare", item.job_id.clone(),
                                                                 if env_done.error_class == "environment_failed" { "failed" } else { "cancelled" }))
@@ -1314,7 +1897,7 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                                                                 if !send_json(mut conn, frame) { connected = false }
                                                             }
                                                         }
-                                                        EnvPrepareOutcome.Ready { lifecycle } => {
+                                                        Option.Some { value: EnvPrepareOutcome.Ready { lifecycle } } => {
                                                             std.sys.Stdio.eprintln(shim_runtime_log(
                                                                 "env_prepare", item.job_id.clone(), "ok"))
                                                             if client_on_prepared(mut mut_state, item.job_id.clone(), item.attempt) {
@@ -1328,8 +1911,8 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                                                                 let _ = send_json(mut conn, start)
                                                             } else {
                                                                 // Lease vanished while env was preparing: clean up once.
-                                                                let _ = mill.env_runner.cleanup_after_ready(mut runtime,
-                                                                    item.job_id.clone(), item.attempt, lifecycle)
+                                                                discard_env(mut host, mut conn, mut mut_state, mut link,
+                                                                    item.clone(), lifecycle)
                                                             }
                                                         }
                                                     }
@@ -1344,7 +1927,7 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                                 ServerMessage.LeaseStarted { started } => {
                                     match client_on_started(mut mut_state, started.job_id.clone(), started.attempt, now) {
                                         Option.Some { value: item } => {
-                                            let started_ok: bool = runtime.start(item.clone())
+                                            let started_ok: bool = host_start(mut host, item.clone())
                                             std.sys.Stdio.eprintln(shim_runtime_log(
                                                 "runtime_start", item.job_id.clone(),
                                                 if started_ok { "ok" } else { "failed" }))
@@ -1353,7 +1936,7 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                                                     outcome: "failed", error_class: "runtime_error" }
                                                 if client_on_completing(
                                                     mut mut_state, item.job_id.clone(), item.attempt, done.clone()) {
-                                                    cleanup_env_for_lease(mut runtime, mut mut_state,
+                                                    cleanup_env_for_lease(mut host, mut conn, mut mut_state, mut link,
                                                         item.job_id.clone(), item.attempt)
                                                     let frame: mill.worker.LeaseComplete = mill.worker.LeaseComplete {
                                                         v: mill.worker.PROTOCOL_VERSION, r#type: "lease_complete",
@@ -1369,23 +1952,24 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                                     }
                                 }
                                 ServerMessage.LeaseRenewed { renewed } => {
+                                    let sent: u64 = client_renew_answered(mut mut_state, now)
                                     let lost_items: Vec<WorkItem> = client_apply_renewed(
-                                        mut mut_state, renewed.leases.clone(), renewed.lost.clone(), now, lease_secs)
+                                        mut mut_state, renewed.leases.clone(), renewed.lost.clone(), sent, lease_secs)
                                     for item in lost_items {
-                                        runtime.cancel(item.clone())
-                                        cleanup_env_for_lease(mut runtime, mut mut_state, item.job_id.clone(), item.attempt)
+                                        host_cancel(mut host, item.clone())
+                                        cleanup_env_for_lease(mut host, mut conn, mut mut_state, mut link, item.job_id.clone(), item.attempt)
                                     }
                                 }
                                 ServerMessage.LeaseCompleted { completed } => {
                                     let _ = client_remove(mut mut_state, completed.job_id.clone(), completed.attempt)
-                                    cleanup_env_for_lease(mut runtime, mut mut_state,
+                                    cleanup_env_for_lease(mut host, mut conn, mut mut_state, mut link,
                                         completed.job_id.clone(), completed.attempt)
                                 }
                                 ServerMessage.LeaseLost { lost } => {
                                     match client_on_lost(mut mut_state, lost.job_id.clone(), lost.attempt) {
                                         Option.Some { value: item } => {
-                                            runtime.cancel(item.clone())
-                                            cleanup_env_for_lease(mut runtime, mut mut_state,
+                                            host_cancel(mut host, item.clone())
+                                            cleanup_env_for_lease(mut host, mut conn, mut mut_state, mut link,
                                                 item.job_id.clone(), item.attempt)
                                         }
                                         Option.None => (),
@@ -1393,6 +1977,10 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                                 }
                                 ServerMessage.ServerError { error } => {
                                     std.sys.Stdio.eprintln(shim_log("server_error", error.code.clone()))
+                                    // An error naming no job may be the answer to a claim.
+                                    if error.job_id.is_empty() {
+                                        let _ = client_claim_answered(mut mut_state, now)
+                                    }
                                     if error.code == "invalid_state" {
                                         // Treat an invalid lease transition as lost and
                                         // reconnect to reconcile from server state instead of
@@ -1400,8 +1988,8 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                                         if !error.job_id.is_empty() {
                                             match client_on_lost(mut mut_state, error.job_id.clone(), error.attempt) {
                                                 Option.Some { value: item } => {
-                                                    runtime.cancel(item.clone())
-                                                    cleanup_env_for_lease(mut runtime, mut mut_state,
+                                                    host_cancel(mut host, item.clone())
+                                                    cleanup_env_for_lease(mut host, mut conn, mut mut_state, mut link,
                                                         item.job_id.clone(), item.attempt)
                                                 }
                                                 Option.None => (),
@@ -1409,8 +1997,8 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                                         } else {
                                             let dropped: Vec<WorkItem> = client_clear_all(mut mut_state)
                                             for item in dropped {
-                                                runtime.cancel(item.clone())
-                                                cleanup_env_for_lease(mut runtime, mut mut_state,
+                                                host_cancel(mut host, item.clone())
+                                                cleanup_env_for_lease(mut host, mut conn, mut mut_state, mut link,
                                                     item.job_id.clone(), item.attempt)
                                             }
                                         }
@@ -1434,18 +2022,20 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut runtime: SpyRuntime, heartbeat_se
                 },
             }
         }
+        link.connected = false
         // Disconnect: abort runtime work on the local self-fence and suspend leases for the next
         // hello.active_leases reconciliation.
         let aborted: Vec<WorkItem> = client_suspend_all(mut mut_state)
         for item in aborted {
-            runtime.cancel(item.clone())
-            cleanup_env_for_lease(mut runtime, mut mut_state, item.job_id.clone(), item.attempt)
+            host_cancel(mut host, item.clone())
+            cleanup_env_for_lease(mut host, mut conn, mut mut_state, mut link, item.job_id.clone(), item.attempt)
         }
+        host_idle(mut host)
         mut_state.hello_acked = false
         mut_state.connection_epoch = 0u64
         conn.close(http.WsClose.normal(), 1000)
         std.sys.Stdio.eprintln(shim_log("disconnect", "reconnecting"))
-        sleep_ms(backoff_ms)
+        backoff_wait(mut host, backoff_ms)
         backoff_ms = std.num.min<u64>(backoff_ms * 2u64, RECONNECT_MAX_MS)
     }
     0u8

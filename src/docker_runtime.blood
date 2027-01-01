@@ -22,6 +22,8 @@ pub const WORKSPACE_DIR: str = "/workspace"
 pub const HOME_DIR: str = "/home/weft"
 pub const BROKER_ALIAS: str = "weft-broker"
 pub const SANDBOX_LABEL: str = "sh.weft.mill.sandbox=1"
+/// Label naming the worker that created an object, so it can remove its own leftovers.
+pub const OWNER_LABEL: str = "sh.weft.mill.owner"
 pub const MAX_ID_LEN: u64 = 64u64
 /// Host-side cap on one command's combined output. The CLI is killed beyond it.
 pub const MAX_OUTPUT_BYTES: u64 = 65536u64
@@ -37,11 +39,11 @@ pub const ENV_PRELUDE: str = "WEFT_N=$$1; shift; WEFT_I=0; while [ \"$$WEFT_I\" 
 pub const HOST_MARGIN_SECS: u64 = 30u64
 
 // Runs one step inside the sandbox with its own deadline and returns at most the last 32 KiB of
-// combined output. $1 is the deadline in seconds, $2 the step. A step killed by that deadline
-// exits 124.
-pub const STEP_SCRIPT: str = "f=$$(mktemp) || exit 125; s=$$(date +%s); timeout -s KILL \"$$1\" sh -c \"$$2\" >\"$$f\" 2>&1 </dev/null; rc=$$?; if [ $$rc -eq 137 ] && [ $$(($$(date +%s)-s)) -ge \"$$1\" ]; then rc=124; fi; tail -c 32768 \"$$f\"; rm -f \"$$f\"; exit $$rc"
+// combined output. $1 is the deadline in seconds, $2 the step. Exit 124 means only that this
+// deadline killed the step; a command that exits 124 by itself is reported as exit 1.
+pub const STEP_SCRIPT: str = "f=$$(mktemp) || exit 125; s=$$(date +%s); timeout -s KILL \"$$1\" sh -c \"$$2\" >\"$$f\" 2>&1 </dev/null; rc=$$?; if [ $$rc -eq 137 ] && [ $$(($$(date +%s)-s)) -ge \"$$1\" ]; then rc=124; elif [ $$rc -eq 124 ]; then echo 'weft: command exit status 124' >>\"$$f\"; rc=1; fi; tail -c 32768 \"$$f\"; rm -f \"$$f\"; exit $$rc"
 // Starts a long-running command in the background; a command that fails within a second fails.
-pub const START_SCRIPT: str = "f=$$(mktemp) || exit 125; sh -c \"$$1\" >\"$$f\" 2>&1 </dev/null & p=$$!; sleep 1; if kill -0 $$p 2>/dev/null; then exit 0; fi; wait $$p; rc=$$?; tail -c 32768 \"$$f\"; exit $$rc"
+pub const START_SCRIPT: str = "f=$$(mktemp) || exit 125; sh -c \"$$1\" >\"$$f\" 2>&1 </dev/null & p=$$!; sleep 1; if kill -0 $$p 2>/dev/null; then exit 0; fi; wait $$p; rc=$$?; tail -c 32768 \"$$f\"; [ $$rc -ne 124 ] || rc=1; exit $$rc"
 // $1 is an http(s) URL or a command, $2 the number of one-second attempts.
 pub const HEALTH_SCRIPT: str = "i=0; while [ \"$$i\" -lt \"$$2\" ]; do case \"$$1\" in http://*|https://*) curl -fsS -o /dev/null --max-time 5 \"$$1\" && exit 0;; *) timeout -s KILL 30 sh -c \"$$1\" </dev/null >/dev/null 2>&1 && exit 0;; esac; i=$$((i+1)); sleep 1; done; exit 1"
 
@@ -67,6 +69,8 @@ pub struct DockerConfig {
     pub step_timeout_secs: u64,
     pub health_attempts: u64,
     pub require_rootless: bool,
+    /// Value of `OWNER_LABEL` on created objects; empty adds no label.
+    pub owner: str,
 }
 
 pub fn default_config(image: str) -> DockerConfig {
@@ -75,7 +79,7 @@ pub fn default_config(image: str) -> DockerConfig {
         memory_mb: 4096u64, cpus_milli: 2000u64, pids: 512u64,
         workspace_mb: 2048u64, home_mb: 512u64, tmp_mb: 512u64,
         wall_secs: 1800u64, step_timeout_secs: 900u64, health_attempts: 60u64,
-        require_rootless: true,
+        require_rootless: true, owner: "",
     }
 }
 
@@ -253,12 +257,21 @@ pub fn host_supported(info: str, require_rootless: bool) -> bool {
 
 /// Internal (no external route) with no host address on the bridge, so neither the Internet,
 /// cloud metadata nor host services are reachable.
-pub fn network_create_invocation(network: str) -> Invocation {
-    plain([
+pub fn network_create_invocation(network: str, owner: str) -> Invocation {
+    let args: Vec<str> = [
         "network", "create", "--driver", "bridge", "--internal", "--ipv6=false",
         "--opt", "com.docker.network.bridge.gateway_mode_ipv4=isolated",
-        "--label", SANDBOX_LABEL, network.clone(),
-    ].to_vec(), 60u64)
+        "--label", SANDBOX_LABEL,
+    ].to_vec()
+    push_owner(mut args, owner)
+    args.push(network.clone())
+    plain(args, 60u64)
+}
+
+priv fn push_owner(mut args: Vec<str>, owner: str) -> () {
+    if owner.is_empty() { return }
+    args.push("--label")
+    args.push("${OWNER_LABEL}=${owner}")
 }
 
 pub fn network_connect_invocation(network: str, broker: str) -> Invocation {
@@ -282,8 +295,11 @@ priv fn tmpfs(path: str, mb: u64, options: str) -> str {
 pub fn create_invocation(cfg: DockerConfig, name: str, network: str) -> Invocation {
     let memory: str = "${cfg.memory_mb}m"
     let owned: str = "uid=10001,gid=10001,mode=0700"
-    plain([
+    let args: Vec<str> = [
         "create", "--pull", "never", "--name", name.clone(), "--label", SANDBOX_LABEL,
+    ].to_vec()
+    push_owner(mut args, cfg.owner.clone())
+    for a: str in [
         "--hostname", "sandbox", "--user", SANDBOX_USER, "--read-only", "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges", "--ipc", "private", "--init", "--restart", "no",
         "--log-driver", "none", "--memory", memory.clone(), "--memory-swap", memory,
@@ -294,7 +310,8 @@ pub fn create_invocation(cfg: DockerConfig, name: str, network: str) -> Invocati
         "--tmpfs", tmpfs("/tmp", cfg.tmp_mb, "mode=1777"),
         "--workdir", WORKSPACE_DIR, "--env", "HOME=${HOME_DIR}",
         "--entrypoint", "sleep", cfg.image.clone(), "${cfg.wall_secs}",
-    ].to_vec(), 120u64)
+    ] { args.push(a.clone()) }
+    plain(args, 120u64)
 }
 
 pub fn start_invocation(name: str) -> Invocation {
@@ -390,6 +407,16 @@ pub fn removed(inv: Invocation, result: CliResult) -> bool {
         || line_is(result, "is not connected to the network ${network}")
 }
 
+/// Whether nothing in the named container can still be running after a `kill`.
+pub fn killed(inv: Invocation, result: CliResult) -> bool {
+    if result.timed_out || result.overflow { return false }
+    if result.code == 0u64 { return true }
+    let n: u64 = inv.args.len()
+    if n < 2u64 { return false }
+    let name: str = inv.args[n - 1u64].clone()
+    line_is(result, "No such container: ${name}") || line_is(result, "is not running")
+}
+
 priv fn result_lines(result: CliResult) -> Vec<str> {
     let out: Vec<str> = Vec.new<str>()
     if result.overflow {
@@ -454,13 +481,16 @@ pub struct DockerRuntime {
     pub in_run: bool,
     pub owns_network: bool,
     pub owns_container: bool,
+    /// Commands run after the sandbox starts and before `prepare`; any failure fails the
+    /// workspace step. The seam for repository checkout.
+    pub seed: Vec<Invocation>,
 }
 
 pub fn docker_runtime_new(config: DockerConfig, results: Vec<CliResult>) -> DockerRuntime {
     DockerRuntime {
         config: config.clone(), results: results.clone(), cursor: 0u64,
         pending: Option.None, cleanup_failed: false, in_run: false, owns_network: false,
-        owns_container: false,
+        owns_container: false, seed: Vec.new<Invocation>(),
     }
 }
 
@@ -473,6 +503,11 @@ priv fn call(mut r: DockerRuntime, inv: Invocation) -> Option<CliResult> {
     }
     r.pending = Option.Some { value: inv.clone() }
     Option.None
+}
+
+/// Whether the daemon may still act on a create whose CLI did not report back.
+priv fn unsettled(result: CliResult) -> bool {
+    result.timed_out || result.overflow || result.code == 127u64 || result.code > 128u64
 }
 
 priv fn workspace_step(mut r: DockerRuntime, job_id: str, attempt: u64,
@@ -494,10 +529,14 @@ priv fn workspace_step(mut r: DockerRuntime, job_id: str, attempt: u64,
     let attach: str = match r.config.network.clone() {
         Network.Offline => "none",
         Network.Broker { container } => {
-            let .Some { value: made } = call(mut r, network_create_invocation(network.clone())) else {
+            let .Some { value: made } = call(mut r, network_create_invocation(network.clone(), r.config.owner.clone())) else {
                 return suspended()
             }
-            if made.code != 0u64 || made.timed_out { return step_result(made, "workspace") }
+            if made.code != 0u64 || made.timed_out {
+                // The network may exist without being ours to remove: report it to the caller.
+                if unsettled(made.clone()) { r.cleanup_failed = true }
+                return step_result(made, "workspace")
+            }
             r.owns_network = true
             let .Some { value: joined } = call(mut r, network_connect_invocation(network.clone(), container)) else {
                 return suspended()
@@ -512,9 +551,15 @@ priv fn workspace_step(mut r: DockerRuntime, job_id: str, attempt: u64,
     // A create that hit the host deadline may have succeeded; it is ours only if this run's new
     // network proves no other run of this job and attempt is live.
     r.owns_container = (made.code == 0u64 && !made.timed_out) || (made.timed_out && r.owns_network)
+    // Even an owned container may appear after this run's cleanup already found nothing.
+    if unsettled(made.clone()) { r.cleanup_failed = true }
     if made.code != 0u64 || made.timed_out { return step_result(made, "workspace") }
     let .Some { value: started } = call(mut r, start_invocation(name)) else { return suspended() }
     if started.code != 0u64 || started.timed_out { return step_result(started, "workspace") }
+    for inv in r.seed.clone() {
+        let .Some { value: seeded } = call(mut r, inv.clone()) else { return suspended() }
+        if seeded.code != 0u64 || seeded.timed_out { return step_result(seeded, "workspace") }
+    }
     mill.env_runner.step_ok()
 }
 
@@ -601,7 +646,9 @@ impl mill.env_runner.Runtime for DockerRuntime {
     fn kill(mut r: Self, req: mill.env_runner.KillRequest) -> () {
         let .Some { value: name } = sandbox_name(req.job_id.clone(), req.attempt) else { return }
         if !r.in_run || !r.owns_container { return }
-        let _ = call(mut r, kill_invocation(name))
+        let inv: Invocation = kill_invocation(name)
+        let .Some { value: result } = call(mut r, inv.clone()) else { return }
+        if !killed(inv, result) { r.cleanup_failed = true }
     }
 }
 
@@ -617,57 +664,94 @@ priv fn exit_code(status: std.sys.Exit) -> u64 {
     }
 }
 
-/// Runs `cmd` reading at most `max_bytes` of its merged output, killing its process group on
-/// overflow or after `limit_secs`. Nothing beyond the cap (plus one read) is ever buffered.
-pub fn run_bounded(cmd: std.sys.Command, limit_secs: u64,
-    max_bytes: u64) -> CliResult needs { std.sys.Process, std.sys.Clock } {
+/// A `docker` CLI child being read in slices, so a caller can do other work while it blocks.
+/// Every `Running` must end in `stop_running`.
+pub linear struct Running {
+    child: std.sys.IoChild,
+    buf: std.bytes.Bytes,
+    deadline: u64,
+    max_bytes: u64,
+    eof: bool,
+}
+
+pub fn start_running(cmd: std.sys.Command, limit_secs: u64,
+    max_bytes: u64) -> Running needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let options: std.sys.SpawnOptions = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Capture,
         stderr: std.sys.Stream.MergeStdout, own_group: true, reset_sigpipe: false,
     }
     let deadline: u64 = std.sys.Clock.now() + limit_secs * 1000000000u64
-    try {
-        let child: std.sys.IoChild = std.sys.spawn_io(cmd, options)?
-        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
-        loop {
-            if std.sys.Clock.now() >= deadline {
-                std.sys.IoChild.abort(move child)
-                return failure(137u64, "", true, false)
-            }
-            match try std.sys.IoChild.read_stdout_within(mut child, mut buf, 100000000u64) {
-                Result.Ok { value: n } => {
-                    if buf.len() > max_bytes {
-                        std.sys.IoChild.abort(move child)
-                        return failure(125u64, "", false, true)
-                    }
-                    if n == 0u64 { break }
+    let child: std.sys.IoChild = std.sys.spawn_io(cmd, options)?
+    Running {
+        child: child, buf: std.bytes.Bytes.new(), deadline: deadline, max_bytes: max_bytes,
+        eof: false,
+    }
+}
+
+/// Waits at most about 100 ms. Returns the result once the command has ended, exceeded its
+/// deadline or exceeded the output cap. Nothing beyond the cap (plus one read) is ever buffered.
+pub fn poll_running(mut r: Running) -> Option<CliResult> needs { std.sys.Process, std.sys.Clock } {
+    if std.sys.Clock.now() >= r.deadline {
+        return Option.Some { value: failure(137u64, "", true, false) }
+    }
+    if !r.eof {
+        match try std.sys.IoChild.read_stdout_within(mut r.child, mut r.buf, 100000000u64) {
+            Result.Ok { value: n } => {
+                if r.buf.len() > r.max_bytes {
+                    return Option.Some { value: failure(125u64, "", false, true) }
                 }
-                Result.Err { error: std.sys.IoError { kind, path } } => {
-                    if kind != std.sys.IoKind.TimedOut {
-                        std.sys.IoChild.abort(move child)
-                        return failure(127u64, "docker CLI output could not be read", false, false)
+                if n == 0u64 { r.eof = true }
+            }
+            Result.Err { error: std.sys.IoError { kind, path } } => {
+                if kind != std.sys.IoKind.TimedOut {
+                    return Option.Some {
+                        value: failure(127u64, "docker CLI output could not be read", false, false),
                     }
                 }
             }
         }
-        let status: Option<std.sys.Exit> = Option.None
-        while status is .None && std.sys.Clock.now() < deadline {
-            match try std.sys.IoChild.wait_within(mut child, 100000000u64) {
-                Result.Ok { value } => status = value,
-                Result.Err { error } => break,
-            }
-        }
-        std.sys.IoChild.abort(move child)
-        match status {
-            Option.Some { value } => CliResult {
-                code: exit_code(value), out: std.text.from_utf8_lossy(buf.view_of()),
+        return Option.None
+    }
+    match try std.sys.IoChild.wait_within(mut r.child, 100000000u64) {
+        Result.Ok { value } => match value {
+            Option.Some { value: status } => Option.Some { value: CliResult {
+                code: exit_code(status), out: std.text.from_utf8_lossy(r.buf.view_of()),
                 timed_out: false, overflow: false,
-            },
-            Option.None => failure(137u64, "", true, false),
+            } },
+            Option.None => Option.None,
+        },
+        Result.Err { .. } => Option.Some {
+            value: failure(127u64, "docker CLI did not complete", false, false),
+        },
+    }
+}
+
+/// Kills the child's process group. Harmless after it exited.
+pub fn stop_running(move r: Running) -> () needs { std.sys.Process } {
+    let Running { child, buf, deadline, max_bytes, eof } = move r
+    std.sys.IoChild.abort(move child)
+}
+
+pub fn spawn_failure(timed_out: bool) -> CliResult {
+    failure(127u64, "docker CLI did not complete", timed_out, false)
+}
+
+/// Runs `cmd` reading at most `max_bytes` of its merged output, killing its process group on
+/// overflow or after `limit_secs`.
+pub fn run_bounded(cmd: std.sys.Command, limit_secs: u64,
+    max_bytes: u64) -> CliResult needs { std.sys.Process, std.sys.Clock } {
+    try {
+        let running: Running = start_running(cmd, limit_secs, max_bytes)?
+        let result: CliResult = loop {
+            match poll_running(mut running) {
+                Option.Some { value } => break value,
+                Option.None => (),
+            }
         }
+        stop_running(move running)
+        result
     } catch {
-        std.sys.IoError { kind, path } => failure(127u64, "docker CLI did not complete",
-            kind == std.sys.IoKind.TimedOut, false),
+        std.sys.IoError { kind, path } => spawn_failure(kind == std.sys.IoKind.TimedOut),
     }
 }
 
@@ -689,25 +773,35 @@ pub fn secret_alias_ok(key: str) -> bool {
     true
 }
 
+/// The `docker` process for one invocation, with the fixed CLI environment. None refuses it.
+pub fn invocation_command(inv: Invocation) -> Option<std.sys.Command> needs { std.sys.Env } {
+    let env: Vec<str> = Vec.new<str>()
+    for key: str in HOST_ENV {
+        match std.sys.Env.var(key) {
+            Option.Some { value } => env.push("${key}=${value}"),
+            Option.None => (),
+        }
+    }
+    for entry in inv.secrets.clone() {
+        if !secret_alias_ok(entry.key.clone()) { return Option.None }
+        env.push("${entry.key}=${entry.value}")
+    }
+    let cmd: std.sys.Command = std.sys.command("docker")
+    for a in inv.args.clone() { std.sys.arg(mut cmd, a.clone()) }
+    cmd.env = Option.Some { value: env }
+    Option.Some { value: cmd }
+}
+
+pub fn refused_command() -> CliResult {
+    failure(127u64, "refused CLI environment name", false, false)
+}
+
 pub layer DockerCli.Live: DockerCli needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
     fn run(inv: Invocation) -> CliResult {
-        let env: Vec<str> = Vec.new<str>()
-        for key: str in HOST_ENV {
-            match std.sys.Env.var(key) {
-                Option.Some { value } => env.push("${key}=${value}"),
-                Option.None => (),
-            }
+        match invocation_command(inv.clone()) {
+            Option.Some { value } => run_bounded(value, inv.limit_secs, inv.max_bytes),
+            Option.None => refused_command(),
         }
-        for entry in inv.secrets.clone() {
-            if !secret_alias_ok(entry.key.clone()) {
-                return failure(127u64, "refused CLI environment name", false, false)
-            }
-            env.push("${entry.key}=${entry.value}")
-        }
-        let cmd: std.sys.Command = std.sys.command("docker")
-        for a in inv.args.clone() { std.sys.arg(mut cmd, a.clone()) }
-        cmd.env = Option.Some { value: env }
-        run_bounded(cmd, inv.limit_secs, inv.max_bytes)
     }
 }
 
@@ -718,26 +812,61 @@ pub struct EnvRun {
     pub retained_bytes: u64,
 }
 
+/// One replayed environment run, advanced one `docker` command at a time: `env_next`, execute
+/// the command, `env_feed`, until `env_next` returns `Done`.
+pub struct EnvDrive {
+    pub config: DockerConfig,
+    pub plan: mill.env_runner.EnvPlan,
+    pub values: Vec<mill.env.SecretValue>,
+    pub seed: Vec<Invocation>,
+    pub results: Vec<CliResult>,
+    pub retained_bytes: u64,
+}
+
+pub enum EnvNext {
+    Run { inv: Invocation },
+    Done { outcome: mill.env_runner.RunOutcome, cleanup_failed: bool },
+}
+
+pub fn env_drive(config: DockerConfig, plan: mill.env_runner.EnvPlan,
+    values: Vec<mill.env.SecretValue>, seed: Vec<Invocation>) -> EnvDrive {
+    EnvDrive {
+        config: config.clone(), plan: plan.clone(), values: values.clone(), seed: seed.clone(),
+        results: Vec.new<CliResult>(), retained_bytes: 0u64,
+    }
+}
+
+pub fn env_next(drive: EnvDrive) -> EnvNext {
+    let rt: DockerRuntime = docker_runtime_new(drive.config.clone(), drive.results.clone())
+    rt.seed = drive.seed.clone()
+    let outcome: mill.env_runner.RunOutcome =
+        mill.env_runner.run_environment(mut rt, drive.plan.clone(), drive.values.clone())
+    match rt.pending.clone() {
+        Option.Some { value: inv } => EnvNext.Run { inv: inv },
+        Option.None => EnvNext.Done { outcome: outcome, cleanup_failed: rt.cleanup_failed },
+    }
+}
+
+pub fn env_feed(mut drive: EnvDrive, result: CliResult) -> () {
+    let kept: CliResult = retain(result, drive.retained_bytes)
+    drive.retained_bytes += kept.out.len()
+    drive.results.push(kept)
+}
+
 /// `mill.env_runner.run_environment` against Docker.
 pub fn run_environment(cfg: DockerConfig, plan: mill.env_runner.EnvPlan,
     values: Vec<mill.env.SecretValue>) -> EnvRun needs { DockerCli } {
-    let results: Vec<CliResult> = Vec.new<CliResult>()
+    let drive: EnvDrive = env_drive(cfg, plan, values, Vec.new<Invocation>())
     let executed: Vec<Invocation> = Vec.new<Invocation>()
-    let kept: u64 = 0u64
     loop {
-        let rt: DockerRuntime = docker_runtime_new(cfg, results)
-        let outcome: mill.env_runner.RunOutcome =
-            mill.env_runner.run_environment(mut rt, plan, values)
-        match rt.pending.clone() {
-            Option.Some { value: inv } => {
-                let result: CliResult = retain(DockerCli.run(inv.clone()), kept)
-                kept += result.out.len()
-                results.push(result)
+        match env_next(drive) {
+            EnvNext.Run { inv } => {
+                env_feed(mut drive, DockerCli.run(inv.clone()))
                 executed.push(inv)
             }
-            Option.None => return EnvRun {
-                outcome: outcome, executed: executed, cleanup_failed: rt.cleanup_failed,
-                retained_bytes: kept,
+            EnvNext.Done { outcome, cleanup_failed } => return EnvRun {
+                outcome: outcome, executed: executed, cleanup_failed: cleanup_failed,
+                retained_bytes: drive.retained_bytes,
             },
         }
     }
@@ -771,8 +900,22 @@ pub fn cleanup_ready(cfg: DockerConfig, job_id: str, attempt: u64,
     }
 }
 
+/// One command in a ready sandbox with its own in-sandbox deadline of `timeout_secs`.
+pub fn exec_step_invocation(name: str, env: Vec<mill.env.ResolvedEntry>, command: str,
+    timeout_secs: u64) -> Invocation {
+    exec_invocation(name, env, STEP_SCRIPT, ["${timeout_secs}", command.clone()].to_vec(),
+        timeout_secs + HOST_MARGIN_SECS)
+}
+
+/// Whether the result of a direct command means the whole sandbox must die: its deadline
+/// passed or it flooded its output.
+pub fn must_kill(result: CliResult) -> bool {
+    result.timed_out || result.overflow || result.code == 124u64
+}
+
 /// Runs one command in a ready sandbox. Secret values in `env` are scrubbed from the logs. A
 /// command that times out or floods its output takes the whole sandbox with it: the job is over.
+/// A kill that fails is reported as `failing_step_class` "kill_failed"; the caller must `cleanup`.
 pub fn exec(cfg: DockerConfig, job_id: str, attempt: u64, command: str,
     env: Vec<mill.env.ResolvedEntry>) -> mill.env_runner.StepResult needs { DockerCli } {
     let .Some { value: name } = sandbox_name(job_id, attempt) else {
@@ -780,9 +923,11 @@ pub fn exec(cfg: DockerConfig, job_id: str, attempt: u64, command: str,
     }
     if config_check(cfg.clone()) is .Some(_) { return refused("exec", "invalid configuration") }
     if !job_env_ok(env.clone()) { return refused("exec", "reserved environment name") }
-    let result: CliResult = DockerCli.run(step_invocation(cfg, name, env.clone(), command))
-    if result.timed_out || result.overflow || result.code == 124u64 {
-        let _ = DockerCli.run(kill_invocation(name))
+    let result: CliResult = DockerCli.run(step_invocation(cfg, name.clone(), env.clone(), command))
+    let kill_failed: bool = false
+    if must_kill(result.clone()) {
+        let kill: Invocation = kill_invocation(name)
+        kill_failed = !killed(kill.clone(), DockerCli.run(kill))
     }
     let done: mill.env_runner.StepResult = step_result(result, "exec")
     let values: Vec<mill.env.SecretValue> = Vec.new<mill.env.SecretValue>()
@@ -791,8 +936,11 @@ pub fn exec(cfg: DockerConfig, job_id: str, attempt: u64, command: str,
             values.push(mill.env.SecretValue { name: entry.key.clone(), value: entry.value.clone() })
         }
     }
+    let logs: Vec<str> = mill.env_runner.scrub_log_lines(done.logs.clone(), values)
+    if kill_failed { logs.push("sandbox kill failed") }
     mill.env_runner.StepResult {
-        outcome: done.outcome, failing_step_class: done.failing_step_class.clone(),
-        logs: mill.env_runner.scrub_log_lines(done.logs.clone(), values),
+        outcome: done.outcome,
+        failing_step_class: if kill_failed { "kill_failed" } else { done.failing_step_class.clone() },
+        logs: logs,
     }
 }
