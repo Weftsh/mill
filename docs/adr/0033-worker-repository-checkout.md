@@ -19,7 +19,7 @@ hostile, and no production credential exists yet (`ADR-0021`).
 
 **Where git runs.** In a separate short-lived fetch container (`weft-fetch-<job>-a<attempt>`),
 not on the worker host and not in the job sandbox. It uses the sandbox image (which has git),
-is hardened like the sandbox, has no mounts, and its only writable filesystem is a size-bounded
+has the sandbox's user, capability, CPU, memory and PID restrictions, has no mounts, and its only writable filesystem is a size-bounded
 tmpfs. The files are then streamed with `tar` from its `docker exec` stdout into the sandbox's
 `docker exec` stdin; nothing is written on the host. A volume was not used: Docker does not
 bound its size, and `ADR-0030` sandboxes have none.
@@ -41,12 +41,20 @@ refused. Without a SHA the default branch is fetched at its tip.
 **Hostile content.** `https` only, no redirects, TLS verification on, no system or global git
 config, empty template directory, hooks off, object fsck on fetch, depth 1, no tags, no
 submodule or LFS fetch. Before checkout the tree listing is checked (paths, modes, no `.git`
-or `..`, file count, total bytes, depth); after it every symlink must be relative, stay inside
-the repository both lexically and fully resolved, and not loop. One refusal rejects the whole
-checkout, so a repository with an absolute or escaping symlink cannot be checked out at all.
+or `..`, valid UTF-8, file count, total bytes, depth). After it every symlink must be relative,
+and Blood resolves it as the kernel would, one component at a time, expanding each link met on
+the way (at most 40). No step may go above the repository root, so the answer does not depend on
+where the tree is mounted: a link that climbs out and would come back is refused. One refusal
+rejects the whole checkout, so a repository with an absolute or escaping symlink cannot be
+checked out at all.
+
+**Content is not converted.** `.git/info/attributes` switches off `working-tree-encoding`, line
+ending, `ident` and filter attributes, which repository `.gitattributes` would otherwise apply.
+Files are the blobs, so the tree byte limit bounds what is written. The file stays in the
+sandbox so that git there agrees with the files; a job's commits are therefore not normalized.
 
 **What the sandbox gets.** The working tree and a shallow `.git` with no remote, no hooks, no
-`FETCH_HEAD` and a three-line config, owned by uid 10001. Its `HEAD` is read back and compared.
+`FETCH_HEAD`, the attributes file above and a three-line config, owned by uid 10001. Its `HEAD` is read back and compared.
 
 **Remote.** GitHub, or for development an `https` base under the reserved `.test` domain, so a
 development remote cannot receive a real credential.
@@ -54,7 +62,9 @@ development remote cannot receive a real credential.
 ## Interface
 
 `mill.repo_checkout.checkout(cfg, request)` needs `DockerCli`, `TreeRelay` and `CheckoutToken`
-and returns metadata (`sha`, file, byte, symlink and submodule counts) or a fixed error. Git
+and returns metadata (`sha`, file, byte, symlink and submodule counts) or a fixed error. The fetch
+container carries a random per-run label: if `docker create` outlives its deadline, the container
+is removed only if the label matches, and `CleanupFailed` is returned if it cannot be read. Git
 output is never returned. Call it after the sandbox is started and before any job code; on any
 error discard the sandbox.
 
@@ -64,7 +74,7 @@ error discard the sandbox.
   mutants are caught and it matches `gate` on all 128 inputs. The model covers only that gate.
   Validation, command construction, credential placement, the relay and per-step fault
   injection are tests, not proofs.
-- `scripts/testing/repo_checkout.py` (124 checks, rootful OrbStack, arm64, outside CI): hostile
+- `scripts/testing/repo_checkout.py` (139 checks, rootful OrbStack, arm64, outside CI): hostile
   fixture repositories over HTTPS, and an authenticated read-only fetch of `Weftsh/mill`. The
   token was searched for in argv, Docker events and inspect, the image, the fetch and sandbox
   filesystems, git objects, process environments, output and the worktree.
@@ -82,6 +92,7 @@ worker host.
 - The fetch container has unrestricted egress through its network; it runs only git.
 - A crashed worker can leave a fetch container; it stops at its deadline but is not removed, and
   blocks that job and attempt. No orphan sweep exists.
+- A `create` that completes only after that label check leaves an unstarted container behind.
 - The token is visible to the worker's own user and to whoever controls the Docker daemon.
 - A blocked relay write relies on the in-container timeout; a hung daemon can hang it.
 - git writes runs of zeros as holes, so the fetch tmpfs does not count them; the tree byte limit

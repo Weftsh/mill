@@ -215,7 +215,7 @@ priv fn with_network(network: str) -> CheckoutConfig {
     let base: CheckoutConfig = default_config(IMAGE)
     CheckoutConfig {
         image: base.image.clone(), network: network.clone(), remote: base.remote.clone(),
-        memory_mb: base.memory_mb, tmp_mb: base.tmp_mb, pids: base.pids,
+        memory_mb: base.memory_mb, cpus_milli: base.cpus_milli, tmp_mb: base.tmp_mb, pids: base.pids,
         timeout_secs: base.timeout_secs, max_files: base.max_files, max_bytes: base.max_bytes,
         require_rootless: true,
     }
@@ -230,7 +230,7 @@ test "configuration fails closed" {
     let base: CheckoutConfig = default_config(IMAGE)
     let unbounded: CheckoutConfig = CheckoutConfig {
         image: base.image.clone(), network: "bridge", remote: Remote.GitHub,
-        memory_mb: 256u64, tmp_mb: 512u64, pids: base.pids, timeout_secs: base.timeout_secs,
+        memory_mb: 256u64, cpus_milli: base.cpus_milli, tmp_mb: 512u64, pids: base.pids, timeout_secs: base.timeout_secs,
         max_files: base.max_files, max_bytes: base.max_bytes, require_rootless: true,
     }
     assert !config_ok(unbounded)
@@ -275,31 +275,64 @@ test "tree listing is checked before checkout" {
     assert !path_ok(std.text.join(deep, "/"))
 }
 
-priv fn link(path: str, target: str, resolved: str) -> str {
-    "${path}\0${target}\0${resolved}\0"
+priv fn contained(pairs: Vec<str>) -> bool {
+    let out: str = ""
+    for field in pairs.clone() { out.push("${field}\0") }
+    check_links(out, pairs.len() / 2u64)
 }
 
-test "symlinks must stay inside the repository" {
-    assert link_target_ok("a/b/l", "../../x")
-    assert link_target_ok("l", "dir/../x")
-    assert !link_target_ok("a/b/l", "../../../x")
-    assert !link_target_ok("l", "../x")
-    assert !link_target_ok("l", "dir/../../x")
-    assert !link_target_ok("l", "../repo/x")
-    assert !link_target_ok("l", "/etc/passwd")
-    assert !link_target_ok("l", "")
-    assert !link_target_ok("l", "a\nb")
-    assert check_links("", 0u64)
-    assert check_links(link("d/l", "../x", "${REPO_DIR}/x"), 1u64)
-    assert check_links(link("a", ".", REPO_DIR.clone()), 1u64)
-    // Lexically inside, resolved outside through another link.
-    assert !check_links("${link("a", ".", REPO_DIR.clone())}${link("b", "a/..", "/tmp/co")}", 2u64)
-    assert !check_links(link("l", "x", "${REPO_DIR}-evil/x"), 1u64)
-    assert !check_links(link("l", "l", ""), 1u64)
+test "symlinks that stay inside the repository are accepted" {
+    assert contained(Vec.new<str>())
+    assert contained(["a/b/l", "../../x"].to_vec())
+    assert contained(["l", "dir/../x"].to_vec())
+    assert contained(["a", "."].to_vec())
+    assert contained(["current", "versions/v2", "latest", "current/../v1"].to_vec())
+    assert contained(["p/q/a", "../..", "b", "p/q/a/x"].to_vec())
+    assert contained(["d/l", "../x/missing/deeper"].to_vec())
+}
+
+test "no step of a link chain may go above the repository" {
+    assert !contained(["a/b/l", "../../../x"].to_vec())
+    assert !contained(["l", "../x"].to_vec())
+    assert !contained(["l", "../repo/x"].to_vec())
+    assert !contained(["a", ".", "b", "a/.."].to_vec())
+    // Review of #60: each climbs out through `a` and would come back under the checkout path or
+    // through `/proc`. Both are lexically one level down at `a`.
+    assert !contained(["p/q/a", "../..", "b", "p/q/a/../../../tmp/co/repo/x"].to_vec())
+    assert !contained(["p/q/a", "../..", "b", "p/q/a/../../../proc/self/cwd/etc/passwd"].to_vec())
+    // The same through two hops, and listed after the link that uses it.
+    assert !contained(["b", "c/..", "c", "d/e/a", "d/e/a", "../.."].to_vec())
+}
+
+test "unreadable, looping or inconsistent links are refused" {
+    assert !contained(["l", "/etc/passwd"].to_vec())
+    assert !contained(["l", ""].to_vec())
+    assert !contained(["l", "a\nb"].to_vec())
+    assert !contained(["l", "a\u{FFFD}"].to_vec())
+    assert !contained(["l\u{FFFD}", "x"].to_vec())
+    assert !path_ok("a\u{FFFD}")
+    assert !contained(["l", "l"].to_vec())
+    assert !contained(["a", "b", "b", "a"].to_vec())
+    assert !contained(["a", "x", "a", "y"].to_vec())
+    assert !contained(["d", "x", "d/l", "y"].to_vec())
     // A link the tree has but the listing lacks, or the reverse.
     assert !check_links("", 1u64)
-    assert !check_links(link("l", "x", "${REPO_DIR}/x"), 0u64)
-    assert !check_links("l\0x\0", 1u64)
+    assert !check_links("l\0x\0", 0u64)
+    assert !check_links("l\0x", 1u64)
+}
+
+priv fn chain(length: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for i: u64 in 0u64..length {
+        out.push("l${i}")
+        out.push("l${i + 1u64}")
+    }
+    out
+}
+
+test "link hops are bounded like the kernel's" {
+    assert contained(chain(MAX_LINK_HOPS))
+    assert !contained(chain(MAX_LINK_HOPS + 1u64))
 }
 
 // ---------------------------------------------------------------------------
@@ -324,7 +357,9 @@ priv layer mill.docker_runtime.DockerCli.Script(move needle: str, move code: u64
         if line.contains(TOKEN) { std.sys.Stdio.eprintln("LEAK-argv") }
         let fetch: bool = line.contains("ls-remote")
         if inv.secrets.len() > 0u64 && !fetch { std.sys.Stdio.eprintln("LEAK-env") }
-        let tag: str = if inv.args[0u64] == "info" {
+        let tag: str = if inv.args[0u64] == "inspect" {
+            "inspect"
+        } else if inv.args[0u64] == "info" {
             "info"
         } else if inv.args[0u64] == "create" {
             "create"
@@ -338,7 +373,7 @@ priv layer mill.docker_runtime.DockerCli.Script(move needle: str, move code: u64
             "tree"
         } else if line.contains("checkout -q") {
             "materialize"
-        } else if line.contains("weft-links") {
+        } else if line.contains("-type l") {
             "links"
         } else if line.contains("ls -A /workspace") {
             "empty"
@@ -386,7 +421,7 @@ priv fn outcome(result: Result<CheckoutReport, CheckoutError>) -> str {
 /// Outcome and command trace of one scripted checkout. The caller provides the layers.
 priv fn traced(request: CheckoutRequest) -> (str, str)
     needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, mill.docker_runtime.DockerCli, TreeRelay,
-        mill.checkout_token.CheckoutToken } {
+        mill.checkout_token.CheckoutToken, std.sys.Random } {
     let got: str = outcome(checkout(default_config(IMAGE), request))
     let trace: str = match try std.sys.Stdio.CaptureControl.stderr_text() {
         Result.Ok { value } => value,
@@ -399,7 +434,7 @@ priv const FULL: str = "info\nempty\ntoken\ncreate\nstart\nfetch\ntree\nmaterial
 
 test "a checkout runs each step once and the credential stays in the fetch environment" {
     provide { std.sys.Stdio.Capture, mill.docker_runtime.DockerCli.Script("", 0u64),
-        TreeRelay.Scripted(moved_ok()), mill.checkout_token.CheckoutToken.Fixed(TOKEN.clone()) } {
+        TreeRelay.Scripted(moved_ok()), mill.checkout_token.CheckoutToken.Fixed(TOKEN.clone()), std.sys.Random.Zeros } {
         let (got, trace) = traced(req("pr", SHA, Option.Some { value: false }))
         assert got == "ok ${SHA} 1"
         assert trace == FULL
@@ -412,7 +447,7 @@ test "refused requests run nothing and ask for no token" {
         req("pr", "", Option.Some { value: false }), req("issue", "HEAD", Option.None),
     ] {
         provide { std.sys.Stdio.Capture, mill.docker_runtime.DockerCli.Script("", 0u64),
-            TreeRelay.Scripted(moved_ok()), mill.checkout_token.CheckoutToken.Fixed(TOKEN.clone()) } {
+            TreeRelay.Scripted(moved_ok()), mill.checkout_token.CheckoutToken.Fixed(TOKEN.clone()), std.sys.Random.Zeros } {
             let (got, trace) = traced(bad.clone())
             assert got == "CheckoutError.ForkRefused" || got == "CheckoutError.InvalidRequest"
             assert trace == ""
@@ -437,7 +472,7 @@ test "every failing step fails closed and removes only its own fetch container" 
     for i: u64 in 0u64..14u64 {
         let needle: str = STEPS[i]
         provide { std.sys.Stdio.Capture, mill.docker_runtime.DockerCli.Script(needle.clone(), CODES[i]),
-            TreeRelay.Scripted(moved_ok()), mill.checkout_token.CheckoutToken.Fixed(TOKEN.clone()) } {
+            TreeRelay.Scripted(moved_ok()), mill.checkout_token.CheckoutToken.Fixed(TOKEN.clone()), std.sys.Random.Zeros } {
             let (got, trace) = traced(req("issue", SHA, Option.None))
             assert got == "CheckoutError.${ERRORS[i]}"
             assert !trace.contains("LEAK") && !got.contains(TOKEN)
@@ -463,7 +498,7 @@ test "a failed, cut or oversized transfer is refused" {
     let errors: Vec<str> = ["TransferFailed", "TransferFailed", "Timeout", "LimitExceeded"].to_vec()
     for i: u64 in 0u64..4u64 {
         provide { std.sys.Stdio.Capture, mill.docker_runtime.DockerCli.Script("", 0u64),
-            TreeRelay.Scripted(results[i].clone()), mill.checkout_token.CheckoutToken.Fixed(TOKEN.clone()) } {
+            TreeRelay.Scripted(results[i].clone()), mill.checkout_token.CheckoutToken.Fixed(TOKEN.clone()), std.sys.Random.Zeros } {
             let (got, trace) = traced(req("issue", SHA, Option.None))
             assert got == "CheckoutError.${errors[i]}"
             assert !trace.contains("verify") && trace.ends_with("rm\n")
@@ -473,7 +508,7 @@ test "a failed, cut or oversized transfer is refused" {
 
 test "the fetched commit must be the requested one" {
     provide { std.sys.Stdio.Capture, mill.docker_runtime.DockerCli.Script("", 0u64),
-        TreeRelay.Scripted(moved_ok()), mill.checkout_token.CheckoutToken.Fixed(TOKEN.clone()) } {
+        TreeRelay.Scripted(moved_ok()), mill.checkout_token.CheckoutToken.Fixed(TOKEN.clone()), std.sys.Random.Zeros } {
         let (got, trace) = traced(req("issue", OTHER, Option.None))
         assert got == "CheckoutError.HeadMismatch"
         assert !trace.contains("tree")
@@ -482,7 +517,7 @@ test "the fetched commit must be the requested one" {
 
 test "without a credential nothing is created" {
     provide { std.sys.Stdio.Capture, mill.docker_runtime.DockerCli.Script("", 0u64),
-        TreeRelay.Scripted(moved_ok()), mill.checkout_token.CheckoutToken.Production } {
+        TreeRelay.Scripted(moved_ok()), mill.checkout_token.CheckoutToken.Production, std.sys.Random.Zeros } {
         assert outcome(checkout(default_config(IMAGE), req("issue", "", Option.None)))
             == "CheckoutError.NoCredential { reason: TokenError.ProductionUnavailable }"
         assert std.sys.Stdio.CaptureControl.stderr_text()? == "info\nempty\n"
@@ -521,10 +556,11 @@ test "fetch and transfer commands are hardened and carry no credential" {
     assert inv.args[inv.args.len() - 5u64] == "weft-checkout"
     assert !FETCH_SCRIPT.contains("github.com")
 
-    let create: str = " ${joined(create_invocation(cfg.clone(), "weft-fetch-j-a1"))} "
+    let create: str = " ${joined(create_invocation(cfg.clone(), "weft-fetch-j-a1", "run1"))} "
     for needed: str in [" --read-only ", " --cap-drop ALL ", " --user 10001:10001 ",
         " --security-opt no-new-privileges ", " --network bridge ", " --log-driver none ",
-        " --pull never ", "size=1536m"] {
+        " --pull never ", "size=1536m", " --cpus 2.000 ",
+        " --label sh.weft.mill.fetch-run=run1 "] {
         assert create.contains(needed)
     }
     for banned: str in [" -v ", "--volume", "--mount", "--privileged", "--env", "--publish", "docker.sock"] {
@@ -557,4 +593,51 @@ priv fn shell(script: str) -> std.sys.Command needs { std.sys.Process } {
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, script.clone())
     cmd
+}
+
+/// `docker create` hits the host deadline; `label` is what the name turns out to hold, `own`
+/// meaning this run's.
+priv layer mill.docker_runtime.DockerCli.SlowCreate(move label: str):
+    mill.docker_runtime.DockerCli needs { std.sys.Stdio } {
+    fn run(inv: mill.docker_runtime.Invocation) -> mill.docker_runtime.CliResult {
+        std.sys.Stdio.eprintln(inv.args[0u64].clone())
+        if inv.args[0u64] == "info" { return ok_reply(0u64, INFO.clone()) }
+        if inv.args[0u64] == "create" {
+            return mill.docker_runtime.CliResult { code: 137u64, out: "", timed_out: true, overflow: false }
+        }
+        if inv.args[0u64] == "inspect" {
+            if label == "missing" { return ok_reply(1u64, "No such object") }
+            return ok_reply(0u64, "${label}\n")
+        }
+        ok_reply(0u64, "")
+    }
+}
+
+/// The run label is then 32 zeros.
+priv const OWN: str = "00000000000000000000000000000000"
+
+priv layer std.sys.Random.Zeros: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let out: Vec<u8> = Vec.new<u8>()
+        for i: u64 in 0u64..n { out.push(0u8) }
+        out
+    }
+}
+
+test "a create that timed out leaves no container of this run behind" {
+    let labels: Vec<str> = [OWN.clone(), "someone-else", "missing"].to_vec()
+    let errors: Vec<str> = ["FetchContainer", "FetchContainer", "CleanupFailed"].to_vec()
+    let traces: Vec<str> = [
+        "info\nexec\ntoken\ncreate\ninspect\nrm\n", "info\nexec\ntoken\ncreate\ninspect\n",
+        "info\nexec\ntoken\ncreate\ninspect\n",
+    ].to_vec()
+    for i: u64 in 0u64..3u64 {
+        provide { std.sys.Stdio.Capture,
+            mill.docker_runtime.DockerCli.SlowCreate(labels[i].clone()),
+            TreeRelay.Scripted(moved_ok()), mill.checkout_token.CheckoutToken.Fixed(TOKEN.clone()), std.sys.Random.Zeros } {
+            let (got, trace) = traced(req("issue", SHA, Option.None))
+            assert got == "CheckoutError.${errors[i]}"
+            assert trace == traces[i]
+        }
+    }
 }

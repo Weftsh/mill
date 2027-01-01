@@ -57,9 +57,10 @@ USER 10001:10001
 """
 
 # Records argv (never values) and, around the one command that carries the credential and before
-# the fetch container is removed, searches that container for it.
+# the fetch container is removed, searches that container for it. While `<log>.hang` exists the
+# fetch `create` succeeds and then never returns, as when the daemon answers after the deadline.
 WRAPPER = r"""#!/usr/bin/env python3
-import json, os, subprocess, sys
+import json, os, subprocess, sys, time
 REAL, LOG = %r, %r
 argv = sys.argv[1:]
 record = {"argv": argv, "env": sorted(os.environ), "secret": "WEFT_SECRET_0" in os.environ}
@@ -80,6 +81,9 @@ if argv[:3] == ["exec", "--env", "WEFT_SECRET_0"]:
     write(holds(name, token))
     sys.exit(done.returncode)
 write({})
+if argv[:1] == ["create"] and "fetch" in argv and os.path.exists(LOG + ".hang"):
+    subprocess.run([REAL, *argv])
+    time.sleep(600)
 os.execv(REAL, [REAL, *argv])
 """
 
@@ -222,6 +226,9 @@ def main() -> None:
               "default branch is checked out at its tip", text[-4000:])
         check((out["symlinks"], out["submodules"], out["files"]) == ("1", "1", "9"), "tree is counted", str(out))
         check(not fetch_left(job), "the fetch container is removed")
+        created = [r["argv"] for r in records if r["argv"][:1] == ["create"] and f"weft-fetch-{job}-a1" in r["argv"]]
+        check(len(created) == 1 and created[0][created[0].index("--cpus") + 1] == "2.000",
+              "the fetch container has a CPU limit")
         check(inside(job, "cat", "/workspace/README").stdout == "basic\n", "files arrive byte for byte (no smudge filter)")
         check(inside(job, "/workspace/bin/run.sh").stdout == "ran\n", "executable bit survives")
         check(inside(job, "readlink", "/workspace/dir/up").stdout.strip() == "../README", "inner symlink survives")
@@ -252,6 +259,20 @@ def main() -> None:
               "a same-repository PR head that is a branch tip is checked out", text[-4000:])
         drop(job)
 
+        job, out, _, text = drive("contained link chain", sentinel, repo="acme/chainok")
+        check(out.get("outcome") == "ok" and inside(job, "cat", "/workspace/current/f", "/workspace/latest/f").stdout
+              == "two\none\n", "a link chain that stays inside is accepted and resolves in the workspace", text[-3000:])
+        drop(job)
+
+        job, out, _, text = drive("conversion attributes", sentinel, repo="acme/attributes", max_bytes="1000000")
+        check(out.get("outcome") == "ok", "a repository with conversion attributes is checked out", text[-3000:])
+        sizes = inside(job, "stat", "-c", "%s", "/workspace/wide.txt", "/workspace/crlf.txt", "/workspace/id.txt")
+        check(sizes.stdout.split() == ["900000", "4", "5"] and int(out["bytes"]) < 1_000_000,
+              "files are the blobs: no re-encoding, line ending or ident expansion", sizes.stdout)
+        check(inside(job, "git", "-C", "/workspace", "status", "--porcelain").stdout == "",
+              "git in the sandbox agrees with the files")
+        drop(job)
+
         def refused(label: str, expected: str, token: str = sentinel, **settings: str):
             job, out, records, text = drive(label, token, **settings)
             check(out.get("outcome") == expected, f"{label}: {expected}", text[-3000:])
@@ -272,7 +293,7 @@ def main() -> None:
         refused("wrong credential for a commit", "CheckoutError.RemoteRefused", token="ghs_wrong" + "0" * 30,
                 sha=refs["basic_main"], **basic)
         refused("missing branch", "CheckoutError.FetchFailed", repo="acme/basic", branch="nope")
-        for name in ["abslink", "escape", "chain", "loop", "reenter"]:
+        for name in ["abslink", "escape", "chain", "loop", "reenter", "climbtmp", "climbproc"]:
             refused(f"symlink {name}", "CheckoutError.UnsafeSymlink", repo=f"acme/{name}")
         for name in ["dotgit", "dotgitcase", "dotdot"]:
             refused(f"tree {name}", "CheckoutError.FetchFailed", repo=f"acme/{name}")
@@ -298,6 +319,13 @@ def main() -> None:
         records = refused("real host as dev remote", "CheckoutError.InvalidConfig",
                           base="https://github.com/", **basic)
         check(not any(r["secret"] for r in records), "the dev remote cannot point at a real host")
+
+        hang = Path(str(log) + ".hang")
+        hang.touch()
+        records = refused("create past its deadline", "CheckoutError.FetchContainer", **basic)
+        hang.unlink()
+        check([r["argv"][0] for r in records][-2:] == ["inspect", "rm"] and not any(r["secret"] for r in records),
+              "the container that create left behind is recognized by its run label and removed")
 
         # -- GitHub ----------------------------------------------------------------
         if not offline:

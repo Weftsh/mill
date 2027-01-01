@@ -21,6 +21,11 @@ pub const MAX_REF_BYTES: u64 = 200u64
 pub const MAX_LISTING_BYTES: u64 = 8388608u64
 /// Room in the transfer stream for the packfile and tar framing on top of the working tree.
 pub const TRANSFER_SLACK_BYTES: u64 = 67108864u64
+/// The kernel's own limit on links followed in one lookup.
+pub const MAX_LINK_HOPS: u64 = 40u64
+/// Bound on the work of checking all links of one repository.
+pub const MAX_LINK_STEPS: u64 = 1000000u64
+pub const FETCH_RUN_LABEL: str = "sh.weft.mill.fetch-run"
 
 // $1 remote URL, $2 full commit SHA or refs/heads/<branch>, $3 `commit` or `branch`, $4 the
 // credential scope. A commit must be the tip of a branch of this repository: GitHub also serves
@@ -33,13 +38,15 @@ priv const LOCAL_ENV: str = "export HOME=/tmp/home GIT_CONFIG_NOSYSTEM=1 GIT_CON
 // $1 commit SHA.
 pub const TREE_SCRIPT: str = "${LOCAL_ENV}exec git -C /tmp/co/repo ls-tree -r -l -z --full-tree \"$$1\""
 
-// $1 commit SHA. The repository config is replaced so that nothing but the object format of
-// `git init` reaches the sandbox.
-pub const MATERIALIZE_SCRIPT: str = "${LOCAL_ENV}umask 022; cd /tmp/co/repo || exit 70; git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c protocol.allow=never checkout -q --detach \"$$1\" || exit 75; rm -rf .git/hooks .git/logs .git/FETCH_HEAD; printf '[core]\\n\\trepositoryformatversion = 0\\n\\tfilemode = true\\n\\tbare = false\\n' > .git/config || exit 75"
+// $1 commit SHA. `info/attributes` outranks every `.gitattributes`, so no content conversion
+// (encoding, line endings, ident, filters) applies and files are the blobs, which keeps the tree
+// byte limit exact. It stays in the sandbox so that git there agrees with the files. The
+// repository config is replaced so that nothing but the object format of `git init` reaches the
+// sandbox.
+pub const MATERIALIZE_SCRIPT: str = "${LOCAL_ENV}umask 022; cd /tmp/co/repo || exit 70; mkdir -p .git/info && printf '* -text !eol -ident -filter !working-tree-encoding\\n' > .git/info/attributes || exit 75; git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c protocol.allow=never checkout -q --detach \"$$1\" || exit 75; rm -rf .git/hooks .git/logs .git/FETCH_HEAD; printf '[core]\\n\\trepositoryformatversion = 0\\n\\tfilemode = true\\n\\tbare = false\\n' > .git/config || exit 75"
 
-// Emits `path NUL target NUL resolved NUL` for every symlink; a loop has an empty third field
-// (`realpath -m` alone does not report one).
-pub const LINKS_SCRIPT: str = "cd /tmp/co/repo || exit 70; exec find . -path ./.git -prune -o -type l -exec sh -c 'for l do r=$$(realpath -m -- \"$$l\" 2>/dev/null); case \"$$(LC_ALL=C stat -L -- \"$$l\" 2>&1)\" in *\"Too many levels\"*) r=;; esac; printf \"%s\\0%s\\0%s\\0\" \"$${l#./}\" \"$$(readlink -- \"$$l\")\" \"$$r\"; done' weft-links {} +"
+// Emits `path NUL target NUL` for every symlink, exactly as stored.
+pub const LINKS_SCRIPT: str = "cd /tmp/co/repo || exit 70; exec find . -path ./.git -prune -o -type l -printf '%P\\0%l\\0'"
 
 pub const EMPTY_SCRIPT: str = "[ -d /workspace ] && [ -w /workspace ] && [ -z \"$$(ls -A /workspace)\" ]"
 
@@ -61,6 +68,7 @@ pub struct CheckoutConfig {
     pub network: str,
     pub remote: Remote,
     pub memory_mb: u64,
+    pub cpus_milli: u64,
     /// Size of the fetch container's only writable filesystem, which bounds clone and checkout.
     pub tmp_mb: u64,
     pub pids: u64,
@@ -73,7 +81,7 @@ pub struct CheckoutConfig {
 pub fn default_config(image: str) -> CheckoutConfig {
     CheckoutConfig {
         image: image.clone(), network: "bridge", remote: Remote.GitHub,
-        memory_mb: 2048u64, tmp_mb: 1536u64, pids: 128u64, timeout_secs: 300u64,
+        memory_mb: 2048u64, cpus_milli: 2000u64, tmp_mb: 1536u64, pids: 128u64, timeout_secs: 300u64,
         max_files: 20000u64, max_bytes: 536870912u64, require_rootless: true,
     }
 }
@@ -239,6 +247,7 @@ pub fn config_ok(cfg: CheckoutConfig) -> bool {
         && remote_base(cfg.remote.clone()) is .Some(_)
         && cfg.tmp_mb >= 16u64 && cfg.tmp_mb <= 65536u64
         && cfg.memory_mb >= 128u64 && cfg.memory_mb >= cfg.tmp_mb && cfg.memory_mb <= 131072u64
+        && cfg.cpus_milli >= 100u64 && cfg.cpus_milli <= 256000u64
         && cfg.pids >= 32u64 && cfg.pids <= 4096u64
         && cfg.timeout_secs >= 1u64 && cfg.timeout_secs <= 3600u64
         && cfg.max_files >= 1u64 && cfg.max_files <= 50000u64
@@ -261,11 +270,13 @@ priv fn docker(args: Vec<str>, limit_secs: u64, max_bytes: u64) -> mill.docker_r
 
 /// Hardened like the job sandbox, with no mounts and one size-bounded writable tmpfs. It lives
 /// at most as long as the fetch, listing and transfer deadlines together.
-pub fn create_invocation(cfg: CheckoutConfig, name: str) -> mill.docker_runtime.Invocation {
+pub fn create_invocation(cfg: CheckoutConfig, name: str,
+    run_id: str) -> mill.docker_runtime.Invocation {
     let memory: str = "${cfg.memory_mb}m"
     docker([
         "create", "--pull", "never", "--name", name.clone(), "--label",
-        mill.docker_runtime.SANDBOX_LABEL, "--hostname", "fetch", "--user",
+        mill.docker_runtime.SANDBOX_LABEL, "--label", "${FETCH_RUN_LABEL}=${run_id}", "--cpus",
+        mill.docker_runtime.cpus_text(cfg.cpus_milli), "--hostname", "fetch", "--user",
         mill.docker_runtime.SANDBOX_USER, "--read-only", "--cap-drop", "ALL", "--security-opt",
         "no-new-privileges", "--ipc", "private", "--init", "--restart", "no", "--log-driver",
         "none", "--memory", memory.clone(), "--memory-swap", memory, "--pids-limit",
@@ -326,6 +337,13 @@ pub fn unpack_invocation(cfg: CheckoutConfig, sandbox: str) -> mill.docker_runti
         cfg.max_bytes + TRANSFER_SLACK_BYTES)
 }
 
+/// Reads the run label of whatever container holds the fetch name.
+pub fn owner_invocation(name: str) -> mill.docker_runtime.Invocation {
+    docker([
+        "inspect", "--format", "{{index .Config.Labels \"${FETCH_RUN_LABEL}\"}}", name.clone(),
+    ].to_vec(), 60u64, mill.docker_runtime.MAX_OUTPUT_BYTES)
+}
+
 pub fn remove_invocation(name: str) -> mill.docker_runtime.Invocation {
     docker(["rm", "--force", "--volumes", name.clone()].to_vec(), 120u64,
         mill.docker_runtime.MAX_OUTPUT_BYTES)
@@ -343,10 +361,16 @@ priv fn plain_bytes(value: str) -> bool {
     true
 }
 
+// Command output is decoded lossily, so two different names could compare equal. Refuse any
+// name that may have been altered.
+priv fn exact_text(value: str) -> bool {
+    plain_bytes(value.clone()) && !value.contains("\u{FFFD}")
+}
+
 /// A repository path safe to create under the workspace: relative, no `.`, `..` or `.git`
-/// component, no control bytes.
+/// component, no control bytes, valid UTF-8.
 pub fn path_ok(path: str) -> bool {
-    if path.is_empty() || path.len() > MAX_PATH_BYTES || !plain_bytes(path.clone()) { return false }
+    if path.is_empty() || path.len() > MAX_PATH_BYTES || !exact_text(path.clone()) { return false }
     let parts: Vec<str> = std.text.split(path, "/")
     if parts.len() > MAX_DEPTH { return false }
     for part in parts {
@@ -358,20 +382,74 @@ pub fn path_ok(path: str) -> bool {
     true
 }
 
-/// Lexical symlink rule: relative, and never above the repository root at any point. `link` is
-/// the link's repository path.
-pub fn link_target_ok(link: str, target: str) -> bool {
-    if target.is_empty() || target.len() > MAX_PATH_BYTES || !plain_bytes(target.clone())
-        || target.starts_with("/") {
-        return false
+/// A link target that is relative and readable. Where it leads is checked by `links_contained`.
+pub fn target_ok(target: str) -> bool {
+    !target.is_empty() && target.len() <= MAX_PATH_BYTES && exact_text(target.clone())
+        && !target.starts_with("/")
+}
+
+@derive(Eq, Show)
+pub struct Link {
+    pub path: str,
+    pub target: str,
+}
+
+priv fn push_reversed(mut pending: Vec<str>, target: str) {
+    let parts: Vec<str> = std.text.split(target, "/")
+    let n: u64 = parts.len()
+    for i: u64 in 0u64..n { pending.push(parts[n - 1u64 - i].clone()) }
+}
+
+/// Resolves every link the way the kernel does, one component at a time, expanding each link met
+/// on the way in place. No step of any resolution may go above the repository root, so the result
+/// does not depend on where the tree is mounted. Loops and excessive work are refused.
+pub fn links_contained(links: Vec<Link>) -> bool {
+    let targets: std.Map<str, str> = std.Map.new()
+    for link in links {
+        if !path_ok(link.path.clone()) || !target_ok(link.target.clone())
+            || targets.contains(link.path.clone()) {
+            return false
+        }
+        targets.insert(link.path.clone(), link.target.clone())
     }
-    let depth: u64 = std.text.split(link, "/").len() - 1u64
-    for part in std.text.split(target, "/") {
-        if part == ".." {
-            if depth == 0u64 { return false }
-            depth -= 1u64
-        } else if !part.is_empty() && part != "." {
-            depth += 1u64
+    let steps: u64 = 0u64
+    for link in links {
+        // The directories the link is in. None of them may itself be a link.
+        let at: Vec<str> = std.text.split(link.path.clone(), "/")
+        at.truncate(at.len() - 1u64)
+        let prefix: Vec<str> = Vec.new<str>()
+        for part in at.clone() {
+            prefix.push(part.clone())
+            if targets.contains(std.text.join(prefix.clone(), "/")) { return false }
+        }
+        let pending: Vec<str> = Vec.new<str>()
+        push_reversed(mut pending, link.target.clone())
+        let hops: u64 = 1u64
+        while true {
+            if pending.len() == 0u64 { break }
+            let part: str = pending[pending.len() - 1u64].clone()
+            pending.truncate(pending.len() - 1u64)
+            steps += 1u64
+            if steps > MAX_LINK_STEPS { return false }
+            if part.is_empty() || part == "." { continue }
+            if part == ".." {
+                if at.len() == 0u64 { return false }
+                at.truncate(at.len() - 1u64)
+                continue
+            }
+            at.push(part.clone())
+            if at.len() > MAX_DEPTH { return false }
+            let here: str = std.text.join(at.clone(), "/")
+            if !targets.contains(here.clone()) { continue }
+            hops += 1u64
+            if hops > MAX_LINK_HOPS { return false }
+            let next: str = try {
+                targets.get(here)?
+            } catch {
+                std.NotFound { .. } => return false,
+            }
+            at.truncate(at.len() - 1u64)
+            push_reversed(mut pending, next)
         }
     }
     true
@@ -439,23 +517,17 @@ pub fn check_tree(listing: str, max_files: u64, max_bytes: u64) -> Result<TreeSu
     } }
 }
 
-/// Checks `LINKS_SCRIPT` output. Both the lexical target and the fully resolved path must stay in
-/// the repository, so a chain of links cannot leave it either. Every link in the tree must be
-/// accounted for.
+/// Checks `LINKS_SCRIPT` output. Every link in the tree must be accounted for and contained.
 pub fn check_links(out: str, expected: u64) -> bool {
     let fields: Vec<str> = std.text.split(out, "\0")
     let n: u64 = fields.len()
-    // A terminated triple list splits into 3k fields and one empty tail.
-    if n != expected * 3u64 + 1u64 || !fields[n - 1u64].is_empty() { return false }
+    // A terminated pair list splits into 2k fields and one empty tail.
+    if n != expected * 2u64 + 1u64 || !fields[n - 1u64].is_empty() { return false }
+    let links: Vec<Link> = Vec.new<Link>()
     for i: u64 in 0u64..expected {
-        let link: str = fields[i * 3u64].clone()
-        let resolved: str = fields[i * 3u64 + 2u64].clone()
-        if !path_ok(link.clone()) || !link_target_ok(link, fields[i * 3u64 + 1u64].clone()) {
-            return false
-        }
-        if resolved != REPO_DIR && !resolved.starts_with("${REPO_DIR}/") { return false }
+        links.push(Link { path: fields[i * 2u64].clone(), target: fields[i * 2u64 + 1u64].clone() })
     }
-    true
+    links_contained(links)
 }
 
 @derive(Eq, Show)
@@ -688,11 +760,52 @@ priv fn in_container(cfg: CheckoutConfig, req: CheckoutRequest, verdict: Verdict
     } }
 }
 
+priv fn run_id() -> Option<str> needs { std.sys.Random } {
+    let bytes: Vec<u8> = try {
+        std.sys.Random.bytes(16u64)?
+    } catch {
+        std.os.Errno { .. } => return Option.None,
+    }
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    for b in bytes {
+        let high: u64 = (b >> 4u8).to_u64()
+        let low: u64 = (b & 15u8).to_u64()
+        out.push(digits[high..high + 1u64].clone())
+        out.push(digits[low..low + 1u64].clone())
+    }
+    Option.Some { value: out }
+}
+
+priv fn remove(name: str) -> bool needs { mill.docker_runtime.DockerCli } {
+    let inv: mill.docker_runtime.Invocation = remove_invocation(name)
+    mill.docker_runtime.removed(inv.clone(), run(inv))
+}
+
+/// A failed create removes nothing, so a live run holding the name is never disturbed. A create
+/// that hit the host deadline may still have succeeded: the container is removed if it carries
+/// this run's label, and if it cannot be read yet the result is `CleanupFailed`.
+priv fn create(cfg: CheckoutConfig, name: str,
+    id: str) -> Option<CheckoutError> needs { mill.docker_runtime.DockerCli } {
+    let made: mill.docker_runtime.CliResult = run(create_invocation(cfg, name.clone(), id.clone()))
+    if !failed(made.clone()) { return Option.None }
+    if made.timed_out {
+        let owner: mill.docker_runtime.CliResult = run(owner_invocation(name.clone()))
+        if failed(owner.clone()) { return Option.Some { value: CheckoutError.CleanupFailed } }
+        if last_line(owner.out.clone()) == id && !remove(name) {
+            return Option.Some { value: CheckoutError.CleanupFailed }
+        }
+    }
+    Option.Some { value: CheckoutError.FetchContainer }
+}
+
 /// Fills the empty `/workspace` of the started sandbox of `(job_id, attempt)`. Call it after the
 /// sandbox is started and before any job code runs. On any error the workspace may be partly
-/// filled and the caller must discard the sandbox. The fetch container is always removed.
+/// filled and the caller must discard the sandbox. The fetch container this run created is removed,
+/// or the error is `CleanupFailed`, except that a step failure keeps its own error.
 pub fn checkout(cfg: CheckoutConfig, req: CheckoutRequest) -> Result<CheckoutReport, CheckoutError>
-    needs { mill.docker_runtime.DockerCli, TreeRelay, mill.checkout_token.CheckoutToken } {
+    needs { mill.docker_runtime.DockerCli, TreeRelay, mill.checkout_token.CheckoutToken,
+        std.sys.Random } {
     if !config_ok(cfg.clone()) { return Result.Err { error: CheckoutError.InvalidConfig } }
     let verdict: Verdict = gate(gate_input(req.clone()))
     if verdict == Verdict.Invalid { return Result.Err { error: CheckoutError.InvalidRequest } }
@@ -718,14 +831,16 @@ pub fn checkout(cfg: CheckoutConfig, req: CheckoutRequest) -> Result<CheckoutRep
         Result.Ok { value } => value,
         Result.Err { error } => return Result.Err { error: CheckoutError.NoCredential { reason: error } },
     }
-    // A taken name fails here and removes nothing, so a live run is never disturbed.
-    if failed(run(create_invocation(cfg.clone(), name.clone()))) {
+    let .Some { value: id } = run_id() else {
         return Result.Err { error: CheckoutError.FetchContainer }
+    }
+    match create(cfg.clone(), name.clone(), id) {
+        Option.Some { value } => return Result.Err { error: value },
+        Option.None => (),
     }
     let done: Result<CheckoutReport, CheckoutError> =
         in_container(cfg, req, verdict, name.clone(), sandbox, token)
-    let remove: mill.docker_runtime.Invocation = remove_invocation(name)
-    let gone: bool = mill.docker_runtime.removed(remove.clone(), run(remove))
+    let gone: bool = remove(name)
     match done {
         Result.Ok { value } => if gone {
             Result.Ok { value: value }

@@ -98,6 +98,28 @@ def build() -> dict:
     simple("reenter", [("120000", "l", b"../repo/x")])
     simple("newline", [("100644", "a\nb", b"x\n")])
 
+    # Review of PR #60: each climbs out through `p/q/a` (lexically one level down) and would come
+    # back under the checkout directory, or through /proc, to a different place in the sandbox.
+    for name, target in [("climbtmp", b"p/q/a/../../../tmp/co/repo/x"),
+                         ("climbproc", b"p/q/a/../../../proc/self/cwd/etc/passwd")]:
+        repo = make(name)
+        q = tree(repo, [("120000", "a", blob(repo, b"../.."))])
+        p = tree(repo, [("40000", "q", q)])
+        root = tree(repo, [("40000", "p", p), ("120000", "b", blob(repo, target)),
+                           ("100644", "x", blob(repo, b"x\n"))])
+        commit(repo, root, name, "refs/heads/main")
+    repo = make("chainok")
+    v1 = tree(repo, [("100644", "f", blob(repo, b"one\n"))])
+    v2 = tree(repo, [("100644", "f", blob(repo, b"two\n"))])
+    versions = tree(repo, [("40000", "v1", v1), ("40000", "v2", v2)])
+    root = tree(repo, [("40000", "versions", versions), ("120000", "current", blob(repo, b"versions/v2")),
+                       ("120000", "latest", blob(repo, b"current/../v1"))])
+    commit(repo, root, "chainok", "refs/heads/main")
+
+    attributes = b"wide.txt working-tree-encoding=UTF-32\ncrlf.txt text eol=crlf\nid.txt ident\n"
+    simple("attributes", [("100644", ".gitattributes", attributes), ("100644", "wide.txt", b"w\n" * 450_000),
+                          ("100644", "crlf.txt", b"a\nb\n"), ("100644", "id.txt", b"$Id$\n")])
+
     for name, entry in [("dotgit", ".git"), ("dotgitcase", ".GiT")]:
         repo = make(name)
         inner = tree(repo, [("100644", "config", blob(repo, b"[core]\n\tfsmonitor = /bin/false\n"))])

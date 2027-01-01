@@ -46,7 +46,7 @@ pub fn config(s: Settings) -> mill.repo_checkout.CheckoutConfig {
         } else {
             mill.repo_checkout.Remote.Dev { base: s.base.clone() }
         },
-        memory_mb: 1024u64, tmp_mb: number(s.tmp_mb.clone(), 512u64), pids: base.pids,
+        memory_mb: 1024u64, cpus_milli: base.cpus_milli, tmp_mb: number(s.tmp_mb.clone(), 512u64), pids: base.pids,
         timeout_secs: number(s.timeout_secs.clone(), 120u64),
         max_files: number(s.max_files.clone(), base.max_files),
         max_bytes: number(s.max_bytes.clone(), base.max_bytes),
@@ -76,7 +76,7 @@ fn say(line: str) -> () needs { std.sys.Stdio } {
 
 fn drive(s: Settings) -> u8
     needs { std.sys.Stdio, mill.docker_runtime.DockerCli, mill.repo_checkout.TreeRelay,
-        mill.checkout_token.CheckoutToken } {
+        mill.checkout_token.CheckoutToken, std.sys.Random } {
     let sandbox: str = mill.docker_runtime.sandbox_name(s.job.clone(), 1u64) ?? ""
     let cfg: mill.docker_runtime.DockerConfig =
         mill.docker_runtime.default_config(s.sandbox_image.clone())
