@@ -36,6 +36,8 @@ Required properties:
 
 Implemented in part by `ADR-0030` (`src/docker_runtime.blood`, `src/opencode_adapter.blood`): Docker containers with broker-only egress and `opencode serve` 2.7.0 on sandbox loopback. There the server password is generated per server start, stricter than per worker. The shim runs leased jobs in it for local development (`ADR-0031`); not proven on a rootless host.
 
+Repository checkout is implemented in part by `ADR-0033` (`src/repo_checkout.blood`): git runs in a separate fetch container and the files are streamed into the sandbox, with a development-only token source. Not yet wired.
+
 ## Credential broker
 
 The broker is worker-side first-party Blood code:

@@ -1,0 +1,643 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.repo_checkout
+
+// Offline tests for the repository checkout (ADR-0033, INV-SEC-1, INV-SEC-3, ADR-0011): a model
+// of the fetch gate with mutants, validation of hostile input, command construction and
+// credential placement, and fault injection. Live behavior is checked by
+// scripts/testing/repo_checkout.py.
+
+priv const IMAGE: str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const SHA: str = "0123456789abcdef0123456789abcdef01234567"
+priv const OTHER: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const TOKEN: str = "sentinel_0123456789abcdefABCDEF"
+priv const BLOB: str = "cccccccccccccccccccccccccccccccccccccccc"
+
+// ---------------------------------------------------------------------------
+// Gate model
+
+priv fn input_of(bits: u8) -> GateInput {
+    GateInput {
+        identity_ok: bits & 1u8 != 0u8, kind_known: bits & 2u8 != 0u8, is_pr: bits & 4u8 != 0u8,
+        sha_present: bits & 8u8 != 0u8, sha_valid: bits & 16u8 != 0u8,
+        fork_known: bits & 32u8 != 0u8, fork: bits & 64u8 != 0u8,
+    }
+}
+
+/// Independent restatement of the gate. `bug` 1: ignore identity; 2: ignore kind; 3: accept a
+/// malformed SHA; 4: fetch a known fork; 5: a PR without SHA falls back to the branch; 6: an
+/// unclassified PR is treated as same-repo.
+priv fn m_gate(bug: u8, i: GateInput) -> Verdict {
+    if (!i.identity_ok && bug != 1u8) || (!i.kind_known && bug != 2u8) { return Verdict.Invalid }
+    if i.sha_present && !i.sha_valid && bug != 3u8 { return Verdict.Invalid }
+    if i.fork_known && i.fork && bug != 4u8 { return Verdict.Forked }
+    if i.is_pr && !i.sha_present && bug != 5u8 { return Verdict.Invalid }
+    if i.is_pr && !i.fork_known && bug != 6u8 { return Verdict.Forked }
+    if i.sha_present { Verdict.Commit } else { Verdict.Branch }
+}
+
+@derive(Copy)
+struct GateModel {
+    pub bug: u8,
+}
+
+@derive(Copy, Eq, Hash)
+struct GateState {
+    pub bits: u8,
+}
+
+@derive(Copy, Eq, Hash)
+enum GateAct {
+    Flip { fact: u8 },
+}
+
+impl verify.Named<GateAct> for GateModel {
+    fn action_name(_m: Self, a: GateAct) -> str {
+        match a { GateAct.Flip { .. } => "flip fact" }
+    }
+}
+
+impl verify.Model<GateState, GateAct> for GateModel {
+    fn init(_m: Self, mut out: Vec<GateState>) {
+        for bits: u8 in 0u8..128u8 { out.push(GateState { bits: bits }) }
+    }
+
+    fn actions(_m: Self, _s: GateState, mut out: Vec<GateAct>) {
+        for fact: u8 in 0u8..7u8 { out.push(GateAct.Flip { fact: fact }) }
+    }
+
+    fn step(_m: Self, s: GateState, a: GateAct) -> Option<GateState> {
+        match a {
+            GateAct.Flip { fact } => Option.Some { value: GateState { bits: s.bits ^ (1u8 << fact) } },
+        }
+    }
+
+    fn check(m: Self, s: GateState, mut broken: Vec<verify.FailureId>) {
+        let i: GateInput = input_of(s.bits)
+        let v: Verdict = m_gate(m.bug, i)
+        if v != Verdict.Commit && v != Verdict.Branch { return }
+        if !i.identity_ok { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("bad-identity-fetched"))) }
+        if !i.kind_known { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("unknown-kind-fetched"))) }
+        if v == Verdict.Commit && !i.sha_valid { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("bad-sha-fetched"))) }
+        if i.fork_known && i.fork { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("fork-fetched"))) }
+        if i.is_pr && v != Verdict.Commit { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("pr-without-head"))) }
+        if i.is_pr && !i.fork_known { broken.push(verify.FailureId.invariant("INV-SEC-3", verify.FailureKind.Custom("unclassified-pr-fetched"))) }
+    }
+}
+
+test "INV-SEC-3: exhaustive checkout gate model is proved" {
+    let found = verify.spec<GateModel, GateState, GateAct>(GateModel { bug: 0u8 })
+        .try_explore(.{ name: "checkout_gate" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+}
+
+priv fn gate_break(bug: u8, kind: str) -> verify.BreakVerdict {
+    let proof = verify.spec<GateModel, GateState, GateAct>(GateModel { bug: bug })
+        .try_explore(.{ name: "checkout_gate_mutant" }).verdict
+    verify.breaks(kind.clone(), proof, op: .Some("INV-SEC-3"), kind: .Some(verify.FailureKind.Custom(kind.clone())))
+}
+
+test "INV-SEC-3 mutations: every checkout gate mutant is caught" {
+    verify.assert_all_break([
+        gate_break(1u8, "bad-identity-fetched"),
+        gate_break(2u8, "unknown-kind-fetched"),
+        gate_break(3u8, "bad-sha-fetched"),
+        gate_break(4u8, "fork-fetched"),
+        gate_break(5u8, "pr-without-head"),
+        gate_break(6u8, "unclassified-pr-fetched"),
+    ])
+}
+
+test "INV-SEC-3: gate matches the model on every input" {
+    for bits: u8 in 0u8..128u8 {
+        assert gate(input_of(bits)) == m_gate(0u8, input_of(bits))
+    }
+}
+
+priv fn gate_reach_body(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    for _i: u64 in 0u64..64u64 {
+        let bits: u8 = t.pick(128u64).to_u8()
+        let got: Verdict = gate(input_of(bits))
+        if got != m_gate(0u8, input_of(bits)) {
+            return verify.Check.fail("checkout_gate_reach", verify.FailureKind.Custom("gate-drift"), "implementation/model disagree")
+        }
+        match got {
+            Verdict.Invalid => rt.sometimes("invalid", true),
+            Verdict.Forked => rt.sometimes("forked", true),
+            Verdict.Commit => rt.sometimes("commit", true),
+            Verdict.Branch => rt.sometimes("branch", true),
+        }
+    }
+    verify.Check.Pass
+}
+
+test "INV-SEC-3 anti-vacuity: the implementation walk reaches every gate verdict" {
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    for name: str in ["invalid", "forked", "commit", "branch"] { reach.expect(.Sometimes, name) }
+    let proof = verify.simulate_with(
+        "checkout_gate_reach",
+        verify.CampaignOptions { seed: 47u64, trials: 256u64, shrink_replays: 64u64 },
+        mut reach,
+        gate_reach_body,
+    )
+    proof.assert_ok()
+    reach.assert_all()
+}
+
+// ---------------------------------------------------------------------------
+// Validation
+
+priv fn req(kind: str, sha: str, fork: Option<bool>) -> CheckoutRequest {
+    CheckoutRequest {
+        job_id: "job-1", attempt: 1u64, repo: "Weftsh/mill", default_branch: "main",
+        kind: kind.clone(),
+        head_sha: if sha.is_empty() { Option.None } else { Option.Some { value: sha.clone() } },
+        from_fork: fork,
+    }
+}
+
+priv fn named(repo: str, branch: str) -> CheckoutRequest {
+    CheckoutRequest {
+        job_id: "job-1", attempt: 1u64, repo: repo.clone(), default_branch: branch.clone(),
+        kind: "issue", head_sha: Option.None, from_fork: Option.None,
+    }
+}
+
+test "request facts are derived from the job and fail closed" {
+    let same: Option<bool> = Option.Some { value: false }
+    let forked: Option<bool> = Option.Some { value: true }
+    assert gate(gate_input(req("pr", SHA, same))) == Verdict.Commit
+    assert gate(gate_input(req("pr", SHA, forked))) == Verdict.Forked
+    assert gate(gate_input(req("pr", SHA, Option.None))) == Verdict.Forked
+    assert gate(gate_input(req("pr", "", same))) == Verdict.Invalid
+    assert gate(gate_input(req("issue", "", Option.None))) == Verdict.Branch
+    assert gate(gate_input(req("issue", SHA, Option.None))) == Verdict.Commit
+    assert gate(gate_input(req("schedule", "", forked))) == Verdict.Forked
+    assert gate(gate_input(req("other", "", same))) == Verdict.Invalid
+    for bad: str in ["main", "HEAD", "0123", "0123456789ABCDEF0123456789abcdef01234567",
+        "0123456789abcdef0123456789abcdef0123456", "-123456789abcdef0123456789abcdef01234567",
+        "0123456789abcdef0123456789abcdef0123456g", "0123456789abcdef0123456789abcdef012345678"] {
+        assert gate(gate_input(req("issue", bad.clone(), same))) == Verdict.Invalid
+    }
+}
+
+test "repository and branch names cannot inject options, urls or refspecs" {
+    for repo: str in ["", "mill", "a/b/c", "../x", "a/..", "a b/c", "a/b c", "a/b;id", "a/b?x=1",
+        "a/b#f", "user@host/repo", "a/b\n", "a/b.git", "-a/b", "https://evil.example/a/b"] {
+        assert gate(gate_input(named(repo.clone(), "main"))) == Verdict.Invalid
+    }
+    for branch: str in ["", "-x", "--upload-pack=id", "a..b", "a b", "a:b", "+main", "main^",
+        "main~1", "a@{1}", "/main", "main/", "a//b", ".main", "main.", "a/.b", "main.lock",
+        "a\\b", "a*", "a?", "a[", "a\n", "$$(id)", "a;id"] {
+        assert !branch_ok(branch.clone())
+        assert gate(gate_input(named("Weftsh/mill", branch.clone()))) == Verdict.Invalid
+    }
+    for branch: str in ["main", "release/1.2", "feat/repo-checkout", "a_b.c"] {
+        assert branch_ok(branch.clone())
+    }
+}
+
+test "only GitHub, or a .test host for development, can be a remote" {
+    assert remote_base(Remote.GitHub) == Option.Some { value: "https://github.com/" }
+    assert remote_base(Remote.Dev { base: "https://git.fixture.test/" }) is .Some(_)
+    assert remote_base(Remote.Dev { base: "https://git.fixture.test:8443/" }) is .Some(_)
+    for bad: str in [
+        "http://git.fixture.test/", "file:///tmp/repo/", "ssh://git.fixture.test/", "ext::sh -c id",
+        "https://github.com/", "https://evil.example/", "https://git.fixture.test.evil.example/",
+        "https://user@git.fixture.test/", "https://git.fixture.test@evil.example/",
+        "https://evil.example/x.test/", "https://evil.example?.test/", "https://evil.example#.test/",
+        "https://git.fixture.test", "https://git.fixture.test:x/", "https://.test:1:2/", "",
+    ] {
+        assert remote_base(Remote.Dev { base: bad.clone() }) is .None
+    }
+}
+
+priv fn with_network(network: str) -> CheckoutConfig {
+    let base: CheckoutConfig = default_config(IMAGE)
+    CheckoutConfig {
+        image: base.image.clone(), network: network.clone(), remote: base.remote.clone(),
+        memory_mb: base.memory_mb, cpus_milli: base.cpus_milli, tmp_mb: base.tmp_mb, pids: base.pids,
+        timeout_secs: base.timeout_secs, max_files: base.max_files, max_bytes: base.max_bytes,
+        require_rootless: true,
+    }
+}
+
+test "configuration fails closed" {
+    assert config_ok(default_config(IMAGE))
+    assert !config_ok(default_config("debian:latest"))
+    for bad: str in ["host", "none", "container:x", "--privileged", "a b", ""] {
+        assert !config_ok(with_network(bad.clone()))
+    }
+    let base: CheckoutConfig = default_config(IMAGE)
+    let unbounded: CheckoutConfig = CheckoutConfig {
+        image: base.image.clone(), network: "bridge", remote: Remote.GitHub,
+        memory_mb: 256u64, cpus_milli: base.cpus_milli, tmp_mb: 512u64, pids: base.pids, timeout_secs: base.timeout_secs,
+        max_files: base.max_files, max_bytes: base.max_bytes, require_rootless: true,
+    }
+    assert !config_ok(unbounded)
+}
+
+// ---------------------------------------------------------------------------
+// Tree and symlinks
+
+priv fn entry(mode: str, size: str, path: str) -> str {
+    let kind: str = if mode == "160000" { "commit" } else { "blob" }
+    "${mode} ${kind} ${BLOB} ${size}\t${path}\0"
+}
+
+priv fn tree_error(listing: str, why: CheckoutError) -> bool {
+    match check_tree(listing, 3u64, 100u64) {
+        Result.Ok { value } => false,
+        Result.Err { error } => error == why,
+    }
+}
+
+test "tree listing is checked before checkout" {
+    let good: str = "${entry("100644", "40", "a b.txt")}${entry("120000", "3", "dir/l")}${entry("160000", "-", "sub")}"
+    match check_tree(good, 3u64, 100u64) {
+        Result.Ok { value } => assert value == TreeSummary { files: 3u64, bytes: 43u64, symlinks: 1u64, submodules: 1u64 },
+        Result.Err { error } => assert false,
+    }
+    for path: str in ["../x", "a/../../x", "/etc/passwd", ".git/config", "a/.GIT/hooks/x", ".Git",
+        "a//b", "./a", "a/", "a\nb", "a\tb", ""] {
+        assert tree_error(entry("100644", "1", path.clone()), CheckoutError.UnsafeTree)
+    }
+    assert tree_error(entry("100666", "1", "a"), CheckoutError.UnsafeTree)
+    assert tree_error(entry("040000", "1", "a"), CheckoutError.UnsafeTree)
+    assert tree_error(entry("100644", "x", "a"), CheckoutError.UnsafeTree)
+    assert tree_error("garbage\0", CheckoutError.UnsafeTree)
+    assert tree_error("100644 blob ${BLOB} 1\ta", CheckoutError.UnsafeTree)
+    assert tree_error(entry("100644", "101", "a"), CheckoutError.LimitExceeded)
+    assert tree_error("${entry("100644", "60", "a")}${entry("100644", "41", "b")}", CheckoutError.LimitExceeded)
+    let four: str = "${entry("100644", "1", "a")}${entry("100644", "1", "b")}${entry("100644", "1", "c")}${entry("100644", "1", "d")}"
+    assert tree_error(four, CheckoutError.LimitExceeded)
+    let deep: Vec<str> = Vec.new<str>()
+    for i: u64 in 0u64..65u64 { deep.push("d") }
+    assert !path_ok(std.text.join(deep, "/"))
+}
+
+priv fn contained(pairs: Vec<str>) -> bool {
+    let out: str = ""
+    for field in pairs.clone() { out.push("${field}\0") }
+    check_links(out, pairs.len() / 2u64)
+}
+
+test "symlinks that stay inside the repository are accepted" {
+    assert contained(Vec.new<str>())
+    assert contained(["a/b/l", "../../x"].to_vec())
+    assert contained(["l", "dir/../x"].to_vec())
+    assert contained(["a", "."].to_vec())
+    assert contained(["current", "versions/v2", "latest", "current/../v1"].to_vec())
+    assert contained(["p/q/a", "../..", "b", "p/q/a/x"].to_vec())
+    assert contained(["d/l", "../x/missing/deeper"].to_vec())
+}
+
+test "no step of a link chain may go above the repository" {
+    assert !contained(["a/b/l", "../../../x"].to_vec())
+    assert !contained(["l", "../x"].to_vec())
+    assert !contained(["l", "../repo/x"].to_vec())
+    assert !contained(["a", ".", "b", "a/.."].to_vec())
+    // Review of #60: each climbs out through `a` and would come back under the checkout path or
+    // through `/proc`. Both are lexically one level down at `a`.
+    assert !contained(["p/q/a", "../..", "b", "p/q/a/../../../tmp/co/repo/x"].to_vec())
+    assert !contained(["p/q/a", "../..", "b", "p/q/a/../../../proc/self/cwd/etc/passwd"].to_vec())
+    // The same through two hops, and listed after the link that uses it.
+    assert !contained(["b", "c/..", "c", "d/e/a", "d/e/a", "../.."].to_vec())
+}
+
+test "unreadable, looping or inconsistent links are refused" {
+    assert !contained(["l", "/etc/passwd"].to_vec())
+    assert !contained(["l", ""].to_vec())
+    assert !contained(["l", "a\nb"].to_vec())
+    assert !contained(["l", "a\u{FFFD}"].to_vec())
+    assert !contained(["l\u{FFFD}", "x"].to_vec())
+    assert !path_ok("a\u{FFFD}")
+    assert !contained(["l", "l"].to_vec())
+    assert !contained(["a", "b", "b", "a"].to_vec())
+    assert !contained(["a", "x", "a", "y"].to_vec())
+    assert !contained(["d", "x", "d/l", "y"].to_vec())
+    // A link the tree has but the listing lacks, or the reverse.
+    assert !check_links("", 1u64)
+    assert !check_links("l\0x\0", 0u64)
+    assert !check_links("l\0x", 1u64)
+}
+
+priv fn chain(length: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for i: u64 in 0u64..length {
+        out.push("l${i}")
+        out.push("l${i + 1u64}")
+    }
+    out
+}
+
+test "link hops are bounded like the kernel's" {
+    assert contained(chain(MAX_LINK_HOPS))
+    assert !contained(chain(MAX_LINK_HOPS + 1u64))
+}
+
+// ---------------------------------------------------------------------------
+// Commands, credential placement and fault injection
+
+priv fn joined(inv: mill.docker_runtime.Invocation) -> str {
+    std.text.join(inv.args.clone(), " ")
+}
+
+priv fn ok_reply(code: u64, out: str) -> mill.docker_runtime.CliResult {
+    mill.docker_runtime.CliResult { code: code, out: out.clone(), timed_out: false, overflow: false }
+}
+
+priv const INFO: str = "{\"ServerVersion\":\"29.8.2\",\"CgroupVersion\":\"2\",\"CgroupDriver\":\"systemd\",\"MemoryLimit\":true,\"SwapLimit\":true,\"CpuCfsPeriod\":true,\"CpuCfsQuota\":true,\"PidsLimit\":true,\"SecurityOptions\":[\"name=seccomp,profile=builtin\",\"name=rootless\"]}"
+
+/// Fails every command containing `needle`; logs one tag per command to the captured stderr and
+/// flags any place a credential must not be.
+priv layer mill.docker_runtime.DockerCli.Script(move needle: str, move code: u64):
+    mill.docker_runtime.DockerCli needs { std.sys.Stdio } {
+    fn run(inv: mill.docker_runtime.Invocation) -> mill.docker_runtime.CliResult {
+        let line: str = joined(inv.clone())
+        if line.contains(TOKEN) { std.sys.Stdio.eprintln("LEAK-argv") }
+        let fetch: bool = line.contains("ls-remote")
+        if inv.secrets.len() > 0u64 && !fetch { std.sys.Stdio.eprintln("LEAK-env") }
+        let tag: str = if inv.args[0u64] == "inspect" {
+            "inspect"
+        } else if inv.args[0u64] == "info" {
+            "info"
+        } else if inv.args[0u64] == "create" {
+            "create"
+        } else if inv.args[0u64] == "start" {
+            "start"
+        } else if inv.args[0u64] == "rm" {
+            "rm"
+        } else if fetch {
+            "fetch"
+        } else if line.contains("ls-tree") {
+            "tree"
+        } else if line.contains("checkout -q") {
+            "materialize"
+        } else if line.contains("-type l") {
+            "links"
+        } else if line.contains("ls -A /workspace") {
+            "empty"
+        } else {
+            "verify"
+        }
+        std.sys.Stdio.eprintln(tag.clone())
+        if tag == needle { return ok_reply(code, "boom ${TOKEN}") }
+        if tag == "info" { return ok_reply(0u64, INFO.clone()) }
+        if tag == "fetch" { return ok_reply(0u64, "warning: x\n${SHA}\n") }
+        if tag == "tree" { return ok_reply(0u64, entry("100644", "1", "a")) }
+        if tag == "verify" { return ok_reply(0u64, "${SHA}\n") }
+        ok_reply(0u64, "")
+    }
+}
+
+priv layer TreeRelay.Scripted(move result: RelayResult): TreeRelay needs { std.sys.Stdio } {
+    fn relay(source: mill.docker_runtime.Invocation,
+        sink: mill.docker_runtime.Invocation) -> RelayResult {
+        if source.secrets.len() > 0u64 || sink.secrets.len() > 0u64 { std.sys.Stdio.eprintln("LEAK-env") }
+        std.sys.Stdio.eprintln("relay")
+        result
+    }
+}
+
+priv layer mill.checkout_token.CheckoutToken.Fixed(move value: str): mill.checkout_token.CheckoutToken
+    needs { std.sys.Stdio } {
+    fn token(req: mill.checkout_token.TokenRequest) -> Result<mill.checkout_token.RepoToken, mill.checkout_token.TokenError> {
+        std.sys.Stdio.eprintln("token")
+        mill.checkout_token.parse_token(value)
+    }
+}
+
+priv fn moved_ok() -> RelayResult {
+    RelayResult { source_code: 0u64, sink_code: 0u64, bytes: 1u64, timed_out: false, overflow: false }
+}
+
+priv fn outcome(result: Result<CheckoutReport, CheckoutError>) -> str {
+    match result {
+        Result.Ok { value } => "ok ${value.sha} ${value.files}",
+        Result.Err { error } => "${error}",
+    }
+}
+
+/// Outcome and command trace of one scripted checkout. The caller provides the layers.
+priv fn traced(request: CheckoutRequest) -> (str, str)
+    needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, mill.docker_runtime.DockerCli, TreeRelay,
+        mill.checkout_token.CheckoutToken, std.sys.Random } {
+    let got: str = outcome(checkout(default_config(IMAGE), request))
+    let trace: str = match try std.sys.Stdio.CaptureControl.stderr_text() {
+        Result.Ok { value } => value,
+        Result.Err { error } => "unreadable",
+    }
+    (got, trace)
+}
+
+priv const FULL: str = "info\nempty\ntoken\ncreate\nstart\nfetch\ntree\nmaterialize\nlinks\nrelay\nverify\nrm\n"
+
+test "a checkout runs each step once and the credential stays in the fetch environment" {
+    provide { std.sys.Stdio.Capture, mill.docker_runtime.DockerCli.Script("", 0u64),
+        TreeRelay.Scripted(moved_ok()), mill.checkout_token.CheckoutToken.Fixed(TOKEN.clone()), std.sys.Random.Zeros } {
+        let (got, trace) = traced(req("pr", SHA, Option.Some { value: false }))
+        assert got == "ok ${SHA} 1"
+        assert trace == FULL
+    }
+}
+
+test "refused requests run nothing and ask for no token" {
+    for bad: CheckoutRequest in [
+        req("pr", SHA, Option.Some { value: true }), req("pr", SHA, Option.None),
+        req("pr", "", Option.Some { value: false }), req("issue", "HEAD", Option.None),
+    ] {
+        provide { std.sys.Stdio.Capture, mill.docker_runtime.DockerCli.Script("", 0u64),
+            TreeRelay.Scripted(moved_ok()), mill.checkout_token.CheckoutToken.Fixed(TOKEN.clone()), std.sys.Random.Zeros } {
+            let (got, trace) = traced(bad.clone())
+            assert got == "CheckoutError.ForkRefused" || got == "CheckoutError.InvalidRequest"
+            assert trace == ""
+        }
+    }
+}
+
+priv const STEPS: [str; 14] = [
+    "info", "empty", "create", "start", "fetch", "fetch", "fetch", "fetch", "fetch", "tree",
+    "materialize", "links", "verify", "rm",
+]
+priv const CODES: [u64; 14] = [
+    1u64, 1u64, 1u64, 1u64, 71u64, 72u64, 73u64, 74u64, 137u64, 1u64, 75u64, 1u64, 1u64, 1u64,
+]
+priv const ERRORS: [str; 14] = [
+    "UnsupportedHost", "SandboxNotReady", "FetchContainer", "FetchContainer", "RemoteRefused",
+    "HeadNotBranchTip", "FetchFailed", "HeadMismatch", "Timeout", "FetchFailed", "FetchFailed",
+    "UnsafeSymlink", "HeadMismatch", "CleanupFailed",
+]
+
+test "every failing step fails closed and removes only its own fetch container" {
+    for i: u64 in 0u64..14u64 {
+        let needle: str = STEPS[i]
+        provide { std.sys.Stdio.Capture, mill.docker_runtime.DockerCli.Script(needle.clone(), CODES[i]),
+            TreeRelay.Scripted(moved_ok()), mill.checkout_token.CheckoutToken.Fixed(TOKEN.clone()), std.sys.Random.Zeros } {
+            let (got, trace) = traced(req("issue", SHA, Option.None))
+            assert got == "CheckoutError.${ERRORS[i]}"
+            assert !trace.contains("LEAK") && !got.contains(TOKEN)
+            // Nothing is removed unless this run created the fetch container.
+            assert trace.ends_with("rm\n") == (i >= 3u64)
+            assert trace.contains("relay") == (needle == "verify" || needle == "rm")
+        }
+    }
+}
+
+priv fn moved_with(source: u64, sink: u64, timed_out: bool, overflow: bool) -> RelayResult {
+    RelayResult {
+        source_code: source, sink_code: sink, bytes: 0u64, timed_out: timed_out,
+        overflow: overflow,
+    }
+}
+
+test "a failed, cut or oversized transfer is refused" {
+    let results: Vec<RelayResult> = [
+        moved_with(1u64, 0u64, false, false), moved_with(0u64, 2u64, false, false),
+        moved_with(0u64, 0u64, true, false), moved_with(0u64, 0u64, false, true),
+    ].to_vec()
+    let errors: Vec<str> = ["TransferFailed", "TransferFailed", "Timeout", "LimitExceeded"].to_vec()
+    for i: u64 in 0u64..4u64 {
+        provide { std.sys.Stdio.Capture, mill.docker_runtime.DockerCli.Script("", 0u64),
+            TreeRelay.Scripted(results[i].clone()), mill.checkout_token.CheckoutToken.Fixed(TOKEN.clone()), std.sys.Random.Zeros } {
+            let (got, trace) = traced(req("issue", SHA, Option.None))
+            assert got == "CheckoutError.${errors[i]}"
+            assert !trace.contains("verify") && trace.ends_with("rm\n")
+        }
+    }
+}
+
+test "the fetched commit must be the requested one" {
+    provide { std.sys.Stdio.Capture, mill.docker_runtime.DockerCli.Script("", 0u64),
+        TreeRelay.Scripted(moved_ok()), mill.checkout_token.CheckoutToken.Fixed(TOKEN.clone()), std.sys.Random.Zeros } {
+        let (got, trace) = traced(req("issue", OTHER, Option.None))
+        assert got == "CheckoutError.HeadMismatch"
+        assert !trace.contains("tree")
+    }
+}
+
+test "without a credential nothing is created" {
+    provide { std.sys.Stdio.Capture, mill.docker_runtime.DockerCli.Script("", 0u64),
+        TreeRelay.Scripted(moved_ok()), mill.checkout_token.CheckoutToken.Production, std.sys.Random.Zeros } {
+        assert outcome(checkout(default_config(IMAGE), req("issue", "", Option.None)))
+            == "CheckoutError.NoCredential { reason: TokenError.ProductionUnavailable }"
+        assert std.sys.Stdio.CaptureControl.stderr_text()? == "info\nempty\n"
+    }
+}
+
+test "fetch and transfer commands are hardened and carry no credential" {
+    let cfg: CheckoutConfig = default_config(IMAGE)
+    let token: mill.checkout_token.RepoToken = match mill.checkout_token.parse_token(TOKEN.clone()) {
+        Result.Ok { value } => value,
+        Result.Err { error } => { assert false; return },
+    }
+    let inv: mill.docker_runtime.Invocation = fetch_invocation(cfg.clone(), "weft-fetch-j-a1",
+        "https://github.com/Weftsh/mill.git", "https://github.com", "refs/heads/main", "branch", token)
+    let line: str = joined(inv.clone())
+    assert !line.contains(TOKEN)
+    assert inv.secrets.len() == 1u64 && inv.secrets[0u64].value == TOKEN
+    assert mill.docker_runtime.secret_alias_ok(inv.secrets[0u64].key.clone())
+    assert line.starts_with("exec --env WEFT_SECRET_0 weft-fetch-j-a1 timeout -s KILL 300 sh -c ")
+    for needed: str in [
+        "core.hooksPath=/dev/null", "protocol.allow=never", "protocol.https.allow=always",
+        "GIT_ALLOW_PROTOCOL=https", "http.followRedirects=false", "http.sslVerify=true",
+        "http.proactiveAuth=basic",
+        "fetch.fsckObjects=true", "--no-recurse-submodules", "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null", "init -q --template= ", "-c credential.helper= -c",
+        "ls-remote --heads",
+    ] {
+        assert line.contains(needed)
+    }
+    for banned: str in ["remote add", "clone", "submodule update", "git lfs", "sslVerify=false",
+        "Authorization", "x-access-token:", "@github.com"] {
+        assert !line.contains(banned)
+    }
+    // Request values are positional parameters after the constant script, never script text.
+    assert inv.args[inv.args.len() - 4u64] == "https://github.com/Weftsh/mill.git"
+    assert inv.args[inv.args.len() - 5u64] == "weft-checkout"
+    assert !FETCH_SCRIPT.contains("github.com")
+
+    let create: str = " ${joined(create_invocation(cfg.clone(), "weft-fetch-j-a1", "run1"))} "
+    for needed: str in [" --read-only ", " --cap-drop ALL ", " --user 10001:10001 ",
+        " --security-opt no-new-privileges ", " --network bridge ", " --log-driver none ",
+        " --pull never ", "size=1536m", " --cpus 2.000 ",
+        " --label sh.weft.mill.fetch-run=run1 "] {
+        assert create.contains(needed)
+    }
+    for banned: str in [" -v ", "--volume", "--mount", "--privileged", "--env", "--publish", "docker.sock"] {
+        assert !create.contains(banned)
+    }
+    assert joined(unpack_invocation(cfg.clone(), "weft-job-j-a1")).starts_with("exec --interactive weft-job-j-a1 ")
+    assert pack_invocation(cfg.clone(), "weft-fetch-j-a1").max_bytes == cfg.max_bytes + TRANSFER_SLACK_BYTES
+    assert fetch_name("j", 1u64) == Option.Some { value: "weft-fetch-j-a1" }
+}
+
+test "the relay copies bytes, reports both exits and stops at its cap" {
+    provide { std.sys.Host } {
+        let copy: RelayResult = relay_commands(shell("printf 'a\\000b\\377'"),
+            shell("test \"$$(od -An -tx1 | tr -d ' \\n')\" = 610062ff"), 30u64, 100u64)
+        assert copy.source_code == 0u64 && copy.sink_code == 0u64 && copy.bytes == 4u64
+        let bad: RelayResult = relay_commands(shell("exit 3"), shell("cat >/dev/null; exit 4"), 30u64, 100u64)
+        assert bad.source_code == 3u64 && bad.sink_code == 4u64
+        let flood: RelayResult = relay_commands(shell("exec yes"), shell("exec cat >/dev/null"), 30u64, 65536u64)
+        assert flood.overflow && flood.sink_code != 0u64
+        let slow: RelayResult = relay_commands(shell("exec sleep 20"), shell("exec cat"), 1u64, 100u64)
+        assert slow.timed_out && slow.sink_code != 0u64
+        let gone: RelayResult = relay_commands(shell("exec head -c 4000000 /dev/zero"),
+            shell("exit 0"), 30u64, 8000000u64)
+        assert gone.source_code != 0u64 || gone.sink_code != 0u64
+    }
+}
+
+priv fn shell(script: str) -> std.sys.Command needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script.clone())
+    cmd
+}
+
+/// `docker create` hits the host deadline; `label` is what the name turns out to hold, `own`
+/// meaning this run's.
+priv layer mill.docker_runtime.DockerCli.SlowCreate(move label: str):
+    mill.docker_runtime.DockerCli needs { std.sys.Stdio } {
+    fn run(inv: mill.docker_runtime.Invocation) -> mill.docker_runtime.CliResult {
+        std.sys.Stdio.eprintln(inv.args[0u64].clone())
+        if inv.args[0u64] == "info" { return ok_reply(0u64, INFO.clone()) }
+        if inv.args[0u64] == "create" {
+            return mill.docker_runtime.CliResult { code: 137u64, out: "", timed_out: true, overflow: false }
+        }
+        if inv.args[0u64] == "inspect" {
+            if label == "missing" { return ok_reply(1u64, "No such object") }
+            return ok_reply(0u64, "${label}\n")
+        }
+        ok_reply(0u64, "")
+    }
+}
+
+/// The run label is then 32 zeros.
+priv const OWN: str = "00000000000000000000000000000000"
+
+priv layer std.sys.Random.Zeros: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let out: Vec<u8> = Vec.new<u8>()
+        for i: u64 in 0u64..n { out.push(0u8) }
+        out
+    }
+}
+
+test "a create that timed out leaves no container of this run behind" {
+    let labels: Vec<str> = [OWN.clone(), "someone-else", "missing"].to_vec()
+    let errors: Vec<str> = ["FetchContainer", "FetchContainer", "CleanupFailed"].to_vec()
+    let traces: Vec<str> = [
+        "info\nexec\ntoken\ncreate\ninspect\nrm\n", "info\nexec\ntoken\ncreate\ninspect\n",
+        "info\nexec\ntoken\ncreate\ninspect\n",
+    ].to_vec()
+    for i: u64 in 0u64..3u64 {
+        provide { std.sys.Stdio.Capture,
+            mill.docker_runtime.DockerCli.SlowCreate(labels[i].clone()),
+            TreeRelay.Scripted(moved_ok()), mill.checkout_token.CheckoutToken.Fixed(TOKEN.clone()), std.sys.Random.Zeros } {
+            let (got, trace) = traced(req("issue", SHA, Option.None))
+            assert got == "CheckoutError.${errors[i]}"
+            assert trace == traces[i]
+        }
+    }
+}

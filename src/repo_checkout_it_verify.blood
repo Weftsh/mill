@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.repo_checkout_it
+
+// Offline test for the local checkout driver (R-08); live behavior is exercised by
+// scripts/testing/repo_checkout.py.
+
+test "checkout driver builds a valid config and request" {
+    let s: Settings = Settings {
+        source: "dev", sandbox_image: "", base: "", network: "",
+        fetch_image: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        repo: "Weftsh/mill", branch: "main", kind: "issue", sha: "", fork: "", job: "job-1",
+        max_files: "", max_bytes: "10", tmp_mb: "", timeout_secs: "x",
+    }
+    let cfg: mill.repo_checkout.CheckoutConfig = config(s.clone())
+    assert mill.repo_checkout.config_ok(cfg.clone())
+    assert cfg.max_bytes == 10u64 && cfg.timeout_secs == 120u64 && cfg.network == "bridge"
+    assert request(s).from_fork is .None
+}
