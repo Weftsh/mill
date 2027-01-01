@@ -98,8 +98,7 @@ Not proven:
 ## Limits and follow-ups
 
 - Nothing checks out the repository: the workspace starts empty.
-- The worker shim still uses `SpyRuntime`; no production binary uses this module.
-- The drivers block during a command, so the shim must renew leases concurrently.
+- Shim wiring, lease upkeep and the leftover sweep are in `ADR-0031`.
 - Profile `services` are refused; the profile `network` allowlist is not applied (nothing but
   the broker is reachable), so `prepare` cannot download dependencies yet.
 - Job code runs as the same user as `opencode serve`, inherits its environment and can read its
@@ -107,8 +106,8 @@ Not proven:
   untrusted; the broker must meter calls.
 - Secret values are visible to the worker's own user in the `docker` CLI process environment and
   to anyone who controls the daemon.
-- A crashed worker can leave a container until its wall-clock exit and a network until removed;
-  no orphan sweep exists (objects carry the label `sh.weft.mill.sandbox=1`).
+- A crashed worker leaves its objects until it restarts and sweeps them (`ADR-0031`); a
+  container also exits at its wall clock.
 - Debian packages in the image are not version pinned, and the image is not published.
 - Events outside the capture window are missed; live streaming is not implemented.
 

@@ -87,6 +87,7 @@ Read [`AGENTS.md`](../AGENTS.md) first. Then load only the context packet and ca
 | [`adr/0028-job-intake-payload.md`](adr/0028-job-intake-payload.md) | Job intake writes caps, budget estimate, environment and model chain from server configuration; console editing of that configuration |
 | [`adr/0029-claim-skip-budget-any-model.md`](adr/0029-claim-skip-budget-any-model.md) | Claim skips over-budget jobs (bounded) and needs only one ready model chain entry |
 | [`adr/0030-docker-sandbox-and-opencode-adapter.md`](adr/0030-docker-sandbox-and-opencode-adapter.md) | Docker per-job sandbox, broker-only egress and pinned OpenCode 2.7.0 adapter; proven and unproven |
+| [`adr/0031-worker-shim-docker-sandbox.md`](adr/0031-worker-shim-docker-sandbox.md) | Worker shim runs leased jobs in the Docker sandbox: lease upkeep, leftovers, dev-only stage |
 | [`adr/0032-model-credential-broker.md`](adr/0032-model-credential-broker.md) | Worker model-credential broker: per-job grants, chain allowlist, fail-closed metering and caps; proven and unproven |
 | [`adr/0033-worker-repository-checkout.md`](adr/0033-worker-repository-checkout.md) | Worker-side repository checkout into the sandbox: fetch container, dev-only token source; proven and unproven |
 

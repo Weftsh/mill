@@ -226,7 +226,8 @@ pub struct Registration {
     pub max_tokens: u64,
     pub max_time_seconds: u64,
     pub budget_micro_usd: u64,
-    /// Remaining lease lifetime; the grant never outlives it.
+    /// The longest the caller wants the grant to live. There is no renewal, so a caller that
+    /// renews its lease passes the job's time limit and revokes the grant when the lease is lost.
     pub ttl_seconds: u64,
 }
 

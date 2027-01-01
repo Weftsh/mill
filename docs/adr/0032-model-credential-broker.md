@@ -4,7 +4,7 @@ status: Accepted
 date: 2026-12-31
 requirements: [PRD-13, PRD-30]
 invariants: [INV-SEC-2, INV-SEC-1, INV-META-1]
-depends_on: [ADR-0002, ADR-0013, ADR-0030, TRD-04]
+depends_on: [ADR-0002, ADR-0013, ADR-0030, ADR-0031, TRD-04]
 ---
 
 # ADR-0032: Worker model-credential broker
@@ -88,6 +88,25 @@ The worker shim must:
   fails and its reservation is settled as estimated;
 - register only the chain entries the routing guard admitted (`INV-ROUTE-4`). The sandbox can
   call any registered model at any time, including a pay-as-you-go fallback.
+
+## Mismatches with the shim seam (ADR-0031)
+
+The shim does not use the broker yet. Its seams do not fit it as they stand, and the wiring
+change must resolve each of these:
+
+| Shim today | Broker needs |
+|---|---|
+| `stage_invocation` returns one `docker` command | The OpenCode stage is several adapter calls (`start_server`, `start`, `wait`, `state`) |
+| Lease upkeep pumps between commands run from an `Invocation` | `register_job`, `job_meter` and `revoke_job` run Docker themselves and block up to 40 s; the shim must drive `admin_invocation` and `admin_body` instead and decode `Grant` and `Meter` |
+| `SandboxSettings.config` is built once, with `Network.Offline` | `Network.Broker { container }` naming a different broker per attempt |
+| Nothing creates a broker | The broker container and its egress network must exist before the sandbox, meet the caller requirements above and be removed afterwards |
+| Leftover removal disconnects `config.network`'s broker and matches `weft-job-`/`weft-net-` names | It must disconnect each attempt's broker and remove broker containers and egress networks |
+| A dropped connection removes the sandbox and a resumed lease rebuilds it for the same attempt | Keep that attempt's broker and token across the reconnect, or fail the attempt; never a second broker |
+| A restart sweeps every labelled object and keeps no state | The admin token and job token are gone, so a resumed attempt must fail |
+| `WorkItem` has `model_chain: Vec<ModelRef>`, `max_tokens`, `max_time_seconds`, `budget_amount_micro_usd` | Map to `Registration`; set `ttl_seconds` from the job's time limit, not the 90 s lease, and revoke on lease loss (there is no renewal) |
+| Script stages have an empty chain | Registration refuses an empty chain; these stages take no broker |
+| Capabilities name the stub provider and model | Real entries matching `WEFT_BROKER_MODELS` |
+| `Completion` carries outcome and error class only | Nowhere to report the meter; a protocol change is needed |
 
 ## Proven and unproven
 
