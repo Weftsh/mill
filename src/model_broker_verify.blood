@@ -18,6 +18,10 @@ priv fn test_model(provider: str, name: str) -> ModelConfig {
     }
 }
 
+priv fn new_core() -> Core {
+    new_core_limited(MAX_JOBS)
+}
+
 priv fn models() -> Vec<ModelConfig> {
     [test_model("p", "m"), test_model("p", "other")].to_vec()
 }

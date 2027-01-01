@@ -444,8 +444,8 @@ def main() -> None:
         time.sleep(3)
         status, out, _ = call(tok, body())
         check(status == 429 and "job_busy" in out, "concurrent calls per job are bounded", out)
-        other = grant("neighbour")
-        status, out, _ = call(other, body())
+        second_job = grant("neighbour")
+        status, out, _ = call(second_job, body())
         check(status == 200, "another job is served while streams are in flight", out)
         revoked = meter(f"busy-{run_id}", "revoke")
         streams = [p.stdout.read() for p in running]

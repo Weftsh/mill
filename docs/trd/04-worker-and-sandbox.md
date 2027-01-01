@@ -48,7 +48,7 @@ The broker is worker-side first-party Blood code:
 - For local CLIs that cannot use a proxy endpoint, issues a per-job short-lived credential copy scoped to the selected CLI and provider; the credential is destroyed with the sandbox.
 - Never returns secret values to the control plane, console, logs or job payload.
 
-Implemented in part by `ADR-0032` (`src/model_broker.blood`, `src/model_broker_service.blood`, `broker/Dockerfile`): the model endpoint, per-job grants, chain allowlist, caps and metering. The endpoint is reachable only on the job's internal network (`ADR-0030`), not on localhost. Review/QA endpoints, local CLI credentials and worker shim wiring are not implemented.
+Implemented in part by `ADR-0032` (`src/model_broker.blood`, `src/model_broker_service.blood`, `broker/Dockerfile`): the model endpoint, per-job grants, chain allowlist, caps and metering, one broker container per attempt. The endpoint is reachable only on the job's internal network (`ADR-0030`), not on localhost. Review/QA endpoints, local CLI credentials and worker shim wiring are not implemented.
 
 ## Job payload
 

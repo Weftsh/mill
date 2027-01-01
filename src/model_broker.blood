@@ -339,10 +339,6 @@ pub struct Core {
     pub registered: u64,
 }
 
-pub fn new_core() -> Core {
-    new_core_limited(MAX_JOBS)
-}
-
 pub fn new_core_limited(job_limit: u64) -> Core {
     Core {
         jobs: Vec.new<Job>(), flights: Vec.new<Flight>(), uploads: Vec.new<Upload>(),

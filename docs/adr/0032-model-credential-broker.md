@@ -19,8 +19,12 @@ sandbox reports, including usage, are untrusted.
 ## Decision
 
 **Shape.** A Blood service (`mill.model_broker_service.main`, image `broker/Dockerfile`) run as a
-container and joined to each job's internal network. Pure policy is in `mill.model_broker`. It is
+container joined to the job's internal network. Pure policy is in `mill.model_broker`. It is
 separate from `mill.broker` (GitHub and review/QA token policy).
+
+**One broker per attempt.** Outside dev-loopback mode a broker registers one attempt in its
+lifetime. A sandbox can therefore exhaust only its own broker: the pinned `http` server exposes
+no peer address, so a shared broker cannot limit connections per job before their headers arrive.
 
 **Two listeners.** The model port (8080) serves `POST /v1/chat/completions` and `/healthz`. The
 admin port (8081) listens only on the container's loopback and needs the worker's admin token; the
@@ -32,14 +36,26 @@ random `wbt_` token; only its HMAC digest is kept. The token expires no later th
 and the `mill.broker` ceiling of one hour, and can be revoked. An attempt registers once, so its
 meter cannot be reset. Calls in flight are cut on revocation or expiry.
 
-**Request.** The request is rebuilt from an allowlist of fields: the model must be on the job's
-chain, content is text only, tools are function tools only and duplicate keys are refused. No
-sandbox header is forwarded. Output is clamped and streaming usage is forced on.
+**Connections and uploads.** The model port takes 32 connections. A whole request must arrive
+within 30 seconds, with no gap over 10 seconds. From the request head, before any body is
+buffered, the broker checks the token and then admits at most 4 bodies and 8 MiB per job, and
+16 MiB in total.
+
+**Restart.** At start the broker creates a marker in its state directory
+(`/var/lib/weft-broker`). If it cannot, because the marker exists or the directory is not
+writable, it has lost its meters or cannot guard against that, and registers nothing.
+
+**Request.** The request is rebuilt member by member from an allowlist, including messages,
+content parts and tool calls; unknown members are dropped. The model must be on the job's chain,
+content is text only, tools are function tools only and duplicate keys are refused. The JSON
+schemas of tools and `response_format` are forwarded as given. No sandbox header is forwarded.
+Output is clamped and streaming usage is forced on.
 
 **Upstream.** HTTPS only, through the pinned `http` client with `tls.awslc`, without redirects,
 with bounded sizes and timeouts. Keys come from worker environment variables named
-`WEFT_UPSTREAM_KEY_*`. A response containing the key is cut off, including across chunks. Error
-bodies are replaced with a fixed body and upstream headers are dropped.
+`WEFT_UPSTREAM_KEY_*`. A response containing the key, as sent or behind up to three levels of
+JSON escaping, is cut off, including across chunks. Error bodies are replaced with a fixed body
+and upstream headers are dropped.
 
 **Metering and caps.** Before a call the broker reserves the worst case: the upstream body size in
 bytes plus `input_overhead_tokens` (default 1024) for input, and the clamped output limit. A call
@@ -51,45 +67,67 @@ reports:
 | Usage read | Reported usage |
 | Upstream refused (4xx other than 408) | Nothing |
 | Unknown (redirect, 5xx, timeout, disconnect, cut) | Whole reservation |
-| 2xx that cannot be metered | Whole reservation, and the job is locked |
+| 200 that cannot be metered, or any other 2xx | Whole reservation, and the job is locked |
 
-A non-streamed body is released only after it is metered. At most 4 calls are in flight and 500
+A non-streamed 200 body is released only after it is metered. At most 4 calls are in flight and 500
 are made per attempt.
 
 **Dev-loopback mode.** `WEFT_BROKER_DEV_LOOPBACK=1` allows loopback upstreams only, over HTTP or
-HTTPS, for local model servers and tests. Without it, plain HTTP and loopback are refused.
+HTTPS, for local model servers and tests. Without it, plain HTTP and loopback are refused. The
+mode also lets one broker serve many attempts, so it does not isolate jobs from each other.
+
+## Required of the caller
+
+The worker shim must:
+
+- run one broker container per job attempt, with `--restart no` and a memory limit of 512 MiB;
+- keep the state directory on the container's writable layer or a per-attempt volume, never a
+  tmpfs;
+- never start a second broker for an attempt. A replacement container has no marker and would
+  meter from zero, and the broker cannot detect that. If a broker dies or refuses, the attempt
+  fails and its reservation is settled as estimated;
+- register only the chain entries the routing guard admitted (`INV-ROUTE-4`). The sandbox can
+  call any registered model at any time, including a pay-as-you-go fallback.
 
 ## Proven and unproven
 
-`src/model_broker_verify.blood` (16 tests): a finite model of one grant is `.Proved` with 10
-mutants caught, the implementation matches it on every action sequence of length 5, and a random
-walk shows the caps, lock, revocation and expiry states are reached. The model covers admission
-and settlement only; parsing, relay, redaction and transport have direct tests.
+`src/model_broker_verify.blood` (20 tests): a finite model of one grant is `.Proved`. The cap,
+lock, lost-charge, double-charge, admission and revocation properties are read from the state and
+a record kept from the actions, not set by the transition under test; 10 mutants are caught, and
+editing the unmutated transition to raise the cap, drop the lock, reset the meter or charge twice
+fails the proof. The implementation matches the model on every action sequence of length 5, and a
+random walk shows the caps, lock, revocation and expiry states are reached. The model covers
+admission and settlement only; connection and upload limits, restart, parsing, relay, redaction
+and transport have direct tests.
 
-`scripts/testing/model_broker.py` (a protected path, outside gates and CI) passed 71 checks with
-`--splash` on OrbStack (rootful, arm64) with OpenCode 2.7.0 in the Docker sandbox, including tool
-calls, egress probes, caps, revocation and HTTPS to a stub with a test CA. Its upstreams were
-test stubs and a **real local model** on `127.0.0.1:8000`, reached through a test-only forwarder.
-Caps were enforced on that model's responses, streamed and not.
+`scripts/testing/model_broker.py` (a protected path, outside gates and CI) passed 89 checks
+with `--splash` on OrbStack (rootful, arm64) with OpenCode 2.7.0 in the Docker sandbox, including
+tool calls, egress probes, caps, revocation and HTTPS to a stub with a test CA. From the sandbox,
+511 stalled 4 MiB uploads left a 512 MiB broker running and serving another job, and header
+stalls against one broker did not affect a second broker. Its upstreams were test stubs and a
+**real local model** on `127.0.0.1:8000`, reached through a test-only forwarder. Caps were
+enforced on that model's responses, streamed and not.
 
 Not proven:
 
 - A call to a paid HTTPS provider, with a real key, public certificate and provider usage format.
-- The worker shim registering, metering or revoking grants. It does not use this service yet.
+- The worker shim registering, metering or revoking grants, or meeting the requirements above.
 - Rootless Docker or a Linux worker host.
 
 ## Limits and follow-ups
 
-- Grants and meters are in memory. A broker restart forgets them: tokens stop working, unread
-  meters are lost and the same attempt could be registered again with a fresh meter. The shim
-  must treat a restart as ending the attempt.
+- Grants and meters are in memory. A restart loses unread meters, and the attempt fails.
+- A grant lasts at most one hour and an attempt registers once, so a job with a longer time cap
+  loses model access after an hour. Renewal is not implemented.
+- A sandbox that holds or floods connections to its own broker delays its own model calls.
 - Only the OpenAI-compatible chat completions API is served. Images and hosted tools are refused.
+- The key search does not see a key split across separate stream deltas or otherwise re-encoded
+  by the upstream.
 - The input bound assumes a token covers at least one byte and that hidden upstream additions fit
   the overhead. Reported usage above the reservation is charged, so a cap can then be exceeded by
   that call.
 - The byte bound is conservative: calls are refused while real usage is still below the cap.
 - The model is chosen by model id; the first matching chain entry wins.
-- One broker process serves all jobs on a worker; the admin token grants control over all of them.
 
 ## Reuse (R-15, ADR-0013)
 
