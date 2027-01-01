@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.worker_sandbox
+
+// Pure decisions for running a leased job in the Docker sandbox (ADR-0031, ADR-0030): explicit
+// worker settings, the stage and checkout seams, stage outcome mapping and leftover cleanup.
+// `mill.worker_shim` executes the invocations built here.
+
+pub const RUNTIME_SPY: str = "spy"
+pub const RUNTIME_DOCKER: str = "docker"
+pub const DEFAULT_WALL_SECS: u64 = 1800u64
+pub const MAX_STEP_SECS: u64 = 900u64
+pub const MAX_STAGE_COMMAND_BYTES: u64 = 4096u64
+pub const SWEEP_RETRY_SECS: u64 = 10u64
+priv const CONTAINER_PREFIX: str = "weft-job-"
+priv const NETWORK_PREFIX: str = "weft-net-"
+
+@derive(Eq)
+pub struct SandboxRawEnv {
+    pub runtime: Option<str>,
+    pub stage_command: Option<str>,
+    pub rootful: Option<str>,
+    pub wall_secs: Option<str>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingsError {
+    InvalidRuntime,
+    InvalidStageCommand,
+    StageCommandNeedsDevLocal,
+    InvalidRootful,
+    RootfulNeedsDevLocal,
+    InvalidWallSecs,
+    InvalidImage,
+}
+
+@derive(Eq)
+pub struct SandboxSettings {
+    pub config: mill.docker_runtime.DockerConfig,
+    /// The stand-in for the model stage until the credential broker lands. Without it the
+    /// worker cannot do a job, so it leases none.
+    pub stage_command: Option<str>,
+}
+
+priv fn text(value: Option<str>) -> str {
+    match value {
+        Option.Some { value: found } => found.clone(),
+        Option.None => "",
+    }
+}
+
+priv fn parse_secs(value: str) -> Option<u64> {
+    try {
+        Option.Some { value: std.num.parse_u64(value)? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+}
+
+/// `None` keeps the spy runtime. Anything but an exact runtime name is refused, so a typo can
+/// never silently select the spy.
+pub fn parse_settings(raw: SandboxRawEnv, image: str, owner: str,
+    dev_local: bool) -> Result<Option<SandboxSettings>, SettingsError> {
+    let runtime: str = text(raw.runtime.clone())
+    if runtime.is_empty() || runtime == RUNTIME_SPY { return Result.Ok { value: Option.None } }
+    if runtime != RUNTIME_DOCKER { return Result.Err { error: SettingsError.InvalidRuntime } }
+
+    let rootful: str = text(raw.rootful.clone())
+    if !(rootful.is_empty() || rootful == "0" || rootful == "1") {
+        return Result.Err { error: SettingsError.InvalidRootful }
+    }
+    if rootful == "1" && !dev_local {
+        return Result.Err { error: SettingsError.RootfulNeedsDevLocal }
+    }
+
+    let command: str = text(raw.stage_command.clone())
+    if !command.is_empty() {
+        if !dev_local { return Result.Err { error: SettingsError.StageCommandNeedsDevLocal } }
+        // The command travels in `docker exec` argv, so it must not look like a credential.
+        if !mill.env_runner.bounded_visible(command.clone(), MAX_STAGE_COMMAND_BYTES)
+            || mill.github_app_manifest.secret_like(command.clone()) {
+            return Result.Err { error: SettingsError.InvalidStageCommand }
+        }
+    }
+
+    let wall_text: str = text(raw.wall_secs.clone())
+    let wall: u64 = if wall_text.is_empty() {
+        DEFAULT_WALL_SECS
+    } else {
+        parse_secs(wall_text) ?? 0u64
+    }
+    if wall < 1u64 || wall > 86400u64 { return Result.Err { error: SettingsError.InvalidWallSecs } }
+
+    let base: mill.docker_runtime.DockerConfig = mill.docker_runtime.default_config(image)
+    let config: mill.docker_runtime.DockerConfig = mill.docker_runtime.DockerConfig {
+        image: base.image.clone(), network: mill.docker_runtime.Network.Offline,
+        memory_mb: base.memory_mb, cpus_milli: base.cpus_milli, pids: base.pids,
+        workspace_mb: base.workspace_mb, home_mb: base.home_mb, tmp_mb: base.tmp_mb,
+        wall_secs: wall, step_timeout_secs: std.num.min<u64>(MAX_STEP_SECS, wall),
+        health_attempts: base.health_attempts, require_rootless: rootful != "1",
+        owner: owner.clone(),
+    }
+    if mill.docker_runtime.config_check(config.clone()) is .Some(_) {
+        return Result.Err { error: SettingsError.InvalidImage }
+    }
+    Result.Ok { value: Option.Some { value: SandboxSettings {
+        config: config,
+        stage_command: if command.is_empty() { Option.None } else { Option.Some { value: command } },
+    } } }
+}
+
+/// Seam for repository checkout: commands run in the started sandbox before `prepare`. The
+/// workspace starts empty.
+pub fn checkout_invocations(job_id: str, attempt: u64,
+    repo_full_name: str) -> Vec<mill.docker_runtime.Invocation> {
+    Vec.new<mill.docker_runtime.Invocation>()
+}
+
+/// The job's own time limit, bounded by the sandbox wall clock.
+pub fn stage_deadline_secs(max_time_seconds: u64, wall_secs: u64) -> u64 {
+    if max_time_seconds == 0u64 { return wall_secs }
+    std.num.min<u64>(max_time_seconds, wall_secs)
+}
+
+/// Seam for the model stage: the credential broker slice replaces the dev command with the
+/// OpenCode adapter and its broker route. No secret reaches this invocation.
+pub fn stage_invocation(settings: SandboxSettings, job_id: str, attempt: u64,
+    max_time_seconds: u64) -> Option<mill.docker_runtime.Invocation> {
+    let .Some { value: command } = settings.stage_command.clone() else { return Option.None }
+    let .Some { value: name } = mill.docker_runtime.sandbox_name(job_id, attempt) else {
+        return Option.None
+    }
+    Option.Some { value: mill.docker_runtime.exec_step_invocation(name,
+        Vec.new<mill.env.ResolvedEntry>(), command,
+        stage_deadline_secs(max_time_seconds, settings.config.wall_secs)) }
+}
+
+/// `(outcome, error_class)` of a finished stage command.
+pub fn stage_outcome(result: mill.docker_runtime.CliResult) -> (str, str) {
+    if result.timed_out || result.code == 124u64 { return ("timed_out", "timeout") }
+    if result.overflow || result.code != 0u64 { return ("failed", "runtime_error") }
+    ("succeeded", "")
+}
+
+priv fn invocation(args: Vec<str>, limit_secs: u64) -> mill.docker_runtime.Invocation {
+    mill.docker_runtime.Invocation {
+        args: args.clone(), secrets: Vec.new<mill.env.ResolvedEntry>(), limit_secs: limit_secs,
+        max_bytes: mill.docker_runtime.MAX_OUTPUT_BYTES,
+    }
+}
+
+/// The sandbox image must already be on the host (`--pull never`).
+pub fn image_invocation(image: str) -> mill.docker_runtime.Invocation {
+    invocation(["image", "inspect", "--format", "{{.Id}}", image.clone()].to_vec(), 60u64)
+}
+
+/// Containers, then networks, that this worker created.
+pub fn owned_list_invocations(owner: str) -> Vec<mill.docker_runtime.Invocation> {
+    let filter: str = "label=${mill.docker_runtime.OWNER_LABEL}=${owner}"
+    [
+        invocation(["ps", "--all", "--filter", filter.clone(), "--format", "{{.Names}}"].to_vec(), 60u64),
+        invocation(["network", "ls", "--filter", filter.clone(), "--format", "{{.Name}}"].to_vec(), 60u64),
+    ].to_vec()
+}
+
+priv fn object_name_ok(value: str, prefix: str) -> bool {
+    let n: u64 = value.len()
+    if !value.starts_with(prefix) || n <= prefix.len() || n > 128u64 { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Removal commands for the listed leftovers. Lines that are not sandbox object names (CLI
+/// warnings) are ignored.
+pub fn leftover_invocations(config: mill.docker_runtime.DockerConfig, containers: str,
+    networks: str) -> Vec<mill.docker_runtime.Invocation> {
+    let out: Vec<mill.docker_runtime.Invocation> = Vec.new<mill.docker_runtime.Invocation>()
+    for line in containers.lines() {
+        let name: str = line.trim().clone()
+        if object_name_ok(name.clone(), CONTAINER_PREFIX) {
+            out.push(invocation(["rm", "--force", "--volumes", name.clone()].to_vec(), 120u64))
+        }
+    }
+    for line in networks.lines() {
+        let name: str = line.trim().clone()
+        if !object_name_ok(name.clone(), NETWORK_PREFIX) { continue }
+        match config.network.clone() {
+            mill.docker_runtime.Network.Offline => (),
+            mill.docker_runtime.Network.Broker { container } => out.push(invocation(
+                ["network", "disconnect", "--force", name.clone(), container].to_vec(), 60u64)),
+        }
+        out.push(invocation(["network", "rm", name.clone()].to_vec(), 60u64))
+    }
+    out
+}

@@ -30,7 +30,7 @@ pub fn config(image: str, broker: str, require_rootless: bool) -> mill.docker_ru
         memory_mb: 1024u64, cpus_milli: 1500u64, pids: 256u64,
         workspace_mb: 256u64, home_mb: 256u64, tmp_mb: 256u64,
         wall_secs: 600u64, step_timeout_secs: 30u64, health_attempts: 5u64,
-        require_rootless: require_rootless,
+        require_rootless: require_rootless, owner: "",
     }
 }
 
@@ -179,6 +179,7 @@ fn with_step_timeout(cfg: mill.docker_runtime.DockerConfig,
         workspace_mb: cfg.workspace_mb, home_mb: cfg.home_mb, tmp_mb: cfg.tmp_mb,
         wall_secs: cfg.wall_secs, step_timeout_secs: secs,
         health_attempts: cfg.health_attempts, require_rootless: cfg.require_rootless,
+        owner: cfg.owner.clone(),
     }
 }
 

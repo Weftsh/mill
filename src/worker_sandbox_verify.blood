@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.worker_sandbox
+
+// Offline contract tests for the worker's Docker settings, seams and leftover cleanup
+// (ADR-0031). The live gateway + shim + Docker path is scripts/testing/shim_sandbox.py.
+
+priv const IMAGE: str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+priv fn raw(runtime: str, command: str, rootful: str, wall: str) -> SandboxRawEnv {
+    SandboxRawEnv {
+        runtime: Option.Some { value: runtime.clone() },
+        stage_command: Option.Some { value: command.clone() },
+        rootful: Option.Some { value: rootful.clone() },
+        wall_secs: Option.Some { value: wall.clone() },
+    }
+}
+
+priv fn refused(env: SandboxRawEnv, dev_local: bool) -> Option<SettingsError> {
+    match parse_settings(env, IMAGE, "srv.w", dev_local) {
+        Result.Ok { .. } => Option.None,
+        Result.Err { error } => Option.Some { value: error },
+    }
+}
+
+priv fn settings(command: str) -> SandboxSettings {
+    match parse_settings(raw("docker", command, "1", "120"), IMAGE, "srv.w", true) {
+        Result.Ok { value } => match value {
+            Option.Some { value: found } => found.clone(),
+            Option.None => SandboxSettings {
+                config: mill.docker_runtime.default_config(""), stage_command: Option.None },
+        },
+        Result.Err { .. } => SandboxSettings {
+            config: mill.docker_runtime.default_config(""), stage_command: Option.None },
+    }
+}
+
+test "docker is selected only by its exact name" {
+    for name: str in ["", "spy"] {
+        let parsed: Result<Option<SandboxSettings>, SettingsError> =
+            parse_settings(raw(name, "", "", ""), IMAGE, "srv.w", false)
+        assert parsed is .Ok(.None)
+    }
+    for name: str in ["Docker", "docker ", "podman"] {
+        assert refused(raw(name, "", "", ""), true) == Option.Some { value: SettingsError.InvalidRuntime }
+    }
+}
+
+test "dev-only switches and unpinned images are refused" {
+    assert refused(raw("docker", "true", "", ""), false)
+        == Option.Some { value: SettingsError.StageCommandNeedsDevLocal }
+    assert refused(raw("docker", "", "1", ""), false)
+        == Option.Some { value: SettingsError.RootfulNeedsDevLocal }
+    assert refused(raw("docker", "", "yes", ""), true) == Option.Some { value: SettingsError.InvalidRootful }
+    assert refused(raw("docker", "echo ${"ghp_"}abcdefghijklmnopqrstuvwxyz0123456789", "", ""), true)
+        == Option.Some { value: SettingsError.InvalidStageCommand }
+    assert refused(raw("docker", "a\nb", "", ""), true)
+        == Option.Some { value: SettingsError.InvalidStageCommand }
+    for wall: str in ["0", "86401", "soon"] {
+        assert refused(raw("docker", "", "", wall), true)
+            == Option.Some { value: SettingsError.InvalidWallSecs }
+    }
+    let tagged: Result<Option<SandboxSettings>, SettingsError> =
+        parse_settings(raw("docker", "", "", ""), "debian:latest", "srv.w", true)
+    assert tagged is .Err(.InvalidImage)
+}
+
+test "production defaults are offline, rootless, owned and have no stage" {
+    match parse_settings(raw("docker", "", "", ""), IMAGE, "srv.w", false) {
+        Result.Ok { value: .Some(found) } => {
+            assert found.config.require_rootless
+            assert found.config.network == mill.docker_runtime.Network.Offline
+            assert found.config.owner == "srv.w"
+            assert found.config.wall_secs == DEFAULT_WALL_SECS
+            assert found.stage_command is .None
+            assert stage_invocation(found.clone(), "job-1", 1u64, 60u64) is .None
+        }
+        _ => assert false,
+    }
+}
+
+test "the stage runs as a bounded step in the job's sandbox" {
+    assert stage_deadline_secs(0u64, 120u64) == 120u64
+    assert stage_deadline_secs(60u64, 120u64) == 60u64
+    assert stage_deadline_secs(600u64, 120u64) == 120u64
+    let inv: mill.docker_runtime.Invocation =
+        stage_invocation(settings("make stage"), "job-1", 2u64, 60u64) ?? { assert false; return }
+    assert inv.args.contains("weft-job-job-1-a2")
+    assert inv.args[inv.args.len() - 2u64] == "60"
+    assert inv.args[inv.args.len() - 1u64] == "make stage"
+    assert inv.secrets.is_empty()
+    assert stage_invocation(settings("true"), "bad id", 1u64, 60u64) is .None
+    assert checkout_invocations("job-1", 1u64, "Weftsh/mill").is_empty()
+}
+
+priv fn result(code: u64, timed_out: bool, overflow: bool) -> mill.docker_runtime.CliResult {
+    mill.docker_runtime.CliResult { code: code, out: "", timed_out: timed_out, overflow: overflow }
+}
+
+test "only the deadline is a stage timeout" {
+    assert stage_outcome(result(0u64, false, false)) == ("succeeded", "")
+    assert stage_outcome(result(124u64, false, false)) == ("timed_out", "timeout")
+    assert stage_outcome(result(137u64, true, false)) == ("timed_out", "timeout")
+    assert stage_outcome(result(1u64, false, false)) == ("failed", "runtime_error")
+    assert stage_outcome(result(125u64, false, true)) == ("failed", "runtime_error")
+    assert stage_outcome(result(0u64, false, true)) == ("failed", "runtime_error")
+}
+
+test "leftover cleanup names only sandbox objects" {
+    let lists: Vec<mill.docker_runtime.Invocation> = owned_list_invocations("srv.w")
+    for inv in lists {
+        assert inv.args.contains("label=sh.weft.mill.owner=srv.w")
+    }
+    let found: Vec<mill.docker_runtime.Invocation> = leftover_invocations(settings("true").config,
+        "weft-job-a-a1\nWARNING: weft-job\nweft-mill-postgres\nweft-job-\nweft-job-b a1\n",
+        "weft-net-a-a1\nbridge\n")
+    assert found.len() == 2u64
+    assert std.text.join(found[0u64].args.clone(), " ") == "rm --force --volumes weft-job-a-a1"
+    assert std.text.join(found[1u64].args.clone(), " ") == "network rm weft-net-a-a1"
+}

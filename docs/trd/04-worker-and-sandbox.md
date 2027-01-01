@@ -34,7 +34,7 @@ Required properties:
 - `opencode serve` listens on localhost inside the sandbox with a random per-worker password stored in a restricted file, rotated on update, never logged. No fixed shared password.
 - Logs and events are scrubbed for known secret values before leaving the worker, including values that span lines or chunks (limits in `ADR-0026`); scrubbing is defense in depth, not a guarantee for arbitrary user scripts.
 
-Implemented in part by `ADR-0030` (`src/docker_runtime.blood`, `src/opencode_adapter.blood`): Docker containers with broker-only egress and `opencode serve` 2.7.0 on sandbox loopback. There the server password is generated per server start, stricter than per worker. Not yet wired into the worker shim or proven on a rootless host.
+Implemented in part by `ADR-0030` (`src/docker_runtime.blood`, `src/opencode_adapter.blood`): Docker containers with broker-only egress and `opencode serve` 2.7.0 on sandbox loopback. There the server password is generated per server start, stricter than per worker. The shim runs leased jobs in it for local development (`ADR-0031`); not proven on a rootless host.
 
 ## Credential broker
 
