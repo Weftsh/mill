@@ -4,8 +4,10 @@
 
 Builds `sandbox/Dockerfile`, the gateway, the shim and the expiry sweep driver, then drives
 real jobs from claim to completion against the local Docker daemon: a job longer than its lease
-period, stage failure, exit 124 and deadline, a lost lease, a dropped connection, a killed and
-restarted shim, and hosts that must lease nothing. The stage is the dev stage command; no model,
+period, stage failure, exit 124, deadline and container wall clock, a lost lease, a dropped
+connection, a killed and restarted shim, and hosts that must lease nothing. Through a TCP proxy it
+also covers a resumed short and long lease, eight jobs over slow round trips, and a failed
+removal while disconnected. The stage is the dev stage command; no model,
 broker or credential is used. Not part of `scripts/gates.sh` or CI.
 
 It creates a temporary schema and Docker objects carrying a random run id, and removes only
@@ -20,11 +22,15 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import secrets
+import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -71,6 +77,72 @@ def owned(owner: str) -> list[str]:
             + docker("network", "ls", "--filter", name, "--format", "{{.Name}}").split())
 
 
+class Proxy:
+    """Loopback TCP relay to the gateway: delays, drops, freezes or refuses connections."""
+
+    def __init__(self, target: int, delay: float = 0.0):
+        self.target, self.delay = target, delay
+        self.frozen = self.refuse = self.closed = False
+        self.socks: list[socket.socket] = []
+        self.listener = socket.create_server((HOST, 0))
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self) -> None:
+        while not self.closed:
+            try:
+                client, _ = self.listener.accept()
+                if self.refuse:
+                    client.close()
+                    continue
+                upstream = socket.create_connection((HOST, self.target))
+            except OSError:
+                continue
+            self.socks += [client, upstream]
+            for source, sink in ((client, upstream), (upstream, client)):
+                threading.Thread(target=self._pipe, args=(source, sink), daemon=True).start()
+
+    def _pipe(self, source: socket.socket, sink: socket.socket) -> None:
+        pending: queue.Queue = queue.Queue()
+
+        def write() -> None:
+            while True:
+                due, data = pending.get()
+                time.sleep(max(0.0, due - time.monotonic()))
+                while self.frozen and not self.closed:
+                    time.sleep(0.05)
+                try:
+                    if not data:
+                        sink.shutdown(socket.SHUT_WR)
+                        return
+                    sink.sendall(data)
+                except OSError:
+                    return
+
+        threading.Thread(target=write, daemon=True).start()
+        while True:
+            try:
+                data = source.recv(65536)
+            except OSError:
+                data = b""
+            pending.put((time.monotonic() + self.delay, data))
+            if not data:
+                return
+
+    def drop(self) -> None:
+        socks, self.socks = self.socks, []
+        for sock in socks:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        self.closed = True
+        self.listener.close()
+        self.drop()
+
+
 class Shim:
     """One `mill.worker_shim.main` process with its log in a file, so it never blocks on a pipe."""
 
@@ -113,6 +185,7 @@ def main() -> int:
     shims: list[Shim] = []
     gateways = None
     created = False
+    proxies: list[Proxy] = []
     image = ""
     workers: list[str] = []
     logs: list[str] = []
@@ -142,19 +215,21 @@ INSERT INTO project (id, workspace_id, name, daily_soft_micro_usd, daily_hard_mi
     model_credential_refs)
 VALUES ('proj_a', 'ws_a', 'A', 100000000, 200000000, 500000000, 1000000000,
     'provider_cap', 'placeholder-provider-cap-ref', '{{}}');
-INSERT INTO repository (id, workspace_id, full_name) VALUES ('repo_a', 'ws_a', 'Weftsh/mill');
-INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES ('ws_a', 'proj_a', 'repo_a');
+INSERT INTO repository (id, workspace_id, full_name) VALUES ('repo_a', 'ws_a', 'Weftsh/mill'),
+    ('repo_b', 'ws_a', 'Weftsh/mill-b');
+INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES ('ws_a', 'proj_a', 'repo_a'),
+    ('ws_a', 'proj_a', 'repo_b');
 INSERT INTO server (id, workspace_id, name, status, connect_digest, connect_digest_issued_at, runtime_supported)
 VALUES ('{server}', 'ws_a', '{server}', 'offline', '{digest_for(server, credential)}', now(), false);
 """)
             gateways = Gateways(binaries["worker_gateway"], url, schema, redact)
             _name, port, gateway_proc = gateways.start()
 
-            def seed(job: str, max_time: int = 600) -> None:
+            def seed(job: str, max_time: int = 600, repo: str = "repo_a", number: int = 1) -> None:
                 psql.run(
                     "INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage, "
                     "provider, model, max_tokens, max_time_seconds, budget_reserve_micro_usd, release_version) "
-                    f"VALUES ('{job}', 'ws_a', 'proj_a', 'repo_a', 'key:{job}', 'issue', 1, 'builder', "
+                    f"VALUES ('{job}', 'ws_a', 'proj_a', '{repo}', 'key:{job}', 'issue', {number}, 'builder', "
                     f"'stub-provider', 'stub-model', 10000, {max_time}, 100, '2027.1.0'); "
                     "INSERT INTO job_model_chain (workspace_id, project_id, job_id, position, provider, model) "
                     f"VALUES ('ws_a', 'proj_a', '{job}', 0, 'stub-provider', 'stub-model');"
@@ -195,7 +270,7 @@ VALUES ('{server}', 'ws_a', '{server}', 'offline', '{digest_for(server, credenti
                 return shim
 
             def owner(worker: str) -> str:
-                return f"{server}.{worker}"
+                return f"{len(server)}.{server}.{worker}"
 
             def sandbox(job: str) -> str:
                 return f"weft-job-{job}-a1"
@@ -314,7 +389,7 @@ VALUES ('{server}', 'ws_a', '{server}', 'offline', '{digest_for(server, credenti
             seed(job)
             shim = start(worker, "sleep 300")
             check(running(job, shim), "crash job is running", shim.log())
-            docker("create", "--name", decoy, "--label", f"{OWNER}={server}.someone-else", image, "true")
+            docker("create", "--name", decoy, "--label", f"{OWNER}={owner('someone-else')}", image, "true")
             shim.proc.send_signal(signal.SIGKILL)
             finish(shim)
             check(owned(owner(worker)) == [sandbox(job)], "a killed shim leaves its sandbox behind")
@@ -322,12 +397,125 @@ VALUES ('{server}', 'ws_a', '{server}', 'offline', '{digest_for(server, credenti
             shim = start(worker, "true")
             check(shim.wait_log("event=sandbox_sweep result=removed") and owned(owner(worker)) == [],
                   "restart removes the leftover sandbox", shim.log())
-            check(owned(f"{server}.someone-else") == [decoy], "another worker's container is left alone")
+            check(owned(owner("someone-else")) == [decoy], "another worker's container is left alone")
             next_job = f"after-{run_id}"
             seed(next_job)
             check(wait_for(lambda: state(next_job) == "succeeded", 60),
                   "the restarted worker completes the next job", shim.log())
             finish(shim)
+
+            # --- the spy runtime outside local development ---------------------------
+            env = {k: v for k, v in os.environ.items() if not k.startswith("WEFT_")}
+            env.update({
+                "WEFT_WORKER_URL": "wss://gateway.invalid/worker/ws", "WEFT_WORKER_SERVER_ID": server,
+                "WEFT_WORKER_CREDENTIAL": credential, "WEFT_WORKER_ID": f"w-spy-{run_id}",
+                "WEFT_WORKER_VERSION": "0.1.0", "WEFT_WORKER_RUNTIME_SUPPORTED": "1",
+            })
+            spy = subprocess.run([str(binaries["worker_shim"])], cwd=ROOT, env=env, text=True,
+                                 capture_output=True, timeout=30)
+            check(spy.returncode == 1 and "SpyNeedsDevLocal" in spy.stderr and "event=start" not in spy.stderr,
+                  "a supported spy runtime is refused without WEFT_DEV_LOCAL", spy.stderr)
+
+            # --- container wall clock ---------------------------------------------------
+            worker = f"w-wall-{run_id}"
+            job = f"wall-{run_id}"
+            seed(job)
+            shim = start(worker, "sleep 300", WEFT_WORKER_SANDBOX_WALL_SECS="8")
+            attempt = f"SELECT state || ':' || coalesce(error_class, '') FROM job_attempt WHERE job_id = '{job}' AND attempt = 1;"
+            check(wait_for(lambda: state(job) == "timed_out", 40) and psql.scalar(attempt) == "timed_out:timeout",
+                  "the container wall clock is reported as a timeout", psql.scalar(attempt) + shim.log())
+            finish(shim)
+            psql.run(f"UPDATE job SET hold = true WHERE id = '{job}';")
+
+            def proxied(worker: str, stage: str, delay: float = 0.0, **extra: str) -> tuple[Proxy, Shim]:
+                proxy = Proxy(port, delay)
+                proxies.append(proxy)
+                url_through = f"ws://{HOST}:{proxy.port}/worker/ws"
+                return proxy, start(worker, stage, WEFT_WORKER_URL=url_through, **extra)
+
+            def resumed(job: str, proxy: Proxy, shim: Shim) -> bool:
+                proxy.drop()
+                line = f"event=stage job={job} result=running"
+                return wait_for(lambda: shim.log().count(line) == 2, 40) and state(job) == "running"
+
+            def release(job: str) -> None:
+                psql.run(f"UPDATE job SET hold = true WHERE id = '{job}'; "
+                         "UPDATE lease SET acquired_at = now() - interval '900 seconds', "
+                         f"expires_at = now() - interval '1 second' WHERE job_id = '{job}' AND state = 'active';")
+                sweep()
+
+            # --- resumed leases keep the server's deadline -----------------------------
+            worker = f"w-rs-{run_id}"
+            job = f"rs-{run_id}"
+            seed(job)
+            proxy, shim = proxied(worker, "sleep 300")
+            check(running(job, shim) and resumed(job, proxy, shim), "a short lease resumes", shim.log())
+            proxy.frozen = True
+            began = time.monotonic()
+
+            def gone_while_sweeping() -> bool:
+                sweep()
+                return owned(owner(worker)) == []
+
+            check(wait_for(gone_while_sweeping, 30, 1) and time.monotonic() - began < LEASE_SECS + 6,
+                  "after a resume a silent control plane still fences within the lease",
+                  f"{time.monotonic() - began:.1f}s\n{shim.log()}")
+            finish(shim)
+            release(job)
+            proxy.close()
+
+            worker = f"w-rl-{run_id}"
+            job = f"rl-{run_id}"
+            seed(job)
+            proxy, shim = proxied(worker, "sleep 100", WEFT_WORKER_LEASE_SECS="300",
+                                  WEFT_WORKER_RENEW_SECS="120")
+            check(running(job, shim) and resumed(job, proxy, shim), "a long lease resumes", shim.log())
+            check(wait_for(lambda: state(job) == "succeeded", 150, 1),
+                  "a resumed 300 s lease outlives the default lease length", state(job) + shim.log())
+            finish(shim)
+            proxy.close()
+
+            # --- slow round trips -------------------------------------------------------
+            psql.run(f"UPDATE server SET total_slots = 3 WHERE id = '{server}';")
+            for round_trip in (0.3, 1.2):
+                label = int(round_trip * 1000)
+                worker = f"w-rtt{label}-{run_id}"
+                jobs = [f"rtt{label}-{i}-{run_id}" for i in range(8)]
+                for i, job in enumerate(jobs):
+                    seed(job, repo="repo_a" if i % 2 else "repo_b", number=i + 1)
+                proxy, shim = proxied(worker, "sleep 1", round_trip / 2)
+                done = wait_for(lambda: all(state(j) == "succeeded" for j in jobs), 180, 1)
+                leases = psql.scalar("SELECT count(*) || ':' || max(attempt) FROM lease WHERE job_id LIKE "
+                                     f"'rtt{label}-%-{run_id}';")
+                check(done and leases == "8:1" and "unexpected_grant" not in shim.log() and slots() == "0",
+                      f"eight jobs over a {label} ms round trip each run once and succeed",
+                      leases + " " + " ".join(state(j) for j in jobs) + "\n" + shim.log())
+                check(wait_for(lambda: owned(owner(worker)) == [], 15), f"{label} ms: no sandbox remains")
+                finish(shim)
+                proxy.close()
+
+            # --- a removal that fails while disconnected --------------------------------
+            worker = f"w-rm-{run_id}"
+            job = f"rm-{run_id}"
+            seed(job)
+            fake = tmp / "fake"
+            fake.mkdir()
+            marker = fake / "failed"
+            (fake / "docker").write_text(
+                f'#!/bin/sh\nif [ "$1" = rm ] && [ ! -e "{marker}" ]; then : > "{marker}"; '
+                f'echo "daemon busy"; exit 1; fi\nexec "{shutil.which("docker")}" "$@"\n')
+            (fake / "docker").chmod(0o755)
+            proxy, shim = proxied(worker, "sleep 300", PATH=f"{fake}:{os.environ['PATH']}")
+            check(running(job, shim), "failed-removal job is running", shim.log())
+            proxy.refuse = True
+            proxy.drop()
+            check(wait_for(lambda: marker.exists() and owned(owner(worker)) == [], 25),
+                  "a failed removal is retried while disconnected", shim.log())
+            check(f"event=sandbox_cleanup job={job} result=failed" in shim.log(),
+                  "the first removal did fail", shim.log())
+            finish(shim)
+            release(job)
+            proxy.close()
 
             text = "\n".join(logs) + gateways.stop_all()
             check(all(s not in text for s in (credential, AUTH_SECRET, url)) and "sleep 300" not in text,
@@ -337,13 +525,15 @@ VALUES ('{server}', 'ws_a', '{server}', 'offline', '{digest_for(server, credenti
         failed = True
         print(f"FAIL: {redact(str(exc))}")
     finally:
+        for proxy in proxies:
+            proxy.close()
         for shim in shims:
             if shim.proc.poll() is None:
                 shim.stop()
         if gateways is not None:
             gateways.stop_all()
         for worker in set(workers):
-            for name in owned(f"{server}.{worker}"):
+            for name in owned(f"{len(server)}.{server}.{worker}"):
                 docker("rm", "--force", "--volumes", name, must=False)
         docker("rm", "--force", "--volumes", decoy, must=False)
         if "--keep-image" not in sys.argv and image:

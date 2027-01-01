@@ -657,7 +657,7 @@ test "a busy shim holds a lease only while it is present and unexpired" {
         leases: [mill.worker.ActiveLeaseRef { job_id: "job_1", attempt: 1u64 }].to_vec(),
         lost: Vec.new<mill.worker.ActiveLeaseRef>(),
     } }
-    assert client_apply_busy(mut state, renewed, 80u64, 90u64)
+    assert client_apply_busy(mut state, renewed, 80u64, 90u64) == BusyVerdict.Handled
     assert client_holds(state.clone(), "job_1", 1u64, 169u64)
 }
 
@@ -666,16 +666,16 @@ test "a lost lease or a dropping error ends the hold while a job runs" {
     let lost: ServerMessage = ServerMessage.LeaseLost { lost: mill.worker.LeaseLost {
         v: mill.worker.PROTOCOL_VERSION, r#type: "lease_lost", job_id: "job_1", attempt: 1u64,
     } }
-    assert client_apply_busy(mut state, lost, 20u64, 90u64)
+    assert client_apply_busy(mut state, lost, 20u64, 90u64) == BusyVerdict.Handled
     assert !client_holds(state.clone(), "job_1", 1u64, 20u64)
     for job: str in ["job_1", ""] {
         let invalid: ClientState = started_state()
-        assert !client_apply_busy(mut invalid, server_error("invalid_state", job.clone()), 20u64, 90u64)
+        assert client_apply_busy(mut invalid, server_error("invalid_state", job.clone()), 20u64, 90u64) == BusyVerdict.Disconnect
         assert client_active_count(invalid.clone()) == 0u64
     }
     for code: str in ["store_unavailable", "stale_epoch", "revoked"] {
         let kept: ClientState = started_state()
-        assert !client_apply_busy(mut kept, server_error(code.clone(), "job_1"), 20u64, 90u64)
+        assert client_apply_busy(mut kept, server_error(code.clone(), "job_1"), 20u64, 90u64) == BusyVerdict.Disconnect
         // Kept for the next hello to reconcile.
         assert client_active_count(kept.clone()) == 1u64
     }
@@ -691,4 +691,88 @@ test "a docker host leases nothing until probed and while leftovers remain" {
     assert host_supported_now(host)
     host.docker.dirty = true
     assert !host_supported_now(host)
+}
+
+priv fn resume_ack(job_state: str) -> mill.worker.HelloAck {
+    mill.worker.HelloAck {
+        v: mill.worker.PROTOCOL_VERSION, r#type: "hello_ack", connection_epoch: 2u64,
+        server_status: "ready", resumed: [mill.worker.ResumedLease {
+            job_id: "job_1", attempt: 1u64, acked: true, job_state: job_state.clone(),
+        }].to_vec(),
+        lost: Vec.new<mill.worker.ActiveLeaseRef>(),
+    }
+}
+
+priv fn renewed_reply() -> ServerMessage {
+    ServerMessage.LeaseRenewed { renewed: mill.worker.LeaseRenewed {
+        v: mill.worker.PROTOCOL_VERSION, r#type: "lease_renewed",
+        leases: [mill.worker.ActiveLeaseRef { job_id: "job_1", attempt: 1u64 }].to_vec(),
+        lost: Vec.new<mill.worker.ActiveLeaseRef>(),
+    } }
+}
+
+test "a resume never moves the local deadline, short lease or long" {
+    for seconds: u64 in [8u64, 300u64] {
+        let granted: mill.worker.LeaseGranted = sample_grant()
+        granted.lease_seconds = seconds
+        let state: ClientState = client_new("worker-1")
+        assert client_grant(mut state, granted, 10u64)
+        let _ = client_on_acked(mut state, "job_1", 1u64, 10u64)
+        let _ = client_suspend_all(mut state)
+        let _ = client_apply_hello_ack(mut state, resume_ack("running"), 15u64)
+        // Renews at once, and nothing but the server's reply extends the lease.
+        assert state.last_renew_secs == 0u64
+        let _ = client_on_acked(mut state, "job_1", 1u64, 15u64)
+        assert client_holds(state.clone(), "job_1", 1u64, 10u64 + seconds - 1u64)
+        assert !client_holds(state.clone(), "job_1", 1u64, 10u64 + seconds)
+    }
+}
+
+test "deadlines count from when the request was sent, not when its reply arrived" {
+    let state: ClientState = started_state()
+    state.renew_sent.push(20u64)
+    state.renew_sent.push(22u64)
+    assert client_apply_busy(mut state, renewed_reply(), 25u64, 8u64) == BusyVerdict.Handled
+    assert !client_holds(state.clone(), "job_1", 1u64, 28u64)
+    assert client_holds(state.clone(), "job_1", 1u64, 27u64)
+    assert client_renew_answered(mut state, 30u64) == 22u64
+    assert client_renew_answered(mut state, 30u64) == 30u64
+}
+
+test "one claim is outstanding and one job is held at a time" {
+    let state: ClientState = client_new("worker-1")
+    state.hello_acked = true
+    assert client_claim_due(state.clone(), 10u64)
+    client_claim_sent(mut state, 10u64)
+    // A reply slower than the claim interval must not cause a second claim.
+    assert !client_claim_due(state.clone(), 12u64)
+    assert !client_claim_overdue(state.clone(), 39u64)
+    assert client_claim_overdue(state.clone(), 40u64)
+    let sent: u64 = client_claim_answered(mut state, 13u64)
+    assert sent == 10u64
+    assert client_grant(mut state, sample_grant(), sent)
+    assert !client_claim_due(state.clone(), 20u64)
+    let second: mill.worker.LeaseGranted = sample_grant()
+    second.job_id = "job_2"
+    assert !client_grant(mut state, second, 14u64)
+    assert client_active_count(state.clone()) == 1u64
+    let _ = client_suspend_all(mut state)
+    assert state.claim_sent_secs is Option.None
+}
+
+test "lease frames read while busy are kept, never dropped" {
+    let state: ClientState = started_state()
+    for msg: ServerMessage in [
+        ServerMessage.LeaseGranted { granted: sample_grant() },
+        ServerMessage.LeaseNone,
+        ServerMessage.LeaseAcked { ack: mill.worker.LeaseAcked {
+            v: mill.worker.PROTOCOL_VERSION, r#type: "lease_acked", job_id: "job_1", attempt: 1u64 } },
+        ServerMessage.LeaseStarted { started: mill.worker.LeaseStarted {
+            v: mill.worker.PROTOCOL_VERSION, r#type: "lease_started", job_id: "job_1", attempt: 1u64 } },
+        ServerMessage.LeaseCompleted { completed: mill.worker.LeaseCompleted {
+            v: mill.worker.PROTOCOL_VERSION, r#type: "lease_completed", job_id: "job_1",
+            attempt: 1u64, outcome: "succeeded", idempotent: false } },
+    ] {
+        assert client_apply_busy(mut state, msg.clone(), 20u64, 90u64) == BusyVerdict.Deferred
+    }
 }

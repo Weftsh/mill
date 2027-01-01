@@ -16,14 +16,14 @@ priv fn raw(runtime: str, command: str, rootful: str, wall: str) -> SandboxRawEn
 }
 
 priv fn refused(env: SandboxRawEnv, dev_local: bool) -> Option<SettingsError> {
-    match parse_settings(env, IMAGE, "srv.w", dev_local) {
+    match parse_settings(env, IMAGE, "srv.w", dev_local, false) {
         Result.Ok { .. } => Option.None,
         Result.Err { error } => Option.Some { value: error },
     }
 }
 
 priv fn settings(command: str) -> SandboxSettings {
-    match parse_settings(raw("docker", command, "1", "120"), IMAGE, "srv.w", true) {
+    match parse_settings(raw("docker", command, "1", "120"), IMAGE, "srv.w", true, true) {
         Result.Ok { value } => match value {
             Option.Some { value: found } => found.clone(),
             Option.None => SandboxSettings {
@@ -37,7 +37,7 @@ priv fn settings(command: str) -> SandboxSettings {
 test "docker is selected only by its exact name" {
     for name: str in ["", "spy"] {
         let parsed: Result<Option<SandboxSettings>, SettingsError> =
-            parse_settings(raw(name, "", "", ""), IMAGE, "srv.w", false)
+            parse_settings(raw(name, "", "", ""), IMAGE, "srv.w", false, false)
         assert parsed is .Ok(.None)
     }
     for name: str in ["Docker", "docker ", "podman"] {
@@ -60,35 +60,37 @@ test "dev-only switches and unpinned images are refused" {
             == Option.Some { value: SettingsError.InvalidWallSecs }
     }
     let tagged: Result<Option<SandboxSettings>, SettingsError> =
-        parse_settings(raw("docker", "", "", ""), "debian:latest", "srv.w", true)
+        parse_settings(raw("docker", "", "", ""), "debian:latest", "srv.w", true, true)
     assert tagged is .Err(.InvalidImage)
 }
 
 test "production defaults are offline, rootless, owned and have no stage" {
-    match parse_settings(raw("docker", "", "", ""), IMAGE, "srv.w", false) {
+    match parse_settings(raw("docker", "", "", ""), IMAGE, "srv.w", false, true) {
         Result.Ok { value: .Some(found) } => {
             assert found.config.require_rootless
             assert found.config.network == mill.docker_runtime.Network.Offline
             assert found.config.owner == "srv.w"
             assert found.config.wall_secs == DEFAULT_WALL_SECS
             assert found.stage_command is .None
-            assert stage_invocation(found.clone(), "job-1", 1u64, 60u64) is .None
+            assert stage_invocation(found.clone(), "job-1", 1u64, 60u64, 0u64) is .None
         }
         _ => assert false,
     }
 }
 
 test "the stage runs as a bounded step in the job's sandbox" {
-    assert stage_deadline_secs(0u64, 120u64) == 120u64
-    assert stage_deadline_secs(60u64, 120u64) == 60u64
-    assert stage_deadline_secs(600u64, 120u64) == 120u64
+    assert stage_deadline_secs(0u64, 120u64, 0u64) == 119u64
+    assert stage_deadline_secs(60u64, 120u64, 0u64) == 60u64
+    assert stage_deadline_secs(600u64, 120u64, 20u64) == 99u64
+    assert stage_deadline_secs(600u64, 120u64, 119u64) == 1u64
+    assert stage_deadline_secs(600u64, 120u64, 500u64) == 1u64
     let inv: mill.docker_runtime.Invocation =
-        stage_invocation(settings("make stage"), "job-1", 2u64, 60u64) ?? { assert false; return }
+        stage_invocation(settings("make stage"), "job-1", 2u64, 60u64, 0u64) ?? { assert false; return }
     assert inv.args.contains("weft-job-job-1-a2")
     assert inv.args[inv.args.len() - 2u64] == "60"
     assert inv.args[inv.args.len() - 1u64] == "make stage"
     assert inv.secrets.is_empty()
-    assert stage_invocation(settings("true"), "bad id", 1u64, 60u64) is .None
+    assert stage_invocation(settings("true"), "bad id", 1u64, 60u64, 0u64) is .None
     assert checkout_invocations("job-1", 1u64, "Weftsh/mill").is_empty()
 }
 
@@ -97,12 +99,12 @@ priv fn result(code: u64, timed_out: bool, overflow: bool) -> mill.docker_runtim
 }
 
 test "only the deadline is a stage timeout" {
-    assert stage_outcome(result(0u64, false, false)) == ("succeeded", "")
-    assert stage_outcome(result(124u64, false, false)) == ("timed_out", "timeout")
-    assert stage_outcome(result(137u64, true, false)) == ("timed_out", "timeout")
-    assert stage_outcome(result(1u64, false, false)) == ("failed", "runtime_error")
-    assert stage_outcome(result(125u64, false, true)) == ("failed", "runtime_error")
-    assert stage_outcome(result(0u64, false, true)) == ("failed", "runtime_error")
+    assert stage_outcome(result(0u64, false, false), false) == ("succeeded", "")
+    assert stage_outcome(result(124u64, false, false), false) == ("timed_out", "timeout")
+    assert stage_outcome(result(137u64, true, false), false) == ("timed_out", "timeout")
+    assert stage_outcome(result(1u64, false, false), false) == ("failed", "runtime_error")
+    assert stage_outcome(result(125u64, false, true), false) == ("failed", "runtime_error")
+    assert stage_outcome(result(0u64, false, true), false) == ("failed", "runtime_error")
 }
 
 test "leftover cleanup names only sandbox objects" {
@@ -116,4 +118,34 @@ test "leftover cleanup names only sandbox objects" {
     assert found.len() == 2u64
     assert std.text.join(found[0u64].args.clone(), " ") == "rm --force --volumes weft-job-a-a1"
     assert std.text.join(found[1u64].args.clone(), " ") == "network rm weft-net-a-a1"
+}
+
+test "the spy runtime may claim jobs only in local development" {
+    for name: str in ["", "spy"] {
+        let prod: Result<Option<SandboxSettings>, SettingsError> =
+            parse_settings(raw(name, "", "", ""), IMAGE, "srv.w", false, true)
+        assert prod is .Err(.SpyNeedsDevLocal)
+        let dev: Result<Option<SandboxSettings>, SettingsError> =
+            parse_settings(raw(name, "", "", ""), IMAGE, "srv.w", true, true)
+        assert dev is .Ok(.None)
+    }
+}
+
+test "a command killed by the container wall clock is a timeout" {
+    assert stage_outcome(result(137u64, false, false), true) == ("timed_out", "timeout")
+    assert stage_outcome(result(1u64, false, false), true) == ("timed_out", "timeout")
+    assert stage_outcome(result(0u64, false, false), true) == ("succeeded", "")
+}
+
+test "owner labels differ for ids that contain dots" {
+    assert owner_label("a", "b.c") != owner_label("a.b", "c")
+    assert owner_label("a", "b.c") == "1.a.b.c"
+}
+
+test "a failed removal is retried unless a sandbox should live" {
+    assert sweep_wanted(false, true, false, 100u64, 100u64)
+    assert !sweep_wanted(true, true, true, 100u64, 0u64)
+    assert !sweep_wanted(false, false, true, 109u64, 100u64)
+    assert sweep_wanted(false, false, true, 110u64, 100u64)
+    assert !sweep_wanted(false, false, false, 200u64, 0u64)
 }

@@ -377,6 +377,10 @@ pub struct ClientState {
     pub last_heartbeat_secs: u64,
     pub last_renew_secs: u64,
     pub last_claim_secs: u64,
+    /// When the unanswered `lease_claim` was sent. One claim may be outstanding.
+    pub claim_sent_secs: Option<u64>,
+    /// Send times of unanswered `lease_renew` frames, oldest first.
+    pub renew_sent: Vec<u64>,
 }
 
 pub fn client_new(worker_id: str) -> ClientState {
@@ -384,6 +388,7 @@ pub fn client_new(worker_id: str) -> ClientState {
         worker_id: worker_id.clone(), connection_epoch: 0u64, hello_acked: false,
         leases: Map.new<str, ClientLease>(), env_lifecycles: Map.new<str, mill.env.Lifecycle>(),
         last_heartbeat_secs: 0u64, last_renew_secs: 0u64, last_claim_secs: 0u64,
+        claim_sent_secs: Option.None, renew_sent: Vec.new<u64>(),
     }
 }
 
@@ -426,7 +431,43 @@ pub fn client_hello_refs(state: ClientState) -> Vec<mill.worker.ActiveLeaseRef> 
     out
 }
 
+/// Whether to send a `lease_claim` now: one job at a time, one claim outstanding.
+pub fn client_claim_due(state: ClientState, now: u64) -> bool {
+    state.hello_acked && state.leases.len() == 0u64 && state.claim_sent_secs is Option.None
+        && now >= state.last_claim_secs + 1u64
+}
+
+pub fn client_claim_sent(mut state: ClientState, now: u64) -> () {
+    state.claim_sent_secs = Option.Some { value: now }
+    state.last_claim_secs = now
+}
+
+/// Clears the outstanding claim and returns when it was sent: the server's lease began no
+/// earlier, so a deadline counted from it never outlasts the lease.
+pub fn client_claim_answered(mut state: ClientState, now: u64) -> u64 {
+    let sent: u64 = state.claim_sent_secs ?? now
+    state.claim_sent_secs = Option.None
+    sent
+}
+
+pub fn client_claim_overdue(state: ClientState, now: u64) -> bool {
+    match state.claim_sent_secs {
+        Option.Some { value: sent } => now >= sent + mill.worker_sandbox.CLAIM_TIMEOUT_SECS,
+        Option.None => false,
+    }
+}
+
+/// The send time of the oldest unanswered renewal, which its reply answers.
+pub fn client_renew_answered(mut state: ClientState, now: u64) -> u64 {
+    if state.renew_sent.len() == 0u64 { return now }
+    let sent: u64 = state.renew_sent[0u64]
+    state.renew_sent = state.renew_sent.slice(1u64, state.renew_sent.len())
+    sent
+}
+
+/// Records a granted lease. Refused while any lease is held: the worker runs one job at a time.
 pub fn client_grant(mut state: ClientState, granted: mill.worker.LeaseGranted, now: u64) -> bool {
+    if state.leases.len() > 0u64 { return false }
     let key: str = client_lease_key(granted.job_id.clone(), granted.attempt)
     if state.leases.contains(key.clone()) { return false }
     let item: WorkItem = WorkItem {
@@ -475,7 +516,7 @@ pub fn client_on_acked(mut state: ClientState, job_id: str, attempt: u64, now: u
             let item: WorkItem = lease.item.clone()
             state.leases.insert(key, ClientLease {
                 item: lease.item.clone(), phase: ClientLeasePhase.Acked,
-                deadline_secs: if lease.deadline_secs < now { now + 1u64 } else { lease.deadline_secs },
+                deadline_secs: lease.deadline_secs,
                 started_at_secs: lease.started_at_secs, resume_running: lease.resume_running,
                 completion: lease.completion.clone(),
             })
@@ -643,6 +684,8 @@ pub fn client_expired(mut state: ClientState, now: u64) -> Vec<WorkItem> {
 /// `active_leases`; callers cancel the runtime work immediately (abort) and re-prepare only if
 /// the server resumes the lease.
 pub fn client_suspend_all(mut state: ClientState) -> Vec<WorkItem> {
+    state.claim_sent_secs = Option.None
+    state.renew_sent = Vec.new<u64>()
     let out: Vec<WorkItem> = Vec.new<WorkItem>()
     let keys: Vec<str> = Vec.new<str>()
     for key in state.leases.keys_view() { keys.push(key.clone()) }
@@ -683,7 +726,10 @@ pub fn client_apply_hello_ack(mut state: ClientState, ack: mill.worker.HelloAck,
     state.hello_acked = true
     state.last_heartbeat_secs = now
     state.last_claim_secs = now
-    state.last_renew_secs = now
+    // Renew at once: a resume does not extend the server's lease.
+    state.last_renew_secs = 0u64
+    state.claim_sent_secs = Option.None
+    state.renew_sent = Vec.new<u64>()
     let resumed_work: Vec<WorkItem> = Vec.new<WorkItem>()
     let lost_work: Vec<WorkItem> = Vec.new<WorkItem>()
     let keys: Vec<str> = Vec.new<str>()
@@ -711,7 +757,7 @@ pub fn client_apply_hello_ack(mut state: ClientState, ack: mill.worker.HelloAck,
                         || (lease.completion is Option.Some { .. })
                     let updated: ClientLease = ClientLease {
                         item: lease.item.clone(), phase: ClientLeasePhase.Granted,
-                        deadline_secs: now + DEFAULT_LEASE_SECS, started_at_secs: 0u64,
+                        deadline_secs: lease.deadline_secs, started_at_secs: 0u64,
                         resume_running: was_running, completion: lease.completion.clone(),
                     }
                     state.leases.insert(key.clone(), move updated)
@@ -973,7 +1019,9 @@ pub fn main() -> u8 needs {
             rootful: std.sys.Env.var("WEFT_WORKER_SANDBOX_ROOTFUL"),
             wall_secs: std.sys.Env.var("WEFT_WORKER_SANDBOX_WALL_SECS"),
         },
-        cfg.opencode_image.clone(), "${cfg.server_id}.${cfg.worker_id}", cfg.dev_local) {
+        cfg.opencode_image.clone(),
+        mill.worker_sandbox.owner_label(cfg.server_id.clone(), cfg.worker_id.clone()),
+        cfg.dev_local, cfg.runtime_supported) {
         Result.Ok { value } => value,
         Result.Err { error: e } => {
             std.sys.Stdio.eprintln("weft-worker-shim config error: sandbox ${e}")
@@ -1036,6 +1084,8 @@ pub struct DockerHost {
     pub job_id: str,
     pub attempt: u64,
     pub last_sweep_secs: u64,
+    /// When the current job's sandbox was started, for its wall clock.
+    pub started_secs: u64,
 }
 
 /// The runtime the worker was configured with: the spy, or with `use_docker` the sandbox.
@@ -1048,7 +1098,7 @@ pub struct Host {
 pub fn docker_host_new(settings: mill.worker_sandbox.SandboxSettings) -> DockerHost {
     DockerHost {
         settings: settings.clone(), probed: false, dirty: false, sweep_due: false, job_id: "", attempt: 0u64,
-        last_sweep_secs: 0u64,
+        last_sweep_secs: 0u64, started_secs: 0u64,
     }
 }
 
@@ -1069,6 +1119,8 @@ pub struct Link {
     pub disk_gb: u64,
     pub supported: bool,
     pub caps: Vec<mill.worker.Capability>,
+    /// Frames read while a Docker command ran, handled by the main loop afterwards.
+    pub deferred: Vec<str>,
 }
 
 fn send_due(mut conn: http.WsConn, mut state: ClientState, link: Link, now: u64) -> () needs {
@@ -1092,26 +1144,38 @@ fn send_due(mut conn: http.WsConn, mut state: ClientState, link: Link, now: u64)
                 worker_id: link.worker_id.clone(), connection_epoch: state.connection_epoch,
                 leases: refs, lease_seconds: link.lease_secs,
             }
-            if send_json(mut conn, renew) { state.last_renew_secs = now }
+            if send_json(mut conn, renew) {
+                state.last_renew_secs = now
+                state.renew_sent.push(now)
+            }
         } else {
             state.last_renew_secs = now
         }
     }
 }
 
-/// Applies a frame received while a Docker command runs. Returns false when the connection must
-/// be dropped. Frames that cannot occur while a job is busy are ignored.
+@derive(Copy, Eq, Show)
+pub enum BusyVerdict {
+    Handled,
+    /// Kept for the main loop, which handles it when the Docker command has ended.
+    Deferred,
+    Disconnect,
+}
+
+/// Handles a frame received while a Docker command runs. Lease loss and renewal apply at once;
+/// no other frame is dropped.
 pub fn client_apply_busy(mut state: ClientState, msg: ServerMessage, now: u64,
-    lease_secs: u64) -> bool {
+    lease_secs: u64) -> BusyVerdict {
     match msg {
         ServerMessage.LeaseRenewed { renewed } => {
+            let sent: u64 = client_renew_answered(mut state, now)
             let _ = client_apply_renewed(
-                mut state, renewed.leases.clone(), renewed.lost.clone(), now, lease_secs)
-            true
+                mut state, renewed.leases.clone(), renewed.lost.clone(), sent, lease_secs)
+            BusyVerdict.Handled
         }
         ServerMessage.LeaseLost { lost } => {
             let _ = client_on_lost(mut state, lost.job_id.clone(), lost.attempt)
-            true
+            BusyVerdict.Handled
         }
         ServerMessage.ServerError { error } => {
             if error.code == "invalid_state" {
@@ -1120,12 +1184,16 @@ pub fn client_apply_busy(mut state: ClientState, msg: ServerMessage, now: u64,
                 } else {
                     let _ = client_on_lost(mut state, error.job_id.clone(), error.attempt)
                 }
-                return false
+                return BusyVerdict.Disconnect
             }
-            !(error.code == "store_unavailable" || error.code == "stale_epoch"
-                || error.code == "revoked")
+            if error.code == "store_unavailable" || error.code == "stale_epoch"
+                || error.code == "revoked" {
+                return BusyVerdict.Disconnect
+            }
+            BusyVerdict.Deferred
         }
-        _ => true,
+        ServerMessage.HeartbeatAck => BusyVerdict.Handled,
+        _ => BusyVerdict.Deferred,
     }
 }
 
@@ -1158,11 +1226,13 @@ fn pump(mut conn: http.WsConn, mut state: ClientState, mut link: Link, job_id: s
         Result.Ok { value: Option.None } => link.connected = false,
         Result.Ok { value: Option.Some { value: event } } => match event {
             http.WsEvent.Message(http.WsMessage.Text(text)) => {
-                match parse_server_message(text) {
+                match parse_server_message(text.clone()) {
                     Option.None => (),
                     Option.Some { value: msg } => {
-                        if !client_apply_busy(mut state, msg, now, link.lease_secs) {
-                            link.connected = false
+                        match client_apply_busy(mut state, msg, now, link.lease_secs) {
+                            BusyVerdict.Handled => (),
+                            BusyVerdict.Deferred => link.deferred.push(text.clone()),
+                            BusyVerdict.Disconnect => link.connected = false,
                         }
                     }
                 }
@@ -1304,11 +1374,14 @@ fn docker_prepare_env(mut docker: DockerHost, mut conn: http.WsConn, mut state: 
 } {
     docker.job_id = item.job_id.clone()
     docker.attempt = item.attempt
+    docker.started_secs = now_secs()
     let plan: mill.env_runner.EnvPlan = match work_item_env_plan(item.clone()) {
         Result.Ok { value: p } => p,
-        Result.Err { error: _ } => return Option.Some { value: EnvPrepareOutcome.Failed {
-            completion: Completion {
-                outcome: "environment_failed", error_class: "environment_failed" } } },
+        Result.Err { error: _ } => {
+            docker.job_id = ""
+            return Option.Some { value: EnvPrepareOutcome.Failed { completion: Completion {
+                outcome: "environment_failed", error_class: "environment_failed" } } }
+        }
     }
     let drive: mill.docker_runtime.EnvDrive = mill.docker_runtime.env_drive(
         docker.settings.config.clone(), plan, Vec.new<mill.env.SecretValue>(),
@@ -1361,7 +1434,8 @@ fn docker_stage(mut docker: DockerHost, mut conn: http.WsConn, mut state: Client
     std.sys.Random, tls.Tls,
 } {
     let .Some { value: inv } = mill.worker_sandbox.stage_invocation(docker.settings,
-        item.job_id.clone(), item.attempt, item.max_time_seconds) else {
+        item.job_id.clone(), item.attempt, item.max_time_seconds,
+        now_secs() - docker.started_secs) else {
         return Option.Some { value: Completion { outcome: "failed", error_class: "sandbox_failed" } }
     }
     std.sys.Stdio.eprintln(shim_runtime_log("stage", item.job_id.clone(), "running"))
@@ -1370,7 +1444,9 @@ fn docker_stage(mut docker: DockerHost, mut conn: http.WsConn, mut state: Client
         Option.Some { value } => {
             // The sandbox is removed before the completion is sent, which also kills
             // whatever a timed out or flooding stage left behind.
-            let (outcome, error_class) = mill.worker_sandbox.stage_outcome(value)
+            let wall_expired: bool =
+                now_secs() - docker.started_secs >= docker.settings.config.wall_secs
+            let (outcome, error_class) = mill.worker_sandbox.stage_outcome(value, wall_expired)
             std.sys.Stdio.eprintln(shim_runtime_log("stage", item.job_id.clone(), outcome.clone()))
             Option.Some { value: Completion { outcome: outcome, error_class: error_class } }
         }
@@ -1452,17 +1528,32 @@ fn discard_env(mut host: Host, mut conn: http.WsConn, mut state: ClientState, mu
     }
 }
 
-/// Sweeps after a job and retries a failed sweep. Only called while no lease is held.
-fn host_idle(mut host: Host, now: u64) -> () needs {
+/// Sweeps after a job and retries a failed sweep, connected or not. Does nothing while this
+/// worker has a sandbox that should live.
+fn host_idle(mut host: Host) -> () needs {
     std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
 } {
     if !host.use_docker { return }
-    let retry: bool = host.docker.dirty
-        && now >= host.docker.last_sweep_secs + mill.worker_sandbox.SWEEP_RETRY_SECS
-    if !host.docker.sweep_due && !retry { return }
+    let now: u64 = now_secs()
+    if !mill.worker_sandbox.sweep_wanted(!host.docker.job_id.is_empty(), host.docker.sweep_due,
+        host.docker.dirty, now, host.docker.last_sweep_secs) { return }
     host.docker.sweep_due = false
     host.docker.last_sweep_secs = now
     host.docker.dirty = !docker_sweep(host.docker)
+}
+
+/// The reconnect delay, during which a failed sweep is still retried.
+fn backoff_wait(mut host: Host, ms: u64) -> () needs {
+    std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+} {
+    let left: u64 = ms
+    while true {
+        host_idle(mut host)
+        if left == 0u64 { break }
+        let step: u64 = std.num.min<u64>(left, 500u64)
+        sleep_ms(step)
+        left -= step
+    }
 }
 
 fn run_shim(cfg: mill.worker.WorkerConfig, mut host: Host, heartbeat_secs: u64,
@@ -1476,7 +1567,7 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut host: Host, heartbeat_secs: u64,
     let link: Link = Link {
         connected: false, worker_id: cfg.worker_id.clone(), heartbeat_secs: heartbeat_secs,
         renew_secs: renew_secs, lease_secs: lease_secs, cores: cores, mem_gb: mem_gb,
-        disk_gb: disk_gb, supported: false, caps: caps.clone(),
+        disk_gb: disk_gb, supported: false, caps: caps.clone(), deferred: Vec.new<str>(),
     }
     std.sys.Stdio.eprintln(shim_log("start", "connecting"))
 
@@ -1496,13 +1587,14 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut host: Host, heartbeat_secs: u64,
         let conn_opt: Option<http.WsConn> = dial_worker(cfg, cfg.credential, dial)
         let .Some { value: conn } = conn_opt else {
             std.sys.Stdio.eprintln(shim_log("connect", "failed"))
-            sleep_ms(backoff_ms)
+            backoff_wait(mut host, backoff_ms)
             backoff_ms = std.num.min<u64>(backoff_ms * 2u64, RECONNECT_MAX_MS)
             continue
         }
         backoff_ms = RECONNECT_MIN_MS
         std.sys.Stdio.eprintln(shim_log("connect", "ok"))
         link.connected = true
+        link.deferred = Vec.new<str>()
         mut_state.hello_acked = false
         mut_state.connection_epoch = 0u64
         mut_state.last_heartbeat_secs = now_secs()
@@ -1528,7 +1620,12 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut host: Host, heartbeat_secs: u64,
             link.supported = host_supported_now(host)
             let now: u64 = now_secs()
             // Local deadline self-fence: abort execution and report timeout completion.
-            let expired: Vec<WorkItem> = client_expired(mut mut_state, now)
+            // Only after hello_ack: before it there is no epoch to report under.
+            let expired: Vec<WorkItem> = if mut_state.hello_acked {
+                client_expired(mut mut_state, now)
+            } else {
+                Vec.new<WorkItem>()
+            }
             for item in expired {
                 host_cancel(mut host, item.clone())
                 cleanup_env_for_lease(mut host, mut conn, mut mut_state, mut link, item.job_id.clone(), item.attempt)
@@ -1575,21 +1672,31 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut host: Host, heartbeat_secs: u64,
             // A stage may have blocked above for longer than a lease period.
             now = now_secs()
             send_due(mut conn, mut mut_state, link, now)
-            if client_active_count(mut_state.clone()) == 0u64 { host_idle(mut host, now) }
-            if mut_state.hello_acked && host_supported_now(host) && client_active_count(mut_state.clone()) == 0u64
-                && now >= mut_state.last_claim_secs + 1u64 {
+            if client_active_count(mut_state.clone()) == 0u64 { host_idle(mut host) }
+            if client_claim_overdue(mut_state.clone(), now) {
+                std.sys.Stdio.eprintln(shim_log("claim", "unanswered"))
+                connected = false
+                continue
+            }
+            if host_supported_now(host) && client_claim_due(mut_state.clone(), now) {
                 let claim: mill.worker.LeaseClaim = mill.worker.LeaseClaim {
                     v: mill.worker.PROTOCOL_VERSION, r#type: "lease_claim",
                     worker_id: cfg.worker_id.clone(), connection_epoch: mut_state.connection_epoch,
                     lease_seconds: lease_secs,
                 }
-                if send_json(mut conn, claim) { mut_state.last_claim_secs = now }
+                if send_json(mut conn, claim) { client_claim_sent(mut mut_state, now) }
             }
             let dl: u64 = http.read_deadline(std.sys.Clock.now(), POLL_TIMEOUT_MS)
-            let ev: Result<Option<http.WsEvent>, http.WsConnError> = try {
-                Result.Ok { value: conn.next_event(dl)? }
-            } catch {
-                e => Result.Err { error: e },
+            let ev: Result<Option<http.WsEvent>, http.WsConnError> = if link.deferred.len() > 0u64 {
+                let text: str = link.deferred[0u64].clone()
+                link.deferred = link.deferred.slice(1u64, link.deferred.len())
+                Result.Ok { value: Option.Some { value: http.WsEvent.Message(http.WsMessage.Text(text)) } }
+            } else {
+                try {
+                    Result.Ok { value: conn.next_event(dl)? }
+                } catch {
+                    e => Result.Err { error: e },
+                }
             }
             match ev {
                 Result.Err { error: e } => match e {
@@ -1621,16 +1728,26 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut host: Host, heartbeat_secs: u64,
                                 }
                                 ServerMessage.HeartbeatAck => (),
                                 ServerMessage.LeaseGranted { granted } => {
-                                    if client_grant(mut mut_state, granted.clone(), now) {
+                                    let sent: u64 = client_claim_answered(mut mut_state, now)
+                                    if client_grant(mut mut_state, granted.clone(), sent) {
                                         let ack: mill.worker.LeaseAck = mill.worker.LeaseAck {
                                             v: mill.worker.PROTOCOL_VERSION, r#type: "lease_ack",
                                             worker_id: cfg.worker_id.clone(), connection_epoch: mut_state.connection_epoch,
                                             job_id: granted.job_id.clone(), attempt: granted.attempt,
                                         }
                                         let _ = send_json(mut conn, ack)
+                                    } else if !mut_state.leases.contains(
+                                        client_lease_key(granted.job_id.clone(), granted.attempt)) {
+                                        // A second job. Reconnecting without it in
+                                        // active_leases makes the server release it.
+                                        std.sys.Stdio.eprintln(shim_runtime_log(
+                                            "unexpected_grant", granted.job_id.clone(), "reconnecting"))
+                                        connected = false
                                     }
                                 }
-                                ServerMessage.LeaseNone => (),
+                                ServerMessage.LeaseNone => {
+                                    let _ = client_claim_answered(mut mut_state, now)
+                                }
                                 ServerMessage.LeaseAcked { ack } => {
                                     let resumed_running: bool = client_resume_running(
                                         mut_state.clone(), ack.job_id.clone(), ack.attempt)
@@ -1835,8 +1952,9 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut host: Host, heartbeat_secs: u64,
                                     }
                                 }
                                 ServerMessage.LeaseRenewed { renewed } => {
+                                    let sent: u64 = client_renew_answered(mut mut_state, now)
                                     let lost_items: Vec<WorkItem> = client_apply_renewed(
-                                        mut mut_state, renewed.leases.clone(), renewed.lost.clone(), now, lease_secs)
+                                        mut mut_state, renewed.leases.clone(), renewed.lost.clone(), sent, lease_secs)
                                     for item in lost_items {
                                         host_cancel(mut host, item.clone())
                                         cleanup_env_for_lease(mut host, mut conn, mut mut_state, mut link, item.job_id.clone(), item.attempt)
@@ -1859,6 +1977,10 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut host: Host, heartbeat_secs: u64,
                                 }
                                 ServerMessage.ServerError { error } => {
                                     std.sys.Stdio.eprintln(shim_log("server_error", error.code.clone()))
+                                    // An error naming no job may be the answer to a claim.
+                                    if error.job_id.is_empty() {
+                                        let _ = client_claim_answered(mut mut_state, now)
+                                    }
                                     if error.code == "invalid_state" {
                                         // Treat an invalid lease transition as lost and
                                         // reconnect to reconcile from server state instead of
@@ -1908,11 +2030,12 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut host: Host, heartbeat_secs: u64,
             host_cancel(mut host, item.clone())
             cleanup_env_for_lease(mut host, mut conn, mut mut_state, mut link, item.job_id.clone(), item.attempt)
         }
+        host_idle(mut host)
         mut_state.hello_acked = false
         mut_state.connection_epoch = 0u64
         conn.close(http.WsClose.normal(), 1000)
         std.sys.Stdio.eprintln(shim_log("disconnect", "reconnecting"))
-        sleep_ms(backoff_ms)
+        backoff_wait(mut host, backoff_ms)
         backoff_ms = std.num.min<u64>(backoff_ms * 2u64, RECONNECT_MAX_MS)
     }
     0u8
