@@ -265,7 +265,7 @@ pub fn network_connect_invocation(network: str, broker: str) -> Invocation {
     plain(["network", "connect", "--alias", BROKER_ALIAS, network.clone(), broker.clone()].to_vec(), 60u64)
 }
 
-priv fn cpus_text(milli: u64) -> str {
+pub fn cpus_text(milli: u64) -> str {
     let whole: u64 = milli / 1000u64
     let frac: u64 = milli % 1000u64
     let pad: str = if frac < 10u64 { "00" } else if frac < 100u64 { "0" } else { "" }
@@ -676,7 +676,7 @@ pub service DockerCli {
     fn run(inv: Invocation) -> CliResult;
 }
 
-priv const HOST_ENV: [str; 6] = ["PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "XDG_RUNTIME_DIR"]
+pub const HOST_ENV: [str; 6] = ["PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "XDG_RUNTIME_DIR"]
 
 /// The only names besides `HOST_ENV` allowed into the CLI process environment.
 pub fn secret_alias_ok(key: str) -> bool {

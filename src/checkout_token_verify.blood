@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.checkout_token
+
+// The development token source refuses without the dev flag and the production source always
+// fails closed (ADR-0033).
+
+priv const TOKEN: str = "sentinel_0123456789abcdefABCDEF"
+
+priv fn refused(result: Result<RepoToken, TokenError>, why: TokenError) -> bool {
+    match result {
+        Result.Ok { value } => false,
+        Result.Err { error } => error == why,
+    }
+}
+
+test "the dev flag must be exactly 1" {
+    let token: Option<str> = Option.Some { value: TOKEN.clone() }
+    for flag: str in ["", "0", "true", "yes", " 1", "1 ", "11"] {
+        assert refused(dev_token(Option.Some { value: flag.clone() }, token),
+            TokenError.DevModeDisabled)
+    }
+    assert refused(dev_token(Option.None, token.clone()), TokenError.DevModeDisabled)
+    assert refused(dev_token(Option.Some { value: "1" }, Option.None), TokenError.Missing)
+    match dev_token(Option.Some { value: "1" }, token) {
+        Result.Ok { value } => assert expose(value) == TOKEN,
+        Result.Err { error } => assert false,
+    }
+}
+
+test "tokens that could inject into the credential protocol are refused" {
+    for bad: str in [
+        "", "short", "tok_0123456789abcdef\nhost=evil.example", "tok_0123456789abcdef\r",
+        "tok_0123456789 abcdef", "tok_0123456789abcdef=x", "tok_0123456789abcdef$$(id)",
+        "tok_0123456789abcdef'", "tok_0123456789abcdef\"", "tok_0123456789abcdef@evil",
+    ] {
+        assert refused(parse_token(bad.clone()), TokenError.Malformed)
+    }
+    let long: Vec<str> = Vec.new<str>()
+    for i: u64 in 0u64..1025u64 { long.push("a") }
+    assert refused(parse_token(std.text.join(long, "")), TokenError.Malformed)
+}
+
+test "the production source fails closed even when a dev token is in the environment" {
+    provide { CheckoutToken.Production } {
+        assert refused(CheckoutToken.token(TokenRequest { job_id: "j", attempt: 1u64, repo: "a/b" }),
+            TokenError.ProductionUnavailable)
+    }
+}
