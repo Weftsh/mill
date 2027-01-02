@@ -179,3 +179,13 @@ test "connection tokens supersede same-server connections and timeout helpers ar
     let clamped: ConnLimits = conn_limits_new(0u64, 10_000_000_000u64)
     assert clamped.hello_timeout_ms == MIN_TIMEOUT_MS && clamped.idle_timeout_ms == MAX_TIMEOUT_MS
 }
+
+test "the periodic expiry sweep interval is bounded and can be disabled" {
+    assert sweep_interval_secs(Option.None) == Option.Some { value: DEFAULT_SWEEP_SECS }
+    assert sweep_interval_secs(Option.Some { value: "" }) == Option.Some { value: DEFAULT_SWEEP_SECS }
+    assert sweep_interval_secs(Option.Some { value: "  " }) == Option.Some { value: DEFAULT_SWEEP_SECS }
+    assert sweep_interval_secs(Option.Some { value: "soon" }) == Option.Some { value: DEFAULT_SWEEP_SECS }
+    assert sweep_interval_secs(Option.Some { value: "0" }) is Option.None
+    assert sweep_interval_secs(Option.Some { value: "1" }) == Option.Some { value: 1u64 }
+    assert sweep_interval_secs(Option.Some { value: "9000" }) == Option.Some { value: MAX_SWEEP_SECS }
+}

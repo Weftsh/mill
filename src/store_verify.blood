@@ -250,6 +250,13 @@ test "outbox claim and expiry plans preserve ordering, locking and due rechecks"
         && SQL_LOCK_SERVER_ROW.contains("FOR UPDATE")
     assert SQL_DUE_LEASES.contains("project_id")
     assert SQL_DUE_LEASES.contains("expires_at <= now()")
+    // The gateway's periodic sweep covers every workspace: it takes no workspace parameter and
+    // selects the owning workspace of each due lease.
+    assert SQL_DUE_LEASES_ALL.contains("workspace_id")
+    assert SQL_DUE_LEASES_ALL.contains("state = 'active'")
+    assert SQL_DUE_LEASES_ALL.contains("expires_at <= now()")
+    assert SQL_DUE_LEASES_ALL.contains("ORDER BY id LIMIT 100")
+    assert !SQL_DUE_LEASES_ALL.contains("$1")
     assert SQL_JOB_STATE_ONE.contains("workspace_id = $1")
     assert SQL_FIND_ACTIVE_JOB.contains("project_id, repo_id")
 }

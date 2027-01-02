@@ -15,7 +15,12 @@ A `docker` wrapper on the driver's PATH records every argv and inspects the fetc
 It creates only objects whose names carry a random run id and removes them on exit. Not part of
 `scripts/gates.sh` or CI.
 
-Usage: GH_TOKEN="$(gh auth token)" python3 scripts/testing/repo_checkout.py
+Usage:
+  python3 scripts/testing/repo_checkout.py --offline
+  GH_TOKEN=<read-only token already in the environment> python3 scripts/testing/repo_checkout.py
+
+GH_TOKEN must come from the caller's environment or a secret store; do not capture it with
+`gh auth token` inside a script.
 """
 
 from __future__ import annotations

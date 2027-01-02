@@ -382,6 +382,9 @@ class Gateways:
             env["WEFT_WORKER_AUTH_SECRET"] = auth_secret
         env["WEFT_WORKER_HELLO_TIMEOUT_MS"] = "300000"
         env["WEFT_WORKER_IDLE_TIMEOUT_MS"] = "300000"
+        # The periodic expiry sweep is off by default in tests that drive the sweep
+        # explicitly; the periodic-sweep check opts in with WEFT_WORKER_SWEEP_SECS.
+        env.setdefault("WEFT_WORKER_SWEEP_SECS", "0")
         if extra:
             env.update(extra)
         proc = subprocess.Popen(
@@ -1392,6 +1395,55 @@ INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES
                 "complete on expired lease is refused even when job state matches outcome",
                 f"resp={expired_idem}",
             )
+
+            # --- Periodic gateway expiry sweep (no manual driver) --------------
+            run_sql(
+                "INSERT INTO workspace (id, name) VALUES ('ws_sweep', 'Workspace Sweep'); "
+                "INSERT INTO project (id, workspace_id, name, daily_soft_micro_usd, daily_hard_micro_usd, "
+                "monthly_soft_micro_usd, monthly_hard_micro_usd, hard_cap_backstop_mode, hard_cap_backstop_ref, "
+                "model_credential_refs) VALUES ('proj_sweep', 'ws_sweep', 'Sweep', 100000000, 200000000, "
+                "500000000, 1000000000, 'provider_cap', 'placeholder-provider-cap-ref', '{}'); "
+                "INSERT INTO repository (id, workspace_id, full_name) VALUES ('repo_sweep', 'ws_sweep', 'Weftsh/sweep'); "
+                "INSERT INTO project_repo (workspace_id, project_id, repo_id) VALUES ('ws_sweep', 'proj_sweep', 'repo_sweep');"
+            )
+            sweep_cred = "sweep-credential-placeholder"
+            run_sql(
+                "INSERT INTO server (id, workspace_id, name, status, connect_digest, connect_digest_issued_at, "
+                "runtime_supported, total_slots) VALUES ('srv_sweep', 'ws_sweep', 'srv_sweep', 'offline', "
+                f"'{digest_for('srv_sweep', sweep_cred)}', now(), false, 2);"
+            )
+            _sweep_name, sweep_port, _sweep_proc = gateways.start(
+                max_conns=2, extra={"WEFT_WORKER_SWEEP_SECS": "1"})
+            ws_sweep, ack_sweep = hello_session(
+                sweep_port, "srv_sweep", sweep_cred, "worker-sweep", runtime_supported=True,
+                caps=[{"kind": "provider", "name": "stub-provider", "status": "ready"},
+                      {"kind": "model", "name": "stub-model", "status": "ready"}])
+            seed_job("job_periodic", workspace="ws_sweep", project="proj_sweep", repo="repo_sweep",
+                     provider="stub-provider", model="stub-model")
+            ws_sweep.send_json({"v": 3, "type": "lease_claim", "worker_id": "worker-sweep",
+                                "connection_epoch": int(ack_sweep["connection_epoch"]),
+                                "lease_seconds": 90})
+            sweep_grant = ws_sweep.recv_json()
+            granted = (sweep_grant is not None and sweep_grant.get("type") == "lease_granted"
+                       and sweep_grant.get("job_id") == "job_periodic")
+            run_sql("UPDATE lease SET acquired_at = now() - interval '10 seconds', "
+                    "expires_at = now() - interval '1 second' "
+                    "WHERE job_id = 'job_periodic' AND state = 'active' AND attempt = 1;")
+            swept = False
+            sweep_deadline = time.monotonic() + 8
+            while time.monotonic() < sweep_deadline:
+                if scalar("SELECT state FROM lease WHERE job_id = 'job_periodic' AND attempt = 1;") == "expired":
+                    swept = True
+                    break
+                time.sleep(0.2)
+            record(
+                granted and swept
+                and scalar("SELECT state || ':' || requeue_count FROM job WHERE id = 'job_periodic';") == "queued:1"
+                and scalar("SELECT leased_slots FROM server WHERE id = 'srv_sweep';") == "0",
+                "gateway periodic sweep expires a due lease across workspaces without a manual driver",
+                f"grant={sweep_grant} swept={swept}",
+            )
+            ws_sweep.close()
 
             # --- Reconnect resume/lost, stale epoch and wrong owner fencing ----
             ws_edge, ack_edge = hello_session(port, "srv_edge", CRED_EDGE, "worker-edge", runtime_supported=True)
