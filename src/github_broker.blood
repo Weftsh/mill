@@ -1,0 +1,454 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.github_broker
+
+// Pure policy for the per-attempt GitHub broker (ADR-0041, INV-SEC-7): grant registration,
+// action allowlist, role/repo/head checks, fixed quotas, safe errors and metadata-only logs.
+// No I/O, no GitHub credential and no cryptography live here. The service hashes opaque `wgb_`
+// tokens with audited `crypto.awslc`; raw GitHub credentials stay in broker memory/env only and
+// never enter the sandbox, argv, logs or Postgres.
+
+pub const MAX_TTL_SECS: u64 = mill.broker.MAX_TOKEN_TTL_SECS
+pub const MAX_ATTEMPT: u64 = 2_147_483_647u64
+pub const MAX_EPOCH_SECS: u64 = 9_000_000_000u64
+pub const MAX_ACTIONS: u64 = 6u64
+pub const MAX_REQUESTS: u64 = 100u64
+pub const MAX_BODY_BYTES: u64 = 65536u64
+pub const MAX_TOTAL_BODY_BYTES: u64 = 262144u64
+pub const TOKEN_PREFIX: str = "wgb_"
+pub const TOKEN_HEX_LEN: u64 = 64u64
+/// Domain separation for the service's HMAC-SHA256 token digest (computed with audited crypto).
+pub const TOKEN_DOMAIN: str = "weft-github-broker-v1"
+pub const DEV_FLAG_VAR: str = "WEFT_DEV_ALLOW_ENV_TOKEN"
+pub const DEV_TOKEN_VAR: str = "WEFT_DEV_CHECKOUT_TOKEN"
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Action {
+    ReadIssue,
+    ReadPull,
+    ReadPullFiles,
+    CreateComment,
+    AddLabel,
+    RemoveLabel,
+}
+
+/// The complete allowlist: merge, admin, contents write, arbitrary URLs and every other GitHub
+/// operation have no representation and are rejected before any URL is built.
+pub fn all_actions() -> Vec<Action> {
+    [
+        Action.ReadIssue,
+        Action.ReadPull,
+        Action.ReadPullFiles,
+        Action.CreateComment,
+        Action.AddLabel,
+        Action.RemoveLabel,
+    ].to_vec()
+}
+
+pub fn action_name(action: Action) -> str {
+    match action {
+        Action.ReadIssue => "read_issue",
+        Action.ReadPull => "read_pull",
+        Action.ReadPullFiles => "read_pull_files",
+        Action.CreateComment => "create_comment",
+        Action.AddLabel => "add_label",
+        Action.RemoveLabel => "remove_label",
+    }
+}
+
+/// Least-privilege action ceiling per existing stage role (`mill.broker.role_for_stage`).
+/// Merge has no comment action (merge itself is host/gate side) and Ops has no label action.
+pub fn action_allowed_for_role(role: mill.broker.Role, action: Action) -> bool {
+    let reads: bool = match action {
+        Action.ReadIssue | Action.ReadPull | Action.ReadPullFiles => true,
+        _ => false,
+    }
+    if reads { return true }
+    match (role) {
+        mill.broker.Role.Build | mill.broker.Role.Qa | mill.broker.Role.Review => true,
+        mill.broker.Role.Merge => match action {
+            Action.AddLabel | Action.RemoveLabel => true,
+            _ => false,
+        },
+        mill.broker.Role.Ops => action == Action.CreateComment,
+    }
+}
+
+pub fn role_for_stage_name(stage: str) -> Option<mill.broker.Role> {
+    let .Some { value: parsed } = mill.worker_grant.stage_from_name(stage) else {
+        return Option.None
+    }
+    Option.Some { value: mill.broker.role_for_stage(parsed) }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub max_requests: u64,
+    pub max_body_bytes: u64,
+    pub max_total_body_bytes: u64,
+}
+
+pub const DEFAULT_LIMITS: Limits = Limits {
+    max_requests: MAX_REQUESTS,
+    max_body_bytes: MAX_BODY_BYTES,
+    max_total_body_bytes: MAX_TOTAL_BODY_BYTES,
+};
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RegisterError {
+    InvalidJob,
+    InvalidAttempt,
+    InvalidRepo,
+    UnknownStage,
+    InvalidActions,
+    UntrustedJob,
+    InvalidHead,
+    InvalidTtl,
+}
+
+pub fn register_error_code(error: RegisterError) -> str {
+    match error {
+        RegisterError.InvalidJob => "invalid_job",
+        RegisterError.InvalidAttempt => "invalid_attempt",
+        RegisterError.InvalidRepo => "invalid_repo",
+        RegisterError.UnknownStage => "unknown_stage",
+        RegisterError.InvalidActions => "invalid_actions",
+        RegisterError.UntrustedJob => "untrusted_job",
+        RegisterError.InvalidHead => "invalid_head",
+        RegisterError.InvalidTtl => "invalid_ttl",
+    }
+}
+
+@derive(Eq, Show)
+pub struct Registration {
+    pub job_id: str,
+    pub attempt: u64,
+    pub repo: str,
+    pub stage: str,
+    pub kind: str,
+    pub head_sha: Option<str>,
+    pub from_fork: Option<bool>,
+    pub actions: Vec<Action>,
+    pub ttl_seconds: u64,
+}
+
+/// One per-attempt grant. `pr` binds the target kind; PR grants always carry an exact 40-hex
+/// head. Quota counters are mutated only by `admit_request_with_limits`.
+@derive(Eq, Show)
+pub struct Grant {
+    pub job_id: str,
+    pub attempt: u64,
+    pub repo: str,
+    pub role: mill.broker.Role,
+    pub pr: bool,
+    pub head_sha: Option<str>,
+    pub actions: Vec<Action>,
+    pub issued_at: u64,
+    pub expires_at: u64,
+    pub revoked: bool,
+    pub requests_used: u64,
+    pub body_bytes_used: u64,
+}
+
+fn actions_ok(role: mill.broker.Role, actions: Vec<Action>) -> bool {
+    let n: u64 = actions.len()
+    if n == 0u64 || n > MAX_ACTIONS { return false }
+    for i: u64 in 0u64..n {
+        let action: Action = actions[i]
+        if !action_allowed_for_role(role, action) { return false }
+        for j: u64 in 0u64..i {
+            if actions[j] == action { return false }
+        }
+    }
+    true
+}
+
+/// Registers a grant for the authenticated worker's leased attempt. Role is derived from the
+/// existing stage→role mapping. Issue/schedule jobs are allowed (no fork status, optional 40-hex
+/// head); PR jobs need same-repo classification and an exact 40-hex head. Fork, unclassified,
+/// unknown-kind and stale PR jobs fail closed.
+pub fn register_grant(move req: Registration, now: u64) -> Result<Grant, RegisterError> {
+    if !mill.worker.id_ok(req.job_id) {
+        return Result.Err { error: RegisterError.InvalidJob }
+    }
+    if req.attempt == 0u64 || req.attempt > MAX_ATTEMPT {
+        return Result.Err { error: RegisterError.InvalidAttempt }
+    }
+    if !mill.github_app_credentials.repo_ok(req.repo) {
+        return Result.Err { error: RegisterError.InvalidRepo }
+    }
+    let .Some { value: role } = role_for_stage_name(req.stage) else {
+        return Result.Err { error: RegisterError.UnknownStage }
+    }
+    if !actions_ok(role, req.actions) {
+        return Result.Err { error: RegisterError.InvalidActions }
+    }
+    if req.ttl_seconds == 0u64 || req.ttl_seconds > MAX_TTL_SECS
+        || now > MAX_EPOCH_SECS || req.ttl_seconds > MAX_EPOCH_SECS - now {
+        return Result.Err { error: RegisterError.InvalidTtl }
+    }
+    let is_pr: bool = req.kind == "pr"
+    if is_pr {
+        let .Some { value: head } = req.head_sha.clone() else {
+            return Result.Err { error: RegisterError.InvalidHead }
+        }
+        if !mill.worker_job.hex40_ok(head) {
+            return Result.Err { error: RegisterError.InvalidHead }
+        }
+        if req.from_fork != (Option.Some { value: false }) {
+            return Result.Err { error: RegisterError.UntrustedJob }
+        }
+    } else {
+        if req.kind != "issue" && req.kind != "schedule" {
+            return Result.Err { error: RegisterError.UntrustedJob }
+        }
+        if req.from_fork is Option.Some { value: _ } {
+            return Result.Err { error: RegisterError.UntrustedJob }
+        }
+        match req.head_sha.clone() {
+            Option.Some { value: head } => {
+                if !mill.worker_job.hex40_ok(head) {
+                    return Result.Err { error: RegisterError.InvalidHead }
+                }
+            }
+            Option.None => (),
+        }
+    }
+    let facts: mill.worker_grant.TrustFacts = mill.worker_grant.TrustFacts {
+        kind: req.kind.clone(),
+        head_sha: req.head_sha.clone(),
+        from_fork: req.from_fork,
+        profile_source: Option.None,
+        profile_source_commit: Option.None,
+        profile_trusted: false,
+        approval_sha: Option.None,
+    }
+    if !mill.worker_grant.job_trusted(facts) {
+        return Result.Err { error: RegisterError.UntrustedJob }
+    }
+    Result.Ok { value: Grant {
+        job_id: req.job_id,
+        attempt: req.attempt,
+        repo: req.repo,
+        role: role,
+        pr: is_pr,
+        head_sha: req.head_sha,
+        actions: req.actions,
+        issued_at: now,
+        expires_at: now + req.ttl_seconds,
+        revoked: false,
+        requests_used: 0u64,
+        body_bytes_used: 0u64,
+    } }
+}
+
+pub fn grant_active(grant: Grant, now: u64) -> bool {
+    !grant.revoked && now >= grant.issued_at && now < grant.expires_at
+}
+
+pub fn revoke_grant(move grant: Grant) -> Grant {
+    let next: Grant = grant
+    next.revoked = true
+    next
+}
+
+@derive(Eq, Show)
+pub struct Request {
+    pub action: Action,
+    pub repo: str,
+    pub number: u64,
+    pub is_pull: bool,
+    pub head_sha: Option<str>,
+    pub label: str,
+    pub body: str,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Deny {
+    Revoked,
+    Expired,
+    RequestQuotaExceeded,
+    BodyTooLarge,
+    BodyQuotaExceeded,
+    ActionNotAllowed,
+    RepoNotAllowed,
+    TargetMismatch,
+    HeadMismatch,
+    InvalidNumber,
+    LabelNotAllowed,
+    InvalidBody,
+    InvalidRequest,
+}
+
+pub fn deny_code(deny: Deny) -> str {
+    match deny {
+        Deny.Revoked => "revoked",
+        Deny.Expired => "expired",
+        Deny.RequestQuotaExceeded => "request_quota_exceeded",
+        Deny.BodyTooLarge => "body_too_large",
+        Deny.BodyQuotaExceeded => "body_quota_exceeded",
+        Deny.ActionNotAllowed => "action_not_allowed",
+        Deny.RepoNotAllowed => "repo_not_allowed",
+        Deny.TargetMismatch => "target_mismatch",
+        Deny.HeadMismatch => "head_mismatch",
+        Deny.InvalidNumber => "invalid_number",
+        Deny.LabelNotAllowed => "label_not_allowed",
+        Deny.InvalidBody => "invalid_body",
+        Deny.InvalidRequest => "invalid_request",
+    }
+}
+
+pub fn deny_status(deny: Deny) -> u16 {
+    match deny {
+        Deny.Revoked | Deny.Expired => 401u16,
+        Deny.RequestQuotaExceeded | Deny.BodyQuotaExceeded => 429u16,
+        Deny.ActionNotAllowed | Deny.RepoNotAllowed | Deny.TargetMismatch
+            | Deny.HeadMismatch | Deny.LabelNotAllowed => 403u16,
+        Deny.BodyTooLarge | Deny.InvalidNumber | Deny.InvalidBody | Deny.InvalidRequest => 400u16,
+    }
+}
+
+pub fn action_in(actions: Vec<Action>, action: Action) -> bool {
+    for candidate in actions {
+        if candidate == action { return true }
+    }
+    false
+}
+
+/// Non-empty visible comment text: no NUL/C0 controls or DEL except newline/tab. UTF-8 bytes
+/// above ASCII are allowed; size is capped by quotas.
+pub fn comment_text_ok(body: str) -> bool {
+    let n: u64 = body.len()
+    if n == 0u64 { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = body.byte(i)
+        if b < 0x20u8 && b != 10u8 && b != 9u8 { return false }
+        if b == 127u8 { return false }
+    }
+    true
+}
+
+/// Authorizes one request and charges its request/body quota in the returned grant. Denied
+/// requests never change quota counters.
+pub fn admit_request(grant: Grant, req: Request, now: u64) -> Result<Grant, Deny> {
+    admit_request_with_limits(grant, req, now, DEFAULT_LIMITS)
+}
+
+/// Same policy with explicit limits for proof/conformance and tests. Production calls
+/// `admit_request` with the fixed `DEFAULT_LIMITS`.
+pub fn admit_request_with_limits(grant: Grant, req: Request, now: u64,
+    limits: Limits) -> Result<Grant, Deny> {
+    if grant.revoked { return Result.Err { error: Deny.Revoked } }
+    if now >= grant.expires_at || now < grant.issued_at { return Result.Err { error: Deny.Expired } }
+    if grant.requests_used >= limits.max_requests {
+        return Result.Err { error: Deny.RequestQuotaExceeded }
+    }
+    if !action_allowed_for_role(grant.role, req.action)
+        || !action_in(grant.actions, req.action) {
+        return Result.Err { error: Deny.ActionNotAllowed }
+    }
+    if req.repo != grant.repo || !mill.github_app_credentials.repo_ok(req.repo) {
+        return Result.Err { error: Deny.RepoNotAllowed }
+    }
+    match req.action {
+        Action.ReadPull | Action.ReadPullFiles => {
+            if !req.is_pull { return Result.Err { error: Deny.TargetMismatch } }
+        }
+        Action.ReadIssue => {
+            if req.is_pull { return Result.Err { error: Deny.TargetMismatch } }
+        }
+        Action.CreateComment | Action.AddLabel | Action.RemoveLabel => (),
+    }
+    if req.is_pull != grant.pr { return Result.Err { error: Deny.TargetMismatch } }
+    if req.is_pull {
+        let .Some { value: grant_head } = grant.head_sha.clone() else {
+            return Result.Err { error: Deny.HeadMismatch }
+        }
+        let .Some { value: req_head } = req.head_sha.clone() else {
+            return Result.Err { error: Deny.HeadMismatch }
+        }
+        if !mill.worker_job.hex40_ok(grant_head) || req_head != grant_head {
+            return Result.Err { error: Deny.HeadMismatch }
+        }
+    } else if req.head_sha is Option.Some { value: _ } {
+        return Result.Err { error: Deny.HeadMismatch }
+    }
+    if req.is_pull {
+        if !mill.github_app_manifest.pull_request_number_ok(req.number) {
+            return Result.Err { error: Deny.InvalidNumber }
+        }
+    } else if !mill.github_app_manifest.issue_number_ok(req.number) {
+        return Result.Err { error: Deny.InvalidNumber }
+    }
+    match req.action {
+        Action.AddLabel | Action.RemoveLabel => {
+            if !req.body.is_empty() { return Result.Err { error: Deny.InvalidBody } }
+            if req.label.is_empty() || !mill.github_app_manifest.label_name_ok(req.label)
+                || !mill.github_app_manifest.role_label_allowed(
+                    mill.worker_grant.role_name(grant.role), req.label) {
+                return Result.Err { error: Deny.LabelNotAllowed }
+            }
+        }
+        Action.CreateComment => {
+            if !req.label.is_empty() { return Result.Err { error: Deny.InvalidRequest } }
+            if !comment_text_ok(req.body) {
+                return Result.Err { error: Deny.InvalidBody }
+            }
+            if req.body.len() > limits.max_body_bytes {
+                return Result.Err { error: Deny.BodyTooLarge }
+            }
+        }
+        Action.ReadIssue | Action.ReadPull | Action.ReadPullFiles => {
+            if !req.label.is_empty() || !req.body.is_empty() {
+                return Result.Err { error: Deny.InvalidRequest }
+            }
+        }
+    }
+    if grant.body_bytes_used > limits.max_total_body_bytes
+        || req.body.len() > limits.max_total_body_bytes - grant.body_bytes_used {
+        return Result.Err { error: Deny.BodyQuotaExceeded }
+    }
+    let next: Grant = grant.clone()
+    next.requests_used = grant.requests_used + 1u64
+    next.body_bytes_used = grant.body_bytes_used + req.body.len()
+    Result.Ok { value: next }
+}
+
+/// Opaque per-job broker token shape: `wgb_` + exactly 64 lowercase hex characters. The
+/// service generates randomness and computes/stores only an HMAC-SHA256 digest via audited
+/// `crypto.awslc`; this module never performs cryptography.
+pub fn opaque_token_ok(value: str) -> bool {
+    if !value.starts_with(TOKEN_PREFIX) || value.len() != TOKEN_PREFIX.len() + TOKEN_HEX_LEN {
+        return false
+    }
+    for i: u64 in TOKEN_PREFIX.len()..value.len() {
+        let b: u8 = value.byte(i)
+        let digit: bool = b >= 48u8 && b <= 57u8
+        let lower: bool = b >= 97u8 && b <= 102u8
+        if !digit && !lower { return false }
+    }
+    true
+}
+
+fn status_ok(status: str) -> bool {
+    let n: u64 = status.len()
+    if n == 0u64 || n > 32u64 { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = status.byte(i)
+        let ok: bool = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Metadata-only log line: job/attempt/role/action/status only. It has no repository, head,
+/// body, label, token or credential parameters by construction.
+pub fn log_line(job_id: str, attempt: u64, role: mill.broker.Role, action: Action,
+    status: str) -> Option<str> {
+    if !mill.worker.id_ok(job_id) || attempt == 0u64 || attempt > MAX_ATTEMPT {
+        return Option.None
+    }
+    if !status_ok(status) { return Option.None }
+    Option.Some { value:
+        "event=github_broker job=${job_id} attempt=${attempt} role=${mill.worker_grant.role_name(role)} action=${action_name(action)} status=${status}"
+    }
+}
