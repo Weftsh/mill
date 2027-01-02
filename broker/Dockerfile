@@ -11,7 +11,7 @@ WORKDIR /build
 COPY .blood-version ./
 RUN set -eu; \
     curl -fsSL --proto '=https' --tlsv1.2 https://blood-lang.org/install.sh -o /tmp/blood-install.sh; \
-    echo "aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e  /tmp/blood-install.sh" | sha256sum -c -; \
+    echo "cdd8253594d966f67b63d1557c0444bbd19b5d3fd66b6fb05ff68571ceb50c7c  /tmp/blood-install.sh" | sha256sum -c -; \
     sh /tmp/blood-install.sh --version "$(tr -d '[:space:]' < .blood-version)"
 COPY package.blood package.lock ./
 COPY src ./src

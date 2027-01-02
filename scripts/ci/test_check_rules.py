@@ -17,7 +17,7 @@ import check_rules  # noqa: E402
 
 SPDX = "// SPDX-License-Identifier: FSL-1.1-ALv2\n"
 CHECKOUT_SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1"
-INSTALLER_SHA = "aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e"
+INSTALLER_SHA = "cdd8253594d966f67b63d1557c0444bbd19b5d3fd66b6fb05ff68571ceb50c7c"
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 

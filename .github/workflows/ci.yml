@@ -19,7 +19,7 @@ jobs:
           persist-credentials: false
       - name: Install pinned Blood
         env:
-          BLOOD_INSTALLER_SHA256: aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e
+          BLOOD_INSTALLER_SHA256: cdd8253594d966f67b63d1557c0444bbd19b5d3fd66b6fb05ff68571ceb50c7c
         run: |
           version="$(tr -d '[:space:]' < .blood-version)"
           installer="$RUNNER_TEMP/blood-install.sh"
@@ -63,7 +63,7 @@ jobs:
           persist-credentials: false
       - name: Install pinned Blood
         env:
-          BLOOD_INSTALLER_SHA256: aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e
+          BLOOD_INSTALLER_SHA256: cdd8253594d966f67b63d1557c0444bbd19b5d3fd66b6fb05ff68571ceb50c7c
         run: |
           version="$(tr -d '[:space:]' < .blood-version)"
           installer="$RUNNER_TEMP/blood-install.sh"
