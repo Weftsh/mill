@@ -857,6 +857,15 @@ test "grant binding binds connection, workspace, user, project, job, attempt, ro
     assert validate_grant_binding(sample_grant(), expired_lease, now) is Result.Err {
         error: ArtifactError.LeaseExpired,
     }
+    // Expiry checks stay fail-closed without unsigned subtraction underflow.
+    assert validate_grant_binding(sample_grant(), sample_lease(), 2000u64) is Result.Err {
+        error: ArtifactError.GrantExpired,
+    }
+    let lease_1500_expired: ArtifactLease = sample_lease()
+    lease_1500_expired.expires_at = 1500u64
+    assert validate_grant_binding(sample_grant(), lease_1500_expired, 2000u64) is Result.Err {
+        error: ArtifactError.LeaseExpired,
+    }
     let bad_lease: ArtifactLease = sample_lease()
     bad_lease.job_id = ""
     assert validate_grant_binding(sample_grant(), bad_lease, now) is Result.Err {
@@ -959,6 +968,19 @@ test "authorize_request fails closed for every lifecycle, binding, action, path 
     l_short.expires_at = 1500u64
     assert auth_err(enabled_conn(), l_short, sample_grant(), read_plan(), "a.png", new_quota(), now)
         == Option.Some { value: ArtifactError.TtlExceedsLease }
+
+    let c_id2: ArtifactConnection = enabled_conn()
+    c_id2.connection_id = "conn_2"
+    assert auth_err(c_id2, sample_lease(), sample_grant(), read_plan(), "a.png",
+        new_quota(), now) == Option.Some { value: ArtifactError.ConnectionMismatch }
+    let c_ws2: ArtifactConnection = enabled_conn()
+    c_ws2.workspace_id = "ws_2"
+    assert auth_err(c_ws2, sample_lease(), sample_grant(), read_plan(), "a.png",
+        new_quota(), now) == Option.Some { value: ArtifactError.WorkspaceMismatch }
+    let c_user2: ArtifactConnection = enabled_conn()
+    c_user2.user_id = 43u64
+    assert auth_err(c_user2, sample_lease(), sample_grant(), read_plan(), "a.png",
+        new_quota(), now) == Option.Some { value: ArtifactError.UserMismatch }
 
     let mismatch_errors: [ArtifactError; 8] = [
         ArtifactError.ConnectionMismatch, ArtifactError.WorkspaceMismatch,

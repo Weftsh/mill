@@ -374,14 +374,18 @@ pub fn validate_grant_binding(
     }
     if !lease_shape_ok(lease.clone()) { return Result.Err { error: ArtifactError.InvalidLease } }
     if now > MAX_EPOCH_SECS { return Result.Err { error: ArtifactError.InvalidExpiresAt } }
+    let lease_expired: bool = lease.expires_at <= now
+    let grant_expired: bool = checked.expires_at <= now
+    let ttl_bounded: bool = !lease_expired && !grant_expired
+        && checked.expires_at <= lease.expires_at
+        && checked.ttl_secs <= lease.expires_at - now
+        && checked.expires_at - now <= checked.ttl_secs
     let input: AccessInput = AccessInput {
         connection_usable: true,
         lease_revoked: lease.revoked,
-        lease_expired: lease.expires_at <= now,
-        grant_expired: checked.expires_at <= now,
-        ttl_bounded: checked.expires_at <= lease.expires_at
-            && checked.ttl_secs <= lease.expires_at - now
-            && checked.expires_at - now <= checked.ttl_secs,
+        lease_expired: lease_expired,
+        grant_expired: grant_expired,
+        ttl_bounded: ttl_bounded,
         connection_matches: checked.connection_id == lease.connection_id,
         workspace_matches: checked.workspace_id == lease.workspace_id,
         user_matches: checked.user_id == lease.user_id,
@@ -770,15 +774,21 @@ pub fn authorize_request(
         && checked.expires_at <= lease.expires_at
         && checked.ttl_secs <= lease.expires_at - now
         && checked.expires_at - now <= checked.ttl_secs
+    let connection_matches: bool = checked.connection_id == lease.connection_id
+        && checked.connection_id == connection.connection_id
+    let workspace_matches: bool = checked.workspace_id == lease.workspace_id
+        && checked.workspace_id == connection.workspace_id
+    let user_matches: bool = checked.user_id == lease.user_id
+        && checked.user_id == connection.user_id
     let input: AccessInput = AccessInput {
         connection_usable: connection_usable(connection),
         lease_revoked: lease.revoked,
         lease_expired: lease_expired,
         grant_expired: grant_expired,
         ttl_bounded: ttl_bounded,
-        connection_matches: checked.connection_id == lease.connection_id,
-        workspace_matches: checked.workspace_id == lease.workspace_id,
-        user_matches: checked.user_id == lease.user_id,
+        connection_matches: connection_matches,
+        workspace_matches: workspace_matches,
+        user_matches: user_matches,
         project_matches: checked.project_id == lease.project_id,
         job_matches: checked.job_id == lease.job_id,
         attempt_matches: checked.attempt == lease.attempt,
