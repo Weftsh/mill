@@ -27,7 +27,7 @@ RUN set -eu; \
 
 FROM base
 COPY --from=opencode /usr/local/bin/opencode /usr/local/bin/opencode
-COPY sandbox/gh_wrapper.py /usr/local/bin/gh
+COPY gh_wrapper.py /usr/local/bin/gh
 RUN chmod 0755 /usr/local/bin/gh \
     && ln -s /usr/local/bin/gh /usr/local/bin/weft-gh \
     && useradd --uid 10001 --user-group --create-home --home-dir /home/weft weft \
