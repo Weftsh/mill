@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.model_broker_it
+
+// Local driver for scripts/testing/model_broker.py: uses the worker-side broker interface
+// (`mill.model_broker_service`) with the Docker sandbox and OpenCode adapter against real
+// containers. Never started by `blood test` or a production binary. It prints one `key=value`
+// line per observation; the script decides pass or fail.
+
+priv const ADMIN_PORT: u16 = 8081u16
+priv const MODEL_PORT: u16 = 8080u16
+priv const PROMPT_SEPARATOR: str = "\n---\n"
+
+struct Settings {
+    phase: str,
+    image: str,
+    broker: str,
+    admin_token: str,
+    job: str,
+    provider: str,
+    model: str,
+    max_tokens: str,
+    budget: str,
+    ttl: str,
+    prompts: str,
+    wait_secs: str,
+}
+
+priv fn number(text: str, fallback: u64) -> u64 {
+    if text.is_empty() { return fallback }
+    try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+pub fn registration(job: str, provider: str, model: str, max_tokens: u64, budget: u64,
+    ttl: u64) -> mill.model_broker.Registration {
+    mill.model_broker.Registration {
+        job_id: job.clone(), attempt: 1u64,
+        chain: [mill.model_broker.ChainEntry { provider: provider.clone(), model: model.clone() }].to_vec(),
+        max_tokens: max_tokens, max_time_seconds: 1800u64, budget_micro_usd: budget,
+        ttl_seconds: ttl,
+    }
+}
+
+fn say(line: str) -> () needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}
+
+fn of(s: Settings) -> mill.model_broker.Registration {
+    registration(s.job.clone(), s.provider.clone(), s.model.clone(),
+        number(s.max_tokens.clone(), 2000000u64), number(s.budget.clone(), 100000000u64),
+        number(s.ttl.clone(), 1800u64))
+}
+
+fn show_meter(s: Settings, revoke: bool) -> () needs { std.sys.Stdio, mill.docker_runtime.DockerCli } {
+    let result: Result<mill.model_broker.Meter, mill.model_broker_service.AdminError> = if revoke {
+        mill.model_broker_service.revoke_job(s.broker.clone(), ADMIN_PORT, s.admin_token.clone(),
+            s.job.clone(), 1u64)
+    } else {
+        mill.model_broker_service.job_meter(s.broker.clone(), ADMIN_PORT, s.admin_token.clone(),
+            s.job.clone(), 1u64)
+    }
+    match result {
+        Result.Ok { value } => say("meter=${std.json.encode<mill.model_broker.Meter>(value)}"),
+        Result.Err { error } => say("meter_error=${error}"),
+    }
+}
+
+fn ask(s: Settings, route: mill.opencode_adapter.BrokerRoute)
+    -> () needs { std.sys.Stdio, mill.docker_runtime.DockerCli } fails { mill.opencode_adapter.AgentError } {
+    let meta: mill.opencode_adapter.SessionMeta = mill.opencode_adapter.SessionMeta {
+        repo: "Weftsh/mill", kind: "issue", number: 1u64,
+        sha: "0123456789012345678901234567890123456789",
+    }
+    let wait_secs: u64 = number(s.wait_secs.clone(), 300u64)
+    for prompt in std.text.split(s.prompts.clone(), PROMPT_SEPARATOR) {
+        let session: str = mill.opencode_adapter.start(s.job, 1u64, route_copy(route), meta_copy(meta), prompt.clone())?
+        mill.opencode_adapter.wait(s.job, 1u64, session, wait_secs)?
+        let state: mill.opencode_adapter.SessionState = mill.opencode_adapter.state(s.job, 1u64, session)?
+        say("outcome=${state.outcome}")
+        say("sandbox_tokens=${state.usage.input},${state.usage.output}")
+    }
+}
+
+fn route_copy(r: mill.opencode_adapter.BrokerRoute) -> mill.opencode_adapter.BrokerRoute {
+    mill.opencode_adapter.BrokerRoute {
+        provider_id: r.provider_id.clone(), model_id: r.model_id.clone(), port: r.port,
+        token: r.token.clone(),
+    }
+}
+
+fn meta_copy(m: mill.opencode_adapter.SessionMeta) -> mill.opencode_adapter.SessionMeta {
+    mill.opencode_adapter.SessionMeta {
+        repo: m.repo.clone(), kind: m.kind.clone(), number: m.number, sha: m.sha.clone(),
+    }
+}
+
+// Registers the grant, brings the sandbox up on the broker network, serves OpenCode and runs the
+// prompts. The sandbox stays up for the script's own probes until the "down" phase.
+fn up(s: Settings) -> u8 needs { std.sys.Stdio, mill.docker_runtime.DockerCli } {
+    let reg: mill.model_broker.Registration = of(s)
+    let grant: mill.model_broker_service.Grant = match mill.model_broker_service.register_job(
+        s.broker.clone(), ADMIN_PORT, s.admin_token.clone(), of(s)) {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            say("register_error=${error}")
+            return 1u8
+        }
+    }
+    let .Some { value: route } = mill.model_broker_service.route_for(reg, MODEL_PORT, grant) else {
+        return 1u8
+    }
+    let plan: mill.env_runner.EnvPlan = match mill.sandbox_it.plan(s.job.clone(), "touch /workspace/prepared") {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            say("plan_error=${error}")
+            return 1u8
+        }
+    }
+    let secrets: Vec<mill.env.SecretValue> =
+        [mill.env.SecretValue { name: "worker:sandbox-it-secret", value: "unused-job-secret" }].to_vec()
+    let run: mill.docker_runtime.EnvRun = mill.docker_runtime.run_environment(
+        mill.sandbox_it.config(s.image.clone(), s.broker.clone(), false), plan, secrets)
+    let env: Vec<mill.env.ResolvedEntry> = Vec.new<mill.env.ResolvedEntry>()
+    match run.outcome.clone() {
+        mill.env_runner.RunOutcome.Ready { .. } => say("sandbox=ready"),
+        _ => {
+            say("sandbox=failed")
+            return 1u8
+        }
+    }
+    try {
+        mill.opencode_adapter.start_server(s.job.clone(), 1u64, env, route_copy(route))?
+        say("health=ok")
+        ask(s, route)?
+        show_meter(s, false)
+        0u8
+    } catch {
+        e => {
+            say("agent_error=${e}")
+            show_meter(s, false)
+            1u8
+        }
+    }
+}
+
+fn drive(s: Settings) -> u8 needs { std.sys.Stdio, mill.docker_runtime.DockerCli } {
+    if s.phase == "up" { return up(s) }
+    if s.phase == "register" {
+        match mill.model_broker_service.register_job(s.broker.clone(), ADMIN_PORT,
+            s.admin_token.clone(), of(s)) {
+            Result.Ok { value } => {
+                // A test grant for the script's direct protocol probes.
+                say("token=${value.token}")
+                say("expires_in=${value.expires_in}")
+                return 0u8
+            }
+            Result.Err { error } => {
+                say("register_error=${error}")
+                return 0u8
+            }
+        }
+    }
+    if s.phase == "meter" {
+        show_meter(s, false)
+        return 0u8
+    }
+    if s.phase == "revoke" {
+        show_meter(s, true)
+        return 0u8
+    }
+    if s.phase == "down" {
+        say("cleanup=${mill.docker_runtime.cleanup(mill.sandbox_it.config(s.image.clone(), s.broker.clone(), false), s.job.clone(), 1u64)}")
+        return 0u8
+    }
+    1u8
+}
+
+fn setting(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? ""
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, mill.docker_runtime.DockerCli.Live } {
+        drive(Settings {
+            phase: setting("WEFT_BROKER_IT_PHASE"),
+            image: setting("WEFT_BROKER_IT_IMAGE"),
+            broker: setting("WEFT_BROKER_IT_BROKER"),
+            admin_token: setting("WEFT_BROKER_IT_ADMIN_TOKEN"),
+            job: setting("WEFT_BROKER_IT_JOB"),
+            provider: setting("WEFT_BROKER_IT_PROVIDER"),
+            model: setting("WEFT_BROKER_IT_MODEL"),
+            max_tokens: setting("WEFT_BROKER_IT_MAX_TOKENS"),
+            budget: setting("WEFT_BROKER_IT_BUDGET"),
+            ttl: setting("WEFT_BROKER_IT_TTL"),
+            prompts: setting("WEFT_BROKER_IT_PROMPTS"),
+            wait_secs: setting("WEFT_BROKER_IT_WAIT_SECS"),
+        })
+    }
+}

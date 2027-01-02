@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.model_broker_it
+
+// Offline test for the local broker driver (R-08); live behavior is exercised by
+// scripts/testing/model_broker.py.
+
+test "broker driver builds a one-model registration" {
+    let reg: mill.model_broker.Registration = registration("job-1", "stub", "stub-model", 10u64, 20u64, 30u64)
+    assert reg.attempt == 1u64
+    assert reg.chain.len() == 1u64
+    assert reg.chain[0u64].model == "stub-model"
+    assert mill.model_broker.grant_ttl(reg) == 30u64
+}

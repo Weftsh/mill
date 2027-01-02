@@ -29,7 +29,7 @@ depends_on: [TRD-04, TRD-05, INV-SECURITY]
 
 - Worker shim: outbound TLS WebSocket, heartbeat 15s, leases, slot reports, local durable state.
 - Sandbox runner: rootless container runtime, cgroup enforcement, network policy, worktree lifecycle, cleanup.
-- Credential broker: localhost-only, provider/model allowlist, metering, redaction.
+- Credential broker: job-network-only, provider/model allowlist, metering, redaction (`ADR-0032`).
 - Adapters: OpenCode, local Claude via `claude-agent`, local Codex adapter; one interface for start/stream/cancel/usage/normalized errors.
 - Environment profile runner calls `trd/05` lifecycle.
 

@@ -77,7 +77,7 @@ share a server and worker id on one daemon.
 sets `Network.Broker` in the settings). `checkout_invocations`, run through
 `DockerRuntime.seed` after the sandbox starts and before `prepare`, is the repository checkout
 hook; it returns nothing. The checkout of `ADR-0033` (`mill.repo_checkout.checkout`) is not wired
-here, and the broker is not implemented. The stage gets no secrets.
+here, and neither is the broker (`ADR-0032`, which lists the mismatches with these seams). The stage gets no secrets.
 
 ## Proven and unproven
 
