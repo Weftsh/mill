@@ -1316,3 +1316,10 @@ pub fn expire_due_leases(mut conn: pg.Conn, workspace_id: str) -> u64 needs {
     if !mill.worker.id_ok(workspace_id.clone()) { return 0u64 }
     mill.store.expire_due_leases(mut conn, workspace_id)?
 }
+
+/// Expires due active leases in every workspace; used by the gateway's periodic sweeper.
+pub fn expire_due_leases_all(mut conn: pg.Conn) -> u64 needs {
+    std.sys.Net, std.sys.Poll, tls.Tls,
+} fails { pg.Error } {
+    mill.store.expire_due_leases_all(mut conn)?
+}
