@@ -1,0 +1,861 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.github_broker_service
+
+// Offline contract tests for the GitHub broker service boundary (R-08, ADR-0041,
+// INV-SEC-7): settings, admin registration/revocation/auth helpers, sandbox routing/policy
+// admission/quota/expiry/revocation, upstream URL/header/body construction without sandbox
+// headers, error/response mapping, response bounds and metadata-only log shapes. No live
+// network; live behavior is covered by the follow-up integration slice.
+
+priv const ADMIN: str = "admin-token-0123456789-0123456789-abcd"
+priv const CRED: str = "ghp_sentinel_0123456789"
+priv const KEY: str = "0123456789abcdef0123456789abcdef"
+priv const HEAD: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const OTHER_HEAD: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const NOW: u64 = 1000u64
+priv const TTL: u64 = 100u64
+priv const DIGEST1: str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+priv const DIGEST2: str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+
+priv fn raw() -> RawSettings {
+    RawSettings {
+        admin_token: Option.Some { value: ADMIN.clone() },
+        dev_local: Option.None,
+        api_base: Option.None,
+        port: Option.None,
+        admin_port: Option.None,
+        listen: Option.None,
+        upstream_timeout_ms: Option.None,
+        idle_timeout_ms: Option.None,
+        dev_allow_env_token: Option.Some { value: "1" },
+    }
+}
+
+priv fn lookup_ok(name: str) -> Option<str> {
+    if name == mill.github_broker.DEV_TOKEN_VAR {
+        Option.Some { value: CRED.clone() }
+    } else {
+        Option.None
+    }
+}
+
+priv fn error_of_lookup(r: RawSettings, credential: Option<str>) -> Option<SettingsError> {
+    match parse_settings(r, |name: str| -> Option<str> {
+        if name == mill.github_broker.DEV_TOKEN_VAR { credential.clone() } else { Option.None }
+    }) {
+        Result.Ok { .. } => Option.None,
+        Result.Err { error } => Option.Some { value: error },
+    }
+}
+
+priv fn error_of(r: RawSettings) -> Option<SettingsError> {
+    error_of_lookup(r, Option.Some { value: CRED.clone() })
+}
+
+priv fn fallback_settings() -> Settings {
+    Settings {
+        admin_token: ADMIN.clone(), credential: CRED.clone(), dev_local: false,
+        listen_any: false, api_base: PROD_API_BASE, port: DEFAULT_PORT,
+        admin_port: DEFAULT_ADMIN_PORT, upstream_timeout_ms: DEFAULT_UPSTREAM_TIMEOUT_MS,
+        idle_timeout_ms: DEFAULT_IDLE_TIMEOUT_MS,
+    }
+}
+
+priv fn expect_settings(r: RawSettings) -> Settings {
+    match parse_settings(r, lookup_ok) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => {
+            assert false
+            fallback_settings()
+        }
+    }
+}
+
+test "settings parse bounded defaults and fail closed on weak admin token, credential or base" {
+    let ok: Settings = expect_settings(raw())
+    assert ok.admin_token == ADMIN && ok.credential == CRED
+    assert ok.port == 8080u16 && ok.admin_port == 8081u16
+    assert !ok.dev_local && !ok.listen_any && ok.api_base == PROD_API_BASE
+    assert ok.upstream_timeout_ms == DEFAULT_UPSTREAM_TIMEOUT_MS
+    assert ok.idle_timeout_ms == DEFAULT_IDLE_TIMEOUT_MS
+
+    let weak: RawSettings = raw()
+    weak.admin_token = Option.Some { value: "short" }
+    assert error_of(weak) == Option.Some { value: SettingsError.AdminToken }
+    let spaced: RawSettings = raw()
+    spaced.admin_token = Option.Some { value: "admin token with spaces 0123456789abcdef" }
+    assert error_of(spaced) == Option.Some { value: SettingsError.AdminToken }
+
+    assert error_of_lookup(raw(), Option.None) == Option.Some { value: SettingsError.Credential }
+    assert error_of_lookup(raw(), Option.Some { value: "short" })
+        == Option.Some { value: SettingsError.Credential }
+    assert error_of_lookup(raw(), Option.Some { value: "bad token 0123456789abcdef" })
+        == Option.Some { value: SettingsError.Credential }
+    let no_flag: RawSettings = raw()
+    no_flag.dev_allow_env_token = Option.None
+    assert error_of(no_flag) == Option.Some { value: SettingsError.Credential }
+    let off_flag: RawSettings = raw()
+    off_flag.dev_allow_env_token = Option.Some { value: "0" }
+    assert error_of(off_flag) == Option.Some { value: SettingsError.Credential }
+
+    let zero_port: RawSettings = raw()
+    zero_port.port = Option.Some { value: "0" }
+    assert error_of(zero_port) == Option.Some { value: SettingsError.Port }
+    let big_port: RawSettings = raw()
+    big_port.port = Option.Some { value: "65536" }
+    assert error_of(big_port) == Option.Some { value: SettingsError.Port }
+    let bad_port: RawSettings = raw()
+    bad_port.admin_port = Option.Some { value: "nope" }
+    assert error_of(bad_port) == Option.Some { value: SettingsError.Port }
+    let same: RawSettings = raw()
+    same.port = Option.Some { value: "8081" }
+    assert error_of(same) == Option.Some { value: SettingsError.Port }
+    let bad_listen: RawSettings = raw()
+    bad_listen.listen = Option.Some { value: "everywhere" }
+    assert error_of(bad_listen) == Option.Some { value: SettingsError.Listen }
+    let zero_timeout: RawSettings = raw()
+    zero_timeout.upstream_timeout_ms = Option.Some { value: "0" }
+    assert error_of(zero_timeout) == Option.Some { value: SettingsError.Timeout }
+    let huge_timeout: RawSettings = raw()
+    huge_timeout.idle_timeout_ms = Option.Some { value: "3600001" }
+    assert error_of(huge_timeout) == Option.Some { value: SettingsError.Timeout }
+
+    let custom: RawSettings = raw()
+    custom.listen = Option.Some { value: "any" }
+    custom.port = Option.Some { value: "9000" }
+    custom.admin_port = Option.Some { value: "9001" }
+    custom.upstream_timeout_ms = Option.Some { value: "5000" }
+    custom.idle_timeout_ms = Option.Some { value: "2000" }
+    let parsed: Settings = expect_settings(custom)
+    assert parsed.listen_any && parsed.port == 9000u16 && parsed.admin_port == 9001u16
+    assert parsed.upstream_timeout_ms == 5000u64 && parsed.idle_timeout_ms == 2000u64
+
+    let prod_override: RawSettings = raw()
+    prod_override.api_base = Option.Some { value: "http://127.0.0.1:9000" }
+    assert error_of(prod_override) == Option.Some { value: SettingsError.ApiBase }
+    let dev: RawSettings = raw()
+    dev.dev_local = Option.Some { value: "1" }
+    dev.api_base = Option.Some { value: "http://127.0.0.1:9000/" }
+    let local: Settings = expect_settings(dev)
+    assert local.dev_local && local.api_base == "http://127.0.0.1:9000"
+    let dev_external: RawSettings = raw()
+    dev_external.dev_local = Option.Some { value: "1" }
+    dev_external.api_base = Option.Some { value: "https://api.example.com" }
+    assert error_of(dev_external) == Option.Some { value: SettingsError.ApiBase }
+    let dev_localhost: RawSettings = raw()
+    dev_localhost.dev_local = Option.Some { value: "1" }
+    dev_localhost.api_base = Option.Some { value: "http://localhost:9000" }
+    assert error_of(dev_localhost) == Option.Some { value: SettingsError.ApiBase }
+}
+
+priv fn issue_registration() -> mill.github_broker.Registration {
+    mill.github_broker.Registration {
+        job_id: "job_1", attempt: 1u64, repo: "Weftsh/mill", stage: "builder",
+        kind: "issue", head_sha: Option.None, from_fork: Option.None,
+        actions: [
+            mill.github_broker.Action.ReadIssue,
+            mill.github_broker.Action.CreateComment,
+        ].to_vec(),
+        ttl_seconds: TTL,
+    }
+}
+
+priv fn pr_registration() -> mill.github_broker.Registration {
+    mill.github_broker.Registration {
+        job_id: "job_2", attempt: 2u64, repo: "Weftsh/mill", stage: "reviewer",
+        kind: "pr", head_sha: Option.Some { value: HEAD.clone() },
+        from_fork: Option.Some { value: false },
+        actions: [
+            mill.github_broker.Action.ReadPull,
+            mill.github_broker.Action.ReadPullFiles,
+            mill.github_broker.Action.CreateComment,
+            mill.github_broker.Action.AddLabel,
+            mill.github_broker.Action.RemoveLabel,
+        ].to_vec(),
+        ttl_seconds: TTL,
+    }
+}
+
+priv fn build_ok(action: mill.github_broker.Action, grant: mill.github_broker.Grant,
+    number: u64, head: Option<str>, body: str) -> mill.github_broker.Request {
+    let bytes: [u8] = body
+    match build_request(action, grant, number, head, bytes) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => {
+            assert false
+            mill.github_broker.Request {
+                action: action, repo: grant.repo.clone(), number: number,
+                is_pull: grant.pr, head_sha: Option.None, label: "", body: "",
+            }
+        }
+    }
+}
+
+priv fn build_err(action: mill.github_broker.Action, grant: mill.github_broker.Grant,
+    number: u64, head: Option<str>, body: str) -> Option<mill.github_broker.Deny> {
+    let bytes: [u8] = body
+    match build_request(action, grant, number, head, bytes) {
+        Result.Ok { .. } => Option.None,
+        Result.Err { error } => Option.Some { value: error },
+    }
+}
+
+test "parsed registration and action names are strict and map to policy registrations" {
+    for a in mill.github_broker.all_actions() {
+        let name: str = mill.github_broker.action_name(a)
+        assert parse_action_name(name) == Option.Some { value: a }
+    }
+    assert parse_action_name("merge") is Option.None
+    assert parse_action_name("ReadIssue") is Option.None
+    assert parse_action_name("") is Option.None
+
+    let issue_json: str = "{\"job_id\":\"job_1\",\"attempt\":1,\"repo\":\"Weftsh/mill\",\"stage\":\"builder\",\"kind\":\"issue\",\"actions\":[\"read_issue\",\"create_comment\"],\"ttl_seconds\":100}"
+    let issue_bytes: [u8] = issue_json
+    match parse_registration(issue_bytes) {
+        Option.Some { value: reg } => {
+            assert reg.job_id == "job_1" && reg.attempt == 1u64 && reg.repo == "Weftsh/mill"
+            assert reg.stage == "builder" && reg.kind == "issue"
+            assert reg.head_sha is Option.None && reg.from_fork is Option.None
+            assert reg.actions.len() == 2u64 && reg.ttl_seconds == 100u64
+        }
+        Option.None => assert false,
+    }
+    let pr_json: str = "{\"job_id\":\"job_2\",\"attempt\":2,\"repo\":\"Weftsh/mill\",\"stage\":\"reviewer\",\"kind\":\"pr\",\"head_sha\":\"${HEAD}\",\"from_fork\":false,\"actions\":[\"read_pull\",\"add_label\"],\"ttl_seconds\":60}"
+    let pr_bytes: [u8] = pr_json
+    match parse_registration(pr_bytes) {
+        Option.Some { value: reg } => {
+            assert reg.kind == "pr" && reg.head_sha == Option.Some { value: HEAD.clone() }
+            assert reg.from_fork == Option.Some { value: false }
+        }
+        Option.None => assert false,
+    }
+    let null_json: str = "{\"job_id\":\"job_1\",\"attempt\":1,\"repo\":\"Weftsh/mill\",\"stage\":\"builder\",\"kind\":\"issue\",\"head_sha\":null,\"from_fork\":null,\"actions\":[\"read_issue\"],\"ttl_seconds\":100}"
+    let null_bytes: [u8] = null_json
+    match parse_registration(null_bytes) {
+        Option.Some { value: reg } => {
+            assert reg.head_sha is Option.None && reg.from_fork is Option.None
+        }
+        Option.None => assert false,
+    }
+
+    assert parse_registration(b"") is Option.None
+    assert parse_registration(b"{not json") is Option.None
+    let unknown_key: str = "{\"job_id\":\"job_1\",\"attempt\":1,\"repo\":\"Weftsh/mill\",\"stage\":\"builder\",\"kind\":\"issue\",\"actions\":[\"read_issue\"],\"ttl_seconds\":100,\"extra\":1}"
+    let unknown_bytes: [u8] = unknown_key
+    assert parse_registration(unknown_bytes) is Option.None
+    let duplicate: str = "{\"job_id\":\"job_1\",\"job_id\":\"job_2\",\"attempt\":1,\"repo\":\"Weftsh/mill\",\"stage\":\"builder\",\"kind\":\"issue\",\"actions\":[\"read_issue\"],\"ttl_seconds\":100}"
+    let duplicate_bytes: [u8] = duplicate
+    assert parse_registration(duplicate_bytes) is Option.None
+    let bad_action: str = "{\"job_id\":\"job_1\",\"attempt\":1,\"repo\":\"Weftsh/mill\",\"stage\":\"builder\",\"kind\":\"issue\",\"actions\":[\"merge\"],\"ttl_seconds\":100}"
+    let bad_action_bytes: [u8] = bad_action
+    assert parse_registration(bad_action_bytes) is Option.None
+    let missing_ttl: str = "{\"job_id\":\"job_1\",\"attempt\":1,\"repo\":\"Weftsh/mill\",\"stage\":\"builder\",\"kind\":\"issue\",\"actions\":[\"read_issue\"]}"
+    let missing_ttl_bytes: [u8] = missing_ttl
+    assert parse_registration(missing_ttl_bytes) is Option.None
+    let bad_type: str = "{\"job_id\":\"job_1\",\"attempt\":\"1\",\"repo\":\"Weftsh/mill\",\"stage\":\"builder\",\"kind\":\"issue\",\"actions\":[\"read_issue\"],\"ttl_seconds\":100}"
+    let bad_type_bytes: [u8] = bad_type
+    assert parse_registration(bad_type_bytes) is Option.None
+}
+
+test "admin grant core registers once per attempt, enforces limit, revokes and meters" {
+    let core: Core = new_core(1u64)
+    let reg: mill.github_broker.Registration = issue_registration()
+    assert register_grant_in_core(mut core, move reg, DIGEST1.clone(), NOW) is Option.None
+    match meter(core, "job_1", 1u64) {
+        Option.Some { value } => {
+            assert value.role == "build" && value.pr == false && !value.revoked
+            assert value.requests_used == 0u64 && value.body_bytes_used == 0u64
+            assert value.expires_at == NOW + TTL
+        }
+        Option.None => assert false,
+    }
+    match lookup_grant(core, DIGEST1.clone()) {
+        Option.Some { value } => {
+            assert value.job_id == "job_1" && value.repo == "Weftsh/mill"
+            assert value.role == mill.broker.Role.Build && !value.pr
+        }
+        Option.None => assert false,
+    }
+    assert lookup_grant(core, DIGEST2.clone()) is Option.None
+
+    let duplicate: mill.github_broker.Registration = issue_registration()
+    assert register_grant_in_core(mut core, move duplicate, DIGEST2.clone(), NOW)
+        == Option.Some { value: CoreRegisterError.AlreadyRegistered }
+    let other_attempt: mill.github_broker.Registration = mill.github_broker.Registration {
+        attempt: 2u64, ..issue_registration()
+    }
+    assert register_grant_in_core(mut core, move other_attempt, DIGEST2.clone(), NOW)
+        == Option.Some { value: CoreRegisterError.InUse }
+    let invalid: mill.github_broker.Registration = mill.github_broker.Registration {
+        repo: "bad repo", ..issue_registration()
+    }
+    assert register_grant_in_core(mut core, move invalid, DIGEST2.clone(), NOW)
+        == Option.Some { value: CoreRegisterError.Invalid {
+            error: mill.github_broker.RegisterError.InvalidRepo,
+        } }
+    let untrusted: mill.github_broker.Registration = mill.github_broker.Registration {
+        head_sha: Option.Some { value: HEAD.clone() }, from_fork: Option.Some { value: true },
+        ..pr_registration()
+    }
+    assert register_grant_in_core(mut core, move untrusted, DIGEST2.clone(), NOW)
+        == Option.Some { value: CoreRegisterError.Invalid {
+            error: mill.github_broker.RegisterError.UntrustedJob,
+        } }
+
+    match revoke_in_core(mut core, "job_1", 1u64) {
+        Option.Some { value } => assert value.revoked && value.role == "build",
+        Option.None => assert false,
+    }
+    match revoke_in_core(mut core, "job_1", 1u64) {
+        Option.Some { value } => assert value.revoked,
+        Option.None => assert false,
+    }
+    assert revoke_in_core(mut core, "job_9", 1u64) is Option.None
+    match meter(core, "job_1", 1u64) {
+        Option.Some { value } => assert value.revoked && value.requests_used == 0u64,
+        Option.None => assert false,
+    }
+
+    let dev: Core = new_core(grant_limit(true))
+    assert dev.limit == MAX_GRANTS
+    assert new_core(grant_limit(false)).limit == 1u64
+}
+
+test "sandbox admission charges only allowed requests and enforces head, quota and expiry" {
+    let core: Core = new_core(grant_limit(true))
+    let reg: mill.github_broker.Registration = pr_registration()
+    assert register_grant_in_core(mut core, move reg, DIGEST1.clone(), NOW) is Option.None
+    let grant: mill.github_broker.Grant = match lookup_grant(core, DIGEST1.clone()) {
+        Option.Some { value } => value,
+        Option.None => {
+            assert false
+            mill.github_broker.Grant {
+                job_id: "job_2", attempt: 2u64, repo: "Weftsh/mill",
+                role: mill.broker.Role.Review, pr: true,
+                head_sha: Option.Some { value: HEAD.clone() },
+                actions: [mill.github_broker.Action.ReadPull].to_vec(),
+                issued_at: NOW, expires_at: NOW + TTL, revoked: false,
+                requests_used: 0u64, body_bytes_used: 0u64,
+            }
+        }
+    }
+
+    assert admit_decision(mut core, DIGEST2.clone(), build_ok(
+        mill.github_broker.Action.ReadPull, grant.clone(), 7u64,
+        Option.Some { value: HEAD.clone() }, ""), NOW + 1u64) == Decision.Unauthorized
+
+    let read: mill.github_broker.Request = build_ok(
+        mill.github_broker.Action.ReadPull, grant.clone(), 7u64,
+        Option.Some { value: HEAD.clone() }, "")
+    match admit_decision(mut core, DIGEST1.clone(), read, NOW + 1u64) {
+        Decision.Allowed { job_id, attempt, role, action, grant: next } => {
+            assert job_id == "job_2" && attempt == 2u64
+            assert role == mill.broker.Role.Review
+            assert action == mill.github_broker.Action.ReadPull
+            assert next.requests_used == 1u64 && next.body_bytes_used == 0u64
+        }
+        _ => assert false,
+    }
+
+    // Wrong head, missing head, wrong target kind and wrong repo are denied without charge.
+    let wrong_head: mill.github_broker.Request = build_ok(
+        mill.github_broker.Action.ReadPull, grant.clone(), 7u64,
+        Option.Some { value: OTHER_HEAD.clone() }, "")
+    assert admit_decision(mut core, DIGEST1.clone(), wrong_head, NOW + 2u64)
+        == Decision.Denied {
+            job_id: "job_2", attempt: 2u64, role: mill.broker.Role.Review,
+            action: mill.github_broker.Action.ReadPull,
+            deny: mill.github_broker.Deny.HeadMismatch,
+        }
+    let no_head: mill.github_broker.Request = build_ok(
+        mill.github_broker.Action.ReadPull, grant.clone(), 7u64, Option.None, "")
+    assert admit_decision(mut core, DIGEST1.clone(), no_head, NOW + 2u64)
+        == Decision.Denied {
+            job_id: "job_2", attempt: 2u64, role: mill.broker.Role.Review,
+            action: mill.github_broker.Action.ReadPull,
+            deny: mill.github_broker.Deny.HeadMismatch,
+        }
+    let other_action: mill.github_broker.Request = build_ok(
+        mill.github_broker.Action.ReadIssue, grant.clone(), 7u64,
+        Option.Some { value: HEAD.clone() }, "")
+    assert admit_decision(mut core, DIGEST1.clone(), other_action, NOW + 2u64)
+        == Decision.Denied {
+            job_id: "job_2", attempt: 2u64, role: mill.broker.Role.Review,
+            action: mill.github_broker.Action.ReadIssue,
+            deny: mill.github_broker.Deny.ActionNotAllowed,
+        }
+    let wrong_repo: mill.github_broker.Request = mill.github_broker.Request {
+        action: mill.github_broker.Action.ReadPull, repo: "Evil/repo", number: 7u64,
+        is_pull: true, head_sha: Option.Some { value: HEAD.clone() }, label: "", body: "",
+    }
+    assert admit_decision(mut core, DIGEST1.clone(), wrong_repo, NOW + 2u64)
+        == Decision.Denied {
+            job_id: "job_2", attempt: 2u64, role: mill.broker.Role.Review,
+            action: mill.github_broker.Action.ReadPull,
+            deny: mill.github_broker.Deny.RepoNotAllowed,
+        }
+    let bad_number: mill.github_broker.Request = build_ok(
+        mill.github_broker.Action.ReadPull, grant.clone(), 0u64,
+        Option.Some { value: HEAD.clone() }, "")
+    assert admit_decision(mut core, DIGEST1.clone(), bad_number, NOW + 2u64)
+        == Decision.Denied {
+            job_id: "job_2", attempt: 2u64, role: mill.broker.Role.Review,
+            action: mill.github_broker.Action.ReadPull,
+            deny: mill.github_broker.Deny.InvalidNumber,
+        }
+
+    match meter(core, "job_2", 2u64) {
+        Option.Some { value } => assert value.requests_used == 1u64,
+        Option.None => assert false,
+    }
+
+    // Oversize comment body is denied by policy and never charged.
+    let big: str = "{\"body\":\""
+    for _i: u64 in 0u64..(mill.github_broker.MAX_BODY_BYTES + 1u64) { big.push("a") }
+    big.push("\"}")
+    let oversize: mill.github_broker.Request = build_ok(
+        mill.github_broker.Action.CreateComment, grant.clone(), 7u64,
+        Option.Some { value: HEAD.clone() }, big)
+    assert admit_decision(mut core, DIGEST1.clone(), oversize, NOW + 2u64)
+        == Decision.Denied {
+            job_id: "job_2", attempt: 2u64, role: mill.broker.Role.Review,
+            action: mill.github_broker.Action.CreateComment,
+            deny: mill.github_broker.Deny.BodyTooLarge,
+        }
+    match meter(core, "job_2", 2u64) {
+        Option.Some { value } => assert value.requests_used == 1u64 && value.body_bytes_used == 0u64,
+        Option.None => assert false,
+    }
+
+    // Expiry and revocation are refused before any charge.
+    let future: mill.github_broker.Request = build_ok(
+        mill.github_broker.Action.ReadPull, grant.clone(), 7u64,
+        Option.Some { value: HEAD.clone() }, "")
+    assert admit_decision(mut core, DIGEST1.clone(), future.clone(), NOW + TTL)
+        == Decision.Denied {
+            job_id: "job_2", attempt: 2u64, role: mill.broker.Role.Review,
+            action: mill.github_broker.Action.ReadPull,
+            deny: mill.github_broker.Deny.Expired,
+        }
+    assert revoke_in_core(mut core, "job_2", 2u64) is Option.Some { value: _ }
+    assert admit_decision(mut core, DIGEST1.clone(), future, NOW + 2u64)
+        == Decision.Denied {
+            job_id: "job_2", attempt: 2u64, role: mill.broker.Role.Review,
+            action: mill.github_broker.Action.ReadPull,
+            deny: mill.github_broker.Deny.Revoked,
+        }
+    assert inactive_deny(grant.clone(), NOW + 1u64) is Option.None
+    assert inactive_deny(grant.clone(), NOW + TTL)
+        == Option.Some { value: mill.github_broker.Deny.Expired }
+    assert inactive_deny(mill.github_broker.revoke_grant(grant), NOW + 1u64)
+        == Option.Some { value: mill.github_broker.Deny.Revoked }
+}
+
+test "sandbox request, total-body and request quotas are enforced through policy" {
+    let core: Core = new_core(grant_limit(true))
+    let reg: mill.github_broker.Registration = mill.github_broker.Registration {
+        job_id: "job_3", attempt: 1u64, repo: "Weftsh/mill", stage: "builder",
+        kind: "issue", head_sha: Option.None, from_fork: Option.None,
+        actions: [mill.github_broker.Action.CreateComment].to_vec(),
+        ttl_seconds: 3600u64,
+    }
+    assert register_grant_in_core(mut core, move reg, DIGEST1.clone(), NOW) is Option.None
+    let grant: mill.github_broker.Grant = match lookup_grant(core, DIGEST1.clone()) {
+        Option.Some { value } => value,
+        Option.None => { assert false; issue_registration_grant() }
+    }
+    let chunk: str = ""
+    for _i: u64 in 0u64..mill.github_broker.MAX_BODY_BYTES { chunk.push("a") }
+    let comment: str = "{\"body\":\"${chunk}\"}"
+    let comment_bytes: [u8] = comment
+    for _i: u64 in 0u64..4u64 {
+        let req: mill.github_broker.Request = match build_request(
+            mill.github_broker.Action.CreateComment, grant, 7u64, Option.None, comment_bytes) {
+            Result.Ok { value } => value,
+            Result.Err { .. } => { assert false; issue_registration_request() }
+        }
+        match admit_decision(mut core, DIGEST1.clone(), req, NOW + 1u64) {
+            Decision.Allowed { .. } => (),
+            _ => assert false,
+        }
+    }
+    match meter(core, "job_3", 1u64) {
+        Option.Some { value } => {
+            assert value.requests_used == 4u64
+            assert value.body_bytes_used == mill.github_broker.MAX_TOTAL_BODY_BYTES
+        }
+        Option.None => assert false,
+    }
+    let fifth: mill.github_broker.Request = build_ok(
+        mill.github_broker.Action.CreateComment, grant.clone(), 7u64, Option.None,
+        "{\"body\":\"x\"}")
+    assert admit_decision(mut core, DIGEST1.clone(), fifth, NOW + 1u64)
+        == Decision.Denied {
+            job_id: "job_3", attempt: 1u64, role: mill.broker.Role.Build,
+            action: mill.github_broker.Action.CreateComment,
+            deny: mill.github_broker.Deny.BodyQuotaExceeded,
+        }
+    match meter(core, "job_3", 1u64) {
+        Option.Some { value } => assert value.requests_used == 4u64,
+        Option.None => assert false,
+    }
+
+    let reads: Core = new_core(grant_limit(true))
+    let read_reg: mill.github_broker.Registration = mill.github_broker.Registration {
+        job_id: "job_4", attempt: 1u64, repo: "Weftsh/mill", stage: "builder",
+        kind: "issue", head_sha: Option.None, from_fork: Option.None,
+        actions: [mill.github_broker.Action.ReadIssue].to_vec(),
+        ttl_seconds: 3600u64,
+    }
+    assert register_grant_in_core(mut reads, move read_reg, DIGEST2.clone(), NOW) is Option.None
+    let read_grant: mill.github_broker.Grant = match lookup_grant(reads, DIGEST2.clone()) {
+        Option.Some { value } => value,
+        Option.None => { assert false; issue_registration_grant() }
+    }
+    let empty_bytes: [u8] = ""
+    for _i: u64 in 0u64..100u64 {
+        let req: mill.github_broker.Request = match build_request(
+            mill.github_broker.Action.ReadIssue, read_grant, 7u64, Option.None, empty_bytes) {
+            Result.Ok { value } => value,
+            Result.Err { .. } => { assert false; issue_registration_request() }
+        }
+        match admit_decision(mut reads, DIGEST2.clone(), req, NOW + 1u64) {
+            Decision.Allowed { .. } => (),
+            _ => assert false,
+        }
+    }
+    let over: mill.github_broker.Request = build_ok(
+        mill.github_broker.Action.ReadIssue, read_grant.clone(), 7u64, Option.None, "")
+    assert admit_decision(mut reads, DIGEST2.clone(), over, NOW + 1u64)
+        == Decision.Denied {
+            job_id: "job_4", attempt: 1u64, role: mill.broker.Role.Build,
+            action: mill.github_broker.Action.ReadIssue,
+            deny: mill.github_broker.Deny.RequestQuotaExceeded,
+        }
+    match meter(reads, "job_4", 1u64) {
+        Option.Some { value } => assert value.requests_used == 100u64,
+        Option.None => assert false,
+    }
+}
+
+priv fn issue_registration_request() -> mill.github_broker.Request {
+    mill.github_broker.Request {
+        action: mill.github_broker.Action.ReadIssue, repo: "Weftsh/mill", number: 7u64,
+        is_pull: false, head_sha: Option.None, label: "", body: "",
+    }
+}
+
+priv fn issue_registration_grant() -> mill.github_broker.Grant {
+    mill.github_broker.Grant {
+        job_id: "job_3", attempt: 1u64, repo: "Weftsh/mill", role: mill.broker.Role.Build,
+        pr: false, head_sha: Option.None,
+        actions: [mill.github_broker.Action.ReadIssue].to_vec(),
+        issued_at: NOW, expires_at: NOW + TTL, revoked: false,
+        requests_used: 0u64, body_bytes_used: 0u64,
+    }
+}
+
+test "sandbox payload parsing and request mapping map malformed input to safe denials" {
+    let grant: mill.github_broker.Grant = issue_registration_grant()
+    assert build_err(mill.github_broker.Action.ReadIssue, grant.clone(), 7u64, Option.None, "x")
+        == Option.Some { value: mill.github_broker.Deny.InvalidRequest }
+    let read: mill.github_broker.Request = build_ok(
+        mill.github_broker.Action.ReadIssue, grant.clone(), 7u64, Option.None, "")
+    assert read.action == mill.github_broker.Action.ReadIssue && !read.is_pull
+    assert read.number == 7u64 && read.head_sha is Option.None && read.body == ""
+
+    let comment: mill.github_broker.Request = build_ok(
+        mill.github_broker.Action.CreateComment, grant.clone(), 7u64, Option.None,
+        "{\"body\":\"hello\"}")
+    assert comment.action == mill.github_broker.Action.CreateComment
+    assert comment.body == "hello" && comment.label == "" && !comment.is_pull
+    assert build_err(mill.github_broker.Action.CreateComment, grant.clone(), 7u64, Option.None, "{bad")
+        == Option.Some { value: mill.github_broker.Deny.InvalidRequest }
+    assert build_err(mill.github_broker.Action.CreateComment, grant.clone(), 7u64, Option.None,
+        "{\"body\":\"hi\",\"extra\":1}")
+        == Option.Some { value: mill.github_broker.Deny.InvalidRequest }
+    assert build_err(mill.github_broker.Action.CreateComment, grant.clone(), 7u64, Option.None,
+        "{\"body\":7}")
+        == Option.Some { value: mill.github_broker.Deny.InvalidRequest }
+    assert build_err(mill.github_broker.Action.CreateComment, grant.clone(), 7u64, Option.None,
+        "{\"body\":\"hi\",\"body\":\"again\"}")
+        == Option.Some { value: mill.github_broker.Deny.InvalidRequest }
+
+    let label: mill.github_broker.Request = build_ok(
+        mill.github_broker.Action.AddLabel, grant.clone(), 7u64, Option.None,
+        "{\"label\":\"needs-review\"}")
+    assert label.action == mill.github_broker.Action.AddLabel
+    assert label.label == "needs-review" && label.body == ""
+    assert build_err(mill.github_broker.Action.RemoveLabel, grant.clone(), 7u64, Option.None,
+        "{\"label\":\"needs-review\"}") is Option.None
+    assert build_err(mill.github_broker.Action.AddLabel, grant.clone(), 7u64, Option.None,
+        "{\"label\":\"needs-review\",\"body\":\"x\"}")
+        == Option.Some { value: mill.github_broker.Deny.InvalidRequest }
+    assert build_err(mill.github_broker.Action.ReadPull, grant.clone(), 7u64, Option.None, "")
+        is Option.None
+
+    let pr_grant: mill.github_broker.Grant = mill.github_broker.Grant {
+        job_id: "job_2", attempt: 2u64, repo: "Weftsh/mill", role: mill.broker.Role.Review,
+        pr: true, head_sha: Option.Some { value: HEAD.clone() },
+        actions: [mill.github_broker.Action.ReadPull].to_vec(),
+        issued_at: NOW, expires_at: NOW + TTL, revoked: false,
+        requests_used: 0u64, body_bytes_used: 0u64,
+    }
+    let pull: mill.github_broker.Request = build_ok(
+        mill.github_broker.Action.ReadPull, pr_grant.clone(), 7u64,
+        Option.Some { value: HEAD.clone() }, "")
+    assert pull.is_pull && pull.head_sha == Option.Some { value: HEAD.clone() }
+    let files: mill.github_broker.Request = build_ok(
+        mill.github_broker.Action.ReadPullFiles, pr_grant.clone(), 7u64,
+        Option.Some { value: HEAD.clone() }, "")
+    assert files.action == mill.github_broker.Action.ReadPullFiles
+
+    let actions: [mill.github_broker.Action; 6] = [
+        mill.github_broker.Action.ReadIssue, mill.github_broker.Action.ReadPull,
+        mill.github_broker.Action.ReadPullFiles, mill.github_broker.Action.CreateComment,
+        mill.github_broker.Action.AddLabel, mill.github_broker.Action.RemoveLabel,
+    ]
+    let routes: [u32; 6] = [
+        ROUTE_READ_ISSUE, ROUTE_READ_PULL, ROUTE_READ_PULL_FILES,
+        ROUTE_CREATE_COMMENT, ROUTE_ADD_LABEL, ROUTE_REMOVE_LABEL,
+    ]
+    for i: u64 in 0u64..6u64 {
+        assert action_for_route(routes[i]) == Option.Some { value: actions[i] }
+    }
+    assert action_for_route(ROUTE_HEALTH) is Option.None
+    assert action_for_route(99u32) is Option.None
+    assert ROUTE_HEALTH == 0u32 && ADMIN_ROUTE_REVOKE == 3u32
+}
+
+test "upstream URLs, bodies and headers are fixed and copy no sandbox headers" {
+    let action_issue: mill.github_broker.Action = mill.github_broker.Action.ReadIssue
+    assert upstream_url(PROD_API_BASE.clone(), action_issue, "Weftsh/mill", 7u64, "")
+        == Option.Some { value: "https://api.github.com/repos/Weftsh/mill/issues/7" }
+    assert upstream_url("https://api.github.com/", mill.github_broker.Action.ReadPull,
+        "Weftsh/mill", 7u64, "")
+        == Option.Some { value: "https://api.github.com/repos/Weftsh/mill/pulls/7" }
+    assert upstream_url(PROD_API_BASE.clone(), mill.github_broker.Action.ReadPullFiles,
+        "Weftsh/mill", 7u64, "")
+        == Option.Some { value: "https://api.github.com/repos/Weftsh/mill/pulls/7/files" }
+    assert upstream_url(PROD_API_BASE.clone(), mill.github_broker.Action.CreateComment,
+        "Weftsh/mill", 7u64, "")
+        == Option.Some { value: "https://api.github.com/repos/Weftsh/mill/issues/7/comments" }
+    assert upstream_url(PROD_API_BASE.clone(), mill.github_broker.Action.AddLabel,
+        "Weftsh/mill", 7u64, "")
+        == Option.Some { value: "https://api.github.com/repos/Weftsh/mill/issues/7/labels" }
+    assert upstream_url(PROD_API_BASE.clone(), mill.github_broker.Action.RemoveLabel,
+        "Weftsh/mill", 7u64, "needs-review")
+        == Option.Some { value: "https://api.github.com/repos/Weftsh/mill/issues/7/labels/needs-review" }
+    assert upstream_url(PROD_API_BASE.clone(), action_issue, "Evil/repo", 7u64, "")
+        == Option.Some { value: "https://api.github.com/repos/Evil/repo/issues/7" }
+    assert upstream_url(PROD_API_BASE.clone(), action_issue, "bad repo", 7u64, "")
+        is Option.None
+    assert upstream_url(PROD_API_BASE.clone(), action_issue, "Weftsh/mill", 0u64, "")
+        is Option.None
+    assert upstream_url(PROD_API_BASE.clone(), mill.github_broker.Action.RemoveLabel,
+        "Weftsh/mill", 7u64, " bad") is Option.None
+    assert upstream_url(PROD_API_BASE.clone(), mill.github_broker.Action.RemoveLabel,
+        "Weftsh/mill", 7u64, "needs review")
+        == Option.Some { value: "https://api.github.com/repos/Weftsh/mill/issues/7/labels/needs%20review" }
+    assert upstream_url("http://127.0.0.1:9000", action_issue, "Weftsh/mill", 7u64, "")
+        == Option.Some { value: "http://127.0.0.1:9000/repos/Weftsh/mill/issues/7" }
+    assert upstream_url("ftp://api.github.com", action_issue, "Weftsh/mill", 7u64, "")
+        is Option.None
+
+    assert upstream_body(mill.github_broker.Action.CreateComment, "say \"hi\"\n", "")
+        == "{\"body\":\"say \\\"hi\\\"\\n\"}"
+    assert upstream_body(mill.github_broker.Action.AddLabel, "", "needs-review")
+        == "{\"labels\":[\"needs-review\"]}"
+    assert upstream_body(mill.github_broker.Action.RemoveLabel, "", "needs-review") == ""
+    assert upstream_body(mill.github_broker.Action.ReadIssue, "", "") == ""
+
+    let posted: Option<http.ClientRequest> = upstream_request(
+        mill.github_broker.Action.CreateComment, "Weftsh/mill", 7u64, "", "hi",
+        "https://api.github.com", CRED.clone(), 5000u64, 2000u64)
+    match posted {
+        Option.Some { value: request } => {
+            assert request.method == http.Method.Post
+            assert request.url == "https://api.github.com/repos/Weftsh/mill/issues/7/comments"
+            assert request.headers.get("Accept") == Option.Some { value: GITHUB_ACCEPT }
+            assert request.headers.get("X-GitHub-Api-Version")
+                == Option.Some { value: GITHUB_API_VERSION }
+            assert request.headers.get("User-Agent") == Option.Some { value: USER_AGENT }
+            assert request.headers.get("Content-Type") == Option.Some { value: "application/json" }
+            assert request.headers.get("Authorization")
+                == Option.Some { value: "Bearer ${CRED}" }
+            assert request.headers.get(HEADER_HEAD) is Option.None
+            assert request.headers.get("Cookie") is Option.None
+            assert request.headers.get("X-Forwarded-For") is Option.None
+            assert request.headers.len() == 5u64
+            match request.body {
+                http.ClientBody.Text { data } => assert data == "{\"body\":\"hi\"}",
+                _ => assert false,
+            }
+            assert request.max_response_bytes == MAX_RESPONSE_BYTES
+            assert request.timeout.connect_ms == 5000u64
+            assert request.timeout.headers_ms == 5000u64
+            assert request.timeout.total_ms == 5000u64
+            assert request.timeout.idle_ms == 2000u64
+        }
+        Option.None => assert false,
+    }
+
+    let got: Option<http.ClientRequest> = upstream_request(
+        mill.github_broker.Action.ReadPull, "Weftsh/mill", 7u64, "", "",
+        "https://api.github.com/", CRED.clone(), 60000u64, 10000u64)
+    match got {
+        Option.Some { value: request } => {
+            assert request.method == http.Method.Get
+            assert request.url == "https://api.github.com/repos/Weftsh/mill/pulls/7"
+            assert request.headers.len() == 4u64
+            assert request.headers.get("Content-Type") is Option.None
+            assert request.body is http.ClientBody.Empty
+            assert request.timeout.headers_ms == 15000u64
+        }
+        Option.None => assert false,
+    }
+    let deleted: Option<http.ClientRequest> = upstream_request(
+        mill.github_broker.Action.RemoveLabel, "Weftsh/mill", 7u64, "needs-review", "",
+        "https://api.github.com", CRED.clone(), 5000u64, 2000u64)
+    match deleted {
+        Option.Some { value: request } => {
+            assert request.method == http.Method.Delete
+            assert request.url
+                == "https://api.github.com/repos/Weftsh/mill/issues/7/labels/needs-review"
+            assert request.headers.len() == 4u64
+        }
+        Option.None => assert false,
+    }
+    assert upstream_request(mill.github_broker.Action.ReadPull, "Weftsh/mill", 7u64, "", "",
+        "https://api.github.com", "bad\ncredential-0123456789", 5000u64, 2000u64) is Option.None
+    assert upstream_request(mill.github_broker.Action.ReadPull, "Weftsh/mill", 7u64, "", "",
+        "ftp://api.github.com", CRED.clone(), 5000u64, 2000u64) is Option.None
+}
+
+test "error mapping, response caps and metadata-only logs expose no secret or upstream body" {
+    let unauthorized: http.Response = error_reply(401u16, "unauthorized")
+    assert unauthorized.status == 401u16
+    assert unauthorized.content_type == "application/json"
+    assert http.Response.header(unauthorized.clone(), "Cache-Control")
+        == Option.Some { value: "no-store" }
+    assert http.Response.header(unauthorized.clone(), "X-Content-Type-Options")
+        == Option.Some { value: "nosniff" }
+    match unauthorized.body {
+        http.Body.Text(text) => assert text == "{\"error\":\"unauthorized\"}",
+        _ => assert false,
+    }
+    assert deny_reply(mill.github_broker.Deny.Revoked).status == 401u16
+    assert deny_reply(mill.github_broker.Deny.RequestQuotaExceeded).status == 429u16
+    assert deny_reply(mill.github_broker.Deny.ActionNotAllowed).status == 403u16
+    assert deny_reply(mill.github_broker.Deny.BodyTooLarge).status == 400u16
+    assert deny_reply(mill.github_broker.Deny.HeadMismatch).status == 403u16
+    assert deny_reply(mill.github_broker.Deny.Expired).status == 401u16
+    match deny_reply(mill.github_broker.Deny.BodyTooLarge).body {
+        http.Body.Text(text) => assert text.contains("\"error\":\"body_too_large\""),
+        _ => assert false,
+    }
+
+    assert upstream_ok(200u16, MAX_RESPONSE_BYTES)
+    assert !upstream_ok(200u16, MAX_RESPONSE_BYTES + 1u64)
+    assert !upstream_ok(302u16, 10u64)
+    assert upstream_error_code(200u16, 10u64) is Option.None
+    assert upstream_error_code(200u16, MAX_RESPONSE_BYTES + 1u64)
+        == Option.Some { value: "upstream_too_large" }
+    assert upstream_error_code(302u16, 10u64) == Option.Some { value: "upstream_error" }
+    assert upstream_error_code(500u16, 10u64) == Option.Some { value: "upstream_error" }
+
+    let small: Vec<u8> = std.bytes.of_str("{\"ok\":true}")
+    let passed: http.Response = sandbox_response(201u16, small.clone())
+    assert passed.status == 201u16 && passed.content_type == "application/json"
+    assert http.Response.header(passed.clone(), "Cache-Control")
+        == Option.Some { value: "no-store" }
+    match passed.body {
+        http.Body.Text(text) => assert text == "{\"ok\":true}",
+        http.Body.Bytes(bytes) => assert bytes.view_of() == small.view_of(),
+        _ => assert false,
+    }
+    let sentinel: Vec<u8> = std.bytes.of_str("secret-upstream-body-sentinel")
+    let redirected: http.Response = sandbox_response(302u16, sentinel.clone())
+    assert redirected.status == 502u16
+    match redirected.body {
+        http.Body.Text(text) => {
+            assert text.contains("\"error\":\"upstream_error\"")
+            assert !text.contains("secret-upstream-body-sentinel")
+        }
+        _ => assert false,
+    }
+
+    match call_log("job_1", 2u64, mill.broker.Role.Review,
+        mill.github_broker.Action.CreateComment, "revoked") {
+        Option.Some { value: line } => {
+            assert line == "event=github_broker job=job_1 attempt=2 role=review action=create_comment status=revoked"
+            assert !line.contains("Weftsh") && !line.contains(HEAD)
+            assert !line.contains("wgb_") && !line.contains(CRED) && !line.contains(ADMIN)
+        }
+        Option.None => assert false,
+    }
+    assert call_log("bad job", 1u64, mill.broker.Role.Review,
+        mill.github_broker.Action.ReadPull, "ok") is Option.None
+    assert call_log("job_1", 1u64, mill.broker.Role.Review,
+        mill.github_broker.Action.ReadPull, "bad status!") is Option.None
+    match admin_log_line("grant", "job_1", 2u64, "review") {
+        Option.Some { value: line } => {
+            assert line == "weft-github-broker admin action=grant job=job_1 attempt=2 role=review status=ok"
+            assert !line.contains("Weftsh") && !line.contains(HEAD)
+            assert !line.contains("wgb_") && !line.contains(CRED) && !line.contains(ADMIN)
+        }
+        Option.None => assert false,
+    }
+    assert admin_log_line("revoke", "job_1", 2u64, "build") is Option.Some { value: _ }
+    assert admin_log_line("grant", "bad job", 2u64, "review") is Option.None
+    assert admin_log_line("grant", "job_1", 0u64, "review") is Option.None
+    assert admin_log_line("grant", "job_1", 2u64, "owner") is Option.None
+    assert admin_log_line("other", "job_1", 2u64, "review") is Option.None
+
+    let options: http.ServeOptions = serve_options()
+    assert options.max_conns == MAX_CONNS
+    assert options.config.max_body == MAX_SANDBOX_BODY
+    assert options.config.idle_ms == READ_DEADLINE_SECS * 1000u64
+    assert options.config.read_progress_ms == READ_PROGRESS_MS
+    assert options.config.linger_ms == LINGER_MS
+    assert options.config.linger_max_bytes == LINGER_MAX_BYTES
+}
+
+test "token digest is domain-separated HMAC over the audited crypto capability" {
+    provide { crypto.Unaudited } {
+        let key_bytes: [u8] = KEY
+        let d1: str = keyed_digest(key_bytes, "wgb_token_one") ?? ""
+        let d2: str = keyed_digest(key_bytes, "wgb_token_one") ?? ""
+        let d3: str = keyed_digest(key_bytes, "wgb_token_two") ?? ""
+        let other_key: [u8] = "fedcba9876543210fedcba9876543210"
+        let d4: str = keyed_digest(other_key, "wgb_token_one") ?? ""
+        assert d1.len() == 64u64 && d1 == d2
+        assert d1 != d3 && d1 != d4
+        assert d1 != "wgb_token_one" && d1 != CRED
+        assert visible_token(ADMIN.clone(), MIN_ADMIN_TOKEN_BYTES)
+        assert !visible_token("short", MIN_ADMIN_TOKEN_BYTES)
+        assert visible_token(CRED.clone(), mill.checkout_token.MIN_TOKEN_LEN)
+
+        let good_admin: str = "Bearer ${ADMIN}"
+        assert admin_authorized(Option.Some { value: good_admin.clone() }, ADMIN.clone(), key_bytes)
+        assert !admin_authorized(Option.Some { value: "Bearer wrong-token" },
+            ADMIN.clone(), key_bytes)
+        assert !admin_authorized(Option.None, ADMIN.clone(), key_bytes)
+        assert !admin_authorized(Option.Some { value: "Basic ${ADMIN}" },
+            ADMIN.clone(), key_bytes)
+        assert !admin_authorized(Option.Some { value: good_admin.clone() },
+            "different-admin-token-0123456789abcdef", key_bytes)
+        assert admin_authorized(Option.Some { value: good_admin.clone() }, ADMIN.clone(), other_key)
+
+        assert register_error_reply(CoreRegisterError.Invalid {
+            error: mill.github_broker.RegisterError.InvalidRepo,
+        }).status == 400u16
+        assert register_error_reply(CoreRegisterError.Invalid {
+            error: mill.github_broker.RegisterError.UntrustedJob,
+        }).status == 403u16
+        assert register_error_reply(CoreRegisterError.AlreadyRegistered).status == 409u16
+        assert register_error_reply(CoreRegisterError.InUse).status == 409u16
+        assert register_error_reply(CoreRegisterError.Full).status == 503u16
+        assert register_error_reply(CoreRegisterError.Unavailable).status == 503u16
+    }
+}
