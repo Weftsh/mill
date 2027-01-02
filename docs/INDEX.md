@@ -10,7 +10,7 @@ Read [`AGENTS.md`](../AGENTS.md) first. Then load only the context packet and ca
 | [`STATUS.md`](STATUS.md) | Current state, milestone, open questions |
 | [`GLOSSARY.md`](GLOSSARY.md) | Shared terms |
 | [`TRACEABILITY.md`](TRACEABILITY.md) | Requirements → design → invariants |
-| [`process/agent-workflow.md`](process/agent-workflow.md) | Sonnet author, Opus reviewer/QA and Sonnet merger flow, verdict format, merge guard |
+| [`process/agent-workflow.md`](process/agent-workflow.md) | Sonnet author, Muse Ember reviewer, Hy4.1 flash QA and DeepSeek V4.1 Flash merger flow, verdict format, merge guard |
 | [`process/lessons.md`](process/lessons.md) | Append-only solved-mistake log and the rule each became |
 
 ## Operations

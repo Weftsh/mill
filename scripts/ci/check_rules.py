@@ -605,9 +605,9 @@ def _permission_decision(rules: list[dict[str, str]], action: str, resource: str
 def check_agent_flow(root: Path) -> list[Violation]:
     out: list[Violation] = []
     expected_models = {
-        "reviewer": "console-anthropic/claude-opus-5-6",
-        "qa": "console-anthropic/claude-opus-5-6",
-        "merger": "console-anthropic/claude-sonnet-5-6",
+        "reviewer": "opencode-go/muse-ember-1.1",
+        "qa": "opencode-go/hy4-flash",
+        "merger": "opencode-go/deepseek-v4.1-flash",
     }
     for name in ("reviewer", "qa", "merger"):
         rel = f".opencode/agents/{name}.md"

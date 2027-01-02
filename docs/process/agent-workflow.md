@@ -1,7 +1,7 @@
 ---
 id: AGENT-WORKFLOW
 status: active
-summary: Sonnet author, Opus reviewer and QA, and Sonnet merger agent workflow, labels, verdict format and merge guard.
+summary: Sonnet author, Muse Ember reviewer, Hy4.1 flash QA and DeepSeek V4.1 Flash merger agent workflow, labels, verdict format and merge guard.
 requirements: [PRD-35]
 depends_on: [RULES, TRD-13]
 ---
@@ -9,7 +9,7 @@ depends_on: [RULES, TRD-13]
 # Agent workflow
 
 Every change lands through a pull request. One author (`console-anthropic/claude-sonnet-5-6`) writes code and tests; a reviewer
-and a QA agent (both `console-anthropic/claude-opus-5-6`, but separate agents) check it
+(`opencode-go/muse-ember-1.1`) and a QA agent (`opencode-go/hy4-flash`), separate agents, check it
 independently; a separate merger agent lands it only after CI is green and the guard script allows it.
 
 ## Roles
@@ -17,13 +17,14 @@ independently; a separate merger agent lands it only after CI is green and the g
 | Agent | Model | File | May edit | Output |
 |---|---|---|---|---|
 | Author | `console-anthropic/claude-sonnet-5-6` | — | branch files | commits pushed to the PR branch |
-| Reviewer | `console-anthropic/claude-opus-5-6` | `.opencode/agents/reviewer.md` | nothing | `VERDICT: PASS` or `VERDICT: BLOCK` comment + labels |
-| QA | `console-anthropic/claude-opus-5-6` | `.opencode/agents/qa.md` | `scripts/testing/*`, `src/*_verify.blood` | `TEST VERDICT: PASS` or `TEST VERDICT: FAIL` comment + labels + reusable scripts |
-| Merger | `console-anthropic/claude-sonnet-5-6` | `.opencode/agents/merger.md` | nothing | runs `merge_pr.py --merge`; merges or reports blockers |
+| Reviewer | `opencode-go/muse-ember-1.1` | `.opencode/agents/reviewer.md` | nothing | `VERDICT: PASS` or `VERDICT: BLOCK` comment + labels |
+| QA | `opencode-go/hy4-flash` | `.opencode/agents/qa.md` | `scripts/testing/*`, `src/*_verify.blood` | `TEST VERDICT: PASS` or `TEST VERDICT: FAIL` comment + labels + reusable scripts |
+| Merger | `opencode-go/deepseek-v4.1-flash` | `.opencode/agents/merger.md` | nothing | runs `merge_pr.py --merge`; merges or reports blockers |
 
 In a session where custom agent IDs are not selectable, launch `general` subagents with
-`model: console-anthropic/claude-opus-5-6` for reviewer and for QA (one subagent each), and
-`model: console-anthropic/claude-sonnet-5-6` for merger, plus the matching agent file as the prompt.
+`model: opencode-go/muse-ember-1.1` for reviewer, `model: opencode-go/hy4-flash` for QA (one
+subagent each), and `model: opencode-go/deepseek-v4.1-flash` for merger, plus the matching
+agent file as the prompt.
 
 ## PR flow
 

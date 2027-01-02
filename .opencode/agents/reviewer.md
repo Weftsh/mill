@@ -1,7 +1,7 @@
 ---
 description: Reviews a Weft Factory pull request against RULES.md, invariants and verification policy, then posts VERDICT and labels.
 mode: subagent
-model: console-anthropic/claude-opus-5-6
+model: opencode-go/muse-ember-1.1
 permissions:
   - action: read
     resource: "*"

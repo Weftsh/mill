@@ -61,7 +61,7 @@ Implementation has started (Blood `0.0.28`, slot core in `src/slots.blood`). The
 # equivalent to: blood check; blood lint; blood test --frozen; rule + tooling checks
 ```
 
-Pull requests follow [`docs/process/agent-workflow.md`](docs/process/agent-workflow.md): The separate Opus 5.6 reviewer and QA agents (`console-anthropic/claude-opus-5-6`) post verdicts naming the head commit; only `scripts/agents/merge_pr.py --merge` may merge, and only after required CI checks are green. Lessons that become rules go in [`RULES.md`](RULES.md) and [`docs/process/lessons.md`](docs/process/lessons.md).
+Pull requests follow [`docs/process/agent-workflow.md`](docs/process/agent-workflow.md): The separate reviewer (`opencode-go/muse-ember-1.1`), QA (`opencode-go/hy4-flash`) and merger (`opencode-go/deepseek-v4.1-flash`) agents post verdicts naming the head commit; only `scripts/agents/merge_pr.py --merge` may merge, and only after required CI checks are green. Lessons that become rules go in [`RULES.md`](RULES.md) and [`docs/process/lessons.md`](docs/process/lessons.md).
 
 Never weaken, skip or delete a verification gate to make a change pass. Do not report a proof as passing unless the command ran and the verdict was `.Proved`.
 
