@@ -9,16 +9,20 @@ runtime:
   and materialized into the empty sandbox before the stage starts;
 - a per-attempt broker starts on its own egress network, joins the internal job network as
   `weft-broker` and registers the job's grant;
-- OpenCode in the sandbox is driven through the broker to a model server already listening on
-  the host at 127.0.0.1:8000 (Splash; reached by the broker's dev-only loopback forwarder). The
-  model is instructed to read a checked-out repository file with a shell tool, so a missing
-  checkout, broker route or tool call fails the job;
-- the sandbox, broker, forwarder, fetch container and networks are all removed with the lease;
+- the shim fetches the stage prompt from a local HTTP issue fixture (validated bearer token, no
+  dev prompt override), renders it worker-side and never logs it;
+- OpenCode in the sandbox is driven through the broker to the hosted OpenCode Go free model
+  `iceman-contributor-free` over HTTPS, using a short-lived API key from the key file (read on
+  the host, passed only as the broker's upstream key env, never printed or logged). The model
+  is instructed to read a checked-out repository file with a shell tool, so a missing checkout,
+  broker route or tool call fails the job;
+- the sandbox, broker, fetch container and networks are all removed with the lease;
 - a shim killed mid-stage leaves its objects behind and a restarted shim sweeps them.
 
-No real credential is read from this machine: the fixture server accepts only a random sentinel
-that exists only in this test's environment, and the model server needs no key. Only objects
-carrying a random run id are created and removed. Not part of `scripts/gates.sh` or CI.
+The fixture server accepts only a random sentinel that exists only in this test's environment.
+The hosted model key is read from `$WEFT_TEST_OPENCODE_KEY_FILE` (default
+`~/.config/weft/opencode-e2e.key`, 0600) and is never printed, logged or placed in argv.
+Only objects carrying a random run id are created and removed. Not part of `scripts/gates.sh` or CI.
 
 Usage:
   WEFT_TEST_DATABASE_URL='<local Postgres connection URL>' \
@@ -27,6 +31,7 @@ Usage:
 
 from __future__ import annotations
 
+import http.server
 import json
 import os
 import secrets
@@ -35,8 +40,8 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -47,8 +52,10 @@ from postgres_schema import MIGRATIONS_DIR, Psql, redact_secrets  # noqa: E402
 from postgres_worker import AUTH_SECRET, HOST, Gateways, digest_for, find_blood  # noqa: E402
 
 OWNER = "sh.weft.mill.owner"
-SPLASH_MODEL = "meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K"
-PY_IMAGE = "python:3-alpine@sha256:13776e2caf0d34b5e76aedb7cec8682d4912b694e2cfda15ec7391124c1d211b"
+MODEL_PROVIDER = "opencode-go"
+MODEL_ID = "iceman-contributor-free"
+MODEL_BASE_URL = "https://opencode.ai/inference/go/v1"
+MODEL_KEY_ENV = "WEFT_UPSTREAM_KEY_OPENCODE_GO"
 PROMPT = ("Use the shell tool exactly once to run: cat versions/v1/f > /workspace/proof.txt "
           "&& id -u >> /workspace/proof.txt\nAfter the command has run, answer with the single "
           "word done.")
@@ -79,6 +86,33 @@ USER 10001:10001
 
 class Failure(Exception):
     pass
+
+
+def start_prompt_fixture(sentinel: str, body: str):
+    """Local HTTP issue fixture: requires the dev bearer token and serves one issue JSON."""
+    requests: list[tuple[str, bool]] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            auth_ok = self.headers.get("Authorization", "") == f"Bearer {sentinel}"
+            requests.append((self.path, auth_ok))
+            if self.path == "/repos/acme/chainok/issues/1" and auth_ok:
+                payload = json.dumps({"title": "Add multiply function", "body": body}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, requests
 
 
 def check(ok: bool, label: str, detail: str = "") -> None:
@@ -164,14 +198,15 @@ def main() -> int:
     if not url:
         print("WEFT_TEST_DATABASE_URL is not set", file=sys.stderr)
         return 1
+    key_file = Path(os.environ.get("WEFT_TEST_OPENCODE_KEY_FILE",
+                                   str(Path.home() / ".config" / "weft" / "opencode-e2e.key")))
     try:
-        with urllib.request.urlopen("http://127.0.0.1:8000/v1/models", timeout=10) as reply:
-            ids = [m["id"] for m in json.load(reply)["data"]]
-    except Exception as exc:  # noqa: BLE001
-        print(f"Splash model server is not reachable at 127.0.0.1:8000: {exc}", file=sys.stderr)
+        model_key = key_file.read_text().strip()
+    except OSError as exc:
+        print(f"openCode Go key file is not readable: {exc}", file=sys.stderr)
         return 1
-    if SPLASH_MODEL not in ids:
-        print(f"model not served on 127.0.0.1:8000: {ids}", file=sys.stderr)
+    if len(model_key) < 20 or not model_key.startswith("oc_sk_"):
+        print("openCode Go key file does not contain a personal API key", file=sys.stderr)
         return 1
 
     run_id = secrets.token_hex(4)
@@ -191,7 +226,9 @@ def main() -> int:
         "server": f"weft-mill-checkout:shim-broker-server-{run_id}",
         "fetch": f"weft-mill-checkout:shim-broker-fetch-{run_id}",
     }
-    hidden = [sentinel, AUTH_SECRET, credential, url]
+    prompt_server, prompt_requests = start_prompt_fixture(sentinel, PROMPT)
+    prompt_port = prompt_server.server_address[1]
+    hidden = [sentinel, AUTH_SECRET, credential, url, model_key]
 
     def redact(text: str) -> str:
         return redact_secrets(text, hidden)
@@ -204,9 +241,10 @@ def main() -> int:
     images: dict[str, str] = {}
     failed = False
     models = [{
-        "provider": "splash", "model": SPLASH_MODEL, "base_url": "http://127.0.0.1:8000/v1",
-        "input_rate": 1_000_000, "cached_rate": 100_000, "output_rate": 2_000_000,
-        "max_output_tokens": 2048, "input_overhead_tokens": 512, "reasoning_effort": "low",
+        "provider": MODEL_PROVIDER, "model": MODEL_ID, "base_url": MODEL_BASE_URL,
+        "key_env": MODEL_KEY_ENV,
+        "input_rate": 0, "cached_rate": 0, "output_rate": 0,
+        "max_output_tokens": 2048, "input_overhead_tokens": 512, "reasoning_effort": "",
     }]
     try:
         with tempfile.TemporaryDirectory(prefix="weft-shim-broker-") as tmp_name:
@@ -219,9 +257,6 @@ def main() -> int:
                             env=os.environ.copy(), timeout=600)
                 check(built.returncode == 0, f"{module} builds", built.stdout[-4000:] + built.stderr[-4000:])
 
-            if run(["docker", "image", "inspect", PY_IMAGE]).returncode != 0:
-                pulled = run(["docker", "pull", PY_IMAGE], timeout=900)
-                check(pulled.returncode == 0, "forwarder image is available", pulled.stderr[-2000:])
             built = run(["docker", "build", "--quiet", "--tag", tags["sandbox"], "sandbox"])
             check(built.returncode == 0, "sandbox image builds", built.stderr[-4000:])
             sandbox_id = docker("image", "inspect", tags["sandbox"], "--format", "{{.Id}}")
@@ -283,9 +318,9 @@ VALUES ('{server}', 'ws_a', '{server}', 'offline', '{digest_for(server, credenti
                     "INSERT INTO job (id, workspace_id, project_id, repo_id, job_key, kind, number, stage, "
                     "provider, model, max_tokens, max_time_seconds, budget_reserve_micro_usd, release_version) "
                     f"VALUES ('{job}', 'ws_a', 'proj_a', 'repo_a', 'key:{job}', 'issue', 1, 'builder', "
-                    f"'splash', '{SPLASH_MODEL}', 2000000, 1200, 5000000, '2027.1.0'); "
+                    f"'{MODEL_PROVIDER}', '{MODEL_ID}', 2000000, 1200, 5000000, '2027.1.0'); "
                     "INSERT INTO job_model_chain (workspace_id, project_id, job_id, position, provider, model) "
-                    f"VALUES ('ws_a', 'proj_a', '{job}', 0, 'splash', '{SPLASH_MODEL}');"
+                    f"VALUES ('ws_a', 'proj_a', '{job}', 0, '{MODEL_PROVIDER}', '{MODEL_ID}');"
                 )
 
             def state(job: str) -> str:
@@ -299,9 +334,6 @@ VALUES ('{server}', 'ws_a', '{server}', 'offline', '{digest_for(server, credenti
 
             def broker(job: str) -> str:
                 return f"weft-bkr-{job}-a1"
-
-            def forwarder(job: str) -> str:
-                return f"weft-bkr-{job}-a1-fwd"
 
             def fetch(job: str) -> str:
                 return f"weft-fetch-{job}-a1"
@@ -325,12 +357,10 @@ VALUES ('{server}', 'ws_a', '{server}', 'offline', '{digest_for(server, credenti
                     "WEFT_DEV_LOCAL": "1",
                     "WEFT_WORKER_RUNTIME": "docker",
                     "WEFT_WORKER_SANDBOX_ROOTFUL": "1",
-                    "WEFT_WORKER_SANDBOX_STAGE_PROMPT": PROMPT,
+                    "WEFT_WORKER_PROMPT_API_BASE": f"http://127.0.0.1:{prompt_port}",
                     "WEFT_WORKER_BROKER_IMAGE": images["broker"],
                     "WEFT_WORKER_BROKER_MODELS": json.dumps(models),
-                    "WEFT_WORKER_BROKER_DEV_LOOPBACK": "1",
-                    "WEFT_WORKER_BROKER_FORWARD_SCRIPT": str(HERE / "stub_upstream.py"),
-                    "WEFT_WORKER_BROKER_FORWARD_IMAGE": PY_IMAGE,
+                    "WEFT_UPSTREAM_KEY_OPENCODE_GO": model_key,
                     "WEFT_WORKER_CHECKOUT_IMAGE": images["fetch"],
                     "WEFT_WORKER_CHECKOUT_NETWORK": net,
                     "WEFT_WORKER_CHECKOUT_REMOTE_BASE": "https://git.fixture.test/",
@@ -352,8 +382,6 @@ VALUES ('{server}', 'ws_a', '{server}', 'offline', '{digest_for(server, credenti
             # --- configuration guards ------------------------------------------------
             def refused(extra: str, remove: str, reason: str) -> None:
                 env = shim_env(f"w-ref-{run_id}", WEFT_WORKER_URL="wss://gateway.invalid/worker/ws")
-                if extra == "prompt":
-                    env.pop("WEFT_WORKER_SANDBOX_STAGE_PROMPT")
                 if remove == "checkout":
                     for key in ("WEFT_WORKER_CHECKOUT_IMAGE", "WEFT_WORKER_CHECKOUT_NETWORK",
                                 "WEFT_WORKER_CHECKOUT_REMOTE_BASE"):
@@ -363,14 +391,11 @@ VALUES ('{server}', 'ws_a', '{server}', 'offline', '{digest_for(server, credenti
                 check(done.returncode == 1 and reason in text and sentinel not in text,
                       f"shim refuses broker/checkout configuration missing {extra}", text)
 
-            refused("prompt", "", "broker_needs_stage_prompt")
             refused("checkout", "checkout", "broker_needs_checkout")
             env_no_docker = shim_env(f"w-ref-{run_id}",
                                      WEFT_WORKER_URL="wss://gateway.invalid/worker/ws",
                                      WEFT_WORKER_RUNTIME="spy")
-            for key in ("WEFT_WORKER_BROKER_IMAGE", "WEFT_WORKER_BROKER_MODELS",
-                        "WEFT_WORKER_BROKER_DEV_LOOPBACK", "WEFT_WORKER_BROKER_FORWARD_SCRIPT",
-                        "WEFT_WORKER_BROKER_FORWARD_IMAGE"):
+            for key in ("WEFT_WORKER_BROKER_IMAGE", "WEFT_WORKER_BROKER_MODELS"):
                 env_no_docker.pop(key)
             done = run([str(binaries["worker_shim"])], env=env_no_docker, timeout=30)
             text = done.stdout + done.stderr
@@ -378,7 +403,7 @@ VALUES ('{server}', 'ws_a', '{server}', 'offline', '{digest_for(server, credenti
                   and sentinel not in text,
                   "shim refuses checkout configuration without the Docker runtime", text)
 
-            # --- broker + checkout + OpenCode against the local model ------------------
+            # --- broker + checkout + OpenCode against the hosted free model ------------
             job = f"main-{run_id}"
             seed(job)
             shim = start(worker)
@@ -393,8 +418,8 @@ VALUES ('{server}', 'ws_a', '{server}', 'offline', '{digest_for(server, credenti
                 if not inspected and f"event=stage job={job} result=running" in log \
                         and f"event=checkout job={job} result=ok files=" in log:
                     names = set(container_names([]))
-                    check(sandbox(job) in names and broker(job) in names and forwarder(job) in names,
-                          "sandbox, broker and dev forwarder are running during the stage",
+                    check(sandbox(job) in names and broker(job) in names,
+                          "sandbox and broker are running during the stage",
                           "\n".join(sorted(names)))
                     check(fetch(job) not in names, "the fetch container is removed after checkout")
                     net_info = json.loads(docker("network", "inspect", job_net(job)))[0]
@@ -413,10 +438,6 @@ VALUES ('{server}', 'ws_a', '{server}', 'offline', '{digest_for(server, credenti
                           and hc["Memory"] == 512 * 1024 * 1024 and hc["NetworkMode"] == egress_net(job)
                           and any(m["Destination"] == "/var/lib/weft-broker" for m in b_info["Mounts"]),
                           "the broker runs hardened on its egress network", json.dumps(hc))
-                    f_info = json.loads(docker("inspect", forwarder(job)))[0]
-                    check(f_info["HostConfig"]["NetworkMode"] == f"container:{b_info['Id']}",
-                          "the dev forwarder shares the broker's network namespace",
-                          f"{f_info['HostConfig']['NetworkMode']} vs {b_info['Id']}")
                     content = docker_cmd("exec", sandbox(job), "cat", "versions/v1/f")
                     check(content.returncode == 0 and content.stdout == "one\n",
                           "the checked-out repository is materialized in the sandbox",
@@ -431,12 +452,18 @@ VALUES ('{server}', 'ws_a', '{server}', 'offline', '{digest_for(server, credenti
                     check(blocked.returncode in (6, 7, 28),
                           "the sandbox has no direct egress", blocked.stderr)
                     inspect_env = docker("inspect", sandbox(job))
-                    check(sentinel not in inspect_env and "WEFT_UPSTREAM_KEY" not in inspect_env
+                    broker_logs = docker_cmd("logs", broker(job))
+                    check(sentinel not in inspect_env and model_key not in inspect_env
+                          and "WEFT_UPSTREAM_KEY" not in inspect_env
                           and "WEFT_BROKER_ADMIN_TOKEN" not in inspect_env,
                           "the sandbox container carries neither the checkout credential nor broker keys")
+                    check(model_key not in broker_logs.stdout + broker_logs.stderr
+                          and PROMPT not in broker_logs.stdout + broker_logs.stderr,
+                          "broker logs carry neither the model key nor prompt content")
                     proc_env = docker_cmd("exec", sandbox(job), "sh", "-c",
                                           "for p in /proc/[0-9]*; do tr '\\0' '\\n' <$p/environ 2>/dev/null; done")
-                    check(sentinel not in proc_env.stdout and "WEFT_BROKER_ADMIN_TOKEN" not in proc_env.stdout
+                    check(sentinel not in proc_env.stdout and model_key not in proc_env.stdout
+                          and "WEFT_BROKER_ADMIN_TOKEN" not in proc_env.stdout
                           and "WEFT_UPSTREAM_KEY" not in proc_env.stdout,
                           "no sandbox process holds the checkout credential or broker keys",
                           proc_env.stdout[-2000:])
@@ -450,15 +477,19 @@ VALUES ('{server}', 'ws_a', '{server}', 'offline', '{digest_for(server, credenti
                                                      "cancelled"):
                     break
                 time.sleep(0.1)
-            check(state(job) == "succeeded", "the job completes through shim -> broker -> OpenCode -> local model",
+            check(state(job) == "succeeded", "the job completes through shim -> broker -> OpenCode -> hosted free model",
                   shim.log()[-5000:])
             log = shim.log()
             check(f"event=broker job={job} result=started" in log
                   and f"event=checkout job={job} result=ok files=" in log
+                  and f"event=prompt job={job} result=ok" in log
                   and f"event=stage job={job} result=running" in log
                   and f"event=stage job={job} result=succeeded" in log
                   and f"event=sandbox_cleanup job={job} result=ok" in log,
-                  "the shim logs the broker, checkout, stage and cleanup milestones", log)
+                  "the shim logs the broker, checkout, prompt, stage and cleanup milestones", log)
+            check(len(prompt_requests) >= 1 and all(
+                path == "/repos/acme/chainok/issues/1" and ok for path, ok in prompt_requests),
+                "the prompt fixture received an authenticated issue request", str(prompt_requests))
             check(proof == ["one", "10001"],
                   "the model's shell tool read the checked-out file inside the sandbox", str(proof) + "\n" + log)
             attempt = psql.scalar(
@@ -469,7 +500,7 @@ VALUES ('{server}', 'ws_a', '{server}', 'offline', '{digest_for(server, credenti
                            and slots() == "0", 30),
                   "the sandbox, broker, fetch object and networks are removed",
                   str(owned_containers(owner)) + str(owned_networks(owner)) + slots() + log)
-            for name in (sandbox(job), broker(job), forwarder(job), fetch(job), job_net(job), egress_net(job)):
+            for name in (sandbox(job), broker(job), fetch(job), job_net(job), egress_net(job)):
                 check(docker_cmd("inspect", name).returncode != 0, f"{name} is gone")
             shim.stop()
 
@@ -480,7 +511,7 @@ VALUES ('{server}', 'ws_a', '{server}', 'offline', '{digest_for(server, credenti
             check(shim.wait_log(f"event=stage job={crash} result=running", 300),
                   "a second job reaches its stage", shim.log())
             names = set(container_names([]))
-            check({sandbox(crash), broker(crash), forwarder(crash)} <= names,
+            check({sandbox(crash), broker(crash)} <= names,
                   "the crashed job's objects exist before the kill", "\n".join(sorted(names)))
             shim.kill()
             psql.run(f"UPDATE job SET hold = true WHERE id = '{crash}';")
@@ -489,7 +520,7 @@ VALUES ('{server}', 'ws_a', '{server}', 'offline', '{digest_for(server, credenti
             shim = start(crash_worker)
             check(shim.wait_log("event=sandbox_sweep result=removed", 30)
                   and shim.wait_log("event=sandbox_probe result=ok", 30),
-                  "the restarted shim sweeps the broker, forwarder, sandbox and networks",
+                  "the restarted shim sweeps the broker, sandbox and networks",
                   shim.log())
             check(owned_containers(crash_owner) == [] and owned_networks(crash_owner) == [],
                   "no owned object remains after the sweep",
@@ -500,8 +531,8 @@ VALUES ('{server}', 'ws_a', '{server}', 'offline', '{digest_for(server, credenti
             all_logs = "\n".join([s.log() if not s.file.closed else s.log_path.read_text() for s in shims])\
                 + "\n" + gateway_logs
             check(all(sentinel not in text and AUTH_SECRET not in text and credential not in text
-                      and url not in text for text in (all_logs,)),
-                  "shim and gateway logs carry no checkout credential, auth secret or database URL")
+                      and url not in text and model_key not in text for text in (all_logs,)),
+                  "shim and gateway logs carry no checkout credential, model key, auth secret or database URL")
             check(PROMPT not in all_logs and "gateway.invalid" not in "".join(
                 s.log_path.read_text() for s in shims),
                 "shim logs carry no prompt content")
@@ -510,6 +541,8 @@ VALUES ('{server}', 'ws_a', '{server}', 'offline', '{digest_for(server, credenti
         failed = True
         print(f"FAIL: {redact(str(exc))}")
     finally:
+        prompt_server.shutdown()
+        prompt_server.server_close()
         for shim in shims:
             if not shim.file.closed:
                 shim.stop()
@@ -521,7 +554,7 @@ VALUES ('{server}', 'ws_a', '{server}', 'offline', '{digest_for(server, credenti
             for name in owned_networks(own):
                 docker("network", "rm", "--force", name, must=False)
         for job in jobs:
-            for name in (sandbox(job), fetch(job), broker(job), forwarder(job)):
+            for name in (sandbox(job), fetch(job), broker(job)):
                 docker("rm", "--force", "--volumes", name, must=False)
             for name in (job_net(job), egress_net(job)):
                 docker("network", "rm", "--force", name, must=False)

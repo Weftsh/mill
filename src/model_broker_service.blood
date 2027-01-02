@@ -161,11 +161,13 @@ pub fn chat_url(base: str) -> str {
 
 /// The only request the broker ever sends: nothing from the sandbox's headers is copied.
 pub fn upstream_request(admission: mill.model_broker.Admission, key: str, timeout_ms: u64,
-    idle_ms: u64) -> Option<http.ClientRequest> {
+    idle_ms: u64, session: str) -> Option<http.ClientRequest> {
     try {
         let request: http.ClientRequest = http.ClientRequest.post(chat_url(admission.base_url.clone()))
             .with_header("Content-Type", "application/json")?
             .with_header("Accept-Encoding", "identity")?
+            .with_header("User-Agent", "weft-model-broker/0.1")?
+            .with_header("x-opencode-session", session)?
         let authed: http.ClientRequest = if key.is_empty() {
             request
         } else {
@@ -281,10 +283,11 @@ priv fn chat(settings: Settings, state: BrokerState, process_key: Vec<u8>, reque
                     Result.Ok { value: admission } => {
                         // The call may not outlive the grant.
                         let remaining: u64 = (job.deadline - now) * 1000u64
+                        let session: str = "weft-${job.job_id}-a${job.attempt}"
                         let request: Option<http.ClientRequest> = upstream_request(admission.clone(),
                             key_value(settings.keys, admission.key_env.clone()),
                             std.num.min(remaining, settings.upstream_timeout_ms),
-                            settings.idle_timeout_ms)
+                            settings.idle_timeout_ms, session)
                         match request {
                             Option.Some { value: upstream } => {
                                 std.sys.Stdio.eprintln("weft-model-broker call job=${job.job_id} attempt=${job.attempt} flight=${admission.flight}")
