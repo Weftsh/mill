@@ -378,7 +378,7 @@ def main() -> int:
             record(
                 status == 201
                 and created.get("status") == "created"
-                and re.fullmatch(r"job_[0-9a-f]{64}", job_id) is not None
+                and re.fullmatch(r"job_[0-9a-f]{41}", job_id) is not None
                 and job_key == "Weftsh/mill:issue:1:builder:rule-1",
                 "valid issue trigger returns 201 created with metadata job id/key",
             )
@@ -538,7 +538,7 @@ def main() -> int:
                 status == 201
                 and c_resp.get("status") == "created"
                 and c_resp.get("job_key") == "Weftsh/secret:issue:5:builder:rule-s"
-                and re.fullmatch(r"job_[0-9a-f]{64}", c_job_id) is not None,
+                and re.fullmatch(r"job_[0-9a-f]{41}", c_job_id) is not None,
                 "second same-workspace project service creates its own job",
             )
 

@@ -520,7 +520,7 @@ priv fn push_hex_u64(mut out: str, value: u64) {
 }
 
 /// Deterministic metadata-only job ID derived from the workspace and opaque delivery ID with
-/// non-cryptographic wyhash mixing + hex encoding (160 bits), bounded to 45 chars so the derived
+/// non-cryptographic wyhash mixing + hex encoding (164 bits), bounded to 45 chars so the derived
 /// ID always fits a Docker object name (`docker_runtime.MAX_ID_LEN`, including the broker name).
 /// Uses no crypto primitive and no hand-written cryptography.
 pub fn derive_job_id(workspace_id: str, project_id: str, repo_id: str, delivery_id: str) -> str {
