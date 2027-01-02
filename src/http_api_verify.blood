@@ -416,10 +416,10 @@ test "derive_job_id is deterministic, bounded and context-scoped" {
     let e: str = derive_job_id("ws_a", "proj_c", "repo_c", "delivery-1")
     assert a == b
     assert a != c && a != d && a != e
-    assert a.starts_with("job_") && a.len() == 68u64
+    assert a.starts_with("job_") && a.len() == 45u64
     let max_delivery = long_id(128u64)
     let bounded: str = derive_job_id(long_id(128u64), long_id(128u64), long_id(128u64), max_delivery)
-    assert bounded.len() == 68u64
+    assert bounded.len() == 45u64
 }
 
 test "reply mapping and metadata-only response bodies" {

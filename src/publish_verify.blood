@@ -103,3 +103,55 @@ test "publish parses push SHA and PR number strictly and keeps tokens out of arg
     assert diff_invocation("weft-job-j-a1", SHA.clone(), 120u64).args.contains("--binary")
     assert apply_invocation("weft-push-j-a1", 120u64).args.contains("-i")
 }
+
+test "verdict comments and merge gate parse strict head-bound markers" {
+    let head: str = "0123456789abcdef0123456789abcdef01234567"
+    match verdict_comment("VERDICT: PASS\nLooks good.\n", "reviewer", head.clone()) {
+        Option.Some { value: c } => assert c == "VERDICT: PASS\nCommit `${head}`\n\nLooks good.",
+        Option.None => assert false,
+    }
+    match verdict_comment("VERDICT: BLOCK\nMissing tests", "reviewer", head.clone()) {
+        Option.Some { value: c } => assert c.starts_with("VERDICT: BLOCK\nCommit `${head}`"),
+        Option.None => assert false,
+    }
+    match verdict_comment("TEST VERDICT: FAIL\nTests fail", "qa_tester", head.clone()) {
+        Option.Some { value: c } => assert c.starts_with("TEST VERDICT: FAIL\nCommit `${head}`"),
+        Option.None => assert false,
+    }
+    assert verdict_comment("VERDICT: PASS\n", "qa_tester", head.clone()) is Option.None
+    assert verdict_comment("VERDICT: PASS\n", "builder", head.clone()) is Option.None
+    assert verdict_comment("VERDICT: PASS\n", "reviewer", "abc") is Option.None
+    let comments_pass: str = "[{\"body\":\"VERDICT: PASS\\nCommit `${head}`\\n\\nok\"},{\"body\":\"TEST VERDICT: PASS\\nCommit `${head}`\\n\\nok\"}]"
+    let cp: Vec<u8> = std.bytes.of_str(comments_pass)
+    match parse_comment_verdicts(cp.view_of(), head.clone()) {
+        (r, q) => assert r && q,
+    }
+    let comments_half: str = "[{\"body\":\"VERDICT: PASS\\nCommit `${head}`\\n\\nok\"}]"
+    let ch: Vec<u8> = std.bytes.of_str(comments_half)
+    match parse_comment_verdicts(ch.view_of(), head.clone()) {
+        (r, q) => assert r && !q,
+    }
+    let comments_bad_head: str = "[{\"body\":\"VERDICT: PASS\\nCommit `1111111111111111111111111111111111111111`\\n\\nok\"}]"
+    let cb: Vec<u8> = std.bytes.of_str(comments_bad_head)
+    match parse_comment_verdicts(cb.view_of(), head.clone()) {
+        (r, q) => assert !r && !q,
+    }
+    let checks_ok: str = "{\"total_count\":1,\"check_runs\":[{\"head_sha\":\"${head}\",\"status\":\"completed\",\"conclusion\":\"success\"}]}"
+    let ck: Vec<u8> = std.bytes.of_str(checks_ok)
+    assert parse_checks_green(ck.view_of(), head.clone())
+    let checks_pending: str = "{\"total_count\":1,\"check_runs\":[{\"head_sha\":\"${head}\",\"status\":\"in_progress\",\"conclusion\":null}]}"
+    let cp2: Vec<u8> = std.bytes.of_str(checks_pending)
+    assert !parse_checks_green(cp2.view_of(), head.clone())
+    let checks_wrong_head: str = "{\"total_count\":1,\"check_runs\":[{\"head_sha\":\"1111111111111111111111111111111111111111\",\"status\":\"completed\",\"conclusion\":\"success\"}]}"
+    let cw: Vec<u8> = std.bytes.of_str(checks_wrong_head)
+    assert !parse_checks_green(cw.view_of(), head.clone())
+    let checks_none: str = "{\"total_count\":0,\"check_runs\":[]}"
+    let cn: Vec<u8> = std.bytes.of_str(checks_none)
+    assert !parse_checks_green(cn.view_of(), head.clone())
+    let checks_partial: str = "{\"total_count\":2,\"check_runs\":[{\"head_sha\":\"${head}\",\"status\":\"completed\",\"conclusion\":\"success\"}]}"
+    let cpt: Vec<u8> = std.bytes.of_str(checks_partial)
+    assert !parse_checks_green(cpt.view_of(), head.clone())
+    let checks_failed: str = "{\"total_count\":1,\"check_runs\":[{\"head_sha\":\"${head}\",\"status\":\"completed\",\"conclusion\":\"failure\"}]}"
+    let cfl: Vec<u8> = std.bytes.of_str(checks_failed)
+    assert !parse_checks_green(cfl.view_of(), head.clone())
+}

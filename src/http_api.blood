@@ -520,8 +520,9 @@ priv fn push_hex_u64(mut out: str, value: u64) {
 }
 
 /// Deterministic metadata-only job ID derived from the workspace and opaque delivery ID with
-/// non-cryptographic wyhash mixing + hex encoding, bounded to the 128-char job id limit even for
-/// a maximum-length delivery ID. Uses no crypto primitive and no hand-written cryptography.
+/// non-cryptographic wyhash mixing + hex encoding (160 bits), bounded to 45 chars so the derived
+/// ID always fits a Docker object name (`docker_runtime.MAX_ID_LEN`, including the broker name).
+/// Uses no crypto primitive and no hand-written cryptography.
 pub fn derive_job_id(workspace_id: str, project_id: str, repo_id: str, delivery_id: str) -> str {
     let material: str = "${workspace_id}:${project_id}:${repo_id}:${delivery_id}"
     let bytes: [u8] = material
@@ -530,7 +531,7 @@ pub fn derive_job_id(workspace_id: str, project_id: str, repo_id: str, delivery_
     push_hex_u64(mut out, std.hash.wyhash(bytes, 0x9e3779b97f4a7c15u64))
     push_hex_u64(mut out, std.hash.wyhash(bytes, 0xbf58476d1ce4e5b9u64))
     push_hex_u64(mut out, std.hash.wyhash(bytes, 0x94d049bb133111ebu64))
-    out
+    out[0u64..45u64].clone()
 }
 
 /// Authenticates, bounds, parses, validates and binds one job-hook request. Authentication runs
