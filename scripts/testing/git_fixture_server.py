@@ -52,6 +52,7 @@ def make(name: str) -> str:
     repo = f"{ROOT}/{name}.git"
     subprocess.run(["git", "init", "-q", "--bare", "--initial-branch=main", repo], check=True)
     git(repo, "config", "uploadpack.allowAnySHA1InWant", "true")
+    git(repo, "config", "http.receivepack", "true")
     return repo
 
 

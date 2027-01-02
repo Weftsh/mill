@@ -16,7 +16,9 @@ runtime:
   the host, passed only as the broker's upstream key env, never printed or logged). The model
   is instructed to read a checked-out repository file with a shell tool, so a missing checkout,
   broker route or tool call fails the job;
-- the sandbox, broker, fetch container and networks are all removed with the lease;
+- the builder's changed file is streamed to a hardened push container on the fixture network,
+  pushed as a new branch and opened as a pull request through the fixture GitHub API;
+- the sandbox, broker, push container, fetch container and networks are all removed with the lease;
 - a shim killed mid-stage leaves its objects behind and a restarted shim sweeps them.
 
 The fixture server accepts only a random sentinel that exists only in this test's environment.
@@ -89,16 +91,40 @@ class Failure(Exception):
 
 
 def start_prompt_fixture(sentinel: str, body: str):
-    """Local HTTP issue fixture: requires the dev bearer token and serves one issue JSON."""
+    """Local HTTP fixture: issue JSON (GET) and pull request create (POST), both bearer-checked."""
     requests: list[tuple[str, bool]] = []
+    pulls: list[dict] = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
+        def _auth(self) -> bool:
+            return self.headers.get("Authorization", "") == f"Bearer {sentinel}"
+
         def do_GET(self) -> None:
-            auth_ok = self.headers.get("Authorization", "") == f"Bearer {sentinel}"
+            auth_ok = self._auth()
             requests.append((self.path, auth_ok))
             if self.path == "/repos/acme/chainok/issues/1" and auth_ok:
                 payload = json.dumps({"title": "Add multiply function", "body": body}).encode()
                 self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b""
+            auth_ok = self._auth()
+            if self.path == "/repos/acme/chainok/pulls" and auth_ok:
+                try:
+                    doc = json.loads(raw)
+                except Exception:  # noqa: BLE001
+                    doc = {}
+                pulls.append(doc)
+                payload = json.dumps({"number": 7, "head": {"ref": doc.get("head", "")}}).encode()
+                self.send_response(201)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
@@ -112,9 +138,7 @@ def start_prompt_fixture(sentinel: str, body: str):
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    return server, requests
-
-
+    return server, requests, pulls
 def check(ok: bool, label: str, detail: str = "") -> None:
     if not ok:
         raise Failure(f"{label}\n{detail[-8000:]}")
@@ -226,7 +250,7 @@ def main() -> int:
         "server": f"weft-mill-checkout:shim-broker-server-{run_id}",
         "fetch": f"weft-mill-checkout:shim-broker-fetch-{run_id}",
     }
-    prompt_server, prompt_requests = start_prompt_fixture(sentinel, PROMPT)
+    prompt_server, prompt_requests, prompt_pulls = start_prompt_fixture(sentinel, PROMPT)
     prompt_port = prompt_server.server_address[1]
     hidden = [sentinel, AUTH_SECRET, credential, url, model_key]
 
@@ -358,6 +382,7 @@ VALUES ('{server}', 'ws_a', '{server}', 'offline', '{digest_for(server, credenti
                     "WEFT_WORKER_RUNTIME": "docker",
                     "WEFT_WORKER_SANDBOX_ROOTFUL": "1",
                     "WEFT_WORKER_PROMPT_API_BASE": f"http://127.0.0.1:{prompt_port}",
+                    "WEFT_WORKER_PUBLISH_NETWORK": net,
                     "WEFT_WORKER_BROKER_IMAGE": images["broker"],
                     "WEFT_WORKER_BROKER_MODELS": json.dumps(models),
                     "WEFT_UPSTREAM_KEY_OPENCODE_GO": model_key,
@@ -485,8 +510,22 @@ VALUES ('{server}', 'ws_a', '{server}', 'offline', '{digest_for(server, credenti
                   and f"event=prompt job={job} result=ok" in log
                   and f"event=stage job={job} result=running" in log
                   and f"event=stage job={job} result=succeeded" in log
+                  and f"event=publish job={job} result=ok pr=7" in log
                   and f"event=sandbox_cleanup job={job} result=ok" in log,
-                  "the shim logs the broker, checkout, prompt, stage and cleanup milestones", log)
+                  "the shim logs the broker, checkout, prompt, stage, publish and cleanup milestones", log)
+            branch = "weft-builder-1-a1"
+            shown = docker_cmd("exec", git_server, "git", "--git-dir", "/tmp/repos/acme/chainok.git",
+                               "rev-parse", f"refs/heads/{branch}")
+            check(shown.returncode == 0 and len(shown.stdout.strip()) == 40,
+                  "the builder branch was pushed to the git fixture", shown.stdout + shown.stderr)
+            content_in_branch = docker_cmd("exec", git_server, "git", "--git-dir",
+                                           "/tmp/repos/acme/chainok.git", "show", f"refs/heads/{branch}:proof.txt")
+            check(content_in_branch.returncode == 0 and content_in_branch.stdout == "one\n10001\n",
+                  "the pushed branch carries the file the model wrote", content_in_branch.stdout + content_in_branch.stderr)
+            check(len(prompt_pulls) == 1 and prompt_pulls[0].get("head") == branch
+                  and prompt_pulls[0].get("base") == "main"
+                  and "issue #1" in str(prompt_pulls[0].get("title", "")),
+                  "a pull request was opened against the base branch through the host API", str(prompt_pulls))
             check(len(prompt_requests) >= 1 and all(
                 path == "/repos/acme/chainok/issues/1" and ok for path, ok in prompt_requests),
                 "the prompt fixture received an authenticated issue request", str(prompt_requests))
@@ -500,7 +539,7 @@ VALUES ('{server}', 'ws_a', '{server}', 'offline', '{digest_for(server, credenti
                            and slots() == "0", 30),
                   "the sandbox, broker, fetch object and networks are removed",
                   str(owned_containers(owner)) + str(owned_networks(owner)) + slots() + log)
-            for name in (sandbox(job), broker(job), fetch(job), job_net(job), egress_net(job)):
+            for name in (sandbox(job), broker(job), fetch(job), "weft-push-" + job + "-a1", job_net(job), egress_net(job)):
                 check(docker_cmd("inspect", name).returncode != 0, f"{name} is gone")
             shim.stop()
 
