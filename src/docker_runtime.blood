@@ -806,6 +806,10 @@ pub fn broker_env_ok(key: str) -> bool {
         || key == "WEFT_BROKER_LISTEN" || key == "WEFT_BROKER_DEV_LOOPBACK" {
         return true
     }
+    if key == "WEFT_GITHUB_BROKER_ADMIN_TOKEN" || key == "WEFT_GITHUB_BROKER_LISTEN"
+        || key == mill.checkout_token.DEV_FLAG_VAR || key == mill.checkout_token.DEV_TOKEN_VAR {
+        return true
+    }
     key.starts_with(mill.model_broker.KEY_ENV_PREFIX) && mill.model_broker.key_env_ok(key.clone())
 }
 
