@@ -88,8 +88,8 @@ worker host.
 
 - Wired by `ADR-0034`: the shim runs the pumped driver (`checkout_drive_begin`/`_next`)
   between sandbox start and `prepare`.
-- `lease_granted` carries no fork status, so until it does every real `pr` job is refused
-  (`ADR-0027` has the same gap).
+- `lease_granted` initially carried no fork status; `ADR-0036` adds head-bound `from_fork` so
+  checkout accepts only PR jobs classified same-repo at their head.
 - A non-PR job pinned to a SHA that its branch has moved past is refused.
 - The fetch container has unrestricted egress through its network; it runs only git.
 - A crashed worker can leave a fetch container; it stops at its deadline and the restarted

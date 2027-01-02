@@ -92,6 +92,7 @@ Read [`AGENTS.md`](../AGENTS.md) first. Then load only the context packet and ca
 | [`adr/0033-worker-repository-checkout.md`](adr/0033-worker-repository-checkout.md) | Worker-side repository checkout into the sandbox: fetch container, dev-only token source; proven and unproven |
 | [`adr/0034-worker-shim-broker-checkout-opencode.md`](adr/0034-worker-shim-broker-checkout-opencode.md) | Shim wires pumped checkout, the per-attempt broker and the OpenCode stage through it; dev-only, proven and unproven |
 | [`adr/0035-gateway-periodic-lease-expiry-sweep.md`](adr/0035-gateway-periodic-lease-expiry-sweep.md) | Worker gateway periodic due-lease expiry sweep across workspaces: config, store reuse, proven and limits |
+| [`adr/0036-lease-granted-from-fork.md`](adr/0036-lease-granted-from-fork.md) | Protocol v4: head-bound PR fork status in `lease_granted`; shim passes it to checkout so classified same-repo PR jobs can fetch |
 
 ## Invariants and context packets
 

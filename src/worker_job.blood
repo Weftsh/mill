@@ -295,7 +295,7 @@ pub fn head_sha_for_kind_ok(kind: str, head_sha: Option<str>) -> bool {
 /// Strict raw-JSON shape check for one `lease_granted` frame: top-level keys must be exactly
 /// the documented allowlist with no duplicates, and every `model_chain` entry must be an
 /// object with exactly string `provider` and `model` keys (no unknown/nested keys or bad
-/// shapes). Used by the shim's strict v2 server parser before typed decoding.
+/// shapes). Used by the shim's strict server parser before typed decoding.
 pub fn lease_granted_json_strict(text: str) -> bool {
     let bytes: [u8] = text
     let doc: std.json.Doc = try {
@@ -305,9 +305,9 @@ pub fn lease_granted_json_strict(text: str) -> bool {
     }
     let root = doc.root()
     if !root.is_object() { return false }
-    let allowed: [str; 31] = [
+    let allowed: [str; 32] = [
         "v", "type", "job_id", "attempt", "slot_weight", "lease_seconds", "stage",
-        "repo_id", "kind", "number", "model", "provider", "head_sha", "release_version",
+        "repo_id", "kind", "number", "model", "provider", "head_sha", "from_fork", "release_version",
         "repo_full_name", "default_branch", "model_chain", "budget_reservation_id",
         "budget_amount_micro_usd", "max_tokens", "max_time_seconds", "environment_name",
         "environment_profile_version", "environment_profile_hash",
@@ -317,6 +317,7 @@ pub fn lease_granted_json_strict(text: str) -> bool {
     ]
     let seen: Vec<str> = Vec.new<str>()
     let saw_chain: bool = false
+    let saw_from_fork: bool = false
     let fields = root.fields()
     loop {
         match fields.next(root) {
@@ -331,6 +332,7 @@ pub fn lease_granted_json_strict(text: str) -> bool {
                     if old == key { return false }
                 }
                 seen.push(key.clone())
+                if key == "from_fork" { saw_from_fork = true }
                 if key == "model_chain" {
                     saw_chain = true
                     let chain_node = f.value
@@ -372,7 +374,7 @@ pub fn lease_granted_json_strict(text: str) -> bool {
             Option.None => break,
         }
     }
-    saw_chain
+    saw_chain && saw_from_fork
 }
 
 pub fn lease_none_reason_ok(reason: str) -> bool {
@@ -383,7 +385,7 @@ pub fn environment_profile_source_ok(value: str) -> bool {
     value == "default_branch" || value == "pr_head"
 }
 
-/// Validates one complete `lease_granted` payload (protocol v3). Strictly metadata-only.
+/// Validates one complete `lease_granted` payload (protocol v4). Strictly metadata-only.
 pub fn lease_granted_ok(g: mill.worker.LeaseGranted) -> bool {
     if g.v != mill.worker.PROTOCOL_VERSION || g.r#type != "lease_granted" { return false }
     if !mill.worker.id_ok(g.job_id.clone()) || g.attempt < 1u64 { return false }
@@ -405,6 +407,10 @@ pub fn lease_granted_ok(g: mill.worker.LeaseGranted) -> bool {
         if g.number is Option.None { return false }
     }
     if !head_sha_for_kind_ok(g.kind.clone(), g.head_sha.clone()) { return false }
+    match g.from_fork {
+        Option.Some { value: _ } => if g.kind != "pr" { return false },
+        Option.None => (),
+    }
     if !release_version_ok(g.release_version.clone()) { return false }
     if !repo_full_name_ok(g.repo_full_name.clone()) { return false }
     if !default_branch_ok(g.default_branch.clone()) { return false }

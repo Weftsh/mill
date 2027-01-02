@@ -1034,6 +1034,7 @@ fn dispatch_message(cfg: mill.worker.GatewayConfig, orig: ConnCtx, mut sock: htt
                             job.job_id.clone(), job.attempt, job.slot_weight, job.lease_seconds,
                             job.stage.clone(), job.repo_id.clone(), job.kind.clone(), job.number,
                             job.model.clone(), job.provider.clone(), job.head_sha.clone(),
+                            job.environment_pr_from_fork,
                             job.release_version.clone(), job.repo_full_name.clone(),
                             job.default_branch.clone(), job.model_chain.clone(),
                             job.budget_reservation_id, job.budget_amount_micro_usd,

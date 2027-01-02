@@ -12,7 +12,7 @@ priv fn sample_grant() -> mill.worker.LeaseGranted {
         kind: "issue", number: Option.Some { value: 1u64 },
         model: Option.Some { value: "stub-model" },
         provider: Option.Some { value: "stub-provider" },
-        head_sha: Option.None, release_version: Option.Some { value: "2027.1.0" },
+        head_sha: Option.None, from_fork: Option.None, release_version: Option.Some { value: "2027.1.0" },
         repo_full_name: "Weftsh/mill", default_branch: "main",
         model_chain: [mill.worker.ModelRef { provider: "stub-provider", model: "stub-model" }].to_vec(),
         budget_reservation_id: 1u64, budget_amount_micro_usd: 500u64,
@@ -35,7 +35,7 @@ priv fn sample_item() -> WorkItem {
         kind: "issue", number: Option.Some { value: 1u64 },
         model: Option.Some { value: "stub-model" },
         provider: Option.Some { value: "stub-provider" }, slot_weight: 1u64,
-        head_sha: Option.None, release_version: Option.Some { value: "2027.1.0" },
+        head_sha: Option.None, from_fork: Option.None, release_version: Option.Some { value: "2027.1.0" },
         repo_full_name: "Weftsh/mill", default_branch: "main",
         model_chain: [mill.worker.ModelRef { provider: "stub-provider", model: "stub-model" }].to_vec(),
         budget_reservation_id: 1u64, budget_amount_micro_usd: 500u64,
@@ -200,11 +200,13 @@ test "server messages parse strictly and metadata-only shim logs omit secrets" {
         _ => assert false,
     }
     // Strict server parser rejects old v1/v2 frames, unknown keys and invalid metadata payloads.
-    let v2_grant: str = grant_text.replace("\"v\":3", "\"v\":2")
+    let v2_grant: str = grant_text.replace("\"v\":4", "\"v\":2")
     assert v2_grant != grant_text
     assert parse_server_message(v2_grant) is Option.None
-    let v1_grant: str = grant_text.replace("\"v\":3", "\"v\":1")
+    let v1_grant: str = grant_text.replace("\"v\":4", "\"v\":1")
     assert parse_server_message(v1_grant) is Option.None
+    let v3_grant: str = grant_text.replace("\"v\":4", "\"v\":3")
+    assert parse_server_message(v3_grant) is Option.None
     let unknown_grant: str = grant_text.replace("\"job_id\":\"job_1\"", "\"job_id\":\"job_1\",\"transcript\":\"x\"")
     assert parse_server_message(unknown_grant) is Option.None
     let dup_top: str = grant_text.replace("\"job_id\":\"job_1\"", "\"job_id\":\"job_1\",\"job_id\":\"job_1\"")
@@ -238,12 +240,13 @@ test "server messages parse strictly and metadata-only shim logs omit secrets" {
         Option.Some { value: ServerMessage.LeaseNone } => (),
         _ => assert false,
     }
-    assert parse_server_message("{\"v\":3,\"type\":\"lease_none\",\"reason\":\"bogus\"}") is Option.None
+    assert parse_server_message("{\"v\":4,\"type\":\"lease_none\",\"reason\":\"bogus\"}") is Option.None
+    assert parse_server_message("{\"v\":3,\"type\":\"lease_none\",\"reason\":\"budget_blocked\"}") is Option.None
     assert parse_server_message("{\"v\":2,\"type\":\"lease_none\",\"reason\":\"budget_blocked\"}") is Option.None
     assert parse_server_message("{\"v\":1,\"type\":\"lease_none\",\"reason\":\"budget_blocked\"}") is Option.None
-    assert parse_server_message("{\"v\":3,\"type\":\"lease_none\",\"reason\":\"budget_blocked\"}") is Option.Some { .. }
+    assert parse_server_message("{\"v\":4,\"type\":\"lease_none\",\"reason\":\"budget_blocked\"}") is Option.Some { .. }
     assert parse_server_message("not json") is Option.None
-    assert parse_server_message("{\"v\":3,\"type\":\"lease_acked\"}") is Option.None
+    assert parse_server_message("{\"v\":4,\"type\":\"lease_acked\"}") is Option.None
     assert parse_server_message("{\"v\":1,\"type\":\"unknown\"}") is Option.None
     let line: str = shim_log("connect", "ok")
     assert line == "weft-worker-shim event=connect result=ok"

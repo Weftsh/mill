@@ -99,7 +99,8 @@ from an issue/PR, a paid HTTPS model provider, rootless Docker, x64 or a Linux w
 
 - The checkout token and stage prompt are dev-only environment variables; production must
   fetch the prompt worker-side and mint the token via an audited signer (`ADR-0021`).
-- `lease_granted` carries no fork status, so checkout refuses every `pr` job.
+- `lease_granted` initially carried no fork status; `ADR-0036` adds head-bound `from_fork`, so
+  checkout accepts only PR jobs classified same-repo at their head.
 - The fetch container's network egress is unrestricted; it runs only git.
 - The broker registers the chain as delivered (`lease_granted.model_chain`), not the routing
   guard's result (`INV-ROUTE-4`).
