@@ -1,0 +1,800 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.github_app_install
+
+// GitHub App installation ownership verification policy and bounded GitHub API client
+// (ADR-0044, ADR-0019, ADR-0021, TRD-08, PRD-1, PRD-12, INV-SEC-3).
+//
+// The verifier calls `GET /app` and `GET /app/installations/{id}` with a signed short-lived App
+// JWT (minted by `mill.kms_signer` through AWS KMS), parses only metadata and returns a
+// metadata-only `VerifiedInstallation` when app id/slug, installation id, account id/login,
+// target type, repository selection and accepted permissions all match policy. Any mismatch,
+// network error, non-200 status, malformed/oversized body or suspended installation fails
+// closed. Token values, response bodies and headers are never logged or persisted.
+//
+// Production API base is fixed to `https://api.github.com`; a loopback HTTP base
+// (`http://127.0.0.1:<port>`) is accepted only with explicit `WEFT_DEV_LOCAL=1`.
+// `promote_verified_installation` in `mill.github_apps_store` uses the verified metadata to
+// promote a matching pending claim to active `installed`; this module performs no writes.
+
+pub const DEFAULT_API_BASE: str = "https://api.github.com"
+pub const API_VERSION: str = "2022-11-28"
+pub const MAX_RESPONSE_BYTES: u64 = 65536u64
+pub const MAX_PERMISSIONS: u64 = 64u64
+pub const MAX_PERMISSION_NAME_LEN: u64 = 64u64
+pub const MAX_PERMISSION_TEXT: u64 = 1024u64
+pub const TARGET_USER: str = "User"
+pub const TARGET_ORGANIZATION: str = "Organization"
+pub const REPO_SELECTION_ALL: str = "all"
+pub const REPO_SELECTION_SELECTED: str = "selected"
+
+@derive(Eq, Show)
+pub struct GithubApiConfig {
+    pub base_url: str,
+    pub dev_local: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PermissionEntry {
+    pub name: str,
+    pub access: str,
+}
+
+@derive(Eq, Show)
+pub struct ExpectedInstallation {
+    pub role: str,
+    pub app_id: u64,
+    pub app_slug: Option<str>,
+    pub installation_id: u64,
+    pub account_id: Option<u64>,
+    pub account_login: Option<str>,
+    pub target_type: Option<str>,
+    pub repository_selection: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct AppMetadata {
+    pub app_id: u64,
+    pub slug: str,
+    pub permissions: Vec<PermissionEntry>,
+}
+
+@derive(Eq, Show)
+pub struct InstallationMetadata {
+    pub installation_id: u64,
+    pub app_id: u64,
+    pub app_slug: str,
+    pub account_id: u64,
+    pub account_login: str,
+    pub target_type: str,
+    pub repository_selection: str,
+    pub permissions: Vec<PermissionEntry>,
+}
+
+/// Metadata-only verified installation identity. There is no token, JWT, credential, body or
+/// private-key field by construction.
+@derive(Eq, Show, std.Json)
+pub struct VerifiedInstallation {
+    pub role: str,
+    pub app_id: u64,
+    pub app_slug: str,
+    pub installation_id: u64,
+    pub account_id: u64,
+    pub account_login: str,
+    pub target_type: str,
+    pub repository_selection: str,
+    pub permissions: Vec<PermissionEntry>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum InstallError {
+    InvalidConfig,
+    InvalidExpected,
+    InvalidRole,
+    InvalidRequest,
+    RequestFailed,
+    ResponseStatus,
+    MalformedResponse,
+    AppIdMismatch,
+    SlugMismatch,
+    InstallationMismatch,
+    AccountMismatch,
+    TargetTypeMismatch,
+    RepositorySelectionMismatch,
+    PermissionsNotAllowed,
+    Suspended,
+}
+
+pub fn error_label(error: InstallError) -> str {
+    match error {
+        InstallError.InvalidConfig => "invalid_config",
+        InstallError.InvalidExpected => "invalid_expected",
+        InstallError.InvalidRole => "invalid_role",
+        InstallError.InvalidRequest => "invalid_request",
+        InstallError.RequestFailed => "request_failed",
+        InstallError.ResponseStatus => "response_status",
+        InstallError.MalformedResponse => "malformed_response",
+        InstallError.AppIdMismatch => "app_id_mismatch",
+        InstallError.SlugMismatch => "slug_mismatch",
+        InstallError.InstallationMismatch => "installation_mismatch",
+        InstallError.AccountMismatch => "account_mismatch",
+        InstallError.TargetTypeMismatch => "target_type_mismatch",
+        InstallError.RepositorySelectionMismatch => "repository_selection_mismatch",
+        InstallError.PermissionsNotAllowed => "permissions_not_allowed",
+        InstallError.Suspended => "suspended",
+    }
+}
+
+/// Fixed metadata-only log line for a verified installation; no token, JWT, header or body.
+pub fn verified_log_line(verified: VerifiedInstallation) -> str {
+    let perms: str = permissions_text(verified.permissions.clone())
+    "weft-github-install outcome=verified role=${verified.role} app_id=${verified.app_id} slug=${verified.app_slug} installation_id=${verified.installation_id} account_id=${verified.account_id} target_type=${verified.target_type} repository_selection=${verified.repository_selection} permissions=${perms}"
+}
+
+pub fn error_log_line(error: InstallError) -> str {
+    "weft-github-install outcome=${error_label(error)}"
+}
+
+pub fn permissions_text(perms: Vec<PermissionEntry>) -> str {
+    let out: str = ""
+    for i: u64 in 0u64..perms.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(perms[i].name.clone())
+        out.push(":")
+        out.push(perms[i].access.clone())
+    }
+    out
+}
+
+pub fn normalize_base(base: str) -> str {
+    let end: u64 = base.len()
+    while end > 0u64 && base.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    base[0u64..end].clone()
+}
+
+priv fn port_ok(text: str) -> bool {
+    if text.is_empty() || text.len() > 5u64 { return false }
+    let parsed: Option<u64> = try {
+        Option.Some { value: std.num.parse_u64(text.clone())? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    match parsed {
+        Option.Some { value: port } => port >= 1u64 && port <= 65535u64,
+        Option.None => false,
+    }
+}
+
+/// Fixed production GitHub API base; dev loopback HTTP only with explicit `dev_local`.
+pub fn api_base_ok(base: str, dev_local: bool) -> bool {
+    let trimmed: str = normalize_base(base)
+    if trimmed == DEFAULT_API_BASE { return true }
+    if !dev_local { return false }
+    let prefix: str = "http://127.0.0.1:"
+    if !trimmed.starts_with(prefix.clone()) { return false }
+    let port: str = trimmed[prefix.len()..trimmed.len()].clone()
+    port_ok(port)
+}
+
+pub fn parse_api_config(raw_base: Option<str>, dev_local: bool) -> Result<GithubApiConfig, InstallError> {
+    let base: str = match raw_base {
+        Option.Some { value } => if value.is_empty() { DEFAULT_API_BASE.clone() } else { value },
+        Option.None => DEFAULT_API_BASE.clone(),
+    }
+    if !api_base_ok(base.clone(), dev_local) {
+        return Result.Err { error: InstallError.InvalidConfig }
+    }
+    Result.Ok { value: GithubApiConfig {
+        base_url: normalize_base(base),
+        dev_local: dev_local,
+    } }
+}
+
+pub fn slug_ok(value: str) -> bool {
+    mill.github_apps.slug_ok(value)
+}
+
+pub fn target_type_ok(value: str) -> bool {
+    value == TARGET_USER || value == TARGET_ORGANIZATION
+}
+
+pub fn repository_selection_ok(value: str) -> bool {
+    value == REPO_SELECTION_ALL || value == REPO_SELECTION_SELECTED
+}
+
+priv fn access_rank(access: str) -> Option<u8> {
+    if access == "read" { Option.Some { value: 1u8 } }
+    else if access == "write" { Option.Some { value: 2u8 } }
+    else if access == "admin" { Option.Some { value: 3u8 } }
+    else { Option.None }
+}
+
+priv fn permission_name_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > MAX_PERMISSION_NAME_LEN { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        let lower: bool = b >= 97u8 && b <= 122u8
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if i == 0u64 {
+            if !lower { return false }
+        } else if !(lower || digit || b == 95u8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_permissions(node: std.json.DocNode) -> Option<Vec<PermissionEntry>> {
+    if !node.is_object() { return Option.None }
+    let fields = node.fields()
+    let out: Vec<PermissionEntry> = Vec.new<PermissionEntry>()
+    loop {
+        match fields.next(node) {
+            Option.Some { value: f } => {
+                let name: str = f.key_str()
+                if !permission_name_ok(name.clone()) { return Option.None }
+                let access: str = match f.value.as_str() {
+                    Option.Some { value } => value.clone(),
+                    Option.None => return Option.None,
+                }
+                if access_rank(access.clone()).is_none() { return Option.None }
+                for i: u64 in 0u64..out.len() {
+                    if out[i].name == name { return Option.None }
+                }
+                if out.len() >= MAX_PERMISSIONS { return Option.None }
+                out.push(PermissionEntry { name: name, access: access })
+            }
+            Option.None => break,
+        }
+    }
+    if out.len() == 0u64 || permissions_text(out.clone()).len() > MAX_PERMISSION_TEXT {
+        return Option.None
+    }
+    Option.Some { value: out }
+}
+
+pub fn permissions_within_role(role: str, perms: Vec<PermissionEntry>) -> bool {
+    let allowed: Vec<(str, str)> = match mill.github_app_manifest.role_permissions(role) {
+        Option.Some { value } => value,
+        Option.None => return false,
+    }
+    if perms.len() == 0u64 || perms.len() > MAX_PERMISSIONS { return false }
+    for p in perms {
+        let rank: u8 = match access_rank(p.access.clone()) {
+            Option.Some { value } => value,
+            Option.None => return false,
+        }
+        let found: bool = false
+        for (name, access) in allowed {
+            if name == p.name {
+                found = true
+                let allowed_rank: u8 = access_rank(access) ?? 0u8
+                if allowed_rank == 0u8 || rank > allowed_rank { return false }
+                break
+            }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+pub fn permissions_subset(inner: Vec<PermissionEntry>, outer: Vec<PermissionEntry>) -> bool {
+    for p in inner {
+        let rank: u8 = match access_rank(p.access.clone()) {
+            Option.Some { value } => value,
+            Option.None => return false,
+        }
+        let found: bool = false
+        for j: u64 in 0u64..outer.len() {
+            if outer[j].name == p.name {
+                found = true
+                let outer_rank: u8 = access_rank(outer[j].access.clone()) ?? 0u8
+                if outer_rank == 0u8 || rank > outer_rank { return false }
+                break
+            }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn positive_id(value: u64) -> Option<u64> {
+    if value > 0u64 && value <= mill.github_apps.MAX_APP_ID { Option.Some { value: value } } else { Option.None }
+}
+
+/// Parses `GET /app`: only positive `id`, valid `slug` and a bounded object of valid permission
+/// entries are accepted; duplicate keys or unknown shapes fail closed.
+pub fn parse_app_response(body: [u8]) -> Result<AppMetadata, InstallError> {
+    if body.len() == 0u64 || body.len() > MAX_RESPONSE_BYTES {
+        return Result.Err { error: InstallError.MalformedResponse }
+    }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => return Result.Err { error: InstallError.MalformedResponse },
+    }
+    let root = doc.root()
+    if !root.is_object() { return Result.Err { error: InstallError.MalformedResponse } }
+    let fields = root.fields()
+    let app_id: Option<u64> = Option.None
+    let slug: Option<str> = Option.None
+    let permissions: Option<Vec<PermissionEntry>> = Option.None
+    let seen_id: bool = false
+    let seen_slug: bool = false
+    let seen_permissions: bool = false
+    loop {
+        match fields.next(root) {
+            Option.Some { value: f } => {
+                let key: str = f.key_str()
+                if key == "id" {
+                    if seen_id { return Result.Err { error: InstallError.MalformedResponse } }
+                    seen_id = true
+                    let id: u64 = match f.value.as_u64() {
+                        Option.Some { value } => value,
+                        Option.None => return Result.Err { error: InstallError.MalformedResponse },
+                    }
+                    match positive_id(id) {
+                        Option.Some { value } => app_id = Option.Some { value: value },
+                        Option.None => return Result.Err { error: InstallError.MalformedResponse },
+                    }
+                } else if key == "slug" {
+                    if seen_slug { return Result.Err { error: InstallError.MalformedResponse } }
+                    seen_slug = true
+                    let text: str = match f.value.as_str() {
+                        Option.Some { value } => value.clone(),
+                        Option.None => return Result.Err { error: InstallError.MalformedResponse },
+                    }
+                    if !slug_ok(text.clone()) { return Result.Err { error: InstallError.MalformedResponse } }
+                    slug = Option.Some { value: text }
+                } else if key == "permissions" {
+                    if seen_permissions { return Result.Err { error: InstallError.MalformedResponse } }
+                    seen_permissions = true
+                    match parse_permissions(f.value) {
+                        Option.Some { value } => permissions = Option.Some { value: value },
+                        Option.None => return Result.Err { error: InstallError.MalformedResponse },
+                    }
+                }
+            }
+            Option.None => break,
+        }
+    }
+    let id: u64 = match app_id {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: InstallError.MalformedResponse },
+    }
+    let slug_text: str = match slug {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: InstallError.MalformedResponse },
+    }
+    let perms: Vec<PermissionEntry> = match permissions {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: InstallError.MalformedResponse },
+    }
+    Result.Ok { value: AppMetadata { app_id: id, slug: slug_text, permissions: perms } }
+}
+
+priv fn parse_account(node: std.json.DocNode) -> Option<(u64, str, str)> {
+    if !node.is_object() { return Option.None }
+    let fields = node.fields()
+    let account_id: Option<u64> = Option.None
+    let login: Option<str> = Option.None
+    let account_type: Option<str> = Option.None
+    let seen_id: bool = false
+    let seen_login: bool = false
+    let seen_type: bool = false
+    loop {
+        match fields.next(node) {
+            Option.Some { value: f } => {
+                let key: str = f.key_str()
+                if key == "id" {
+                    if seen_id { return Option.None }
+                    seen_id = true
+                    let id: u64 = f.value.as_u64() ?? return Option.None
+                    match positive_id(id) {
+                        Option.Some { value } => account_id = Option.Some { value: value },
+                        Option.None => return Option.None,
+                    }
+                } else if key == "login" {
+                    if seen_login { return Option.None }
+                    seen_login = true
+                    let text: str = match f.value.as_str() {
+                        Option.Some { value } => value.clone(),
+                        Option.None => return Option.None,
+                    }
+                    if !mill.auth.login_ok(text.clone()) { return Option.None }
+                    login = Option.Some { value: text }
+                } else if key == "type" {
+                    if seen_type { return Option.None }
+                    seen_type = true
+                    let text: str = match f.value.as_str() {
+                        Option.Some { value } => value.clone(),
+                        Option.None => return Option.None,
+                    }
+                    if !target_type_ok(text.clone()) { return Option.None }
+                    account_type = Option.Some { value: text }
+                }
+            }
+            Option.None => break,
+        }
+    }
+    match (account_id, login, account_type) {
+        (
+            Option.Some { value: id },
+            Option.Some { value: login_text },
+            Option.Some { value: kind },
+        ) => Option.Some { value: (id, login_text, kind) },
+        _ => Option.None,
+    }
+}
+
+/// Parses `GET /app/installations/{id}` metadata; a non-null `suspended_at` fails closed,
+/// target/account ids must agree, and every returned permission must be a valid entry.
+pub fn parse_installation_response(body: [u8]) -> Result<InstallationMetadata, InstallError> {
+    if body.len() == 0u64 || body.len() > MAX_RESPONSE_BYTES {
+        return Result.Err { error: InstallError.MalformedResponse }
+    }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => return Result.Err { error: InstallError.MalformedResponse },
+    }
+    let root = doc.root()
+    if !root.is_object() { return Result.Err { error: InstallError.MalformedResponse } }
+    let fields = root.fields()
+    let installation_id: Option<u64> = Option.None
+    let app_id: Option<u64> = Option.None
+    let app_slug: Option<str> = Option.None
+    let target_id: Option<u64> = Option.None
+    let target_type: Option<str> = Option.None
+    let account: Option<(u64, str, str)> = Option.None
+    let repository_selection: Option<str> = Option.None
+    let permissions: Option<Vec<PermissionEntry>> = Option.None
+    let seen_id: bool = false
+    let seen_app_id: bool = false
+    let seen_slug: bool = false
+    let seen_target_id: bool = false
+    let seen_target_type: bool = false
+    let seen_account: bool = false
+    let seen_repo_selection: bool = false
+    let seen_permissions: bool = false
+    let seen_suspended: bool = false
+    loop {
+        match fields.next(root) {
+            Option.Some { value: f } => {
+                let key: str = f.key_str()
+                if key == "id" {
+                    if seen_id { return Result.Err { error: InstallError.MalformedResponse } }
+                    seen_id = true
+                    let id: u64 = f.value.as_u64() ?? return Result.Err { error: InstallError.MalformedResponse }
+                    match positive_id(id) {
+                        Option.Some { value } => installation_id = Option.Some { value: value },
+                        Option.None => return Result.Err { error: InstallError.MalformedResponse },
+                    }
+                } else if key == "app_id" {
+                    if seen_app_id { return Result.Err { error: InstallError.MalformedResponse } }
+                    seen_app_id = true
+                    let id: u64 = f.value.as_u64() ?? return Result.Err { error: InstallError.MalformedResponse }
+                    match positive_id(id) {
+                        Option.Some { value } => app_id = Option.Some { value: value },
+                        Option.None => return Result.Err { error: InstallError.MalformedResponse },
+                    }
+                } else if key == "app_slug" {
+                    if seen_slug { return Result.Err { error: InstallError.MalformedResponse } }
+                    seen_slug = true
+                    let text: str = match f.value.as_str() {
+                        Option.Some { value } => value.clone(),
+                        Option.None => return Result.Err { error: InstallError.MalformedResponse },
+                    }
+                    if !slug_ok(text.clone()) { return Result.Err { error: InstallError.MalformedResponse } }
+                    app_slug = Option.Some { value: text }
+                } else if key == "target_id" {
+                    if seen_target_id { return Result.Err { error: InstallError.MalformedResponse } }
+                    seen_target_id = true
+                    let id: u64 = f.value.as_u64() ?? return Result.Err { error: InstallError.MalformedResponse }
+                    match positive_id(id) {
+                        Option.Some { value } => target_id = Option.Some { value: value },
+                        Option.None => return Result.Err { error: InstallError.MalformedResponse },
+                    }
+                } else if key == "target_type" {
+                    if seen_target_type { return Result.Err { error: InstallError.MalformedResponse } }
+                    seen_target_type = true
+                    let text: str = match f.value.as_str() {
+                        Option.Some { value } => value.clone(),
+                        Option.None => return Result.Err { error: InstallError.MalformedResponse },
+                    }
+                    if !target_type_ok(text.clone()) { return Result.Err { error: InstallError.MalformedResponse } }
+                    target_type = Option.Some { value: text }
+                } else if key == "account" {
+                    if seen_account { return Result.Err { error: InstallError.MalformedResponse } }
+                    seen_account = true
+                    match parse_account(f.value) {
+                        Option.Some { value } => account = Option.Some { value: value },
+                        Option.None => return Result.Err { error: InstallError.MalformedResponse },
+                    }
+                } else if key == "repository_selection" {
+                    if seen_repo_selection { return Result.Err { error: InstallError.MalformedResponse } }
+                    seen_repo_selection = true
+                    let text: str = match f.value.as_str() {
+                        Option.Some { value } => value.clone(),
+                        Option.None => return Result.Err { error: InstallError.MalformedResponse },
+                    }
+                    if !repository_selection_ok(text.clone()) {
+                        return Result.Err { error: InstallError.MalformedResponse }
+                    }
+                    repository_selection = Option.Some { value: text }
+                } else if key == "permissions" {
+                    if seen_permissions { return Result.Err { error: InstallError.MalformedResponse } }
+                    seen_permissions = true
+                    match parse_permissions(f.value) {
+                        Option.Some { value } => permissions = Option.Some { value: value },
+                        Option.None => return Result.Err { error: InstallError.MalformedResponse },
+                    }
+                } else if key == "suspended_at" {
+                    if seen_suspended { return Result.Err { error: InstallError.MalformedResponse } }
+                    seen_suspended = true
+                    if f.value.is_null() {
+                        // active
+                    } else if f.value.as_str() is Option.Some { value: _ } {
+                        return Result.Err { error: InstallError.Suspended }
+                    } else {
+                        return Result.Err { error: InstallError.MalformedResponse }
+                    }
+                }
+            }
+            Option.None => break,
+        }
+    }
+    let inst_id: u64 = match installation_id {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: InstallError.MalformedResponse },
+    }
+    let aid: u64 = match app_id {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: InstallError.MalformedResponse },
+    }
+    let slug: str = match app_slug {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: InstallError.MalformedResponse },
+    }
+    let tid: u64 = match target_id {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: InstallError.MalformedResponse },
+    }
+    let ttype: str = match target_type {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: InstallError.MalformedResponse },
+    }
+    let acct: (u64, str, str) = match account {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: InstallError.MalformedResponse },
+    }
+    let selection: str = match repository_selection {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: InstallError.MalformedResponse },
+    }
+    let perms: Vec<PermissionEntry> = match permissions {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: InstallError.MalformedResponse },
+    }
+    let (account_id, account_login, account_type) = acct
+    if account_id != tid || account_type != ttype {
+        return Result.Err { error: InstallError.MalformedResponse }
+    }
+    Result.Ok { value: InstallationMetadata {
+        installation_id: inst_id,
+        app_id: aid,
+        app_slug: slug,
+        account_id: account_id,
+        account_login: account_login,
+        target_type: ttype,
+        repository_selection: selection,
+        permissions: perms,
+    } }
+}
+
+/// Exact metadata verification policy. Every identity field must agree with the expected
+/// pending claim; permissions must stay inside the role matrix and the installation must not
+/// exceed the app's declared permissions.
+pub fn verify_installation_metadata(
+    expected: ExpectedInstallation,
+    app: AppMetadata,
+    installation: InstallationMetadata,
+) -> Result<VerifiedInstallation, InstallError> {
+    if !mill.github_apps.role_ok(expected.role.clone()) {
+        return Result.Err { error: InstallError.InvalidRole }
+    }
+    if expected.app_id == 0u64 || expected.app_id > mill.github_apps.MAX_APP_ID
+        || expected.installation_id == 0u64
+        || expected.installation_id > mill.github_apps.MAX_APP_ID {
+        return Result.Err { error: InstallError.InvalidExpected }
+    }
+    match expected.app_slug.clone() {
+        Option.Some { value: slug } => if !slug_ok(slug) {
+            return Result.Err { error: InstallError.InvalidExpected }
+        },
+        Option.None => (),
+    }
+    match expected.account_id {
+        Option.Some { value: id } => if id == 0u64 || id > mill.github_apps.MAX_APP_ID {
+            return Result.Err { error: InstallError.InvalidExpected }
+        },
+        Option.None => (),
+    }
+    match expected.account_login.clone() {
+        Option.Some { value: login } => if !mill.auth.login_ok(login) {
+            return Result.Err { error: InstallError.InvalidExpected }
+        },
+        Option.None => (),
+    }
+    match expected.target_type.clone() {
+        Option.Some { value: kind } => if !target_type_ok(kind) {
+            return Result.Err { error: InstallError.InvalidExpected }
+        },
+        Option.None => (),
+    }
+    match expected.repository_selection.clone() {
+        Option.Some { value: selection } => if !repository_selection_ok(selection) {
+            return Result.Err { error: InstallError.InvalidExpected }
+        },
+        Option.None => (),
+    }
+
+    if app.app_id != expected.app_id || installation.app_id != expected.app_id {
+        return Result.Err { error: InstallError.AppIdMismatch }
+    }
+    if app.slug != installation.app_slug {
+        return Result.Err { error: InstallError.SlugMismatch }
+    }
+    match expected.app_slug.clone() {
+        Option.Some { value: slug } => {
+            if app.slug != slug || installation.app_slug != slug {
+                return Result.Err { error: InstallError.SlugMismatch }
+            }
+        }
+        Option.None => (),
+    }
+    if installation.installation_id != expected.installation_id {
+        return Result.Err { error: InstallError.InstallationMismatch }
+    }
+    match expected.account_id {
+        Option.Some { value: id } => if installation.account_id != id {
+            return Result.Err { error: InstallError.AccountMismatch }
+        },
+        Option.None => (),
+    }
+    match expected.account_login.clone() {
+        Option.Some { value: login } => if installation.account_login != login {
+            return Result.Err { error: InstallError.AccountMismatch }
+        },
+        Option.None => (),
+    }
+    match expected.target_type.clone() {
+        Option.Some { value: kind } => if installation.target_type != kind {
+            return Result.Err { error: InstallError.TargetTypeMismatch }
+        },
+        Option.None => (),
+    }
+    match expected.repository_selection.clone() {
+        Option.Some { value: selection } => if installation.repository_selection != selection {
+            return Result.Err { error: InstallError.RepositorySelectionMismatch }
+        },
+        Option.None => (),
+    }
+    if !permissions_within_role(expected.role.clone(), app.permissions.clone()) {
+        return Result.Err { error: InstallError.PermissionsNotAllowed }
+    }
+    if !permissions_within_role(expected.role.clone(), installation.permissions.clone()) {
+        return Result.Err { error: InstallError.PermissionsNotAllowed }
+    }
+    if !permissions_subset(installation.permissions.clone(), app.permissions.clone()) {
+        return Result.Err { error: InstallError.PermissionsNotAllowed }
+    }
+    Result.Ok { value: VerifiedInstallation {
+        role: expected.role.clone(),
+        app_id: installation.app_id,
+        app_slug: installation.app_slug.clone(),
+        installation_id: installation.installation_id,
+        account_id: installation.account_id,
+        account_login: installation.account_login.clone(),
+        target_type: installation.target_type.clone(),
+        repository_selection: installation.repository_selection.clone(),
+        permissions: installation.permissions.clone(),
+    } }
+}
+
+priv fn fetch_json_bytes(
+    cfg: GithubApiConfig,
+    jwt: mill.kms_signer.GithubAppJwt,
+    path: str,
+) -> Result<Vec<u8>, InstallError> needs { http.Client } {
+    if !api_base_ok(cfg.base_url.clone(), cfg.dev_local) {
+        return Result.Err { error: InstallError.InvalidConfig }
+    }
+    if !path.starts_with("/") || path.len() > 256u64 || path.contains("?") || path.contains("#") {
+        return Result.Err { error: InstallError.InvalidRequest }
+    }
+    let url: str = "${cfg.base_url}${path}"
+    let raw: str = mill.kms_signer.expose_jwt(jwt)
+    defer std.text.zeroize(mut raw)
+    let built: Option<http.ClientRequest> = try {
+        Option.Some { value: http.ClientRequest.get(url)
+            .with_header("Accept", "application/vnd.github+json")?
+            .with_header("X-GitHub-Api-Version", API_VERSION.clone())?
+            .with_header("User-Agent", "weft-factory")?
+            .with_timeout(http.ClientTimeout {
+                connect_ms: 5000u64, headers_ms: 10000u64, total_ms: 15000u64, idle_ms: 5000u64,
+            })
+            .with_max_response_bytes(MAX_RESPONSE_BYTES)
+            .with_bearer(raw.clone())? }
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken =>
+            Option.None,
+    }
+    let .Some { value: request } = built else {
+        return Result.Err { error: InstallError.InvalidRequest }
+    }
+    let response_opt: Option<http.ClientResponse> = try {
+        Option.Some { value: http.Client.execute(request)? }
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => Option.None,
+    }
+    let .Some { value: response } = response_opt else {
+        return Result.Err { error: InstallError.RequestFailed }
+    }
+    if response.status != 200u16 {
+        return Result.Err { error: InstallError.ResponseStatus }
+    }
+    let bytes: [u8] = response.bytes()
+    if bytes.len() == 0u64 || bytes.len() > MAX_RESPONSE_BYTES {
+        return Result.Err { error: InstallError.MalformedResponse }
+    }
+    Result.Ok { value: bytes.to_vec() }
+}
+
+pub fn fetch_app_metadata(cfg: GithubApiConfig, jwt: mill.kms_signer.GithubAppJwt)
+    -> Result<AppMetadata, InstallError> needs { http.Client } {
+    let body: Vec<u8> = match fetch_json_bytes(cfg.clone(), jwt, "/app") {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: error },
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut body)
+    parse_app_response(body.view_of())
+}
+
+pub fn fetch_installation(
+    cfg: GithubApiConfig,
+    jwt: mill.kms_signer.GithubAppJwt,
+    installation_id: u64,
+) -> Result<InstallationMetadata, InstallError> needs { http.Client } {
+    if installation_id == 0u64 || installation_id > mill.github_apps.MAX_APP_ID {
+        return Result.Err { error: InstallError.InvalidExpected }
+    }
+    let path: str = "/app/installations/${installation_id}"
+    let body: Vec<u8> = match fetch_json_bytes(cfg.clone(), jwt, path) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: error },
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut body)
+    parse_installation_response(body.view_of())
+}
+
+/// Full network verification: `GET /app` then `GET /app/installations/{id}` with the signed
+/// App JWT, followed by the exact metadata policy. No token or body is logged.
+pub fn verify_installation(
+    cfg: GithubApiConfig,
+    jwt: mill.kms_signer.GithubAppJwt,
+    expected: ExpectedInstallation,
+) -> Result<VerifiedInstallation, InstallError> needs { http.Client } {
+    let app: AppMetadata = match fetch_app_metadata(cfg.clone(), jwt.clone()) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: error },
+    }
+    let installation: InstallationMetadata = match fetch_installation(
+        cfg, jwt, expected.installation_id) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: error },
+    }
+    verify_installation_metadata(expected, app, installation)
+}

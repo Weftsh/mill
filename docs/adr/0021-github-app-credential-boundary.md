@@ -76,7 +76,10 @@ handling, a migration or a second crypto implementation.
   minting, worker credential-broker HTTP/WebSocket process boundary and secret-store loading,
   live lease-table wiring of the replay ledger, GitHub API token/permission/identity calls,
   webhook secret loading/signature verification, and rate limiting. No token is minted and no
-  credential leaves a process in this slice.
+  credential leaves a process in this slice. Follow-up `ADR-0044` implements the AWS KMS RS256
+  signer boundary, GitHub installation ownership verification client and metadata-only
+  pending-to-installed promotion store contract; installation-token minting, HTTP route wiring,
+  live credentials and the worker credential broker remain pending.
 
 ## Verification
 

@@ -26,6 +26,8 @@ priv fn all_sql() -> Vec<str> {
         SQL_FIND_INSTALLATION_OWNER,
         SQL_UPDATE_SELF_HOST_PENDING,
         SQL_UPSERT_HOSTED_PENDING,
+        SQL_LOCK_WORKSPACE,
+        SQL_PROMOTE_INSTALLED,
     ].to_vec()
 }
 
@@ -149,4 +151,28 @@ test "github apps store SQL enforces atomic state consume, distinct apps and ins
     assert BindOutcome.PendingVerification == BindOutcome.PendingVerification
     assert BindOutcome.AppInstalled != BindOutcome.InstallationInUse
     assert BindOutcome.InstallationInUse != BindOutcome.AppNotRegistered
+
+    // Promotion SQL flips only an exact pending claim to active and is workspace/tenant scoped.
+    assert SQL_LOCK_WORKSPACE.contains("WHERE id = $1") && SQL_LOCK_WORKSPACE.contains("FOR NO KEY UPDATE")
+    assert SQL_PROMOTE_INSTALLED.contains("SET installation_id = pending_installation_id")
+    assert SQL_PROMOTE_INSTALLED.contains("pending_installation_id = NULL")
+    assert SQL_PROMOTE_INSTALLED.contains("installation_status = 'installed'")
+    assert SQL_PROMOTE_INSTALLED.contains("WHERE workspace_id = $1 AND role = $2")
+    assert SQL_PROMOTE_INSTALLED.contains("installation_status = 'pending_verification'")
+    assert SQL_PROMOTE_INSTALLED.contains("pending_installation_id = $3::bigint")
+    assert SQL_PROMOTE_INSTALLED.contains("app_id = $4::bigint")
+    assert SQL_PROMOTE_INSTALLED.contains("app_slug = $5")
+    assert SQL_PROMOTE_INSTALLED.contains("installation_id IS NULL")
+    assert SQL_PROMOTE_INSTALLED.contains("installed_at = now()")
+    assert SQL_PROMOTE_INSTALLED.contains("RETURNING role, source, app_id::text")
+    assert !SQL_PROMOTE_INSTALLED.lower().contains("token")
+    assert PromoteOutcome.Promoted { app: RoleAppRow {
+        role: "build", source: "hosted", app_id: 101u64, app_slug: "weft-factory-build",
+        installation_id: Option.Some { value: 555u64 }, pending_installation_id: Option.None,
+        installation_status: "installed", signing_key_configured: true,
+        webhook_secret_configured: false,
+    } } is PromoteOutcome.Promoted { app: _ }
+    assert PromoteOutcome.NotFound != PromoteOutcome.Forbidden
+    assert PromoteOutcome.NotPending != PromoteOutcome.Mismatch
+    assert PromoteOutcome.Mismatch != PromoteOutcome.InstallationInUse
 }

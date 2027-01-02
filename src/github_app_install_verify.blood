@@ -1,0 +1,382 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.github_app_install
+
+// Offline verification for GitHub App installation ownership policy and bounded API requests
+// (ADR-0044): strict config/API base, app/installation response parsing, exact identity and
+// role-permission verification, and a full KMS-signed `/app` + `/app/installations/{id}` flow
+// through the deterministic `http.Client.Stub`. No real GitHub/AWS credentials or network.
+
+priv const TEST_ACCESS: str = "TESTACCESSKEY123"
+priv const TEST_SECRET: str = "kms-install-test-secret-fixture-0001"
+priv const TEST_KEY_UUID: str = "11111111-2222-3333-4444-555555555555"
+priv const TEST_KEY_ARN: str = "arn:aws:kms:us-east-1:123456789012:key/11111111-2222-3333-4444-555555555555"
+
+priv const APP_JSON: str = "{\"id\":101,\"slug\":\"weft-factory-build\",\"permissions\":{\"metadata\":\"read\",\"contents\":\"write\",\"pull_requests\":\"write\",\"issues\":\"write\"}}"
+priv const INSTALL_JSON: str = "{\"id\":555,\"app_id\":101,\"app_slug\":\"weft-factory-build\",\"target_id\":999,\"target_type\":\"User\",\"account\":{\"id\":999,\"login\":\"octocat\",\"type\":\"User\"},\"repository_selection\":\"selected\",\"permissions\":{\"metadata\":\"read\",\"contents\":\"write\",\"pull_requests\":\"write\",\"issues\":\"write\"},\"suspended_at\":null}"
+
+priv fn expected_build() -> ExpectedInstallation {
+    ExpectedInstallation {
+        role: "build",
+        app_id: 101u64,
+        app_slug: Option.Some { value: "weft-factory-build" },
+        installation_id: 555u64,
+        account_id: Option.Some { value: 999u64 },
+        account_login: Option.Some { value: "octocat" },
+        target_type: Option.Some { value: "User" },
+        repository_selection: Option.Some { value: "selected" },
+    }
+}
+
+priv fn parse_app_ok() -> AppMetadata {
+    let bytes: [u8] = APP_JSON
+    match parse_app_response(bytes) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => {
+            assert false
+            AppMetadata { app_id: 0u64, slug: "", permissions: Vec.new() }
+        }
+    }
+}
+
+priv fn parse_install_ok() -> InstallationMetadata {
+    let bytes: [u8] = INSTALL_JSON
+    match parse_installation_response(bytes) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => {
+            assert false
+            InstallationMetadata {
+                installation_id: 0u64, app_id: 0u64, app_slug: "", account_id: 0u64,
+                account_login: "", target_type: "", repository_selection: "",
+                permissions: Vec.new(),
+            }
+        }
+    }
+}
+
+priv fn test_kms_config() -> mill.kms_signer.KmsConfig fails { mill.kms_signer.KmsError } {
+    mill.kms_signer.parse_kms_config(mill.kms_signer.KmsRawEnv {
+        aws_region: Option.Some { value: "us-east-1" },
+        key_id: Option.Some { value: TEST_KEY_UUID.clone() },
+        key_spec: Option.Some { value: mill.kms_signer.KEY_SPEC_RSA_2048.clone() },
+        endpoint: Option.None,
+        dev_local: Option.None,
+    })?
+}
+
+priv fn test_kms_creds() -> mill.kms_signer.AwsCredentials fails { mill.kms_signer.KmsError } {
+    mill.kms_signer.parse_aws_credentials(mill.kms_signer.AwsRawCredentials {
+        access_key_id: Option.Some { value: TEST_ACCESS.clone() },
+        secret_access_key: Option.Some { value: TEST_SECRET.clone() },
+        session_token: Option.None,
+    })?
+}
+
+priv fn kms_response_text() -> str {
+    let sig: Vec<u8> = Vec.filled<u8>(256, 3u8)
+    let sig_b64: str = mill.kms_signer.base64Standard(sig.view_of())
+    "{\"KeyId\":\"${TEST_KEY_ARN}\",\"Signature\":\"${sig_b64}\",\"SigningAlgorithm\":\"${mill.kms_signer.AWS_KMS_ALGORITHM}\"}"
+}
+
+priv fn sign_test_jwt() -> mill.kms_signer.GithubAppJwt
+    needs { crypto.Crypto, http.Client } fails { mill.kms_signer.KmsError } {
+    let claims = mill.kms_signer.new_app_jwt_claims(101u64, 1700000000u64, 300u64)?
+    mill.kms_signer.sign_app_jwt(test_kms_config()?, test_kms_creds()?, claims, 1700000000u64)?
+}
+
+test "api base allows fixed production and dev loopback only" {
+    assert api_base_ok(DEFAULT_API_BASE.clone(), false)
+    assert api_base_ok("https://api.github.com/", false)
+    assert !api_base_ok("http://127.0.0.1:8000", false)
+    assert api_base_ok("http://127.0.0.1:8000", true)
+    assert api_base_ok("http://127.0.0.1:8000/", true)
+    for bad in [
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:70000",
+        "http://127.0.0.1:8000/path",
+        "http://localhost:8000",
+        "http://192.0.2.1:8000",
+        "https://user@127.0.0.1:8000",
+        "https://api.github.com/extra",
+        "http://api.github.com:80",
+        "https://api.github.com?x=1",
+    ] {
+        assert !api_base_ok(bad.clone(), true)
+        assert !api_base_ok(bad, false)
+    }
+    match parse_api_config(Option.None, false) {
+        Result.Ok { value } => {
+            assert value.base_url == DEFAULT_API_BASE && !value.dev_local
+        }
+        Result.Err { error: _ } => assert false,
+    }
+    match parse_api_config(Option.Some { value: "https://api.github.com///" }, false) {
+        Result.Ok { value } => assert value.base_url == "https://api.github.com",
+        Result.Err { error: _ } => assert false,
+    }
+    match parse_api_config(Option.Some { value: "http://127.0.0.1:8123" }, true) {
+        Result.Ok { value } => assert value.base_url == "http://127.0.0.1:8123" && value.dev_local,
+        Result.Err { error: _ } => assert false,
+    }
+    assert parse_api_config(Option.Some { value: "http://127.0.0.1:8123" }, false)
+        == Result.Err { error: InstallError.InvalidConfig }
+    assert parse_api_config(Option.Some { value: "https://evil.example" }, true)
+        == Result.Err { error: InstallError.InvalidConfig }
+}
+
+test "app and installation response parsers reject missing malformed and suspended fields" {
+    let app: AppMetadata = parse_app_ok()
+    assert app.app_id == 101u64 && app.slug == "weft-factory-build"
+    assert app.permissions.len() == 4u64
+    assert permissions_text(app.permissions.clone()) == "metadata:read,contents:write,pull_requests:write,issues:write"
+
+    let inst: InstallationMetadata = parse_install_ok()
+    assert inst.installation_id == 555u64 && inst.app_id == 101u64
+    assert inst.app_slug == "weft-factory-build"
+    assert inst.account_id == 999u64 && inst.account_login == "octocat"
+    assert inst.target_type == "User" && inst.repository_selection == "selected"
+    assert inst.permissions.len() == 4u64
+
+    for bad_app in [
+        "",
+        "not json",
+        "[]",
+        "{}",
+        "{\"id\":101,\"slug\":\"weft-factory-build\"}",
+        "{\"id\":0,\"slug\":\"weft-factory-build\",\"permissions\":{\"metadata\":\"read\"}}",
+        "{\"id\":101,\"id\":101,\"slug\":\"weft-factory-build\",\"permissions\":{\"metadata\":\"read\"}}",
+        "{\"id\":101,\"slug\":\"Bad_Slug\",\"permissions\":{\"metadata\":\"read\"}}",
+        "{\"id\":101,\"slug\":\"weft-factory-build\",\"permissions\":{}}",
+        "{\"id\":101,\"slug\":\"weft-factory-build\",\"permissions\":{\"metadata\":\"read\",\"metadata\":\"read\"}}",
+        "{\"id\":101,\"slug\":\"weft-factory-build\",\"permissions\":{\"metadata\":\"owner\"}}",
+        "{\"id\":101,\"slug\":\"weft-factory-build\",\"permissions\":{\"Bad\":\"read\"}}",
+        "{\"id\":101,\"slug\":\"weft-factory-build\",\"permissions\":{\"administr&#x61;tion\":\"read\"}}",
+    ] {
+        let bytes: [u8] = bad_app.clone()
+        assert parse_app_response(bytes).is_err()
+    }
+    let huge: Vec<u8> = Vec.filled<u8>(MAX_RESPONSE_BYTES + 1u64, 32u8)
+    assert parse_app_response(huge.view_of()) == Result.Err { error: InstallError.MalformedResponse }
+    assert parse_installation_response(huge.view_of()) == Result.Err { error: InstallError.MalformedResponse }
+
+    for bad_inst in [
+        "",
+        "{}",
+        "{\"id\":555,\"app_id\":101,\"app_slug\":\"weft-factory-build\"}",
+        "{\"id\":555,\"app_id\":101,\"app_slug\":\"weft-factory-build\",\"target_id\":999,\"target_type\":\"User\",\"account\":{\"id\":999,\"login\":\"octocat\",\"type\":\"User\"},\"repository_selection\":\"some\",\"permissions\":{\"metadata\":\"read\"}}",
+        "{\"id\":555,\"app_id\":101,\"app_slug\":\"weft-factory-build\",\"target_id\":1000,\"target_type\":\"User\",\"account\":{\"id\":999,\"login\":\"octocat\",\"type\":\"User\"},\"repository_selection\":\"all\",\"permissions\":{\"metadata\":\"read\"}}",
+        "{\"id\":555,\"app_id\":101,\"app_slug\":\"weft-factory-build\",\"target_id\":999,\"target_type\":\"User\",\"account\":{\"id\":999,\"login\":\"octocat\",\"type\":\"Organization\"},\"repository_selection\":\"all\",\"permissions\":{\"metadata\":\"read\"}}",
+        "{\"id\":555,\"app_id\":101,\"app_slug\":\"weft-factory-build\",\"target_id\":999,\"target_type\":\"Bot\",\"account\":{\"id\":999,\"login\":\"octocat\",\"type\":\"Bot\"},\"repository_selection\":\"all\",\"permissions\":{\"metadata\":\"read\"}}",
+        "{\"id\":555,\"app_id\":101,\"app_slug\":\"weft-factory-build\",\"target_id\":999,\"target_type\":\"User\",\"account\":{\"id\":999,\"login\":\"bad login\",\"type\":\"User\"},\"repository_selection\":\"all\",\"permissions\":{\"metadata\":\"read\"}}",
+    ] {
+        let bytes: [u8] = bad_inst.clone()
+        assert parse_installation_response(bytes).is_err()
+    }
+    let suspended: str = "{\"id\":555,\"app_id\":101,\"app_slug\":\"weft-factory-build\",\"target_id\":999,\"target_type\":\"User\",\"account\":{\"id\":999,\"login\":\"octocat\",\"type\":\"User\"},\"repository_selection\":\"all\",\"permissions\":{\"metadata\":\"read\"},\"suspended_at\":\"2027-01-01T00:00:00Z\"}"
+    let suspended_bytes: [u8] = suspended
+    assert parse_installation_response(suspended_bytes) == Result.Err { error: InstallError.Suspended }
+}
+
+test "verification requires exact identity selection and role-bounded permissions" {
+    let expected: ExpectedInstallation = expected_build()
+    match verify_installation_metadata(expected.clone(), parse_app_ok(), parse_install_ok()) {
+        Result.Ok { value: verified } => {
+            assert verified.role == "build" && verified.app_id == 101u64
+            assert verified.app_slug == "weft-factory-build"
+            assert verified.installation_id == 555u64
+            assert verified.account_id == 999u64 && verified.account_login == "octocat"
+            assert verified.target_type == "User" && verified.repository_selection == "selected"
+            let json_text: str = std.json.encode(verified.clone())
+            assert json_text.contains("\"installation_id\":555")
+            assert json_text.contains("\"role\":\"build\"")
+            assert !json_text.contains("token") && !json_text.contains("jwt")
+            let log: str = verified_log_line(verified.clone())
+            assert log.contains("outcome=verified") && log.contains("installation_id=555")
+            assert log.contains("permissions=metadata:read,contents:write,pull_requests:write,issues:write")
+        }
+        Result.Err { error: _ } => assert false,
+    }
+    let wrong_app_id: ExpectedInstallation = expected.clone()
+    wrong_app_id.app_id = 102u64
+    assert verify_installation_metadata(wrong_app_id, parse_app_ok(), parse_install_ok())
+        == Result.Err { error: InstallError.AppIdMismatch }
+    let wrong_slug: ExpectedInstallation = expected.clone()
+    wrong_slug.app_slug = Option.Some { value: "weft-factory-qa" }
+    assert verify_installation_metadata(wrong_slug, parse_app_ok(), parse_install_ok())
+        == Result.Err { error: InstallError.SlugMismatch }
+    let wrong_install: ExpectedInstallation = expected.clone()
+    wrong_install.installation_id = 556u64
+    assert verify_installation_metadata(wrong_install, parse_app_ok(), parse_install_ok())
+        == Result.Err { error: InstallError.InstallationMismatch }
+    let wrong_account_id: ExpectedInstallation = expected.clone()
+    wrong_account_id.account_id = Option.Some { value: 1000u64 }
+    assert verify_installation_metadata(wrong_account_id, parse_app_ok(), parse_install_ok())
+        == Result.Err { error: InstallError.AccountMismatch }
+    let wrong_login: ExpectedInstallation = expected.clone()
+    wrong_login.account_login = Option.Some { value: "someone" }
+    assert verify_installation_metadata(wrong_login, parse_app_ok(), parse_install_ok())
+        == Result.Err { error: InstallError.AccountMismatch }
+    let wrong_target: ExpectedInstallation = expected.clone()
+    wrong_target.target_type = Option.Some { value: "Organization" }
+    assert verify_installation_metadata(wrong_target, parse_app_ok(), parse_install_ok())
+        == Result.Err { error: InstallError.TargetTypeMismatch }
+    let wrong_selection: ExpectedInstallation = expected.clone()
+    wrong_selection.repository_selection = Option.Some { value: "all" }
+    assert verify_installation_metadata(wrong_selection, parse_app_ok(), parse_install_ok())
+        == Result.Err { error: InstallError.RepositorySelectionMismatch }
+    let bad_role: ExpectedInstallation = expected.clone()
+    bad_role.role = "admin"
+    assert verify_installation_metadata(bad_role, parse_app_ok(), parse_install_ok())
+        == Result.Err { error: InstallError.InvalidRole }
+    let bad_expected: ExpectedInstallation = expected.clone()
+    bad_expected.installation_id = 0u64
+    assert verify_installation_metadata(bad_expected, parse_app_ok(), parse_install_ok())
+        == Result.Err { error: InstallError.InvalidExpected }
+
+    // QA allows contents/pull_requests read only; an installation asking for write is rejected.
+    let qa_expected: ExpectedInstallation = ExpectedInstallation {
+        role: "qa",
+        app_id: 101u64,
+        app_slug: Option.Some { value: "weft-factory-build" },
+        installation_id: 555u64,
+        account_id: Option.None,
+        account_login: Option.None,
+        target_type: Option.None,
+        repository_selection: Option.None,
+    }
+    assert verify_installation_metadata(qa_expected, parse_app_ok(), parse_install_ok())
+        == Result.Err { error: InstallError.PermissionsNotAllowed }
+
+    // An installation cannot claim permissions the app itself did not declare.
+    let small_app_json: str = "{\"id\":101,\"slug\":\"weft-factory-build\",\"permissions\":{\"metadata\":\"read\",\"contents\":\"read\"}}"
+    let small_app_bytes: [u8] = small_app_json
+    let small_app: AppMetadata = match parse_app_response(small_app_bytes) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => parse_app_ok(),
+    }
+    assert verify_installation_metadata(expected, small_app, parse_install_ok())
+        == Result.Err { error: InstallError.PermissionsNotAllowed }
+
+    // Admin permission and permissions outside the role matrix are rejected.
+    let admin_install_json: str = "{\"id\":555,\"app_id\":101,\"app_slug\":\"weft-factory-build\",\"target_id\":999,\"target_type\":\"User\",\"account\":{\"id\":999,\"login\":\"octocat\",\"type\":\"User\"},\"repository_selection\":\"selected\",\"permissions\":{\"metadata\":\"read\",\"contents\":\"admin\"}}"
+    let admin_install_bytes: [u8] = admin_install_json
+    let admin_install: InstallationMetadata = match parse_installation_response(admin_install_bytes) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => parse_install_ok(),
+    }
+    assert verify_installation_metadata(expected.clone(), parse_app_ok(), admin_install)
+        == Result.Err { error: InstallError.PermissionsNotAllowed }
+    assert permissions_within_role("build", parse_app_ok().permissions.clone())
+    assert !permissions_within_role("qa", parse_app_ok().permissions.clone())
+    assert permissions_subset(parse_install_ok().permissions.clone(), parse_app_ok().permissions.clone())
+    assert !permissions_subset(parse_install_ok().permissions.clone(), small_app.permissions.clone())
+
+    // Optional expected fields still require exact app/installation identity and role policy.
+    let optional: ExpectedInstallation = ExpectedInstallation {
+        role: "build",
+        app_id: 101u64,
+        app_slug: Option.None,
+        installation_id: 555u64,
+        account_id: Option.None,
+        account_login: Option.None,
+        target_type: Option.None,
+        repository_selection: Option.None,
+    }
+    assert verify_installation_metadata(optional, parse_app_ok(), parse_install_ok()) is Result.Ok { .. }
+    assert error_label(InstallError.PermissionsNotAllowed) == "permissions_not_allowed"
+    assert error_log_line(InstallError.Suspended) == "weft-github-install outcome=suspended"
+}
+
+test "network verification calls /app and installation with signed jwt and logs no token" {
+    provide { crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/", 200u16, kms_response_text())
+        http.ClientStubCtrl.on_get("/app", 200u16, APP_JSON.clone())
+        http.ClientStubCtrl.on_get("/app/installations/555", 200u16, INSTALL_JSON.clone())
+        let jwt: mill.kms_signer.GithubAppJwt = sign_test_jwt()?
+        let token: str = mill.kms_signer.expose_jwt(jwt)
+        let cfg: GithubApiConfig = match parse_api_config(Option.None, false) {
+            Result.Ok { value } => value,
+            Result.Err { error: _ } => { assert false; GithubApiConfig { base_url: "", dev_local: false } }
+        }
+        let verified: VerifiedInstallation = match verify_installation(cfg, jwt, expected_build()) {
+            Result.Ok { value } => value,
+            Result.Err { error: _ } => {
+                assert false
+                VerifiedInstallation {
+                    role: "", app_id: 0u64, app_slug: "", installation_id: 0u64,
+                    account_id: 0u64, account_login: "", target_type: "",
+                    repository_selection: "", permissions: Vec.new(),
+                }
+            }
+        }
+        assert verified.installation_id == 555u64 && verified.app_id == 101u64
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent.len() == 3u64
+        assert sent[0u64].method is http.Method.Post
+        assert sent[0u64].url == "https://kms.us-east-1.amazonaws.com"
+        assert sent[1u64].method is http.Method.Get
+        assert sent[1u64].url == "https://api.github.com/app"
+        assert sent[2u64].url == "https://api.github.com/app/installations/555"
+        assert sent[1u64].headers.get("Authorization") == Option.Some { value: "Bearer ${token}" }
+        assert sent[2u64].headers.get("Authorization") == Option.Some { value: "Bearer ${token}" }
+        assert sent[1u64].headers.get("Accept") == Option.Some { value: "application/vnd.github+json" }
+        let log: str = verified_log_line(verified)
+        assert !log.contains(token)
+        assert !log.contains("octocat") || log.contains("account_id=999")
+        assert !log.contains("Authorization") && !log.contains("Bearer")
+        assert error_log_line(InstallError.ResponseStatus) == "weft-github-install outcome=response_status"
+        assert !error_log_line(InstallError.ResponseStatus).contains(token)
+    }
+
+    // Dev loopback GitHub base is used only when explicitly enabled.
+    provide { crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/", 200u16, kms_response_text())
+        http.ClientStubCtrl.on_get("/app", 200u16, APP_JSON.clone())
+        http.ClientStubCtrl.on_get("/app/installations/555", 200u16, INSTALL_JSON.clone())
+        let jwt: mill.kms_signer.GithubAppJwt = sign_test_jwt()?
+        let cfg: GithubApiConfig = match parse_api_config(
+            Option.Some { value: "http://127.0.0.1:8123" }, true) {
+            Result.Ok { value } => value,
+            Result.Err { error: _ } => { assert false; GithubApiConfig { base_url: "", dev_local: false } }
+        }
+        assert verify_installation(cfg, jwt, expected_build()) is Result.Ok { .. }
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent.len() == 3u64
+        assert sent[1u64].url == "http://127.0.0.1:8123/app"
+        assert sent[2u64].url == "http://127.0.0.1:8123/app/installations/555"
+    }
+
+    // Non-200, malformed response and transport error fail closed without logging the token.
+    provide { crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/", 200u16, kms_response_text())
+        http.ClientStubCtrl.on_get("/app", 404u16, "{}")
+        http.ClientStubCtrl.on_get("/app/installations/555", 200u16, INSTALL_JSON.clone())
+        let cfg = match parse_api_config(Option.None, false) {
+            Result.Ok { value } => value,
+            Result.Err { error: _ } => GithubApiConfig { base_url: "https://api.github.com", dev_local: false },
+        }
+        assert verify_installation(cfg, sign_test_jwt()?, expected_build())
+            == Result.Err { error: InstallError.ResponseStatus }
+    }
+    provide { crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/", 200u16, kms_response_text())
+        http.ClientStubCtrl.on_get("/app", 200u16, APP_JSON.clone())
+        http.ClientStubCtrl.on_get("/app/installations/555", 200u16, "not json")
+        let cfg = match parse_api_config(Option.None, false) {
+            Result.Ok { value } => value,
+            Result.Err { error: _ } => GithubApiConfig { base_url: "https://api.github.com", dev_local: false },
+        }
+        assert verify_installation(cfg, sign_test_jwt()?, expected_build())
+            == Result.Err { error: InstallError.MalformedResponse }
+    }
+    provide { crypto.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/", 200u16, kms_response_text())
+        http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Exact { path: "/app" },
+            http.RequestError.Connect { detail: "refused" })
+        let cfg = match parse_api_config(Option.None, false) {
+            Result.Ok { value } => value,
+            Result.Err { error: _ } => GithubApiConfig { base_url: "https://api.github.com", dev_local: false },
+        }
+        assert verify_installation(cfg, sign_test_jwt()?, expected_build())
+            == Result.Err { error: InstallError.RequestFailed }
+    }
+}
