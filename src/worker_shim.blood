@@ -1146,12 +1146,25 @@ pub fn main() -> u8 needs {
         std.sys.Stdio.eprintln("weft-worker-shim config error: broker_needs_checkout")
         return 1u8
     }
+    let publish_net: Option<str> = match mill.publish.parse_network(
+        std.sys.Env.var("WEFT_WORKER_PUBLISH_NETWORK")) {
+        Result.Ok { value: v } => v,
+        Result.Err { error: e } => {
+            std.sys.Stdio.eprintln("weft-worker-shim config error: publish ${mill.publish.error_name(e)}")
+            return 1u8
+        },
+    }
+    if publish_net is .Some(_) && checkout_cfg is .None {
+        std.sys.Stdio.eprintln("weft-worker-shim config error: publish_needs_checkout")
+        return 1u8
+    }
     let settings: Option<mill.worker_sandbox.SandboxSettings> = settings_opt
     let use_docker: bool = settings is .Some(_)
     let docker: DockerHost = match settings {
         Option.None => docker_host_new(mill.worker_sandbox.empty_sandbox_settings()),
         Option.Some { value } => docker_host_new(value.clone()),
     }
+    if publish_net is Option.Some { value: pnet } { docker.publish_network = pnet.clone() }
     let host: Host = Host { spy: mut_runtime, use_docker: use_docker, docker: docker }
     if use_docker {
         if !mill.worker.lease_seconds_ok(lease_secs) || renew_secs >= lease_secs {
@@ -1216,6 +1229,9 @@ pub struct DockerHost {
     pub broker_forward: str,
     pub broker_admin_token: str,
     pub route: Option<mill.opencode_adapter.BrokerRoute>,
+    /// Publish network override ("" disables builder publish) and the checked-out base SHA.
+    pub publish_network: str,
+    pub base_sha: str,
 }
 
 /// The runtime the worker was configured with: the spy, or with `use_docker` the sandbox.
@@ -1230,6 +1246,7 @@ pub fn docker_host_new(settings: mill.worker_sandbox.SandboxSettings) -> DockerH
         settings: settings.clone(), probed: false, dirty: false, sweep_due: false, job_id: "", attempt: 0u64,
         last_sweep_secs: 0u64, started_secs: 0u64,
         broker_name: "", broker_forward: "", broker_admin_token: "", route: Option.None,
+        publish_network: "", base_sha: "",
     }
 }
 
@@ -1860,6 +1877,7 @@ fn docker_teardown(mut docker: DockerHost, mut conn: http.WsConn, mut state: Cli
 } {
     if docker.job_id != job_id || docker.attempt != attempt { return }
     docker.job_id = ""
+    docker.base_sha = ""
     let broker: str = docker.broker_name.clone()
     let forward: str = docker.broker_forward.clone()
     let admin_token: str = docker.broker_admin_token.clone()
@@ -1884,6 +1902,17 @@ fn docker_teardown(mut docker: DockerHost, mut conn: http.WsConn, mut state: Cli
     match mill.repo_checkout.fetch_name(job_id.clone(), attempt) {
         Option.Some { value: fetch } => {
             let inv: mill.docker_runtime.Invocation = mill.repo_checkout.remove_invocation(fetch)
+            match docker_run_leased(inv.clone(), mut conn, mut state, mut link, job_id.clone(),
+                attempt, false) {
+                Option.Some { value } => if !mill.docker_runtime.removed(inv, value) { ok = false },
+                Option.None => ok = false,
+            }
+        }
+        Option.None => (),
+    }
+    match mill.publish.push_container_name(job_id.clone(), attempt) {
+        Option.Some { value: push } => {
+            let inv: mill.docker_runtime.Invocation = mill.repo_checkout.remove_invocation(push)
             match docker_run_leased(inv.clone(), mut conn, mut state, mut link, job_id.clone(),
                 attempt, false) {
                 Option.Some { value } => if !mill.docker_runtime.removed(inv, value) { ok = false },
@@ -2004,7 +2033,7 @@ fn docker_prepare_env(mut docker: DockerHost, mut conn: http.WsConn, mut state: 
                         return Option.None
                     }
                     Option.Some { value: Result.Ok { value: report } } => {
-                        let _ = report
+                        docker.base_sha = report.sha.clone()
                         mill.docker_runtime.env_feed(mut drive, mill.docker_runtime.CliResult {
                             code: 0u64, out: "", timed_out: false, overflow: false })
                     }
@@ -2093,6 +2122,163 @@ fn opencode_api(mut docker: DockerHost, mut conn: http.WsConn, mut state: Client
         Option.None => Option.None,
         Option.Some { value: result } => Option.Some {
             value: mill.opencode_adapter.response_body(result, false) },
+    }
+}
+
+@derive(Eq, Show)
+pub enum PublishReport {
+    Skipped,
+    NoChanges,
+    Published { pr: u64 },
+    Failed { error: mill.publish.PublishError },
+}
+
+priv fn publish_token(dev_local: bool) -> Result<mill.checkout_token.RepoToken, mill.publish.PublishError> needs {
+    std.sys.Env,
+} {
+    match mill.prompt_source.dev_token(dev_local) {
+        Result.Ok { value } => Result.Ok { value: value },
+        Result.Err { error: _ } => Result.Err { error: mill.publish.PublishError.TokenUnavailable },
+    }
+}
+
+/// Publishes a successful builder's working-tree changes: streams the diff into a hardened
+/// push container on the publish network, pushes a unique branch and opens a PR from the host.
+/// None means the lease was lost.
+fn docker_publish(mut docker: DockerHost, mut conn: http.WsConn, mut state: ClientState,
+    mut link: Link, item: WorkItem) -> Option<PublishReport> needs {
+    std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, tls.Tls, http.Client,
+} {
+    if docker.publish_network.is_empty() {
+        return Option.Some { value: PublishReport.Skipped }
+    }
+    let .Some { value: cs } = docker.settings.checkout.clone() else {
+        return Option.Some { value: PublishReport.Failed { error: mill.publish.PublishError.InvalidRequest } }
+    };
+    let .Some { value: number } = item.number else {
+        return Option.Some { value: PublishReport.Skipped }
+    };
+    let .Some { value: branch } = mill.publish.branch_name(item.stage.clone(), item.kind.clone(),
+        number, item.attempt) else {
+        return Option.Some { value: PublishReport.Skipped }
+    };
+    if !mill.repo_checkout.sha_ok(docker.base_sha.clone()) {
+        return Option.Some { value: PublishReport.Failed { error: mill.publish.PublishError.InvalidRequest } }
+    }
+    let base_cfg: mill.repo_checkout.CheckoutConfig = mill.repo_checkout.default_config(cs.image.clone())
+    let cfg: mill.repo_checkout.CheckoutConfig = mill.repo_checkout.CheckoutConfig {
+        image: base_cfg.image.clone(), network: docker.publish_network.clone(), remote: cs.remote.clone(),
+        memory_mb: base_cfg.memory_mb, cpus_milli: base_cfg.cpus_milli, tmp_mb: base_cfg.tmp_mb,
+        pids: base_cfg.pids, timeout_secs: base_cfg.timeout_secs, max_files: base_cfg.max_files,
+        max_bytes: base_cfg.max_bytes, require_rootless: docker.settings.config.require_rootless,
+    }
+    let .Some { value: base_url } = mill.repo_checkout.remote_base(cs.remote.clone()) else {
+        return Option.Some { value: PublishReport.Failed { error: mill.publish.PublishError.InvalidRequest } }
+    }
+    let scope: str = base_url[0u64..base_url.len() - 1u64].clone()
+    let repo_url: str = "${base_url}${item.repo_full_name.clone()}.git"
+    let .Some { value: sandbox } = mill.docker_runtime.sandbox_name(item.job_id.clone(), item.attempt) else {
+        return Option.Some { value: PublishReport.Failed { error: mill.publish.PublishError.InvalidRequest } }
+    };
+    let .Some { value: push } = mill.publish.push_container_name(item.job_id.clone(), item.attempt) else {
+        return Option.Some { value: PublishReport.Failed { error: mill.publish.PublishError.InvalidRequest } }
+    };
+    let .Some { value: rid } = mill.repo_checkout.run_id() else {
+        return Option.Some { value: PublishReport.Failed { error: mill.publish.PublishError.InvalidRequest } }
+    };
+    let create_inv: mill.docker_runtime.Invocation = mill.publish.create_push_invocation(
+        cfg.clone(), push.clone(), rid, docker.settings.config.owner.clone())
+    match docker_run_leased(create_inv, mut conn, mut state, mut link, item.job_id.clone(),
+        item.attempt, true) {
+        Option.None => return Option.None,
+        Option.Some { value: r } => if mill.publish.push_script_failed(r) {
+            return Option.Some { value: PublishReport.Failed { error: mill.publish.PublishError.PushFailed } }
+        },
+    }
+    match docker_run_leased(mill.docker_runtime.start_invocation(push.clone()), mut conn, mut state,
+        mut link, item.job_id.clone(), item.attempt, true) {
+        Option.None => return Option.None,
+        Option.Some { value: r } => if mill.publish.push_script_failed(r) {
+            return Option.Some { value: PublishReport.Failed { error: mill.publish.PublishError.PushFailed } }
+        },
+    }
+    let prep_token = match publish_token(docker.settings.dev_local) {
+        Result.Ok { value: t } => t,
+        Result.Err { error: e } => return Option.Some { value: PublishReport.Failed { error: e } },
+    }
+    let prep: mill.docker_runtime.Invocation = mill.publish.prep_invocation(cfg.clone(), push.clone(),
+        repo_url.clone(), docker.base_sha.clone(), scope.clone(), prep_token)
+    match docker_run_leased(prep, mut conn, mut state, mut link, item.job_id.clone(), item.attempt, true) {
+        Option.None => return Option.None,
+        Option.Some { value: r } => if mill.publish.push_script_failed(r) {
+            return Option.Some { value: PublishReport.Failed { error: mill.publish.PublishError.PushFailed } }
+        },
+    }
+    match docker_run_leased(mill.publish.prepare_invocation(sandbox.clone()), mut conn, mut state,
+        mut link, item.job_id.clone(), item.attempt, true) {
+        Option.None => return Option.None,
+        Option.Some { value: r } => if mill.publish.push_script_failed(r) {
+            return Option.Some { value: PublishReport.Failed { error: mill.publish.PublishError.PushFailed } }
+        },
+    }
+    match docker_run_leased(mill.publish.no_changes_invocation(sandbox.clone(), docker.base_sha.clone()),
+        mut conn, mut state, mut link, item.job_id.clone(), item.attempt, true) {
+        Option.None => return Option.None,
+        Option.Some { value: r } => {
+            if r.code == 0u64 && !r.timed_out && !r.overflow {
+                return Option.Some { value: PublishReport.NoChanges }
+            }
+            if r.code != 1u64 || r.timed_out || r.overflow {
+                return Option.Some { value: PublishReport.Failed { error: mill.publish.PublishError.PushFailed } }
+            }
+        },
+    }
+    let source: mill.docker_runtime.Invocation = mill.publish.diff_invocation(sandbox.clone(),
+        docker.base_sha.clone(), cfg.timeout_secs)
+    let sink: mill.docker_runtime.Invocation = mill.publish.apply_invocation(push.clone(), cfg.timeout_secs)
+    let moved: mill.repo_checkout.RelayResult = match checkout_relay_leased(source, sink, mut conn,
+        mut state, mut link, item.job_id.clone(), item.attempt) {
+        Option.None => return Option.None,
+        Option.Some { value: m } => m,
+    }
+    if moved.source_code != 0u64 || moved.sink_code != 0u64 || moved.timed_out || moved.overflow {
+        return Option.Some { value: PublishReport.Failed { error: mill.publish.PublishError.PushFailed } }
+    }
+    let finish_token = match publish_token(docker.settings.dev_local) {
+        Result.Ok { value: t } => t,
+        Result.Err { error: e } => return Option.Some { value: PublishReport.Failed { error: e } },
+    }
+    let message: str = mill.publish.commit_message(item.stage.clone(), number)
+    let finish: mill.docker_runtime.Invocation = mill.publish.finish_invocation(cfg.clone(),
+        push.clone(), repo_url.clone(), branch.clone(), message, scope.clone(), finish_token)
+    let out: mill.docker_runtime.CliResult = match docker_run_leased(finish, mut conn, mut state,
+        mut link, item.job_id.clone(), item.attempt, true) {
+        Option.None => return Option.None,
+        Option.Some { value: r } => r,
+    }
+    if mill.publish.push_script_failed(out.clone()) {
+        return Option.Some { value: PublishReport.Failed { error: mill.publish.PublishError.PushFailed } }
+    }
+    let .Some { value: pushed_sha } = mill.publish.parse_push_sha(out.out.clone()) else {
+        return Option.Some { value: PublishReport.Failed { error: mill.publish.PublishError.MalformedResponse } }
+    };
+    let _ = pushed_sha
+    let api_base: str = match mill.prompt_source.resolve_api_base(docker.settings.dev_local) {
+        Result.Ok { value: v } => v,
+        Result.Err { error: _ } => return Option.Some { value: PublishReport.Failed { error: mill.publish.PublishError.InvalidRequest } },
+    }
+    let pr_token = match publish_token(docker.settings.dev_local) {
+        Result.Ok { value: t } => t,
+        Result.Err { error: e } => return Option.Some { value: PublishReport.Failed { error: e } },
+    }
+    let .Some { value: pr_cfg } = mill.publish.pull_request_create(item.stage.clone(), number,
+        item.attempt, branch.clone(), item.default_branch.clone()) else {
+        return Option.Some { value: PublishReport.Failed { error: mill.publish.PublishError.InvalidRequest } }
+    };
+    match mill.publish.create_pr(api_base, pr_token, item.repo_full_name.clone(), pr_cfg) {
+        Result.Ok { value: pr } => Option.Some { value: PublishReport.Published { pr: pr } },
+        Result.Err { error: e } => Option.Some { value: PublishReport.Failed { error: e } },
     }
 }
 
@@ -2283,6 +2469,27 @@ fn docker_stage_opencode(mut docker: DockerHost, mut conn: http.WsConn, mut stat
         }
     }
     std.sys.Stdio.eprintln(shim_runtime_log("stage", job.clone(), mut_outcome.clone()))
+    if mut_outcome == "succeeded" {
+        match docker_publish(mut docker, mut conn, mut state, mut link, item.clone()) {
+            Option.None => {
+                std.sys.Stdio.eprintln(shim_runtime_log("sandbox_abort", job.clone(), "lease_not_held"))
+                docker_teardown(mut docker, mut conn, mut state, mut link, job.clone(), attempt)
+                return Option.None
+            }
+            Option.Some { value: report } => match report {
+                PublishReport.Skipped => (),
+                PublishReport.NoChanges => std.sys.Stdio.eprintln(shim_runtime_log(
+                    "publish", job.clone(), "no_changes")),
+                PublishReport.Published { pr } => std.sys.Stdio.eprintln(
+                    "weft-worker-shim event=publish job=${job} result=ok pr=${pr}"),
+                PublishReport.Failed { error } => {
+                    std.sys.Stdio.eprintln(shim_runtime_log("publish", job.clone(),
+                        mill.publish.error_name(error)))
+                    return Option.Some { value: Completion { outcome: "failed", error_class: "runtime_error" } }
+                },
+            },
+        }
+    }
     Option.Some { value: Completion { outcome: mut_outcome, error_class: mut_error } }
 }
 

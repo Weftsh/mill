@@ -15,6 +15,7 @@ pub const SWEEP_RETRY_SECS: u64 = 10u64
 pub const CLAIM_TIMEOUT_SECS: u64 = 30u64
 priv const CONTAINER_PREFIX: str = "weft-job-"
 priv const FETCH_CONTAINER_PREFIX: str = "weft-fetch-"
+pub const PUBLISH_CONTAINER_PREFIX: str = "weft-push-"
 priv const NETWORK_PREFIX: str = "weft-net-"
 
 @derive(Eq)
@@ -583,7 +584,8 @@ pub fn leftover_invocations(config: mill.docker_runtime.DockerConfig, containers
         let name: str = line.trim().clone()
         if object_name_ok(name.clone(), CONTAINER_PREFIX)
             || object_name_ok(name.clone(), BROKER_CONTAINER_PREFIX)
-            || object_name_ok(name.clone(), FETCH_CONTAINER_PREFIX) {
+            || object_name_ok(name.clone(), FETCH_CONTAINER_PREFIX)
+            || object_name_ok(name.clone(), PUBLISH_CONTAINER_PREFIX) {
             out.push(invocation(["rm", "--force", "--volumes", name.clone()].to_vec(), 120u64))
         }
     }

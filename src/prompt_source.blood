@@ -213,11 +213,8 @@ pub fn fetch_item(token: mill.checkout_token.RepoToken, url: str)
     }
 }
 
-/// Fetches and renders one stage prompt: validates the API base (default GitHub, dev loopback
-/// override only), gets the dev token, fetches the item and renders the prompt.
-pub fn fetch_stage_prompt(dev_local: bool, stage: str, repo_full_name: str,
-    default_branch: str, kind: str, number: u64, head_sha: Option<str>)
-    -> Result<str, PromptError> needs { http.Client, std.sys.Env } {
+/// The validated GitHub API base for this worker, shared by prompt fetch and PR creation.
+pub fn resolve_api_base(dev_local: bool) -> Result<str, PromptError> needs { std.sys.Env } {
     let raw_base: Option<str> = std.sys.Env.var(API_BASE_VAR)
     let base: str = match raw_base {
         Option.Some { value: text } => if text.is_empty() { DEFAULT_API_BASE.clone() } else { text },
@@ -225,6 +222,18 @@ pub fn fetch_stage_prompt(dev_local: bool, stage: str, repo_full_name: str,
     }
     if !api_base_ok(base.clone(), dev_local) {
         return Result.Err { error: PromptError.InvalidBase }
+    }
+    Result.Ok { value: base }
+}
+
+/// Fetches and renders one stage prompt: validates the API base (default GitHub, dev loopback
+/// override only), gets the dev token, fetches the item and renders the prompt.
+pub fn fetch_stage_prompt(dev_local: bool, stage: str, repo_full_name: str,
+    default_branch: str, kind: str, number: u64, head_sha: Option<str>)
+    -> Result<str, PromptError> needs { http.Client, std.sys.Env } {
+    let base: str = match resolve_api_base(dev_local) {
+        Result.Ok { value } => value,
+        Result.Err { error: e } => return Result.Err { error: e },
     }
     let token: mill.checkout_token.RepoToken = match dev_token(dev_local) {
         Result.Ok { value } => value,

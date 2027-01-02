@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.publish
+
+// Worker-side builder publish (ADR-0039): after a successful builder stage the worker streams
+// the sandbox working-tree diff into a hardened short-lived push container on the checkout
+// network, commits/pushes a unique branch with the dev token (never in argv or the sandbox), and
+// opens a pull request through the GitHub API from the host. Only metadata is logged.
+
+pub const PUBLISH_NETWORK_VAR: str = "WEFT_WORKER_PUBLISH_NETWORK"
+pub const MAX_PATCH_BYTES: u64 = 16_777_216u64
+pub const PUSH_TIMEOUT_SECS: u64 = 120u64
+pub const MAX_MESSAGE_BYTES: u64 = 256u64
+pub const REPO_DIR: str = "/tmp/push/repo"
+
+@derive(Eq, Show, std.Json)
+pub struct PullRequestCreate {
+    pub title: str,
+    pub body: str,
+    pub head: str,
+    pub base: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PublishError {
+    InvalidRequest,
+    TokenUnavailable,
+    PushFailed,
+    RequestFailed,
+    ResponseStatus,
+    MalformedResponse,
+}
+
+pub fn error_name(error: PublishError) -> str {
+    match error {
+        PublishError.InvalidRequest => "invalid_request",
+        PublishError.TokenUnavailable => "token_unavailable",
+        PublishError.PushFailed => "push_failed",
+        PublishError.RequestFailed => "request_failed",
+        PublishError.ResponseStatus => "response_status",
+        PublishError.MalformedResponse => "malformed_response",
+    }
+}
+
+/// Network override is validated like the checkout network: an ordinary container network name,
+/// never host or none; empty/absent disables publishing.
+pub fn parse_network(raw: Option<str>) -> Result<Option<str>, PublishError> {
+    match raw {
+        Option.None => Result.Ok { value: Option.None },
+        Option.Some { value } => {
+            let trimmed: str = value.trim().clone()
+            if trimmed.is_empty() { return Result.Ok { value: Option.None } }
+            if !mill.docker_runtime.container_ref_ok(trimmed.clone())
+                || trimmed == "host" || trimmed == "none" {
+                return Result.Err { error: PublishError.InvalidRequest }
+            }
+            Result.Ok { value: Option.Some { value: trimmed } }
+        }
+    }
+}
+
+/// Unique remote branch for one attempt; only issue leases publish in this slice.
+pub fn branch_name(stage: str, kind: str, number: u64, attempt: u64) -> Option<str> {
+    if kind != "issue" || !mill.worker.id_ok(stage.clone()) { return Option.None }
+    if number < 1u64 || number > 2_147_483_647u64 || attempt < 1u64 { return Option.None }
+    if stage != "builder" { return Option.None }
+    let name: str = "weft-${stage}-${number}-a${attempt}"
+    if mill.repo_checkout.branch_ok(name.clone()) { Option.Some { value: name } } else { Option.None }
+}
+
+pub fn commit_message(stage: str, number: u64) -> str {
+    "weft: ${stage} for issue #${number}"
+}
+
+pub fn pull_request_create(stage: str, number: u64, attempt: u64, branch: str,
+    base_branch: str) -> Option<PullRequestCreate> {
+    if !mill.repo_checkout.branch_ok(branch.clone())
+        || !mill.repo_checkout.branch_ok(base_branch.clone()) { return Option.None }
+    if !mill.worker.id_ok(stage.clone()) || number < 1u64 || attempt < 1u64 { return Option.None }
+    Option.Some { value: PullRequestCreate {
+        title: "Weft factory: ${stage} change for issue #${number}",
+        body: "Automated change for issue #${number} from the Weft Factory ${stage} stage (attempt ${attempt}).",
+        head: branch.clone(), base: base_branch.clone(),
+    } }
+}
+
+pub fn parse_push_sha(out: str) -> Option<str> {
+    let last: str = ""
+    for line in out.lines() {
+        if !line.trim().is_empty() { last = line.trim().clone() }
+    }
+    if mill.repo_checkout.sha_ok(last.clone()) { Option.Some { value: last } } else { Option.None }
+}
+
+pub fn parse_pr_number(body: [u8]) -> Option<u64> {
+    if body.len() == 0u64 || body.len() > mill.prompt_source.MAX_RESPONSE_BYTES { return Option.None }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => return Option.None,
+    }
+    let root = doc.root()
+    if !root.is_object() { return Option.None }
+    let .Some { value: node } = root.get("number") else { return Option.None }
+    let .Some { value: number } = node.as_u64() else { return Option.None }
+    if number < 1u64 || number > 2_147_483_647u64 { return Option.None }
+    Option.Some { value: number }
+}
+
+pub fn push_container_name(job_id: str, attempt: u64) -> Option<str> {
+    let .Some { value: sandbox } = mill.docker_runtime.sandbox_name(job_id, attempt) else {
+        return Option.None
+    }
+    Option.Some { value: "weft-push-${sandbox[9u64..sandbox.len()]}" }
+}
+
+priv fn docker(args: Vec<str>, limit_secs: u64, max_bytes: u64) -> mill.docker_runtime.Invocation {
+    mill.docker_runtime.Invocation {
+        args: args.clone(), secrets: Vec.new<mill.env.ResolvedEntry>(), limit_secs: limit_secs,
+        max_bytes: max_bytes,
+    }
+}
+
+pub fn prepare_invocation(sandbox: str) -> mill.docker_runtime.Invocation {
+    docker(["exec", sandbox.clone(), "git", "-C", mill.docker_runtime.WORKSPACE_DIR,
+        "add", "-A"].to_vec(), 60u64, 4096u64)
+}
+
+/// Exit 0 means the index matches `base_sha`; 1 means there are staged changes.
+pub fn no_changes_invocation(sandbox: str, base_sha: str) -> mill.docker_runtime.Invocation {
+    docker(["exec", sandbox.clone(), "git", "-C", mill.docker_runtime.WORKSPACE_DIR,
+        "diff", "--cached", "--quiet", base_sha.clone(), "--"].to_vec(), 60u64, 4096u64)
+}
+
+pub fn diff_invocation(sandbox: str, base_sha: str, timeout_secs: u64)
+    -> mill.docker_runtime.Invocation {
+    docker(["exec", sandbox.clone(), "git", "-C", mill.docker_runtime.WORKSPACE_DIR,
+        "diff", "--cached", "--binary", "--full-index", base_sha.clone(), "--"].to_vec(),
+        timeout_secs + mill.docker_runtime.HOST_MARGIN_SECS, MAX_PATCH_BYTES)
+}
+
+pub fn apply_invocation(push: str, timeout_secs: u64) -> mill.docker_runtime.Invocation {
+    docker(["exec", "-i", push.clone(), "git", "-C", REPO_DIR,
+        "apply", "--index", "--binary", "--whitespace=nowarn", "-"].to_vec(),
+        timeout_secs + mill.docker_runtime.HOST_MARGIN_SECS, 65536u64)
+}
+
+pub fn create_push_invocation(cfg: mill.repo_checkout.CheckoutConfig, name: str, run_id: str,
+    owner: str) -> mill.docker_runtime.Invocation {
+    mill.repo_checkout.create_owned_invocation(cfg, name, run_id, owner)
+}
+
+priv fn token_exec(cfg: mill.repo_checkout.CheckoutConfig, name: str, script: str,
+    params: Vec<str>, token: mill.checkout_token.RepoToken) -> mill.docker_runtime.Invocation {
+    let alias: str = "${mill.docker_runtime.SECRET_ALIAS}0"
+    let args: Vec<str> = ["exec", "--env", alias.clone(), name.clone(), "timeout", "-s", "KILL",
+        "${cfg.timeout_secs}", "sh", "-c", script.clone(), "weft-publish"].to_vec()
+    for p in params { args.push(p.clone()) }
+    mill.docker_runtime.Invocation {
+        args: args,
+        secrets: [mill.env.ResolvedEntry {
+            key: alias, value: mill.checkout_token.expose(token), secret: true,
+        }].to_vec(),
+        limit_secs: cfg.timeout_secs + mill.docker_runtime.HOST_MARGIN_SECS,
+        max_bytes: mill.docker_runtime.MAX_OUTPUT_BYTES,
+    }
+}
+
+pub fn prep_invocation(cfg: mill.repo_checkout.CheckoutConfig, name: str, url: str,
+    base_sha: str, scope: str, token: mill.checkout_token.RepoToken)
+    -> mill.docker_runtime.Invocation {
+    token_exec(cfg, name, PREP_SCRIPT,
+        [url.clone(), base_sha.clone(), scope.clone()].to_vec(), token)
+}
+
+pub fn finish_invocation(cfg: mill.repo_checkout.CheckoutConfig, name: str, url: str,
+    branch: str, message: str, scope: str, token: mill.checkout_token.RepoToken)
+    -> mill.docker_runtime.Invocation {
+    token_exec(cfg, name, FINISH_SCRIPT,
+        [url.clone(), branch.clone(), scope.clone(), message.clone()].to_vec(), token)
+}
+
+pub fn push_script_failed(result: mill.docker_runtime.CliResult) -> bool {
+    result.code != 0u64 || result.timed_out || result.overflow
+}
+
+/// Host-side PR creation on the GitHub API with the dev token only in the Authorization header.
+pub fn create_pr(api_base: str, token: mill.checkout_token.RepoToken, repo_full_name: str,
+    cfg: PullRequestCreate) -> Result<u64, PublishError> needs { http.Client } {
+    if !mill.github_app_credentials.repo_ok(repo_full_name.clone()) {
+        return Result.Err { error: PublishError.InvalidRequest }
+    }
+    let body: str = std.json.encode<PullRequestCreate>(cfg)
+    let url: str = "${mill.prompt_source.normalize_base(api_base.clone())}/repos/${repo_full_name}/pulls"
+    let raw: str = mill.checkout_token.expose(token)
+    defer std.text.zeroize(mut raw)
+    let built: Option<http.ClientRequest> = try {
+        Option.Some { value: http.ClientRequest.post(url)
+            .with_header("Accept", "application/vnd.github+json")?
+            .with_header("X-GitHub-Api-Version", "2022-11-28")?
+            .with_header("User-Agent", "weft-factory-worker")?
+            .with_header("Content-Type", "application/json")?
+            .with_timeout(http.ClientTimeout {
+                connect_ms: 5000u64, headers_ms: 15000u64, total_ms: 20000u64, idle_ms: 5000u64,
+            })
+            .with_max_response_bytes(65536u64)
+            .with_bearer(raw.clone())?
+            .with_text_body(body.clone()) }
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken =>
+            Option.None,
+    }
+    let .Some { value: request } = built else {
+        return Result.Err { error: PublishError.InvalidRequest }
+    }
+    let response: http.ClientResponse = try {
+        http.Client.execute(request)?
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } =>
+            return Result.Err { error: PublishError.RequestFailed },
+    }
+    if !(response.status == 200u16 || response.status == 201u16) {
+        return Result.Err { error: PublishError.ResponseStatus }
+    }
+    match parse_pr_number(response.bytes()) {
+        Option.Some { value: number } => Result.Ok { value: number },
+        Option.None => Result.Err { error: PublishError.MalformedResponse },
+    }
+}
+
+priv const GIT_SAFE: str = "export HOME=/tmp/home XDG_CONFIG_HOME=/tmp/home GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https; mkdir -p /tmp/home /tmp/push || exit 70; H='!f() { test \"$$1\" = get && printf \"username=x-access-token\\npassword=%s\\n\" \"$$WEFT_SECRET_0\"; }; f'; g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false -c http.sslVerify=true -c http.proactiveAuth=basic -c credential.helper= -c \"credential.$$SCOPE.helper=$$H\" \"$$@\"; }; "
+
+pub const PREP_SCRIPT: str = "umask 022; URL=$$1; BASE=$$2; SCOPE=$$3; ${GIT_SAFE}git init -q --template= ${REPO_DIR} || exit 70; cd ${REPO_DIR} || exit 70; g fetch -q --depth=1 --no-tags --no-recurse-submodules -- \"$$URL\" \"$$BASE\" || exit 71; got=$$(g rev-parse --verify 'FETCH_HEAD^{commit}') || exit 72; test \"$$got\" = \"$$BASE\" || exit 72; git checkout -q --detach \"$$BASE\" || exit 73; printf ok"
+
+pub const FINISH_SCRIPT: str = "umask 022; URL=$$1; BRANCH=$$2; SCOPE=$$3; MSG=$$4; ${GIT_SAFE}cd ${REPO_DIR} || exit 70; git add -A || exit 75; git -c user.name=weft-factory -c user.email=weft-factory@users.noreply.github.com commit -q -m \"$$MSG\" || exit 76; sha=$$(git rev-parse HEAD) || exit 77; g push -q \"$$URL\" \"HEAD:refs/heads/$$BRANCH\" || exit 78; printf '%s\\n' \"$$sha\""
