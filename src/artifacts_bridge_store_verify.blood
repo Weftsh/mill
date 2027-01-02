@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.artifacts_bridge_store
+
+// Offline verification for the metadata-only Open Artifacts connection store SQL contract,
+// lifecycle policy mapping, row decoder and fixed outcome labels (ADR-0042, INV-ART-1).
+// Live Postgres schema/constraints are exercised by scripts/testing/postgres_schema.py.
+
+priv fn all_sql() -> Vec<str> {
+    [
+        SQL_LOCK_WORKSPACE,
+        SQL_MEMBER_EXISTS,
+        SQL_INSERT_CONNECTION,
+        SQL_LOCK_CONNECTION,
+        SQL_READ_CONNECTION,
+        SQL_LIST_CONNECTIONS,
+        SQL_HOST_READY_CONNECTION,
+        SQL_ENABLE_CONNECTION,
+        SQL_DISABLE_CONNECTION,
+        SQL_REVOKE_CONNECTION,
+    ].to_vec()
+}
+
+priv fn cell(text: str) -> Option<Vec<u8>> {
+    let bytes: [u8] = text
+    Option.Some { value: bytes.to_vec() }
+}
+
+priv fn connection_row(
+    connection_id: str,
+    workspace_id: str,
+    user_id: str,
+    status: str,
+    control_plane_enabled: str,
+    local_enrollment_present: str,
+) -> Vec<Option<Vec<u8>>> {
+    [
+        cell(connection_id),
+        cell(workspace_id),
+        cell(user_id),
+        cell(status),
+        cell(control_plane_enabled),
+        cell(local_enrollment_present),
+    ].to_vec()
+}
+
+test "open artifacts connection store SQL is parameterized, tenant-scoped and metadata-only" {
+    for sql in all_sql() {
+        assert sql.contains("$1")
+        assert !sql.contains("$${")
+        assert !sql.contains("ws_a") && !sql.contains("ws_b") && !sql.contains("conn_a")
+        let lowered: str = sql.lower()
+        assert !lowered.contains("drop table")
+        for forbidden in [
+            "secret", "token", "password", "credential", "cookie", "bearer", "content",
+            "artifact_id", "title", "url", "path", "body", "comment", "file", "daemon",
+            "metadata",
+        ] {
+            assert !lowered.contains(forbidden)
+        }
+    }
+    assert SQL_LOCK_WORKSPACE == "SELECT id FROM workspace WHERE id = $1 FOR NO KEY UPDATE"
+    assert SQL_MEMBER_EXISTS.contains("FROM workspace_member WHERE workspace_id = $1 AND github_user_id = $2::bigint")
+    assert SQL_INSERT_CONNECTION.starts_with("INSERT INTO open_artifacts_connection (connection_id, workspace_id, github_user_id, status, control_plane_enabled, local_enrollment_present) VALUES ($1, $2, $3::bigint, 'not_connected', false, false) ON CONFLICT (connection_id) DO NOTHING RETURNING ")
+    assert !SQL_INSERT_CONNECTION.lower().contains("true")
+    for sql in [
+        SQL_LOCK_CONNECTION,
+        SQL_READ_CONNECTION,
+        SQL_LIST_CONNECTIONS,
+        SQL_HOST_READY_CONNECTION,
+        SQL_ENABLE_CONNECTION,
+        SQL_DISABLE_CONNECTION,
+        SQL_REVOKE_CONNECTION,
+    ] {
+        assert sql.contains("open_artifacts_connection")
+        assert sql.contains("workspace_id")
+        assert sql.contains("github_user_id")
+        assert sql.contains("connection_id")
+        assert sql.contains("control_plane_enabled")
+        assert sql.contains("local_enrollment_present")
+    }
+    assert SQL_LOCK_CONNECTION.contains("WHERE connection_id = $1 AND workspace_id = $2 AND github_user_id = $3::bigint FOR UPDATE")
+    assert SQL_READ_CONNECTION.contains("JOIN workspace_member m ON m.workspace_id = c.workspace_id AND m.github_user_id = c.github_user_id")
+    assert SQL_READ_CONNECTION.contains("WHERE c.connection_id = $1 AND c.workspace_id = $2 AND c.github_user_id = $3::bigint")
+    assert SQL_LIST_CONNECTIONS.contains("WHERE c.workspace_id = $1 AND c.github_user_id = $2::bigint")
+    assert SQL_LIST_CONNECTIONS.contains("ORDER BY c.created_at ASC, c.connection_id COLLATE \"C\" ASC LIMIT 101")
+    assert SQL_LIST_CONNECTIONS.contains("JOIN workspace_member")
+    assert SQL_HOST_READY_CONNECTION.contains("status = 'host_ready', local_enrollment_present = true, control_plane_enabled = false")
+    assert SQL_HOST_READY_CONNECTION.contains("AND status = 'not_connected'")
+    assert SQL_ENABLE_CONNECTION.contains("status = 'enabled', control_plane_enabled = true")
+    assert SQL_ENABLE_CONNECTION.contains("AND status IN ('host_ready', 'disabled') AND local_enrollment_present")
+    assert SQL_DISABLE_CONNECTION.contains("status = 'disabled', control_plane_enabled = false")
+    assert SQL_DISABLE_CONNECTION.contains("AND status = 'enabled'")
+    assert SQL_REVOKE_CONNECTION.contains("status = 'revoked', control_plane_enabled = false, local_enrollment_present = false")
+    assert SQL_REVOKE_CONNECTION.contains("enabled_at = NULL, disabled_at = NULL, revoked_at = now()")
+    assert SQL_REVOKE_CONNECTION.contains("AND status <> 'revoked'")
+}
+
+test "open artifacts connection transitions follow policy and two-key rules" {
+    let not_connected = mill.artifacts_bridge.ConnectionStatus.NotConnected
+    let host_ready = mill.artifacts_bridge.ConnectionStatus.HostReady
+    let enabled = mill.artifacts_bridge.ConnectionStatus.Enabled
+    let disabled = mill.artifacts_bridge.ConnectionStatus.Disabled
+    let revoked = mill.artifacts_bridge.ConnectionStatus.Revoked
+    let a_host = mill.artifacts_bridge.ConnectionAction.HostReady
+    let a_enable = mill.artifacts_bridge.ConnectionAction.Enable
+    let a_disable = mill.artifacts_bridge.ConnectionAction.Disable
+    let a_revoke = mill.artifacts_bridge.ConnectionAction.Revoke
+
+    match transition_allowed(not_connected, a_host, false) {
+        Result.Ok { value } => assert value == host_ready,
+        Result.Err { .. } => assert false,
+    }
+    match transition_allowed(host_ready, a_enable, true) {
+        Result.Ok { value } => assert value == enabled,
+        Result.Err { .. } => assert false,
+    }
+    match transition_allowed(disabled, a_enable, true) {
+        Result.Ok { value } => assert value == enabled,
+        Result.Err { .. } => assert false,
+    }
+    match transition_allowed(enabled, a_disable, true) {
+        Result.Ok { value } => assert value == disabled,
+        Result.Err { .. } => assert false,
+    }
+    for from in [not_connected, host_ready, enabled, disabled] {
+        match transition_allowed(from, a_revoke, true) {
+            Result.Ok { value } => assert value == revoked,
+            Result.Err { .. } => assert false,
+        }
+    }
+    // Missing local enrollment blocks enable from host-ready/disabled.
+    for from in [host_ready, disabled] {
+        match transition_allowed(from, a_enable, false) {
+            Result.Err { error } => assert error == mill.artifacts_bridge.ArtifactError.EnrollmentMissing,
+            Result.Ok { .. } => assert false,
+        }
+    }
+    // Revoked connections are terminally closed for every action, even with local enrollment.
+    for action in [a_host, a_enable, a_disable, a_revoke] {
+        for local in [true, false] {
+            match transition_allowed(revoked, action, local) {
+                Result.Err { error } => assert error == mill.artifacts_bridge.ArtifactError.ConnectionRevoked,
+                Result.Ok { .. } => assert false,
+            }
+        }
+    }
+    // Invalid transitions map to the policy's fixed state error.
+    let invalid_pairs: Vec<(mill.artifacts_bridge.ConnectionStatus, mill.artifacts_bridge.ConnectionAction)> = [
+        (not_connected, a_enable),
+        (not_connected, a_disable),
+        (host_ready, a_host),
+        (host_ready, a_disable),
+        (enabled, a_host),
+        (enabled, a_enable),
+        (disabled, a_host),
+        (disabled, a_disable),
+    ].to_vec()
+    for pair in invalid_pairs {
+        match transition_allowed(pair.0, pair.1, true) {
+            Result.Err { error } => assert error == mill.artifacts_bridge.ArtifactError.InvalidConnectionState,
+            Result.Ok { .. } => assert false,
+        }
+    }
+}
+
+test "open artifacts connection row decoder is metadata-only and fails closed" {
+    let valid = connection_row("conn_1", "ws_1", "42", "enabled", "t", "t")
+    match view_cells(valid) {
+        Option.Some { value: view } => {
+            assert view.connection_id == "conn_1" && view.workspace_id == "ws_1"
+            assert view.user_id == 42u64 && view.status == "enabled" && view.usable
+            assert view.control_plane_enabled && view.local_enrollment_present
+        }
+        Option.None => assert false,
+    }
+    let not_connected = connection_row("conn_2", "ws_1", "42", "not_connected", "f", "f")
+    match view_cells(not_connected) {
+        Option.Some { value: view } => {
+            assert view.status == "not_connected" && !view.usable
+            assert !view.control_plane_enabled && !view.local_enrollment_present
+        }
+        Option.None => assert false,
+    }
+    // Host-ready without the control-plane key is effectively disabled, not usable.
+    let host_ready = connection_row("conn_3", "ws_1", "42", "host_ready", "f", "t")
+    match view_cells(host_ready) {
+        Option.Some { value: view } => {
+            assert view.status == "disabled" && !view.usable
+            assert !view.control_plane_enabled && view.local_enrollment_present
+        }
+        Option.None => assert false,
+    }
+    let disabled = connection_row("conn_4", "ws_1", "42", "disabled", "f", "t")
+    match view_cells(disabled) {
+        Option.Some { value: view } => assert view.status == "disabled" && !view.usable,
+        Option.None => assert false,
+    }
+    let revoked = connection_row("conn_5", "ws_1", "42", "revoked", "f", "f")
+    match view_cells(revoked) {
+        Option.Some { value: view } => assert view.status == "revoked" && !view.usable,
+        Option.None => assert false,
+    }
+    for bad in [
+        connection_row("", "ws_1", "42", "enabled", "t", "t"),
+        connection_row("conn..bad", "ws_1", "42", "enabled", "t", "t"),
+        connection_row("conn 6", "ws_1", "42", "enabled", "t", "t"),
+        connection_row("conn_1", "", "42", "enabled", "t", "t"),
+        connection_row("conn_1", "ws 1", "42", "enabled", "t", "t"),
+        connection_row("conn_1", "ws_1", "0", "not_connected", "f", "f"),
+        connection_row("conn_1", "ws_1", "abc", "not_connected", "f", "f"),
+        connection_row("conn_1", "ws_1", "42", "bogus", "f", "f"),
+        connection_row("conn_1", "ws_1", "42", "enabled", "maybe", "t"),
+        connection_row("conn_1", "ws_1", "42", "enabled", "t", "maybe"),
+        connection_row("conn_1", "ws_1", "42", "enabled", "t", "f"),
+        connection_row("conn_1", "ws_1", "42", "enabled", "f", "t"),
+        connection_row("conn_1", "ws_1", "42", "host_ready", "t", "t"),
+        connection_row("conn_1", "ws_1", "42", "host_ready", "f", "f"),
+        connection_row("conn_1", "ws_1", "42", "not_connected", "t", "f"),
+        connection_row("conn_1", "ws_1", "42", "disabled", "t", "t"),
+        connection_row("conn_1", "ws_1", "42", "revoked", "f", "t"),
+    ] {
+        assert view_cells(bad) is Option.None
+    }
+    let short: Vec<Option<Vec<u8>>> = [cell("conn_1"), cell("ws_1")].to_vec()
+    assert view_cells(short) is Option.None
+}
+
+test "open artifacts connection outcome labels are fixed and safe" {
+    let view: mill.artifacts_bridge.ConnectionView = mill.artifacts_bridge.ConnectionView {
+        connection_id: "conn_1",
+        workspace_id: "ws_1",
+        user_id: 42u64,
+        status: "not_connected",
+        usable: false,
+        control_plane_enabled: false,
+        local_enrollment_present: false,
+    }
+    assert outcome_label(ConnectionOutcome.Ok { connection: view }) == "ok"
+    assert outcome_label(ConnectionOutcome.NotFound) == "not_found"
+    assert outcome_label(ConnectionOutcome.Invalid) == "invalid_request"
+    assert outcome_label(ConnectionOutcome.AlreadyExists) == "already_exists"
+    assert outcome_label(ConnectionOutcome.Denied {
+        error: mill.artifacts_bridge.ArtifactError.ConnectionRevoked }) == "connection_revoked"
+    assert outcome_label(ConnectionOutcome.Denied {
+        error: mill.artifacts_bridge.ArtifactError.InvalidConnectionState }) == "invalid_connection_state"
+    assert outcome_label(ConnectionOutcome.Denied {
+        error: mill.artifacts_bridge.ArtifactError.EnrollmentMissing }) == "enrollment_missing"
+    for label in ["ok", "not_found", "invalid_request", "already_exists", "connection_revoked",
+        "invalid_connection_state", "enrollment_missing"] {
+        assert label.len() > 0u64 && label.len() <= 64u64
+        for i: u64 in 0u64..label.len() {
+            let b: u8 = label.byte(i)
+            let allowed: bool = (b >= 97u8 && b <= 122u8) || b == 95u8
+            assert allowed
+        }
+    }
+}

@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.artifacts_bridge_store
+
+// Transactional Postgres store for metadata-only per-user Open Artifacts connections
+// (ADR-0042, INV-ART-1, TRD-03, ADR-0001, ADR-0009, migration 0012_open_artifacts_connection.sql).
+//
+// Every SQL statement is a compile-time constant with positional parameters ($1...). Every
+// query is scoped by `workspace_id` and the owning `github_user_id`; mutations lock the
+// workspace row first (`FOR NO KEY UPDATE`), require current workspace membership, lock the
+// scoped connection row (`FOR UPDATE`) and apply the `mill.artifacts_bridge` lifecycle policy
+// together with DB checks/trigger backstops. Only connection/status/two-key metadata is read
+// or written: no token, digest, secret, local path, artifact id/title/URL/file/comment/body or
+// content column exists or is selected.
+
+pub const MAX_CONNECTIONS: u64 = 100u64
+
+pub const SQL_LOCK_WORKSPACE: str = "SELECT id FROM workspace WHERE id = $1 FOR NO KEY UPDATE"
+pub const SQL_MEMBER_EXISTS: str = "SELECT 1 FROM workspace_member WHERE workspace_id = $1 AND github_user_id = $2::bigint"
+pub const SQL_INSERT_CONNECTION: str = "INSERT INTO open_artifacts_connection (connection_id, workspace_id, github_user_id, status, control_plane_enabled, local_enrollment_present) VALUES ($1, $2, $3::bigint, 'not_connected', false, false) ON CONFLICT (connection_id) DO NOTHING RETURNING connection_id, workspace_id, github_user_id::text, status, control_plane_enabled, local_enrollment_present"
+pub const SQL_LOCK_CONNECTION: str = "SELECT connection_id, workspace_id, github_user_id::text, status, control_plane_enabled, local_enrollment_present FROM open_artifacts_connection WHERE connection_id = $1 AND workspace_id = $2 AND github_user_id = $3::bigint FOR UPDATE"
+pub const SQL_READ_CONNECTION: str = "SELECT c.connection_id, c.workspace_id, c.github_user_id::text, c.status, c.control_plane_enabled, c.local_enrollment_present FROM open_artifacts_connection c JOIN workspace_member m ON m.workspace_id = c.workspace_id AND m.github_user_id = c.github_user_id WHERE c.connection_id = $1 AND c.workspace_id = $2 AND c.github_user_id = $3::bigint"
+pub const SQL_LIST_CONNECTIONS: str = "SELECT c.connection_id, c.workspace_id, c.github_user_id::text, c.status, c.control_plane_enabled, c.local_enrollment_present FROM open_artifacts_connection c JOIN workspace_member m ON m.workspace_id = c.workspace_id AND m.github_user_id = c.github_user_id WHERE c.workspace_id = $1 AND c.github_user_id = $2::bigint ORDER BY c.created_at ASC, c.connection_id COLLATE \"C\" ASC LIMIT 101"
+pub const SQL_HOST_READY_CONNECTION: str = "UPDATE open_artifacts_connection SET status = 'host_ready', local_enrollment_present = true, control_plane_enabled = false, updated_at = now() WHERE connection_id = $1 AND workspace_id = $2 AND github_user_id = $3::bigint AND status = 'not_connected' RETURNING connection_id, workspace_id, github_user_id::text, status, control_plane_enabled, local_enrollment_present"
+pub const SQL_ENABLE_CONNECTION: str = "UPDATE open_artifacts_connection SET status = 'enabled', control_plane_enabled = true, enabled_at = now(), disabled_at = NULL, revoked_at = NULL, updated_at = now() WHERE connection_id = $1 AND workspace_id = $2 AND github_user_id = $3::bigint AND status IN ('host_ready', 'disabled') AND local_enrollment_present RETURNING connection_id, workspace_id, github_user_id::text, status, control_plane_enabled, local_enrollment_present"
+pub const SQL_DISABLE_CONNECTION: str = "UPDATE open_artifacts_connection SET status = 'disabled', control_plane_enabled = false, disabled_at = now(), updated_at = now() WHERE connection_id = $1 AND workspace_id = $2 AND github_user_id = $3::bigint AND status = 'enabled' RETURNING connection_id, workspace_id, github_user_id::text, status, control_plane_enabled, local_enrollment_present"
+pub const SQL_REVOKE_CONNECTION: str = "UPDATE open_artifacts_connection SET status = 'revoked', control_plane_enabled = false, local_enrollment_present = false, enabled_at = NULL, disabled_at = NULL, revoked_at = now(), updated_at = now() WHERE connection_id = $1 AND workspace_id = $2 AND github_user_id = $3::bigint AND status <> 'revoked' RETURNING connection_id, workspace_id, github_user_id::text, status, control_plane_enabled, local_enrollment_present"
+
+@derive(Eq, Show)
+pub struct ConnectionList {
+    pub connections: Vec<mill.artifacts_bridge.ConnectionView>,
+    pub truncated: bool,
+}
+
+@derive(Eq, Show)
+pub enum ConnectionOutcome {
+    Ok { connection: mill.artifacts_bridge.ConnectionView },
+    NotFound,
+    Invalid,
+    AlreadyExists,
+    Denied { error: mill.artifacts_bridge.ArtifactError },
+}
+
+/// Fixed safe outcome labels. Errors carry only policy error enum labels, never connection data,
+/// artifact metadata or secrets.
+pub fn outcome_label(outcome: ConnectionOutcome) -> str {
+    match outcome {
+        ConnectionOutcome.Ok { .. } => "ok",
+        ConnectionOutcome.NotFound => "not_found",
+        ConnectionOutcome.Invalid => "invalid_request",
+        ConnectionOutcome.AlreadyExists => "already_exists",
+        ConnectionOutcome.Denied { error } => mill.artifacts_bridge.error_label(error),
+    }
+}
+
+/// Applies the pure connection lifecycle action, adding the two-key guard for enable: the local
+/// worker enrollment must already be present, and the enable action itself supplies the
+/// control-plane key. Revocation stays terminal through the policy.
+pub fn transition_allowed(
+    current: mill.artifacts_bridge.ConnectionStatus,
+    action: mill.artifacts_bridge.ConnectionAction,
+    local_enrollment_present: bool,
+) -> Result<mill.artifacts_bridge.ConnectionStatus, mill.artifacts_bridge.ArtifactError> {
+    let next: mill.artifacts_bridge.ConnectionStatus = match mill.artifacts_bridge.apply_connection_action(current, action) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: error },
+    }
+    if action == mill.artifacts_bridge.ConnectionAction.Enable && !local_enrollment_present {
+        return Result.Err { error: mill.artifacts_bridge.ArtifactError.EnrollmentMissing }
+    }
+    Result.Ok { value: next }
+}
+
+priv fn text_cell(cell: Option<Vec<u8>>) -> Option<str> {
+    match cell {
+        Option.Some { value: bytes } => mill.console_read.bytes_to_text(bytes.view_of()),
+        Option.None => Option.None,
+    }
+}
+
+priv fn text_or_empty(cell: Option<Vec<u8>>) -> str {
+    match text_cell(cell) {
+        Option.Some { value } => value,
+        Option.None => "",
+    }
+}
+
+priv fn parse_u64_text(text: str) -> Option<u64> {
+    if text.len() == 0u64 || text.len() > 20u64 { return Option.None }
+    for i: u64 in 0u64..text.len() {
+        let b: u8 = text.byte(i)
+        if b < 48u8 || b > 57u8 { return Option.None }
+    }
+    let parsed: Option<u64> = try {
+        Option.Some { value: std.num.parse_u64(text)? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    parsed
+}
+
+priv fn bool_cell(cell: Option<Vec<u8>>) -> Option<bool> {
+    match text_cell(cell) {
+        Option.Some { value } => {
+            if value == "t" || value == "true" { Option.Some { value: true } }
+            else if value == "f" || value == "false" { Option.Some { value: false } }
+            else { Option.None }
+        }
+        Option.None => Option.None,
+    }
+}
+
+priv fn user_id_ok(id: u64) -> bool {
+    id > 0u64 && id <= mill.auth.MAX_USER_ID
+}
+
+priv fn input_ok(workspace_id: str, github_user_id: u64, connection_id: str) -> bool {
+    mill.auth.workspace_id_ok(workspace_id) && user_id_ok(github_user_id)
+        && mill.artifacts_bridge.id_ok(connection_id)
+}
+
+/// Decodes and fail-closed validates one metadata-only connection row. The stored status/flags
+/// must be coherent with the schema contract before the policy view is computed.
+priv fn decode_connection_cells(row: Vec<Option<Vec<u8>>>) -> Option<mill.artifacts_bridge.ArtifactConnection> {
+    if row.len() < 6u64 { return Option.None }
+    let connection_id: str = text_or_empty(row[0u64].clone())
+    let workspace_id: str = text_or_empty(row[1u64].clone())
+    let user_id: u64 = match parse_u64_text(text_or_empty(row[2u64].clone())) {
+        Option.Some { value } => value,
+        Option.None => return Option.None,
+    }
+    let status: mill.artifacts_bridge.ConnectionStatus = match mill.artifacts_bridge.status_from_name(text_or_empty(row[3u64].clone())) {
+        Option.Some { value } => value,
+        Option.None => return Option.None,
+    }
+    let control_plane_enabled: bool = match bool_cell(row[4u64].clone()) {
+        Option.Some { value } => value,
+        Option.None => return Option.None,
+    }
+    let local_enrollment_present: bool = match bool_cell(row[5u64].clone()) {
+        Option.Some { value } => value,
+        Option.None => return Option.None,
+    }
+    let flags_coherent: bool = match status {
+        mill.artifacts_bridge.ConnectionStatus.NotConnected => !control_plane_enabled && !local_enrollment_present,
+        mill.artifacts_bridge.ConnectionStatus.HostReady => !control_plane_enabled && local_enrollment_present,
+        mill.artifacts_bridge.ConnectionStatus.Enabled => control_plane_enabled && local_enrollment_present,
+        mill.artifacts_bridge.ConnectionStatus.Disabled => !control_plane_enabled,
+        mill.artifacts_bridge.ConnectionStatus.Revoked => !control_plane_enabled && !local_enrollment_present,
+    }
+    if !input_ok(workspace_id.clone(), user_id, connection_id.clone()) || !flags_coherent {
+        return Option.None
+    }
+    Option.Some { value: mill.artifacts_bridge.ArtifactConnection {
+        connection_id: connection_id,
+        workspace_id: workspace_id,
+        user_id: user_id,
+        status: status,
+        control_plane_enabled: control_plane_enabled,
+        local_enrollment_present: local_enrollment_present,
+    } }
+}
+
+priv fn view_cells(row: Vec<Option<Vec<u8>>>) -> Option<mill.artifacts_bridge.ConnectionView> {
+    match decode_connection_cells(row) {
+        Option.Some { value: conn } => mill.artifacts_bridge.connection_view(conn),
+        Option.None => Option.None,
+    }
+}
+
+priv fn connection_params(
+    connection_id: str,
+    workspace_id: str,
+    github_user_id: u64,
+) -> [pg.Param; 3] {
+    [
+        pg.Param.text(connection_id),
+        pg.Param.text(workspace_id),
+        pg.Param.text("${github_user_id}"),
+    ]
+}
+
+/// Creates one default-off (`not_connected`, both keys false) metadata connection for a current
+/// workspace member. Unknown workspace and non-member/other-user callers both return `NotFound`
+/// without inserting; duplicate connection ids return `AlreadyExists` without overwriting.
+pub fn create_connection(
+    mut conn: pg.Conn,
+    workspace_id: str,
+    github_user_id: u64,
+    connection_id: str,
+) -> ConnectionOutcome needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !input_ok(workspace_id.clone(), github_user_id, connection_id.clone()) {
+        return ConnectionOutcome.Invalid
+    }
+    conn.tx<ConnectionOutcome>(|mut c: pg.Conn| -> ConnectionOutcome {
+        let locked: pg.QueryResult = c.query(SQL_LOCK_WORKSPACE, [
+            pg.Param.text(workspace_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if locked.rows.len() == 0u64 { return ConnectionOutcome.NotFound }
+        let member: pg.QueryResult = c.query(SQL_MEMBER_EXISTS, [
+            pg.Param.text(workspace_id.clone()),
+            pg.Param.text("${github_user_id}"),
+        ], 0u64, pg.PrepareMode.None)?
+        if member.rows.len() == 0u64 { return ConnectionOutcome.NotFound }
+        let inserted: pg.QueryResult = c.query(SQL_INSERT_CONNECTION, connection_params(
+            connection_id.clone(), workspace_id.clone(), github_user_id), 0u64, pg.PrepareMode.None)?
+        if inserted.rows.len() == 0u64 { return ConnectionOutcome.AlreadyExists }
+        let row: Vec<Option<Vec<u8>>> = inserted.rows[0u64].clone()
+        match view_cells(row) {
+            Option.Some { value: view } => ConnectionOutcome.Ok { connection: view },
+            Option.None => fail pg.Error.Protocol("open artifacts connection insertion returned an invalid row"),
+        }
+    })?
+}
+
+/// Loads one metadata-only connection view for its owning workspace member. Non-member,
+/// cross-workspace, cross-user and missing connection ids all return None.
+pub fn load_connection(
+    mut conn: pg.Conn,
+    workspace_id: str,
+    github_user_id: u64,
+    connection_id: str,
+) -> Option<mill.artifacts_bridge.ConnectionView> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !input_ok(workspace_id.clone(), github_user_id, connection_id.clone()) {
+        return Option.None
+    }
+    let result: pg.QueryResult = conn.query(SQL_READ_CONNECTION, connection_params(
+        connection_id.clone(), workspace_id.clone(), github_user_id), 0u64, pg.PrepareMode.None)?
+    if result.rows.len() != 1u64 { return Option.None }
+    match view_cells(result.rows[0u64].clone()) {
+        Option.Some { value: view } => Option.Some { value: view },
+        Option.None => fail pg.Error.Protocol("stored open artifacts connection is invalid"),
+    }
+}
+
+/// Lists one workspace member's own metadata connection views, bounded to `MAX_CONNECTIONS`.
+/// Unknown workspace and non-member callers return None; no other user's connections are listed.
+pub fn list_connections(
+    mut conn: pg.Conn,
+    workspace_id: str,
+    github_user_id: u64,
+) -> Option<ConnectionList> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !mill.auth.workspace_id_ok(workspace_id.clone()) || !user_id_ok(github_user_id) {
+        return Option.None
+    }
+    let member: pg.QueryResult = conn.query(SQL_MEMBER_EXISTS, [
+        pg.Param.text(workspace_id.clone()),
+        pg.Param.text("${github_user_id}"),
+    ], 0u64, pg.PrepareMode.None)?
+    if member.rows.len() == 0u64 { return Option.None }
+    let result: pg.QueryResult = conn.query(SQL_LIST_CONNECTIONS, [
+        pg.Param.text(workspace_id.clone()),
+        pg.Param.text("${github_user_id}"),
+    ], 0u64, pg.PrepareMode.None)?
+    let views: Vec<mill.artifacts_bridge.ConnectionView> = Vec.new()
+    let truncated: bool = result.rows.len() > MAX_CONNECTIONS
+    for row in result.rows {
+        if views.len() == MAX_CONNECTIONS { break }
+        match view_cells(row.clone()) {
+            Option.Some { value: view } => views.push(view),
+            Option.None => fail pg.Error.Protocol("stored open artifacts connection list row is invalid"),
+        }
+    }
+    Option.Some { value: ConnectionList { connections: views, truncated: truncated } }
+}
+
+priv fn transition_connection(
+    mut conn: pg.Conn,
+    workspace_id: str,
+    github_user_id: u64,
+    connection_id: str,
+    action: mill.artifacts_bridge.ConnectionAction,
+) -> ConnectionOutcome needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !input_ok(workspace_id.clone(), github_user_id, connection_id.clone()) {
+        return ConnectionOutcome.Invalid
+    }
+    conn.tx<ConnectionOutcome>(|mut c: pg.Conn| -> ConnectionOutcome {
+        let locked: pg.QueryResult = c.query(SQL_LOCK_WORKSPACE, [
+            pg.Param.text(workspace_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if locked.rows.len() == 0u64 { return ConnectionOutcome.NotFound }
+        let member: pg.QueryResult = c.query(SQL_MEMBER_EXISTS, [
+            pg.Param.text(workspace_id.clone()),
+            pg.Param.text("${github_user_id}"),
+        ], 0u64, pg.PrepareMode.None)?
+        if member.rows.len() == 0u64 { return ConnectionOutcome.NotFound }
+        let current_res: pg.QueryResult = c.query(SQL_LOCK_CONNECTION, connection_params(
+            connection_id.clone(), workspace_id.clone(), github_user_id), 0u64, pg.PrepareMode.None)?
+        if current_res.rows.len() != 1u64 { return ConnectionOutcome.NotFound }
+        let current: mill.artifacts_bridge.ArtifactConnection = match decode_connection_cells(
+            current_res.rows[0u64].clone()) {
+            Option.Some { value: conn_row } => conn_row,
+            Option.None => fail pg.Error.Protocol("stored open artifacts connection is invalid"),
+        }
+        let next_status: mill.artifacts_bridge.ConnectionStatus = match transition_allowed(
+            current.status, action, current.local_enrollment_present) {
+            Result.Ok { value } => value,
+            Result.Err { error } => return ConnectionOutcome.Denied { error: error },
+        }
+        let params: [pg.Param; 3] = connection_params(
+            connection_id.clone(), workspace_id.clone(), github_user_id)
+        let updated: pg.QueryResult = match action {
+            mill.artifacts_bridge.ConnectionAction.HostReady => {
+                if next_status != mill.artifacts_bridge.ConnectionStatus.HostReady {
+                    fail pg.Error.Protocol("unexpected host_ready transition result")
+                }
+                c.query(SQL_HOST_READY_CONNECTION, params, 0u64, pg.PrepareMode.None)?
+            }
+            mill.artifacts_bridge.ConnectionAction.Enable => {
+                if next_status != mill.artifacts_bridge.ConnectionStatus.Enabled {
+                    fail pg.Error.Protocol("unexpected enable transition result")
+                }
+                c.query(SQL_ENABLE_CONNECTION, params, 0u64, pg.PrepareMode.None)?
+            }
+            mill.artifacts_bridge.ConnectionAction.Disable => {
+                if next_status != mill.artifacts_bridge.ConnectionStatus.Disabled {
+                    fail pg.Error.Protocol("unexpected disable transition result")
+                }
+                c.query(SQL_DISABLE_CONNECTION, params, 0u64, pg.PrepareMode.None)?
+            }
+            mill.artifacts_bridge.ConnectionAction.Revoke => {
+                if next_status != mill.artifacts_bridge.ConnectionStatus.Revoked {
+                    fail pg.Error.Protocol("unexpected revoke transition result")
+                }
+                c.query(SQL_REVOKE_CONNECTION, params, 0u64, pg.PrepareMode.None)?
+            }
+        }
+        if updated.rows.len() != 1u64 {
+            fail pg.Error.Protocol("open artifacts connection transition lost its locked row")
+        }
+        match view_cells(updated.rows[0u64].clone()) {
+            Option.Some { value: view } => ConnectionOutcome.Ok { connection: view },
+            Option.None => fail pg.Error.Protocol("open artifacts connection transition returned an invalid row"),
+        }
+    })?
+}
+
+/// Records host readiness metadata (local enrollment present) for a default-off connection.
+pub fn host_ready_connection(
+    mut conn: pg.Conn,
+    workspace_id: str,
+    github_user_id: u64,
+    connection_id: str,
+) -> ConnectionOutcome needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    transition_connection(mut conn, workspace_id, github_user_id, connection_id,
+        mill.artifacts_bridge.ConnectionAction.HostReady)?
+}
+
+/// Enables a host-ready/disabled connection when local enrollment is present, setting the
+/// control-plane key.
+pub fn enable_connection(
+    mut conn: pg.Conn,
+    workspace_id: str,
+    github_user_id: u64,
+    connection_id: str,
+) -> ConnectionOutcome needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    transition_connection(mut conn, workspace_id, github_user_id, connection_id,
+        mill.artifacts_bridge.ConnectionAction.Enable)?
+}
+
+/// Disables an enabled connection by clearing the control-plane key.
+pub fn disable_connection(
+    mut conn: pg.Conn,
+    workspace_id: str,
+    github_user_id: u64,
+    connection_id: str,
+) -> ConnectionOutcome needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    transition_connection(mut conn, workspace_id, github_user_id, connection_id,
+        mill.artifacts_bridge.ConnectionAction.Disable)?
+}
+
+/// Revokes a connection terminally from any non-revoked status, clearing both keys.
+pub fn revoke_connection(
+    mut conn: pg.Conn,
+    workspace_id: str,
+    github_user_id: u64,
+    connection_id: str,
+) -> ConnectionOutcome needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    transition_connection(mut conn, workspace_id, github_user_id, connection_id,
+        mill.artifacts_bridge.ConnectionAction.Revoke)?
+}

@@ -804,6 +804,14 @@ priv fn artifacts_bridge_smoke() -> bool {
         connection_id: "conn_1", job_id: "job_1", attempt: 1u64, action: action, outcome: outcome,
     }
     if mill.artifacts_bridge.access_log_line(log) is Option.None { return false }
+    match mill.artifacts_bridge_store.transition_allowed(
+        mill.artifacts_bridge.ConnectionStatus.NotConnected,
+        mill.artifacts_bridge.ConnectionAction.HostReady, false) {
+        Result.Ok { value } => if value != mill.artifacts_bridge.ConnectionStatus.HostReady { return false },
+        Result.Err { .. } => return false,
+    }
+    if mill.artifacts_bridge_store.outcome_label(
+        mill.artifacts_bridge_store.ConnectionOutcome.NotFound) != "not_found" { return false }
     true
 }
 
