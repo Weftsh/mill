@@ -552,6 +552,7 @@ priv fn seeded(needle: str, code: u64) -> (bool, u64) {
                     order.push(joined(inv.clone()))
                     env_feed(mut drive, DockerCli.run(inv))
                 }
+                EnvNext.Checkout => break,
                 EnvNext.Done { outcome, .. } => {
                     ok = outcome is .Ready { .. }
                     break
@@ -570,4 +571,52 @@ test "seed commands run before prepare and their failure fails the workspace" {
     assert ok && prepared == 1u64
     let (failed_ok, failed_prepared) = seeded("seed-step", 1u64)
     assert !failed_ok && failed_prepared == 0u64
+}
+
+/// Drives a workspace run with checkout enabled: returns whether checkout was asked for exactly
+/// once after `start` and before prepare, and the final outcome ready flag.
+priv fn checkout_ordered(checkout_ok: bool) -> (bool, bool, u64) {
+    let ok: bool = false
+    let ordered: bool = false
+    let asked: u64 = 0u64
+    provide { DockerCli.Scripted("", 0u64) } {
+        let p: mill.env_runner.EnvPlan = plan("job-1") ?? { return (false, false, 99u64) }
+        let drive: EnvDrive = env_drive_checkout(brokered(), p, values(),
+            Vec.new<Invocation>())
+        let started: bool = false
+        let prepared: bool = false
+        let mut_ordered: bool = true
+        loop {
+            match env_next(drive) {
+                EnvNext.Run { inv } => {
+                    if inv.args[0u64] == "start" { started = true }
+                    if joined(inv.clone()).contains("step-one") { prepared = true }
+                    env_feed(mut drive, DockerCli.run(inv))
+                }
+                EnvNext.Checkout => {
+                    asked += 1u64
+                    if !(started && !prepared) { mut_ordered = false }
+                    env_feed(mut drive, CliResult {
+                        code: if checkout_ok { 0u64 } else { 1u64 },
+                        out: if checkout_ok { "" } else { "checkout_failed" },
+                        timed_out: false, overflow: false })
+                }
+                EnvNext.Done { outcome, .. } => {
+                    ok = outcome is .Ready { .. }
+                    let _ = outcome
+                    let _ = ordered
+                    break
+                }
+            }
+        }
+        ordered = mut_ordered
+    }
+    (ok, ordered, asked)
+}
+
+test "checkout runs once after start and before prepare, and its failure fails the workspace" {
+    let (ok, ordered, asked) = checkout_ordered(true)
+    assert ok && ordered && asked == 1u64
+    let (failed_ok, failed_ordered, failed_asked) = checkout_ordered(false)
+    assert !failed_ok && failed_ordered && failed_asked == 1u64
 }

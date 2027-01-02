@@ -73,11 +73,10 @@ share a server and worker id on one daemon.
   `cleanup_failed`.
 - `exec` and `kill` report a kill that failed (`kill_failed`, `cleanup_failed`).
 
-**Seams.** `mill.worker_sandbox.stage_invocation` is where the broker slice starts OpenCode (and
-sets `Network.Broker` in the settings). `checkout_invocations`, run through
-`DockerRuntime.seed` after the sandbox starts and before `prepare`, is the repository checkout
-hook; it returns nothing. The checkout of `ADR-0033` (`mill.repo_checkout.checkout`) is not wired
-here, and neither is the broker (`ADR-0032`, which lists the mismatches with these seams). The stage gets no secrets.
+**Seams.** `mill.worker_sandbox.stage_invocation` is the dev stage command. `docker_runtime`'s
+replay driver gained a `Checkout` step after the sandbox starts and before `prepare`. Checkout,
+the per-attempt broker and the OpenCode stage are wired in `ADR-0034`; the unwired
+`checkout_invocations` stub was removed, and `Network.Broker` is set per attempt.
 
 ## Proven and unproven
 

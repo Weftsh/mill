@@ -641,3 +641,201 @@ test "a create that timed out leaves no container of this run behind" {
         }
     }
 }
+
+
+// ---------------------------------------------------------------------------
+// Pumped driver used by the shim (ADR-0034)
+
+priv fn drive_tag(inv: mill.docker_runtime.Invocation) -> (str, bool) {
+    let line: str = joined(inv.clone())
+    let fetch: bool = line.contains("ls-remote")
+    let leak: bool = line.contains(TOKEN)
+        || (inv.secrets.len() > 0u64 && !fetch)
+        || (fetch && (inv.secrets.len() != 1u64 || inv.secrets[0u64].value != TOKEN))
+    let tag: str = if inv.args[0u64] == "inspect" {
+        "inspect"
+    } else if inv.args[0u64] == "info" {
+        "info"
+    } else if inv.args[0u64] == "create" {
+        "create"
+    } else if inv.args[0u64] == "start" {
+        "start"
+    } else if inv.args[0u64] == "rm" {
+        "rm"
+    } else if fetch {
+        "fetch"
+    } else if line.contains("ls-tree") {
+        "tree"
+    } else if line.contains("checkout -q") {
+        "materialize"
+    } else if line.contains("-type l") {
+        "links"
+    } else if line.contains("ls -A /workspace") {
+        "empty"
+    } else {
+        "verify"
+    }
+    (tag, leak)
+}
+
+priv fn drive_reply(inv: mill.docker_runtime.Invocation, needle: str, code: u64,
+    inspect_label: str) -> mill.docker_runtime.CliResult needs { std.sys.Stdio } {
+    let (tag, leak) = drive_tag(inv.clone())
+    if leak { std.sys.Stdio.eprintln("LEAK") }
+    std.sys.Stdio.eprintln(tag.clone())
+    if tag == needle {
+        if tag == "create" && code == 137u64 {
+            return mill.docker_runtime.CliResult {
+                code: 137u64, out: "", timed_out: true, overflow: false }
+        }
+        return ok_reply(code, "boom ${TOKEN}")
+    }
+    if tag == "info" { return ok_reply(0u64, INFO.clone()) }
+    if tag == "fetch" { return ok_reply(0u64, "warning: x\n${SHA}\n") }
+    if tag == "tree" { return ok_reply(0u64, entry("100644", "1", "a")) }
+    if tag == "verify" { return ok_reply(0u64, "${SHA}\n") }
+    if tag == "inspect" {
+        if inspect_label == "missing" { return ok_reply(1u64, "No such object") }
+        return ok_reply(0u64, "${inspect_label}\n")
+    }
+    ok_reply(0u64, "")
+}
+
+/// Runs the pumped driver against scripted command replies and returns the outcome, the
+/// command trace and the final driver state.
+priv fn driven(request: CheckoutRequest, token_ok: bool, needle: str, code: u64,
+    relay: RelayResult, inspect_label: str) -> (str, str, CheckoutDrive)
+    needs { std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    let token: Result<mill.checkout_token.RepoToken, mill.checkout_token.TokenError> =
+        if token_ok {
+            mill.checkout_token.parse_token(TOKEN.clone())
+        } else {
+            Result.Err { error: mill.checkout_token.TokenError.ProductionUnavailable }
+        }
+    let drive: CheckoutDrive = checkout_drive_begin(default_config(IMAGE), request,
+        token, OWN.clone(), "1.srv.w")
+    let trace: str = ""
+    let outcome_text: str = ""
+    let done: bool = false
+    let next: CheckoutNext = checkout_drive_next(mut drive, Option.None, Option.None)
+    while !done {
+        match next {
+            CheckoutNext.Run { inv } => {
+                let reply: mill.docker_runtime.CliResult =
+                    drive_reply(inv, needle, code, inspect_label)
+                next = checkout_drive_next(mut drive, Option.Some { value: reply }, Option.None)
+            }
+            CheckoutNext.Relay { source, sink } => {
+                if source.secrets.len() > 0u64 || sink.secrets.len() > 0u64 {
+                    std.sys.Stdio.eprintln("LEAK")
+                }
+                std.sys.Stdio.eprintln("relay")
+                next = checkout_drive_next(mut drive, Option.None,
+                    Option.Some { value: relay.clone() })
+            }
+            CheckoutNext.Done { outcome: result } => {
+                outcome_text = outcome(result)
+                done = true
+            },
+        }
+    }
+    match try std.sys.Stdio.CaptureControl.stderr_text() {
+        Result.Ok { value } => trace = value,
+        Result.Err { error } => trace = "unreadable",
+    }
+    (outcome_text, trace, drive)
+}
+
+test "the pumped driver runs the same steps and keeps the credential in the fetch environment" {
+    provide { std.sys.Stdio.Capture } {
+        let (got, trace, drive) = driven(req("issue", SHA, Option.None), true, "", 0u64,
+            moved_ok(), "")
+        assert got == "ok ${SHA} 1"
+        assert trace == "info\nempty\ncreate\nstart\nfetch\ntree\nmaterialize\nlinks\nrelay\nverify\nrm\n"
+        assert !trace.contains("LEAK")
+        assert drive.phase == CheckoutPhase.Done && drive.error is .None
+        assert drive.created && drive.sha == SHA && drive.files == 1u64
+    }
+}
+
+test "the pumped driver refuses hostile requests before any command or token" {
+    for bad: CheckoutRequest in [
+        req("pr", SHA, Option.Some { value: true }), req("pr", SHA, Option.None),
+        req("pr", "", Option.Some { value: false }), req("issue", "HEAD", Option.None),
+    ] {
+        provide { std.sys.Stdio.Capture } {
+            let (got, trace, _) = driven(bad.clone(), true, "", 0u64, moved_ok(), "")
+            assert got == "CheckoutError.ForkRefused" || got == "CheckoutError.InvalidRequest"
+            assert trace == ""
+        }
+    }
+}
+
+test "the pumped driver reports a missing credential only after the sandbox is empty" {
+    provide { std.sys.Stdio.Capture } {
+        let (got, trace, drive) = driven(req("issue", SHA, Option.None), false, "", 0u64,
+            moved_ok(), "")
+        assert got == "CheckoutError.NoCredential { reason: TokenError.ProductionUnavailable }"
+        assert trace == "info\nempty\n"
+        assert !drive.created
+    }
+}
+
+test "the pumped driver fails closed at every step like the synchronous checkout" {
+    for i: u64 in 0u64..14u64 {
+        let needle: str = STEPS[i]
+        provide { std.sys.Stdio.Capture } {
+            let (got, trace, _) = driven(req("issue", SHA, Option.None), true, needle.clone(),
+                CODES[i], moved_ok(), "")
+            assert got == "CheckoutError.${ERRORS[i]}"
+            assert !trace.contains("LEAK") && !got.contains(TOKEN)
+            assert trace.ends_with("rm\n") == (i >= 3u64)
+            assert trace.contains("relay") == (needle == "verify" || needle == "rm")
+        }
+    }
+}
+
+test "the pumped driver refuses a failed, cut or oversized transfer" {
+    let results: Vec<RelayResult> = [
+        moved_with(1u64, 0u64, false, false), moved_with(0u64, 2u64, false, false),
+        moved_with(0u64, 0u64, true, false), moved_with(0u64, 0u64, false, true),
+    ].to_vec()
+    let errors: Vec<str> = ["TransferFailed", "TransferFailed", "Timeout", "LimitExceeded"].to_vec()
+    for i: u64 in 0u64..4u64 {
+        provide { std.sys.Stdio.Capture } {
+            let (got, trace, _) = driven(req("issue", SHA, Option.None), true, "", 0u64,
+                results[i].clone(), "")
+            assert got == "CheckoutError.${errors[i]}"
+            assert !trace.contains("verify") && trace.ends_with("rm\n")
+        }
+    }
+}
+
+test "the pumped driver removes a timed out create only when it holds this run's label" {
+    let labels: Vec<str> = [OWN.clone(), "someone-else", "missing"].to_vec()
+    let errors: Vec<str> = ["FetchContainer", "FetchContainer", "CleanupFailed"].to_vec()
+    let traces: Vec<str> = [
+        "info\nempty\ncreate\ninspect\nrm\n", "info\nempty\ncreate\ninspect\n",
+        "info\nempty\ncreate\ninspect\n",
+    ].to_vec()
+    for i: u64 in 0u64..3u64 {
+        provide { std.sys.Stdio.Capture } {
+            let (got, trace, drive) = driven(req("issue", SHA, Option.None), true, "create", 137u64,
+                moved_ok(), labels[i].clone())
+            assert got == "CheckoutError.${errors[i]}"
+            assert trace == traces[i]
+            assert drive.created == (i == 0u64)
+        }
+    }
+}
+
+test "the pumped driver tags only the fetch container with the worker owner" {
+    let cfg: CheckoutConfig = default_config(IMAGE)
+    let owned: str = " ${joined(create_owned_invocation(cfg.clone(), "weft-fetch-j-a1", "run1", "1.srv.w"))} "
+    assert owned.contains(" --label sh.weft.mill.owner=1.srv.w ")
+    // Docker options must come before the image; after it they are passed to `sleep`.
+    assert owned.contains(" --label sh.weft.mill.owner=1.srv.w ${IMAGE} ")
+    let plain: str = " ${joined(create_invocation(cfg, "weft-fetch-j-a1", "run1"))} "
+    assert !plain.contains("sh.weft.mill.owner")
+    assert plain.contains(" --entrypoint sleep ${IMAGE} ")
+}

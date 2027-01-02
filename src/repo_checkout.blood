@@ -272,8 +272,14 @@ priv fn docker(args: Vec<str>, limit_secs: u64, max_bytes: u64) -> mill.docker_r
 /// at most as long as the fetch, listing and transfer deadlines together.
 pub fn create_invocation(cfg: CheckoutConfig, name: str,
     run_id: str) -> mill.docker_runtime.Invocation {
+    create_owned_invocation(cfg, name, run_id, "")
+}
+
+/// The fetch container labelled with the worker owner so the shim's leftover sweep finds it.
+pub fn create_owned_invocation(cfg: CheckoutConfig, name: str, run_id: str,
+    owner: str) -> mill.docker_runtime.Invocation {
     let memory: str = "${cfg.memory_mb}m"
-    docker([
+    let args: Vec<str> = [
         "create", "--pull", "never", "--name", name.clone(), "--label",
         mill.docker_runtime.SANDBOX_LABEL, "--label", "${FETCH_RUN_LABEL}=${run_id}", "--cpus",
         mill.docker_runtime.cpus_text(cfg.cpus_milli), "--hostname", "fetch", "--user",
@@ -282,8 +288,16 @@ pub fn create_invocation(cfg: CheckoutConfig, name: str,
         "none", "--memory", memory.clone(), "--memory-swap", memory, "--pids-limit",
         "${cfg.pids}", "--ulimit", "nofile=4096:4096", "--network", cfg.network.clone(), "--tmpfs",
         "/tmp:rw,noexec,nosuid,nodev,size=${cfg.tmp_mb}m,mode=1777", "--workdir", "/tmp",
-        "--entrypoint", "sleep", cfg.image.clone(), "${cfg.timeout_secs * 4u64}",
-    ].to_vec(), 120u64, mill.docker_runtime.MAX_OUTPUT_BYTES)
+        "--entrypoint", "sleep",
+    ].to_vec()
+    // Options must precede the image: anything after it is passed to `sleep`.
+    if !owner.is_empty() {
+        args.push("--label")
+        args.push("${mill.docker_runtime.OWNER_LABEL}=${owner.clone()}")
+    }
+    args.push(cfg.image.clone())
+    args.push("${cfg.timeout_secs * 4u64}")
+    docker(args, 120u64, mill.docker_runtime.MAX_OUTPUT_BYTES)
 }
 
 priv fn timed(cfg: CheckoutConfig, container: str, script: str,
@@ -760,7 +774,7 @@ priv fn in_container(cfg: CheckoutConfig, req: CheckoutRequest, verdict: Verdict
     } }
 }
 
-priv fn run_id() -> Option<str> needs { std.sys.Random } {
+pub fn run_id() -> Option<str> needs { std.sys.Random } {
     let bytes: Vec<u8> = try {
         std.sys.Random.bytes(16u64)?
     } catch {
@@ -848,5 +862,356 @@ pub fn checkout(cfg: CheckoutConfig, req: CheckoutRequest) -> Result<CheckoutRep
             Result.Err { error: CheckoutError.CleanupFailed }
         },
         Result.Err { error } => Result.Err { error: error },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pumped driver for the shim (ADR-0034). The synchronous `checkout` above uses the
+// `DockerCli`/`TreeRelay` services; the shim drives the same steps one command at a time so it
+// can renew its lease between polls and stream the pack transfer with the lease kept alive.
+
+@derive(Copy, Eq, Show)
+pub enum CheckoutPhase {
+    HostInfo,
+    SandboxEmpty,
+    Create,
+    InspectOwner,
+    RemoveAfterTimeout,
+    Start,
+    Fetch,
+    Tree,
+    Materialize,
+    Links,
+    Relay,
+    Verify,
+    Remove,
+    Done,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CheckoutWait {
+    Nothing,
+    Cli,
+    Relay,
+}
+
+pub struct CheckoutDrive {
+    pub cfg: CheckoutConfig,
+    pub req: CheckoutRequest,
+    pub verdict: Verdict,
+    pub name: str,
+    pub sandbox: str,
+    pub run_id: str,
+    pub token: Option<mill.checkout_token.RepoToken>,
+    pub token_error: Option<mill.checkout_token.TokenError>,
+    pub phase: CheckoutPhase,
+    pub waiting: CheckoutWait,
+    pub created: bool,
+    pub sha: str,
+    pub files: u64,
+    pub bytes: u64,
+    pub symlinks: u64,
+    pub submodules: u64,
+    pub error: Option<CheckoutError>,
+    pub commit: bool,
+    pub owner: str,
+}
+
+pub enum CheckoutNext {
+    Run { inv: mill.docker_runtime.Invocation },
+    Relay { source: mill.docker_runtime.Invocation, sink: mill.docker_runtime.Invocation },
+    Done { outcome: Result<CheckoutReport, CheckoutError> },
+}
+
+/// Starts the step driver after static validation. A token error is reported only after the
+/// sandbox is confirmed empty, matching `checkout`.
+pub fn checkout_drive_begin(cfg: CheckoutConfig, req: CheckoutRequest,
+    token: Result<mill.checkout_token.RepoToken, mill.checkout_token.TokenError>,
+    run_id: str, owner: str) -> CheckoutDrive {
+    let mut_phase: CheckoutPhase = CheckoutPhase.Done
+    let mut_err: Option<CheckoutError> = Option.None
+    let verdict: Verdict = gate(gate_input(req.clone()))
+    let sandbox_opt: Option<str> = mill.docker_runtime.sandbox_name(req.job_id.clone(), req.attempt)
+    let fetch_opt: Option<str> = fetch_name(req.job_id.clone(), req.attempt)
+    let sandbox: str = (sandbox_opt.clone() ?? "").clone()
+    let name: str = (fetch_opt.clone() ?? "").clone()
+    if !config_ok(cfg.clone()) {
+        mut_err = Option.Some { value: CheckoutError.InvalidConfig }
+    } else if verdict == Verdict.Invalid {
+        mut_err = Option.Some { value: CheckoutError.InvalidRequest }
+    } else if verdict == Verdict.Forked {
+        mut_err = Option.Some { value: CheckoutError.ForkRefused }
+    } else if sandbox_opt is .None || fetch_opt is .None {
+        mut_err = Option.Some { value: CheckoutError.InvalidRequest }
+    } else {
+        mut_phase = CheckoutPhase.HostInfo
+    }
+    let token_opt: Option<mill.checkout_token.RepoToken> = Option.None
+    let token_err: Option<mill.checkout_token.TokenError> = Option.None
+    match token {
+        Result.Ok { value: ok } => token_opt = Option.Some { value: ok.clone() },
+        Result.Err { error: e } => token_err = Option.Some { value: e },
+    }
+    CheckoutDrive {
+        cfg: cfg.clone(), req: req.clone(), verdict: verdict, name: name, sandbox: sandbox,
+        run_id: run_id.clone(), token: token_opt, token_error: token_err, phase: mut_phase,
+        waiting: CheckoutWait.Nothing, created: false, sha: "", files: 0u64, bytes: 0u64,
+        symlinks: 0u64, submodules: 0u64, error: mut_err, commit: verdict == Verdict.Commit,
+        owner: owner.clone(),
+    }
+}
+
+priv fn drive_fail(mut d: CheckoutDrive, error: CheckoutError) -> () {
+    d.error = Option.Some { value: error }
+    d.phase = if d.created { CheckoutPhase.Remove } else { CheckoutPhase.Done }
+}
+
+priv fn drive_handle_cli(mut d: CheckoutDrive, result: mill.docker_runtime.CliResult) -> () {
+    match d.phase {
+        CheckoutPhase.HostInfo => {
+            if failed(result.clone())
+                || !mill.docker_runtime.host_supported(result.out.clone(), d.cfg.require_rootless) {
+                d.phase = CheckoutPhase.Done
+                d.error = Option.Some { value: CheckoutError.UnsupportedHost }
+            } else {
+                d.phase = CheckoutPhase.SandboxEmpty
+            }
+        }
+        CheckoutPhase.SandboxEmpty => {
+            if failed(result.clone()) {
+                d.phase = CheckoutPhase.Done
+                d.error = Option.Some { value: CheckoutError.SandboxNotReady }
+            } else if d.token_error is .Some(_) {
+                d.phase = CheckoutPhase.Done
+                d.error = Option.Some { value: CheckoutError.NoCredential {
+                    reason: d.token_error.clone() ?? mill.checkout_token.TokenError.Missing } }
+            } else {
+                d.phase = CheckoutPhase.Create
+            }
+        }
+        CheckoutPhase.Create => {
+            if !failed(result.clone()) {
+                d.created = true
+                d.phase = CheckoutPhase.Start
+            } else if result.timed_out {
+                d.phase = CheckoutPhase.InspectOwner
+            } else {
+                d.phase = CheckoutPhase.Done
+                d.error = Option.Some { value: CheckoutError.FetchContainer }
+            }
+        }
+        CheckoutPhase.InspectOwner => {
+            if failed(result.clone()) {
+                d.phase = CheckoutPhase.Done
+                d.error = Option.Some { value: CheckoutError.CleanupFailed }
+            } else if last_line(result.out.clone()) == d.run_id {
+                d.created = true
+                d.phase = CheckoutPhase.RemoveAfterTimeout
+            } else {
+                d.phase = CheckoutPhase.Done
+                d.error = Option.Some { value: CheckoutError.FetchContainer }
+            }
+        }
+        CheckoutPhase.RemoveAfterTimeout => {
+            let gone: bool = !(result.timed_out || result.overflow)
+                && (result.code == 0u64 || line_absent(result.clone(), d.name.clone()))
+            d.phase = CheckoutPhase.Done
+            d.error = Option.Some { value: if gone {
+                CheckoutError.FetchContainer
+            } else {
+                CheckoutError.CleanupFailed
+            } }
+        }
+        CheckoutPhase.Start => {
+            if failed(result.clone()) {
+                drive_fail(mut d, CheckoutError.FetchContainer)
+            } else {
+                d.phase = CheckoutPhase.Fetch
+            }
+        }
+        CheckoutPhase.Fetch => {
+            if failed(result.clone()) {
+                drive_fail(mut d, fetch_error(result))
+            } else {
+                let sha: str = last_line(result.out.clone())
+                let want_sha: str = (d.req.head_sha.clone() ?? "").clone()
+                if !sha_ok(sha.clone()) || (d.commit && sha != want_sha) {
+                    drive_fail(mut d, CheckoutError.HeadMismatch)
+                } else {
+                    d.sha = sha
+                    d.phase = CheckoutPhase.Tree
+                }
+            }
+        }
+        CheckoutPhase.Tree => {
+            if failed(result.clone()) {
+                drive_fail(mut d, step_error(result, CheckoutError.FetchFailed))
+            } else {
+                match check_tree(result.out.clone(), d.cfg.max_files, d.cfg.max_bytes) {
+                    Result.Ok { value } => {
+                        d.files = value.files
+                        d.bytes = value.bytes
+                        d.symlinks = value.symlinks
+                        d.submodules = value.submodules
+                        d.phase = CheckoutPhase.Materialize
+                    }
+                    Result.Err { error } => drive_fail(mut d, error),
+                }
+            }
+        }
+        CheckoutPhase.Materialize => {
+            if failed(result.clone()) {
+                drive_fail(mut d, step_error(result, CheckoutError.FetchFailed))
+            } else {
+                d.phase = CheckoutPhase.Links
+            }
+        }
+        CheckoutPhase.Links => {
+            if failed(result.clone()) {
+                drive_fail(mut d, step_error(result, CheckoutError.UnsafeSymlink))
+            } else if !check_links(result.out.clone(), d.symlinks) {
+                drive_fail(mut d, CheckoutError.UnsafeSymlink)
+            } else {
+                d.phase = CheckoutPhase.Relay
+            }
+        }
+        CheckoutPhase.Verify => {
+            if failed(result.clone()) || last_line(result.out.clone()) != d.sha {
+                drive_fail(mut d, CheckoutError.HeadMismatch)
+            } else if d.error is .Some(_) {
+                d.phase = CheckoutPhase.Remove
+            } else {
+                d.phase = CheckoutPhase.Remove
+            }
+        }
+        CheckoutPhase.Remove => {
+            let gone: bool = !(result.timed_out || result.overflow)
+                && (result.code == 0u64 || line_absent(result.clone(), d.name.clone()))
+            d.phase = CheckoutPhase.Done
+            if d.error is .None && !gone {
+                d.error = Option.Some { value: CheckoutError.CleanupFailed }
+            }
+        }
+        _ => {
+            d.phase = CheckoutPhase.Done
+            if d.error is .None { d.error = Option.Some { value: CheckoutError.FetchFailed } }
+        },
+    }
+}
+
+priv fn line_absent(result: mill.docker_runtime.CliResult, name: str) -> bool {
+    let absent: bool = false
+    for line in result.out.lines() {
+        if line.trim().ends_with("No such container: ${name}") { absent = true }
+    }
+    absent
+}
+
+priv fn drive_handle_relay(mut d: CheckoutDrive, moved: RelayResult) -> () {
+    if moved.timed_out {
+        drive_fail(mut d, CheckoutError.Timeout)
+    } else if moved.overflow {
+        drive_fail(mut d, CheckoutError.LimitExceeded)
+    } else if moved.source_code != 0u64 || moved.sink_code != 0u64 {
+        drive_fail(mut d, CheckoutError.TransferFailed)
+    } else {
+        d.phase = CheckoutPhase.Verify
+    }
+}
+
+/// Advances one step. `cli` must be supplied right after `Run`, `relay` right after `Relay`.
+pub fn checkout_drive_next(mut d: CheckoutDrive, cli: Option<mill.docker_runtime.CliResult>,
+    relay: Option<RelayResult>) -> CheckoutNext {
+    match d.waiting {
+        CheckoutWait.Cli => match cli {
+            Option.Some { value: result } => drive_handle_cli(mut d, result),
+            Option.None => drive_fail(mut d, CheckoutError.InvalidRequest),
+        },
+        CheckoutWait.Relay => match relay {
+            Option.Some { value: moved } => drive_handle_relay(mut d, moved),
+            Option.None => drive_fail(mut d, CheckoutError.TransferFailed),
+        },
+        CheckoutWait.Nothing => (),
+    }
+    d.waiting = CheckoutWait.Nothing
+    match d.phase {
+        CheckoutPhase.Done => CheckoutNext.Done { outcome: match d.error {
+            Option.Some { value: error } => Result.Err { error: error },
+            Option.None => Result.Ok { value: CheckoutReport {
+                repo: d.req.repo.clone(), sha: d.sha.clone(), files: d.files, bytes: d.bytes,
+                symlinks: d.symlinks, submodules: d.submodules,
+            } },
+        } },
+        CheckoutPhase.HostInfo => {
+            d.waiting = CheckoutWait.Cli
+            CheckoutNext.Run { inv: mill.docker_runtime.info_invocation() }
+        }
+        CheckoutPhase.SandboxEmpty => {
+            d.waiting = CheckoutWait.Cli
+            CheckoutNext.Run { inv: in_sandbox(d.sandbox.clone(), EMPTY_SCRIPT) }
+        }
+        CheckoutPhase.Create => {
+            d.waiting = CheckoutWait.Cli
+            CheckoutNext.Run { inv: create_owned_invocation(d.cfg.clone(), d.name.clone(),
+                d.run_id.clone(), d.owner.clone()) }
+        }
+        CheckoutPhase.InspectOwner => {
+            d.waiting = CheckoutWait.Cli
+            CheckoutNext.Run { inv: owner_invocation(d.name.clone()) }
+        }
+        CheckoutPhase.RemoveAfterTimeout => {
+            d.waiting = CheckoutWait.Cli
+            CheckoutNext.Run { inv: remove_invocation(d.name.clone()) }
+        }
+        CheckoutPhase.Start => {
+            d.waiting = CheckoutWait.Cli
+            CheckoutNext.Run { inv: mill.docker_runtime.start_invocation(d.name.clone()) }
+        }
+        CheckoutPhase.Fetch => {
+            d.waiting = CheckoutWait.Cli
+            let base: str = remote_base(d.cfg.remote.clone()) ?? ""
+            let want: str = if d.commit {
+                (d.req.head_sha.clone() ?? "").clone()
+            } else {
+                "refs/heads/${d.req.default_branch}".clone()
+            }
+            let .Some { value: token } = d.token.clone() else {
+                return CheckoutNext.Done { outcome: Result.Err {
+                    error: CheckoutError.NoCredential { reason: mill.checkout_token.TokenError.Missing } } }
+            }
+            CheckoutNext.Run { inv: fetch_invocation(d.cfg.clone(), d.name.clone(),
+                "${base}${d.req.repo}.git", base[0u64..base.len() - 1u64].clone(), want,
+                if d.commit { "commit" } else { "branch" }, token) }
+        }
+        CheckoutPhase.Tree => {
+            d.waiting = CheckoutWait.Cli
+            CheckoutNext.Run { inv: in_fetch(d.cfg.clone(), d.name.clone(), TREE_SCRIPT,
+                [d.sha.clone()].to_vec(), MAX_LISTING_BYTES) }
+        }
+        CheckoutPhase.Materialize => {
+            d.waiting = CheckoutWait.Cli
+            CheckoutNext.Run { inv: in_fetch(d.cfg.clone(), d.name.clone(), MATERIALIZE_SCRIPT,
+                [d.sha.clone()].to_vec(), mill.docker_runtime.MAX_OUTPUT_BYTES) }
+        }
+        CheckoutPhase.Links => {
+            d.waiting = CheckoutWait.Cli
+            CheckoutNext.Run { inv: in_fetch(d.cfg.clone(), d.name.clone(), LINKS_SCRIPT,
+                Vec.new<str>(), MAX_LISTING_BYTES) }
+        }
+        CheckoutPhase.Relay => {
+            d.waiting = CheckoutWait.Relay
+            CheckoutNext.Relay {
+                source: pack_invocation(d.cfg.clone(), d.name.clone()),
+                sink: unpack_invocation(d.cfg.clone(), d.sandbox.clone()),
+            }
+        }
+        CheckoutPhase.Verify => {
+            d.waiting = CheckoutWait.Cli
+            CheckoutNext.Run { inv: in_sandbox(d.sandbox.clone(), VERIFY_SCRIPT) }
+        }
+        CheckoutPhase.Remove => {
+            d.waiting = CheckoutWait.Cli
+            CheckoutNext.Run { inv: remove_invocation(d.name.clone()) }
+        }
     }
 }

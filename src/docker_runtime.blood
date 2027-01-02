@@ -366,6 +366,12 @@ pub fn kill_invocation(name: str) -> Invocation {
     plain(["kill", name.clone()].to_vec(), 60u64)
 }
 
+/// Removes a helper container the worker created (the per-job broker and its dev forwarder).
+/// `--volumes` also removes the broker's anonymous state volume.
+pub fn remove_container_invocation(name: str) -> Invocation {
+    plain(["rm", "--force", "--volumes", name.clone()].to_vec(), 120u64)
+}
+
 pub fn cleanup_invocations(cfg: DockerConfig, name: str, network: str) -> Vec<Invocation> {
     let out: Vec<Invocation> = Vec.new<Invocation>()
     out.push(plain(["rm", "--force", "--volumes", name.clone()].to_vec(), 120u64))
@@ -482,15 +488,19 @@ pub struct DockerRuntime {
     pub owns_network: bool,
     pub owns_container: bool,
     /// Commands run after the sandbox starts and before `prepare`; any failure fails the
-    /// workspace step. The seam for repository checkout.
+    /// workspace step.
     pub seed: Vec<Invocation>,
+    /// When true, the workspace step also asks the driver to run the repository checkout
+    /// between start and `prepare` (ADR-0033, ADR-0034). The driver feeds its outcome back as a
+    /// command result: code 0 on success, any other failure fails the workspace step.
+    pub checkout_seed: bool,
 }
 
 pub fn docker_runtime_new(config: DockerConfig, results: Vec<CliResult>) -> DockerRuntime {
     DockerRuntime {
         config: config.clone(), results: results.clone(), cursor: 0u64,
         pending: Option.None, cleanup_failed: false, in_run: false, owns_network: false,
-        owns_container: false, seed: Vec.new<Invocation>(),
+        owns_container: false, seed: Vec.new<Invocation>(), checkout_seed: false,
     }
 }
 
@@ -560,7 +570,23 @@ priv fn workspace_step(mut r: DockerRuntime, job_id: str, attempt: u64,
         let .Some { value: seeded } = call(mut r, inv.clone()) else { return suspended() }
         if seeded.code != 0u64 || seeded.timed_out { return step_result(seeded, "workspace") }
     }
+    if r.checkout_seed {
+        let .Some { value: checked } = call(mut r, checkout_marker()) else { return suspended() }
+        if checked.code != 0u64 || checked.timed_out { return step_result(checked, "workspace") }
+    }
     mill.env_runner.step_ok()
+}
+
+/// Placeholder yielded by `env_next` as `Checkout` after the sandbox starts; never executed.
+priv fn checkout_marker() -> Invocation {
+    Invocation {
+        args: ["weft-internal-checkout"].to_vec(), secrets: Vec.new<mill.env.ResolvedEntry>(),
+        limit_secs: 0u64, max_bytes: 0u64,
+    }
+}
+
+priv fn is_checkout_marker(inv: Invocation) -> bool {
+    inv.args.len() == 1u64 && inv.args[0u64] == "weft-internal-checkout"
 }
 
 priv fn step_invocation(cfg: DockerConfig, name: str, env: Vec<mill.env.ResolvedEntry>,
@@ -773,6 +799,16 @@ pub fn secret_alias_ok(key: str) -> bool {
     true
 }
 
+/// Fixed names the broker container's `docker run` reads from the CLI environment (`--env NAME`
+/// without a value, so no secret is ever in argv). Only broker invocations use these.
+pub fn broker_env_ok(key: str) -> bool {
+    if key == "WEFT_BROKER_MODELS" || key == "WEFT_BROKER_ADMIN_TOKEN"
+        || key == "WEFT_BROKER_LISTEN" || key == "WEFT_BROKER_DEV_LOOPBACK" {
+        return true
+    }
+    key.starts_with(mill.model_broker.KEY_ENV_PREFIX) && mill.model_broker.key_env_ok(key.clone())
+}
+
 /// The `docker` process for one invocation, with the fixed CLI environment. None refuses it.
 pub fn invocation_command(inv: Invocation) -> Option<std.sys.Command> needs { std.sys.Env } {
     let env: Vec<str> = Vec.new<str>()
@@ -783,7 +819,9 @@ pub fn invocation_command(inv: Invocation) -> Option<std.sys.Command> needs { st
         }
     }
     for entry in inv.secrets.clone() {
-        if !secret_alias_ok(entry.key.clone()) { return Option.None }
+        if !(secret_alias_ok(entry.key.clone()) || broker_env_ok(entry.key.clone())) {
+            return Option.None
+        }
         env.push("${entry.key}=${entry.value}")
     }
     let cmd: std.sys.Command = std.sys.command("docker")
@@ -821,10 +859,12 @@ pub struct EnvDrive {
     pub seed: Vec<Invocation>,
     pub results: Vec<CliResult>,
     pub retained_bytes: u64,
+    pub checkout_seed: bool,
 }
 
 pub enum EnvNext {
     Run { inv: Invocation },
+    Checkout,
     Done { outcome: mill.env_runner.RunOutcome, cleanup_failed: bool },
 }
 
@@ -832,17 +872,33 @@ pub fn env_drive(config: DockerConfig, plan: mill.env_runner.EnvPlan,
     values: Vec<mill.env.SecretValue>, seed: Vec<Invocation>) -> EnvDrive {
     EnvDrive {
         config: config.clone(), plan: plan.clone(), values: values.clone(), seed: seed.clone(),
-        results: Vec.new<CliResult>(), retained_bytes: 0u64,
+        results: Vec.new<CliResult>(), retained_bytes: 0u64, checkout_seed: false,
+    }
+}
+
+/// `env_drive` with the repository checkout step after the sandbox starts and before prepare.
+pub fn env_drive_checkout(config: DockerConfig, plan: mill.env_runner.EnvPlan,
+    values: Vec<mill.env.SecretValue>, seed: Vec<Invocation>) -> EnvDrive {
+    let d: EnvDrive = env_drive(config, plan, values, seed)
+    EnvDrive {
+        config: d.config.clone(), plan: d.plan.clone(), values: d.values.clone(),
+        seed: d.seed.clone(), results: d.results.clone(), retained_bytes: d.retained_bytes,
+        checkout_seed: true,
     }
 }
 
 pub fn env_next(drive: EnvDrive) -> EnvNext {
     let rt: DockerRuntime = docker_runtime_new(drive.config.clone(), drive.results.clone())
     rt.seed = drive.seed.clone()
+    rt.checkout_seed = drive.checkout_seed
     let outcome: mill.env_runner.RunOutcome =
         mill.env_runner.run_environment(mut rt, drive.plan.clone(), drive.values.clone())
     match rt.pending.clone() {
-        Option.Some { value: inv } => EnvNext.Run { inv: inv },
+        Option.Some { value: inv } => if is_checkout_marker(inv) {
+            EnvNext.Checkout
+        } else {
+            EnvNext.Run { inv: inv }
+        },
         Option.None => EnvNext.Done { outcome: outcome, cleanup_failed: rt.cleanup_failed },
     }
 }
@@ -864,6 +920,14 @@ pub fn run_environment(cfg: DockerConfig, plan: mill.env_runner.EnvPlan,
                 env_feed(mut drive, DockerCli.run(inv.clone()))
                 executed.push(inv)
             }
+            EnvNext.Checkout => return EnvRun {
+                outcome: mill.env_runner.RunOutcome.EnvironmentFailed {
+                    failing_step_class: "checkout",
+                    logs: Vec.new<str>(),
+                    lifecycle: mill.env.new_lifecycle(),
+                },
+                executed: executed, cleanup_failed: false, retained_bytes: drive.retained_bytes,
+            },
             EnvNext.Done { outcome, cleanup_failed } => return EnvRun {
                 outcome: outcome, executed: executed, cleanup_failed: cleanup_failed,
                 retained_bytes: drive.retained_bytes,
