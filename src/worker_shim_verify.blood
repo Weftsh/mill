@@ -688,7 +688,8 @@ test "a docker host leases nothing until probed and while leftovers remain" {
     let settings: mill.worker_sandbox.SandboxSettings = mill.worker_sandbox.SandboxSettings {
         config: mill.docker_runtime.default_config(""), dev_local: false,
         stage_command: Option.None, stage_prompt: Option.None, broker: Option.None,
-        broker_keys: Vec.new<mill.model_broker_service.KeyEntry>(), checkout: Option.None }
+        broker_keys: Vec.new<mill.model_broker_service.KeyEntry>(),
+        github_broker: Option.None, checkout: Option.None }
     let host: Host = Host {
         spy: spy_runtime_new(true), use_docker: true, docker: docker_host_new(settings) }
     assert !host_supported_now(host)
@@ -828,4 +829,52 @@ test "configured checkout requires the Docker sandbox" {
         value: mill.worker_sandbox.empty_sandbox_settings(),
     }
     assert checkout_runtime_ok(settings, checkout)
+}
+
+test "GitHub broker registration uses item lease metadata and teardown fields start empty" {
+    let item: WorkItem = sample_item()
+    match github_broker_registration_for_item(item.clone(), 1800u64, 0u64) {
+        Option.Some { value: reg } => {
+            assert reg.job_id == "job_1" && reg.attempt == 1u64
+            assert reg.repo == "Weftsh/mill" && reg.stage == "builder" && reg.kind == "issue"
+            assert reg.head_sha is Option.None && reg.from_fork is Option.None
+            assert reg.ttl_seconds == 600u64 && reg.actions.len() == 6u64
+            let bytes: Vec<u8> = std.bytes.of_str(
+                mill.worker_sandbox.github_broker_registration_body(reg))
+            match mill.github_broker_service.parse_registration(bytes.view_of()) {
+                Option.Some { value: parsed } =>
+                    assert parsed.job_id == "job_1" && parsed.stage == "builder",
+                Option.None => assert false,
+            }
+        }
+        Option.None => assert false,
+    }
+    let pr_item: WorkItem = item.clone()
+    pr_item.kind = "pr"
+    pr_item.head_sha = Option.Some { value: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    pr_item.from_fork = Option.Some { value: false }
+    pr_item.stage = "reviewer"
+    match github_broker_registration_for_item(pr_item.clone(), 1800u64, 0u64) {
+        Option.Some { value: reg } => {
+            assert reg.kind == "pr" && reg.stage == "reviewer"
+            assert reg.head_sha == pr_item.head_sha
+            assert reg.from_fork == Option.Some { value: false }
+        }
+        Option.None => assert false,
+    }
+    let fork_item: WorkItem = pr_item.clone()
+    fork_item.from_fork = Option.Some { value: true }
+    assert github_broker_registration_for_item(fork_item, 1800u64, 0u64) is Option.None
+    let unclassified: WorkItem = pr_item.clone()
+    unclassified.from_fork = Option.None
+    assert github_broker_registration_for_item(unclassified, 1800u64, 0u64) is Option.None
+    let bad_head: WorkItem = pr_item.clone()
+    bad_head.head_sha = Option.Some { value: "short" }
+    assert github_broker_registration_for_item(bad_head, 1800u64, 0u64) is Option.None
+    let unknown_stage: WorkItem = item
+    unknown_stage.stage = "unlisted_stage"
+    assert github_broker_registration_for_item(unknown_stage, 1800u64, 0u64) is Option.None
+    let host: DockerHost = docker_host_new(mill.worker_sandbox.empty_sandbox_settings())
+    assert host.github_broker_name.is_empty() && host.github_broker_admin_token.is_empty()
+        && host.github_broker_token.is_empty()
 }

@@ -20,7 +20,8 @@ priv fn empty_settings() -> SandboxSettings {
     SandboxSettings {
         config: mill.docker_runtime.default_config(""), dev_local: false,
         stage_command: Option.None, stage_prompt: Option.None, broker: Option.None,
-        broker_keys: Vec.new<mill.model_broker_service.KeyEntry>(), checkout: Option.None,
+        broker_keys: Vec.new<mill.model_broker_service.KeyEntry>(),
+        github_broker: Option.None, checkout: Option.None,
     }
 }
 
@@ -391,4 +392,309 @@ test "checkout settings attach once and keep the other settings" {
         }
         Option.None => assert false,
     }
+}
+
+priv const GH_IMAGE: str = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+priv const GH_ADMIN: str = "github-admin-token-0123456789-0123456789"
+priv const GH_CRED: str = "github-credential-placeholder-0123456789"
+priv const GH_HEAD: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+priv fn gh_raw(image: str) -> GithubBrokerRawEnv {
+    GithubBrokerRawEnv {
+        image: if image.is_empty() { Option.None } else { Option.Some { value: image.clone() } },
+    }
+}
+
+priv fn gh_token() -> str {
+    let out: str = "wgb_"
+    for i: u64 in 0u64..64u64 { out.push("a") }
+    out
+}
+
+test "GitHub broker settings fail closed and need the dev credential source" {
+    assert parse_github_broker(gh_raw(""), false) is .Ok(.None)
+    assert parse_github_broker(gh_raw("weft-github-broker:latest"), true)
+        is .Err(.InvalidGithubBrokerImage)
+    match parse_github_broker(gh_raw(GH_IMAGE), false) {
+        Result.Ok { value: Option.Some { value: found } } => assert found.image == GH_IMAGE,
+        _ => assert false,
+    }
+    let token: Option<str> = Option.Some { value: GH_CRED.clone() }
+    assert github_broker_credential(true, Option.Some { value: "1" }, token.clone())
+        is Option.Some { value: _ }
+    assert github_broker_credential(false, Option.Some { value: "1" }, token.clone()) is Option.None
+    assert github_broker_credential(true, Option.None, token.clone()) is Option.None
+    assert github_broker_credential(true, Option.Some { value: "0" }, token.clone()) is Option.None
+    assert github_broker_credential(true, Option.Some { value: "1" }, Option.None) is Option.None
+    assert github_broker_credential(true, Option.Some { value: "1" },
+        Option.Some { value: "short" }) is Option.None
+    assert github_broker_credential(true, Option.Some { value: "1" },
+        Option.Some { value: "bad.credential.with.newline\n0123456789" }) is Option.None
+    let base: SandboxSettings = settings("true")
+    let gh: GithubBrokerSettings = GithubBrokerSettings { image: GH_IMAGE }
+    match attach_github_broker(base.clone(), gh.clone()) {
+        Option.Some { value: attached } => {
+            assert attached.github_broker is .Some { value: _ }
+            assert attached.stage_command == base.stage_command
+            assert attach_github_broker(attached, gh) is .None
+        }
+        Option.None => assert false,
+    }
+}
+
+test "GitHub broker actions follow the policy role matrix" {
+    let roles: Vec<(str, mill.broker.Role)> = [
+        ("builder", mill.broker.Role.Build),
+        ("reviewer", mill.broker.Role.Review),
+        ("qa_tester", mill.broker.Role.Qa),
+        ("merger", mill.broker.Role.Merge),
+        ("releaser", mill.broker.Role.Ops),
+    ].to_vec()
+    for pair in roles.clone() {
+        let (stage, role) = pair
+        match github_broker_actions(stage.clone()) {
+            Option.Some { value: actions } => {
+                assert actions.len() > 0u64
+                let mut_allowed: bool = true
+                for action in actions.clone() {
+                    if !mill.github_broker.action_allowed_for_role(role, action)
+                        || !mill.github_broker.action_in(
+                            mill.github_broker.all_actions(), action) {
+                        mut_allowed = false
+                    }
+                }
+                assert mut_allowed
+            }
+            Option.None => assert false,
+        }
+    }
+    let builder: Vec<mill.github_broker.Action> = github_broker_actions("builder") ?? {
+        assert false; return
+    }
+    assert builder.len() == 6u64
+        && mill.github_broker.action_in(builder.clone(), mill.github_broker.Action.CreateComment)
+        && mill.github_broker.action_in(builder.clone(), mill.github_broker.Action.AddLabel)
+        && mill.github_broker.action_in(builder.clone(), mill.github_broker.Action.RemoveLabel)
+    let merger: Vec<mill.github_broker.Action> = github_broker_actions("merger") ?? {
+        assert false; return
+    }
+    assert merger.len() == 5u64
+        && !mill.github_broker.action_in(merger.clone(), mill.github_broker.Action.CreateComment)
+        && mill.github_broker.action_in(merger.clone(), mill.github_broker.Action.ReadPull)
+        && mill.github_broker.action_in(merger.clone(), mill.github_broker.Action.AddLabel)
+    let ops: Vec<mill.github_broker.Action> = github_broker_actions("releaser") ?? {
+        assert false; return
+    }
+    assert ops.len() == 4u64
+        && mill.github_broker.action_in(ops.clone(), mill.github_broker.Action.CreateComment)
+        && !mill.github_broker.action_in(ops.clone(), mill.github_broker.Action.AddLabel)
+        && !mill.github_broker.action_in(ops, mill.github_broker.Action.RemoveLabel)
+    assert github_broker_actions("unknown") is Option.None
+    assert github_broker_actions("Builder") is Option.None
+    assert github_broker_actions("") is Option.None
+}
+
+test "GitHub broker registration binds trust, exact head, actions and bounded ttl" {
+    assert github_broker_ttl(600u64, 1800u64, 0u64) == 600u64
+    assert github_broker_ttl(0u64, 120u64, 0u64) == 119u64
+    assert github_broker_ttl(86400u64, 86400u64, 0u64) == 3600u64
+    assert github_broker_ttl(0u64, 120u64, 119u64) == 1u64
+    match github_broker_registration("job_1", 1u64, "Weftsh/mill", "builder", "issue",
+        Option.None, Option.None, 600u64, 1800u64, 0u64) {
+        Option.Some { value: reg } => {
+            assert reg.job_id == "job_1" && reg.repo == "Weftsh/mill"
+            assert reg.stage == "builder" && reg.kind == "issue"
+            assert reg.head_sha is Option.None && reg.from_fork is Option.None
+            assert reg.actions.len() == 6u64 && reg.ttl_seconds == 600u64
+            let body: str = github_broker_registration_body(reg.clone())
+            let bytes: Vec<u8> = std.bytes.of_str(body.clone())
+            match mill.github_broker_service.parse_registration(bytes.view_of()) {
+                Option.Some { value: parsed } => {
+                    assert parsed.job_id == "job_1" && parsed.attempt == 1u64
+                    assert parsed.repo == "Weftsh/mill" && parsed.stage == "builder"
+                    assert parsed.kind == "issue" && parsed.head_sha is Option.None
+                    assert parsed.from_fork is Option.None && parsed.ttl_seconds == 600u64
+                    assert parsed.actions.len() == reg.actions.len()
+                    for i: u64 in 0u64..reg.actions.len() {
+                        assert mill.github_broker.action_name(parsed.actions[i])
+                            == mill.github_broker.action_name(reg.actions[i])
+                    }
+                }
+                Option.None => assert false,
+            }
+        }
+        Option.None => assert false,
+    }
+    let head: Option<str> = Option.Some { value: GH_HEAD.clone() }
+    let same_repo: Option<bool> = Option.Some { value: false }
+    match github_broker_registration("job_2", 2u64, "Weftsh/mill", "reviewer", "pr",
+        head.clone(), same_repo, 3600u64, 1800u64, 0u64) {
+        Option.Some { value: reg } => {
+            assert reg.head_sha == head && reg.from_fork == same_repo
+            assert reg.ttl_seconds == 1799u64
+            let body: str = github_broker_registration_body(reg.clone())
+            assert body.contains("\"head_sha\":\"${GH_HEAD}\"")
+            assert body.contains("\"from_fork\":false")
+            let bytes: Vec<u8> = std.bytes.of_str(body)
+            match mill.github_broker_service.parse_registration(bytes.view_of()) {
+                Option.Some { value: parsed } => {
+                    assert parsed.kind == "pr" && parsed.head_sha == head
+                    assert parsed.from_fork == same_repo
+                    assert parsed.stage == "reviewer"
+                }
+                Option.None => assert false,
+            }
+        }
+        Option.None => assert false,
+    }
+    // Fork, unclassified, stale/bad head, non-PR fork metadata, unknown kind/stage and bad repo
+    // all fail closed: no grant, no broker, no token.
+    assert github_broker_registration("job_3", 1u64, "Weftsh/mill", "reviewer", "pr",
+        head.clone(), Option.Some { value: true }, 600u64, 1800u64, 0u64) is Option.None
+    assert github_broker_registration("job_3", 1u64, "Weftsh/mill", "reviewer", "pr",
+        head.clone(), Option.None, 600u64, 1800u64, 0u64) is Option.None
+    assert github_broker_registration("job_3", 1u64, "Weftsh/mill", "reviewer", "pr",
+        Option.None, same_repo, 600u64, 1800u64, 0u64) is Option.None
+    assert github_broker_registration("job_3", 1u64, "Weftsh/mill", "reviewer", "pr",
+        Option.Some { value: "bbbb" }, same_repo, 600u64, 1800u64, 0u64) is Option.None
+    assert github_broker_registration("job_3", 1u64, "Weftsh/mill", "builder", "issue",
+        Option.None, same_repo, 600u64, 1800u64, 0u64) is Option.None
+    assert github_broker_registration("job_3", 1u64, "Weftsh/mill", "builder", "other",
+        head.clone(), same_repo, 600u64, 1800u64, 0u64) is Option.None
+    assert github_broker_registration("job_3", 1u64, "Weftsh/mill", "Builder", "issue",
+        Option.None, Option.None, 600u64, 1800u64, 0u64) is Option.None
+    assert github_broker_registration("bad id", 1u64, "Weftsh/mill", "builder", "issue",
+        Option.None, Option.None, 600u64, 1800u64, 0u64) is Option.None
+    assert github_broker_registration("job_3", 1u64, "not a repo", "builder", "issue",
+        Option.None, Option.None, 600u64, 1800u64, 0u64) is Option.None
+}
+
+test "GitHub broker container, network and admin invocations keep secrets out of argv" {
+    let g: GithubBrokerSettings = GithubBrokerSettings { image: GH_IMAGE }
+    let inv: mill.docker_runtime.Invocation = github_broker_run_invocation(g.clone(),
+        "weft-ghb-job-1-a1", "weft-ghegr-job-1-a1", "srv.w", GH_ADMIN.clone(), GH_CRED.clone())
+    for arg in inv.args.clone() {
+        assert !arg.contains(GH_ADMIN.clone()) && !arg.contains(GH_CRED.clone())
+        assert !arg.contains("weft-ghegr-job-1-a1/") && !arg.contains("api.github.com")
+    }
+    assert inv.args.contains("--read-only") && inv.args.contains("ALL")
+        && inv.args.contains("--cap-drop") && inv.args.contains("no-new-privileges")
+        && inv.args.contains("--restart") && inv.args.contains("no")
+        && inv.args.contains("--pull") && inv.args.contains("never")
+        && inv.args.contains("--memory") && inv.args.contains("256m")
+        && inv.args.contains("--network") && inv.args.contains("weft-ghegr-job-1-a1")
+        && inv.args.contains("sh.weft.mill.owner=srv.w") && inv.args.contains(GH_IMAGE)
+        && !inv.args.contains("host") && !inv.args.contains("bridge")
+        && !inv.args.contains("--privileged")
+    let mut_admin: bool = false
+    let mut_listen: bool = false
+    let mut_flag: bool = false
+    let mut_cred: bool = false
+    for e in inv.secrets.clone() {
+        assert !e.key.starts_with("WEFT_SECRET_")
+        if e.key == "WEFT_GITHUB_BROKER_ADMIN_TOKEN" && e.value == GH_ADMIN && e.secret {
+            mut_admin = true
+        }
+        if e.key == "WEFT_GITHUB_BROKER_LISTEN" && e.value == "any" { mut_listen = true }
+        if e.key == "WEFT_DEV_ALLOW_ENV_TOKEN" && e.value == "1" { mut_flag = true }
+        if e.key == "WEFT_DEV_CHECKOUT_TOKEN" && e.value == GH_CRED && e.secret {
+            mut_cred = true
+        }
+    }
+    assert mut_admin && mut_listen && mut_flag && mut_cred
+    for key: str in ["WEFT_GITHUB_BROKER_ADMIN_TOKEN", "WEFT_GITHUB_BROKER_LISTEN",
+        "WEFT_DEV_ALLOW_ENV_TOKEN", "WEFT_DEV_CHECKOUT_TOKEN"] {
+        assert mill.docker_runtime.broker_env_ok(key)
+    }
+    assert !mill.docker_runtime.broker_env_ok("WEFT_GITHUB_BROKER_API_BASE")
+    assert github_broker_name("job-1", 1u64) == Option.Some { value: "weft-ghb-job-1-a1" }
+    assert github_broker_egress_name("job-1", 1u64)
+        == Option.Some { value: "weft-ghegr-job-1-a1" }
+    assert github_broker_name("bad id", 1u64) is Option.None
+    let connect: mill.docker_runtime.Invocation =
+        github_broker_connect_invocation("weft-net-job-1-a1", "weft-ghb-job-1-a1")
+    assert std.text.join(connect.args.clone(), " ")
+        == "network connect --alias weft-github weft-net-job-1-a1 weft-ghb-job-1-a1"
+    let disconnect: mill.docker_runtime.Invocation =
+        github_broker_disconnect_invocation("weft-net-job-1-a1", "weft-ghb-job-1-a1")
+    assert std.text.join(disconnect.args.clone(), " ")
+        == "network disconnect --force weft-net-job-1-a1 weft-ghb-job-1-a1"
+    let admin: mill.docker_runtime.Invocation = github_broker_admin_invocation(
+        "weft-ghb-job-1-a1", "POST", "/admin/grants", "{\"job_id\":\"job_1\"}", GH_ADMIN.clone())
+    for arg in admin.args.clone() {
+        assert !arg.contains(GH_ADMIN.clone()) && !arg.contains("job_1")
+    }
+    assert admin.secrets.len() == 2u64
+    let mut_admin_secret: bool = false
+    let mut_body_secret: bool = false
+    for e in admin.secrets.clone() {
+        if e.key == "WEFT_SECRET_0" && e.value == GH_ADMIN { mut_admin_secret = true }
+        if e.key == "WEFT_SECRET_1" && e.value == "{\"job_id\":\"job_1\"}" {
+            mut_body_secret = true
+        }
+    }
+    assert mut_admin_secret && mut_body_secret
+    assert admin.args[admin.args.len() - 7u64] == "weft-step"
+        && admin.args[admin.args.len() - 6u64] == "2"
+        && admin.args[admin.args.len() - 5u64] == "WEFT_ADMIN"
+        && admin.args[admin.args.len() - 4u64] == "WEFT_BODY"
+        && admin.args[admin.args.len() - 3u64] == "8081"
+        && admin.args[admin.args.len() - 2u64] == "POST"
+        && admin.args[admin.args.len() - 1u64] == "/admin/grants"
+    let health: mill.docker_runtime.Invocation = github_broker_health_invocation("weft-ghb-job-1-a1")
+    assert health.args[0u64] == "exec" && health.args.contains("weft-ghb-job-1-a1")
+}
+
+test "GitHub broker token env reaches only the stage environment and the sweep recognises its objects" {
+    let g: GithubBrokerSettings = GithubBrokerSettings { image: GH_IMAGE }
+    let base: SandboxSettings = settings("true")
+    let with_gh: SandboxSettings = match attach_github_broker(base, g) {
+        Option.Some { value: s } => s,
+        Option.None => { assert false; return },
+    }
+    let token: str = gh_token()
+    match stage_invocation_with_github(with_gh.clone(), "job-1", 1u64, 60u64, 0u64,
+        Option.Some { value: token.clone() }) {
+        Option.Some { value: inv } => {
+            let line: str = std.text.join(inv.args.clone(), " ")
+            assert !line.contains(token)
+            assert line.contains("--env WEFT_GH_BROKER_URL=${mill.opencode_adapter.GH_BROKER_URL}")
+            assert line.contains("--env WEFT_SECRET_0 ")
+            assert line.contains("weft-step 1 WEFT_GH_BROKER_TOKEN ")
+            assert !line.contains("WEFT_DEV_CHECKOUT_TOKEN")
+        }
+        Option.None => assert false,
+    }
+    assert stage_invocation_with_github(with_gh.clone(), "job-1", 1u64, 60u64, 0u64,
+        Option.Some { value: "bad-token" }) is Option.None
+    match stage_invocation(with_gh, "job-1", 1u64, 60u64, 0u64) {
+        Option.Some { value: inv } => {
+            let line: str = std.text.join(inv.args.clone(), " ")
+            assert !line.contains(mill.opencode_adapter.GH_BROKER_URL_ENV)
+            assert !line.contains(mill.opencode_adapter.GH_BROKER_TOKEN_ENV)
+        }
+        Option.None => assert false,
+    }
+    let cfg: mill.docker_runtime.DockerConfig = mill.docker_runtime.default_config(IMAGE)
+    let invs: Vec<mill.docker_runtime.Invocation> = leftover_invocations(cfg,
+        "weft-ghb-job-1-a1\nweft-bkr-job-2-a1\nweft-job-job-3-a1\nweft-fetch-job-4-a1\nweft-push-job-5-a1\nnot-ours\n",
+        "weft-ghegr-job-1-a1\nweft-egr-job-2-a1\nweft-net-job-3-a1\nweft-other\n")
+    assert invs.len() == 8u64
+    let mut_gh_container: bool = false
+    let mut_gh_egress: bool = false
+    let mut_bkr: bool = false
+    let mut_fetch: bool = false
+    let mut_push: bool = false
+    let mut_model_egress: bool = false
+    for inv in invs.clone() {
+        let line: str = std.text.join(inv.args.clone(), " ")
+        if line == "rm --force --volumes weft-ghb-job-1-a1" { mut_gh_container = true }
+        if line == "network rm weft-ghegr-job-1-a1" { mut_gh_egress = true }
+        if line == "rm --force --volumes weft-bkr-job-2-a1" { mut_bkr = true }
+        if line == "rm --force --volumes weft-fetch-job-4-a1" { mut_fetch = true }
+        if line == "rm --force --volumes weft-push-job-5-a1" { mut_push = true }
+        if line == "network rm weft-egr-job-2-a1" { mut_model_egress = true }
+    }
+    assert mut_gh_container && mut_gh_egress && mut_bkr && mut_fetch && mut_push
+        && mut_model_egress
 }

@@ -1146,6 +1146,43 @@ pub fn main() -> u8 needs {
         std.sys.Stdio.eprintln("weft-worker-shim config error: broker_needs_checkout")
         return 1u8
     }
+    let github_broker_cfg: Option<mill.worker_sandbox.GithubBrokerSettings> =
+        match mill.worker_sandbox.parse_github_broker(
+            mill.worker_sandbox.GithubBrokerRawEnv {
+                image: std.sys.Env.var("WEFT_WORKER_GITHUB_BROKER_IMAGE"),
+            }, cfg.dev_local) {
+            Result.Ok { value } => value,
+            Result.Err { error: _ } => {
+                std.sys.Stdio.eprintln(
+                    "weft-worker-shim config error: github_broker_image_invalid")
+                return 1u8
+            },
+        }
+    if github_broker_cfg is .Some(_) {
+        if settings_opt is .None {
+            std.sys.Stdio.eprintln("weft-worker-shim config error: github_broker_requires_docker")
+            return 1u8
+        }
+        let credential_ok: bool = mill.worker_sandbox.github_broker_credential(
+            cfg.dev_local, std.sys.Env.var(mill.checkout_token.DEV_FLAG_VAR),
+            std.sys.Env.var(mill.checkout_token.DEV_TOKEN_VAR)) is .Some { value: _ }
+        if !credential_ok {
+            std.sys.Stdio.eprintln(
+                "weft-worker-shim config error: github_broker_credential_missing")
+            return 1u8
+        }
+        let .Some { value: gh } = github_broker_cfg.clone() else { return 1u8 }
+        let attached: Option<mill.worker_sandbox.SandboxSettings> =
+            mill.worker_sandbox.attach_github_broker(
+                settings_opt.clone() ?? mill.worker_sandbox.empty_sandbox_settings(), gh)
+        match attached {
+            Option.Some { value: ok } => settings_opt = Option.Some { value: ok },
+            Option.None => {
+                std.sys.Stdio.eprintln("weft-worker-shim config error: github_broker_attach_failed")
+                return 1u8
+            },
+        }
+    }
     let publish_net: Option<str> = match mill.publish.parse_network(
         std.sys.Env.var("WEFT_WORKER_PUBLISH_NETWORK")) {
         Result.Ok { value: v } => v,
@@ -1229,6 +1266,11 @@ pub struct DockerHost {
     pub broker_forward: str,
     pub broker_admin_token: str,
     pub route: Option<mill.opencode_adapter.BrokerRoute>,
+    /// Per-attempt GitHub broker name, admin token and per-grant opaque `wgb_` token ("" when
+    /// none is live; tokens are never logged or placed in argv).
+    pub github_broker_name: str,
+    pub github_broker_admin_token: str,
+    pub github_broker_token: str,
     /// Publish network override ("" disables builder publish) and the checked-out base SHA.
     pub publish_network: str,
     pub base_sha: str,
@@ -1246,6 +1288,7 @@ pub fn docker_host_new(settings: mill.worker_sandbox.SandboxSettings) -> DockerH
         settings: settings.clone(), probed: false, dirty: false, sweep_due: false, job_id: "", attempt: 0u64,
         last_sweep_secs: 0u64, started_secs: 0u64,
         broker_name: "", broker_forward: "", broker_admin_token: "", route: Option.None,
+        github_broker_name: "", github_broker_admin_token: "", github_broker_token: "",
         publish_network: "", base_sha: "",
     }
 }
@@ -1806,6 +1849,133 @@ fn docker_broker_start(mut docker: DockerHost, mut conn: http.WsConn, mut state:
     BrokerStart.Started
 }
 
+/// The policy-validated GitHub grant registration for a leased item (ADR-0041). None means the
+/// job gets no GitHub broker and no broker token.
+pub fn github_broker_registration_for_item(item: WorkItem, wall_secs: u64, used_secs: u64)
+    -> Option<mill.github_broker.Registration> {
+    mill.worker_sandbox.github_broker_registration(item.job_id.clone(), item.attempt,
+        item.repo_full_name.clone(), item.stage.clone(), item.kind.clone(),
+        item.head_sha.clone(), item.from_fork, item.max_time_seconds, wall_secs, used_secs)
+}
+
+priv fn github_broker_log(job_id: str, result: str) -> () needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(shim_runtime_log("github_broker", job_id, result))
+}
+
+/// Starts this attempt's GitHub broker container on its own egress bridge and registers the
+/// policy-validated grant. Jobs without a valid role/trust/head are skipped (no broker, no
+/// token). Failed setup leaves the names set so teardown revokes and removes whatever exists.
+fn docker_github_broker_start(mut docker: DockerHost, mut conn: http.WsConn,
+    mut state: ClientState, mut link: Link, item: WorkItem) -> BrokerStart needs {
+    std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, tls.Tls,
+} {
+    let .Some { value: g } = docker.settings.github_broker.clone() else {
+        return BrokerStart.Started
+    }
+    let job: str = item.job_id.clone()
+    let attempt: u64 = item.attempt
+    let used: u64 = if now_secs() > docker.started_secs {
+        now_secs() - docker.started_secs
+    } else {
+        0u64
+    }
+    let .Some { value: reg } = github_broker_registration_for_item(item.clone(),
+        docker.settings.config.wall_secs, used) else {
+        github_broker_log(job, "skipped")
+        return BrokerStart.Started
+    }
+    let .Some { value: name } = mill.worker_sandbox.github_broker_name(job.clone(), attempt) else {
+        return BrokerStart.Failed
+    }
+    let .Some { value: token } = random_admin_token() else { return BrokerStart.Failed }
+    let credential: Option<mill.checkout_token.RepoToken> =
+        mill.worker_sandbox.github_broker_credential(docker.settings.dev_local,
+            std.sys.Env.var(mill.checkout_token.DEV_FLAG_VAR),
+            std.sys.Env.var(mill.checkout_token.DEV_TOKEN_VAR))
+    let .Some { value: repo_token } = credential else {
+        github_broker_log(job, "credential_missing")
+        return BrokerStart.Failed
+    }
+    let secret: str = mill.checkout_token.expose(repo_token)
+    docker.github_broker_name = name.clone()
+    docker.github_broker_admin_token = token.clone()
+    if docker.broker_name.is_empty() {
+        docker.settings.config.network = mill.docker_runtime.Network.GithubBroker {
+            container: name.clone() }
+    }
+    let .Some { value: egress } = mill.worker_sandbox.github_broker_egress_name(job.clone(), attempt) else {
+        return BrokerStart.Failed
+    }
+    let net_inv: mill.docker_runtime.Invocation = mill.worker_sandbox.broker_egress_invocation(
+        egress.clone(), docker.settings.config.owner.clone())
+    match docker_run_leased(net_inv, mut conn, mut state, mut link, job.clone(),
+        attempt, true) {
+        Option.None => return BrokerStart.Lost,
+        Option.Some { value: r } => if r.code != 0u64 || r.timed_out || r.overflow {
+            github_broker_log(job, "network_failed")
+            return BrokerStart.Failed
+        },
+    }
+    let run_inv: mill.docker_runtime.Invocation = mill.worker_sandbox.github_broker_run_invocation(
+        g.clone(), name.clone(), egress.clone(), docker.settings.config.owner.clone(),
+        token.clone(), secret.clone())
+    let launched: bool = true
+    match docker_run_leased(run_inv, mut conn, mut state, mut link, job.clone(),
+        attempt, true) {
+        Option.None => return BrokerStart.Lost,
+        Option.Some { value: r } => if r.code != 0u64 || r.timed_out || r.overflow {
+            launched = false
+        },
+    }
+    let mut_ready: bool = false
+    if launched {
+        for i: u64 in 0u64..50u64 {
+            match docker_run_leased(mill.worker_sandbox.github_broker_health_invocation(name),
+                mut conn, mut state, mut link, job, attempt, true) {
+                Option.None => return BrokerStart.Lost,
+                Option.Some { value: r } => if r.code == 0u64 && !r.timed_out && !r.overflow {
+                    mut_ready = true
+                    break
+                },
+            }
+            if !sleep_leased(200u64, mut conn, mut state, mut link, job, attempt) {
+                return BrokerStart.Lost
+            }
+        }
+    }
+    if !launched || !mut_ready {
+        github_broker_log(job, "start_failed")
+        return BrokerStart.Failed
+    }
+    let body: str = mill.worker_sandbox.github_broker_registration_body(reg)
+    let inv: mill.docker_runtime.Invocation = mill.worker_sandbox.github_broker_admin_invocation(
+        name.clone(), "POST", "/admin/grants", body, token.clone())
+    let result: mill.docker_runtime.CliResult = match docker_run_leased(inv, mut conn, mut state,
+        mut link, job.clone(), attempt, true) {
+        Option.Some { value: r } => r,
+        Option.None => return BrokerStart.Lost,
+    }
+    let reply: str = match mill.model_broker_service.admin_body(result) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => {
+            github_broker_log(job, "register_failed")
+            return BrokerStart.Failed
+        }
+    }
+    let .Some { value: issued } = decode_typed<mill.github_broker_service.IssuedGrant>(reply) else {
+        github_broker_log(job, "register_protocol")
+        return BrokerStart.Failed
+    }
+    if !mill.github_broker.opaque_token_ok(issued.token.clone()) {
+        github_broker_log(job, "register_protocol")
+        return BrokerStart.Failed
+    }
+    docker.github_broker_token = issued.token.clone()
+    github_broker_log(job, "started")
+    BrokerStart.Started
+}
+
 /// Removes every object this worker created. Only called when it holds no sandbox of its own
 /// that should survive. Returns false if anything may remain.
 fn docker_sweep(docker: DockerHost) -> bool needs {
@@ -1855,14 +2025,21 @@ fn docker_boot(mut docker: DockerHost, enabled: bool) -> () needs {
         }
         Option.None => true,
     }
+    let github_broker_image_ok: bool = match docker.settings.github_broker.clone() {
+        Option.Some { value: g } => docker_run(mill.worker_sandbox.image_invocation(
+            g.image.clone())).code == 0u64,
+        Option.None => true,
+    }
     let stage_ok: bool = docker.settings.stage_command is .Some(_)
         || docker.settings.broker is .Some(_)
-    docker.probed = enabled && host_ok && image_ok && broker_image_ok && stage_ok
+    docker.probed = enabled && host_ok && image_ok && broker_image_ok
+        && github_broker_image_ok && stage_ok
     std.sys.Stdio.eprintln(shim_log("sandbox_probe",
         if !enabled { "disabled" }
         else if !host_ok { "unsupported_host" }
         else if !image_ok { "image_missing" }
         else if !broker_image_ok { "broker_image_missing" }
+        else if !github_broker_image_ok { "github_broker_image_missing" }
         else if !stage_ok { "no_stage" }
         else if docker.dirty { "leftovers" }
         else { "ok" }))
@@ -1881,9 +2058,14 @@ fn docker_teardown(mut docker: DockerHost, mut conn: http.WsConn, mut state: Cli
     let broker: str = docker.broker_name.clone()
     let forward: str = docker.broker_forward.clone()
     let admin_token: str = docker.broker_admin_token.clone()
+    let gh_broker: str = docker.github_broker_name.clone()
+    let gh_admin_token: str = docker.github_broker_admin_token.clone()
     docker.broker_name = ""
     docker.broker_forward = ""
     docker.broker_admin_token = ""
+    docker.github_broker_name = ""
+    docker.github_broker_admin_token = ""
+    docker.github_broker_token = ""
     docker.route = Option.None
     let ok: bool = true
     let .Some { value: name } = mill.docker_runtime.sandbox_name(job_id.clone(), attempt) else {
@@ -1891,6 +2073,27 @@ fn docker_teardown(mut docker: DockerHost, mut conn: http.WsConn, mut state: Cli
     }
     let .Some { value: network } = mill.docker_runtime.network_name(job_id.clone(), attempt) else {
         return
+    }
+    if !gh_broker.is_empty() {
+        let mut_needs_disconnect: bool = true
+        match docker.settings.config.network.clone() {
+            mill.docker_runtime.Network.Broker { container } => {
+                if container == gh_broker { mut_needs_disconnect = false }
+            }
+            mill.docker_runtime.Network.GithubBroker { container } => {
+                if container == gh_broker { mut_needs_disconnect = false }
+            }
+            mill.docker_runtime.Network.Offline => (),
+        }
+        if mut_needs_disconnect {
+            let inv: mill.docker_runtime.Invocation =
+                mill.worker_sandbox.github_broker_disconnect_invocation(network.clone(), gh_broker.clone())
+            match docker_run_leased(inv.clone(), mut conn, mut state, mut link, job_id.clone(),
+                attempt, false) {
+                Option.Some { value } => if !mill.docker_runtime.removed(inv, value) { ok = false },
+                Option.None => ok = false,
+            }
+        }
     }
     for inv in mill.docker_runtime.cleanup_invocations(docker.settings.config.clone(), name, network) {
         match docker_run_leased(inv.clone(), mut conn, mut state, mut link, job_id, attempt,
@@ -1954,6 +2157,35 @@ fn docker_teardown(mut docker: DockerHost, mut conn: http.WsConn, mut state: Cli
             Option.None => (),
         }
     }
+    if !gh_broker.is_empty() {
+        // Revoke the grant on the still-live broker, then remove only this attempt's GitHub
+        // broker container and its own egress bridge; model broker/fetch/push objects are
+        // untouched by this block.
+        let revoke: mill.docker_runtime.Invocation =
+            mill.worker_sandbox.github_broker_admin_invocation(gh_broker.clone(), "DELETE",
+                "/admin/grants/${job_id}/${attempt}", "", gh_admin_token)
+        let _ = docker_run_leased(revoke, mut conn, mut state, mut link, job_id.clone(), attempt,
+            false)
+        let inv: mill.docker_runtime.Invocation =
+            mill.docker_runtime.remove_container_invocation(gh_broker.clone())
+        match docker_run_leased(inv.clone(), mut conn, mut state, mut link, job_id.clone(),
+            attempt, false) {
+            Option.Some { value } => if !mill.docker_runtime.removed(inv, value) { ok = false },
+            Option.None => ok = false,
+        }
+        match mill.worker_sandbox.github_broker_egress_name(job_id.clone(), attempt) {
+            Option.Some { value: egress } => {
+                let rm_inv: mill.docker_runtime.Invocation =
+                    mill.worker_sandbox.broker_egress_remove_invocation(egress)
+                match docker_run_leased(rm_inv.clone(), mut conn, mut state, mut link,
+                    job_id.clone(), attempt, false) {
+                    Option.Some { value } => if !mill.docker_runtime.removed(rm_inv, value) { ok = false },
+                    Option.None => ok = false,
+                }
+            }
+            Option.None => (),
+        }
+    }
     docker.settings.config.network = mill.docker_runtime.Network.Offline
     docker.sweep_due = true
     if !ok { docker.dirty = true }
@@ -1995,6 +2227,39 @@ fn docker_prepare_env(mut docker: DockerHost, mut conn: http.WsConn, mut state: 
             },
         }
     }
+    match docker_github_broker_start(mut docker, mut conn, mut state, mut link, item.clone()) {
+        BrokerStart.Started => (),
+        BrokerStart.Lost => {
+            std.sys.Stdio.eprintln(shim_runtime_log(
+                "sandbox_abort", item.job_id.clone(), "lease_not_held"))
+            docker_teardown(mut docker, mut conn, mut state, mut link, item.job_id.clone(), item.attempt)
+            return Option.None
+        }
+        BrokerStart.Failed => {
+            docker_teardown(mut docker, mut conn, mut state, mut link, item.job_id.clone(), item.attempt)
+            return Option.Some { value: EnvPrepareOutcome.Failed { completion: Completion {
+                outcome: "failed", error_class: "sandbox_failed" } } }
+        },
+    }
+    let seed: Vec<mill.docker_runtime.Invocation> = Vec.new<mill.docker_runtime.Invocation>()
+    if !docker.github_broker_name.is_empty() {
+        let attached_by_workspace: bool = match docker.settings.config.network.clone() {
+            mill.docker_runtime.Network.GithubBroker { container } =>
+                container == docker.github_broker_name,
+            _ => false,
+        }
+        if !attached_by_workspace {
+            let .Some { value: job_net } = mill.docker_runtime.network_name(
+                item.job_id.clone(), item.attempt) else {
+                docker_teardown(mut docker, mut conn, mut state, mut link,
+                    item.job_id.clone(), item.attempt)
+                return Option.Some { value: EnvPrepareOutcome.Failed { completion: Completion {
+                    outcome: "failed", error_class: "sandbox_failed" } } }
+            }
+            seed.push(mill.worker_sandbox.github_broker_connect_invocation(
+                job_net, docker.github_broker_name.clone()))
+        }
+    }
     let c_job: str = item.job_id.clone()
     let c_attempt: u64 = item.attempt
     let c_repo: str = item.repo_full_name.clone()
@@ -2004,10 +2269,10 @@ fn docker_prepare_env(mut docker: DockerHost, mut conn: http.WsConn, mut state: 
     let c_fork: Option<bool> = item.from_fork
     let drive: mill.docker_runtime.EnvDrive = if docker.settings.checkout is .Some(_) {
         mill.docker_runtime.env_drive_checkout(docker.settings.config.clone(), plan,
-            Vec.new<mill.env.SecretValue>(), Vec.new<mill.docker_runtime.Invocation>())
+            Vec.new<mill.env.SecretValue>(), seed.clone())
     } else {
         mill.docker_runtime.env_drive(docker.settings.config.clone(), plan,
-            Vec.new<mill.env.SecretValue>(), Vec.new<mill.docker_runtime.Invocation>())
+            Vec.new<mill.env.SecretValue>(), seed.clone())
     }
     loop {
         match mill.docker_runtime.env_next(drive) {
@@ -2083,9 +2348,16 @@ fn docker_stage(mut docker: DockerHost, mut conn: http.WsConn, mut state: Client
     if docker.settings.broker is .Some(_) {
         return docker_stage_opencode(mut docker, mut conn, mut state, mut link, item)
     }
-    let .Some { value: inv } = mill.worker_sandbox.stage_invocation(docker.settings,
-        item.job_id.clone(), item.attempt, item.max_time_seconds,
-        now_secs() - docker.started_secs) else {
+    let inv_opt: Option<mill.docker_runtime.Invocation> = if docker.github_broker_token.is_empty() {
+        mill.worker_sandbox.stage_invocation(docker.settings, item.job_id.clone(), item.attempt,
+            item.max_time_seconds, now_secs() - docker.started_secs)
+    } else {
+        mill.worker_sandbox.stage_invocation_with_github(docker.settings,
+            item.job_id.clone(), item.attempt, item.max_time_seconds,
+            now_secs() - docker.started_secs,
+            Option.Some { value: docker.github_broker_token.clone() })
+    }
+    let .Some { value: inv } = inv_opt else {
         return Option.Some { value: Completion { outcome: "failed", error_class: "sandbox_failed" } }
     }
     std.sys.Stdio.eprintln(shim_runtime_log("stage", item.job_id.clone(), "running"))
@@ -2443,8 +2715,13 @@ fn docker_stage_opencode(mut docker: DockerHost, mut conn: http.WsConn, mut stat
         now_secs() - docker.started_secs);
     let end_secs: u64 = now_secs() + budget_secs;
     std.sys.Stdio.eprintln(shim_runtime_log("stage", job.clone(), "running"))
-    let .Some { value: serve } = mill.opencode_adapter.serve_invocation(
-        name.clone(), Vec.new<mill.env.ResolvedEntry>(), route.clone()) else {
+    let gh_token: Option<str> = if docker.github_broker_token.is_empty() {
+        Option.None
+    } else {
+        Option.Some { value: docker.github_broker_token.clone() }
+    }
+    let .Some { value: serve } = mill.opencode_adapter.serve_invocation_with_github(
+        name.clone(), Vec.new<mill.env.ResolvedEntry>(), route.clone(), gh_token) else {
         return Option.Some { value: Completion { outcome: "failed", error_class: "sandbox_failed" } }
     };
     match docker_run_leased(serve, mut conn, mut state, mut link, job.clone(), attempt, true) {

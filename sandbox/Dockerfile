@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
 # Per-job sandbox image (ADR-0030). Holds no secrets. OpenCode is MIT (anomalyco/opencode); the
 # release archive is verified against the checksum pinned in src/opencode_adapter.blood.
+# `gh` is a thin fail-closed Python wrapper over the per-attempt GitHub broker (ADR-0041): it
+# carries no credential and needs only the injected broker URL/opaque token at runtime.
 # The Debian packages (including python3 for running repository tests) come from the live
 # trixie archive and are not version pinned.
 FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS base
@@ -25,7 +27,10 @@ RUN set -eu; \
 
 FROM base
 COPY --from=opencode /usr/local/bin/opencode /usr/local/bin/opencode
-RUN useradd --uid 10001 --user-group --create-home --home-dir /home/weft weft \
+COPY sandbox/gh_wrapper.py /usr/local/bin/gh
+RUN chmod 0755 /usr/local/bin/gh \
+    && ln -s /usr/local/bin/gh /usr/local/bin/weft-gh \
+    && useradd --uid 10001 --user-group --create-home --home-dir /home/weft weft \
     && install -d -o weft -g weft /workspace
 USER 10001:10001
 WORKDIR /workspace

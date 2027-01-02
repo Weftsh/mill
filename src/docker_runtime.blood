@@ -21,6 +21,7 @@ pub const SANDBOX_USER: str = "10001:10001"
 pub const WORKSPACE_DIR: str = "/workspace"
 pub const HOME_DIR: str = "/home/weft"
 pub const BROKER_ALIAS: str = "weft-broker"
+pub const GITHUB_BROKER_ALIAS: str = "weft-github"
 pub const SANDBOX_LABEL: str = "sh.weft.mill.sandbox=1"
 /// Label naming the worker that created an object, so it can remove its own leftovers.
 pub const OWNER_LABEL: str = "sh.weft.mill.owner"
@@ -47,12 +48,14 @@ pub const START_SCRIPT: str = "f=$$(mktemp) || exit 125; sh -c \"$$1\" >\"$$f\" 
 // $1 is an http(s) URL or a command, $2 the number of one-second attempts.
 pub const HEALTH_SCRIPT: str = "i=0; while [ \"$$i\" -lt \"$$2\" ]; do case \"$$1\" in http://*|https://*) curl -fsS -o /dev/null --max-time 5 \"$$1\" && exit 0;; *) timeout -s KILL 30 sh -c \"$$1\" </dev/null >/dev/null 2>&1 && exit 0;; esac; i=$$((i+1)); sleep 1; done; exit 1"
 
-/// `Offline` gives the sandbox no network at all. `Broker` creates one internal, host-isolated
-/// network per job and attaches only the named broker container to it.
+/// `Offline` gives the sandbox no network at all. `Broker` or `GithubBroker` creates one
+/// internal, host-isolated network per job and attaches only the named broker container to it
+/// under its fixed alias (`weft-broker` or `weft-github`).
 @derive(Eq, Show)
 pub enum Network {
     Offline,
     Broker { container: str },
+    GithubBroker { container: str },
 }
 
 @derive(Eq, Show)
@@ -149,6 +152,11 @@ pub fn config_check(cfg: DockerConfig) -> Option<ConfigError> {
     match cfg.network.clone() {
         Network.Offline => Option.None,
         Network.Broker { container } => if container_ref_ok(container) {
+            Option.None
+        } else {
+            Option.Some { value: ConfigError.InvalidBroker }
+        },
+        Network.GithubBroker { container } => if container_ref_ok(container) {
             Option.None
         } else {
             Option.Some { value: ConfigError.InvalidBroker }
@@ -278,6 +286,10 @@ pub fn network_connect_invocation(network: str, broker: str) -> Invocation {
     plain(["network", "connect", "--alias", BROKER_ALIAS, network.clone(), broker.clone()].to_vec(), 60u64)
 }
 
+pub fn github_network_connect_invocation(network: str, broker: str) -> Invocation {
+    plain(["network", "connect", "--alias", GITHUB_BROKER_ALIAS, network.clone(), broker.clone()].to_vec(), 60u64)
+}
+
 pub fn cpus_text(milli: u64) -> str {
     let whole: u64 = milli / 1000u64
     let frac: u64 = milli % 1000u64
@@ -378,6 +390,10 @@ pub fn cleanup_invocations(cfg: DockerConfig, name: str, network: str) -> Vec<In
     match cfg.network.clone() {
         Network.Offline => (),
         Network.Broker { container } => {
+            out.push(plain(["network", "disconnect", "--force", network.clone(), container].to_vec(), 60u64))
+            out.push(plain(["network", "rm", network.clone()].to_vec(), 60u64))
+        }
+        Network.GithubBroker { container } => {
             out.push(plain(["network", "disconnect", "--force", network.clone(), container].to_vec(), 60u64))
             out.push(plain(["network", "rm", network.clone()].to_vec(), 60u64))
         }
@@ -549,6 +565,21 @@ priv fn workspace_step(mut r: DockerRuntime, job_id: str, attempt: u64,
             }
             r.owns_network = true
             let .Some { value: joined } = call(mut r, network_connect_invocation(network.clone(), container)) else {
+                return suspended()
+            }
+            if joined.code != 0u64 { return step_result(joined, "workspace") }
+            network
+        }
+        Network.GithubBroker { container } => {
+            let .Some { value: made } = call(mut r, network_create_invocation(network.clone(), r.config.owner.clone())) else {
+                return suspended()
+            }
+            if made.code != 0u64 || made.timed_out {
+                if unsettled(made.clone()) { r.cleanup_failed = true }
+                return step_result(made, "workspace")
+            }
+            r.owns_network = true
+            let .Some { value: joined } = call(mut r, github_network_connect_invocation(network.clone(), container)) else {
                 return suspended()
             }
             if joined.code != 0u64 { return step_result(joined, "workspace") }
@@ -804,6 +835,10 @@ pub fn secret_alias_ok(key: str) -> bool {
 pub fn broker_env_ok(key: str) -> bool {
     if key == "WEFT_BROKER_MODELS" || key == "WEFT_BROKER_ADMIN_TOKEN"
         || key == "WEFT_BROKER_LISTEN" || key == "WEFT_BROKER_DEV_LOOPBACK" {
+        return true
+    }
+    if key == "WEFT_GITHUB_BROKER_ADMIN_TOKEN" || key == "WEFT_GITHUB_BROKER_LISTEN"
+        || key == mill.checkout_token.DEV_FLAG_VAR || key == mill.checkout_token.DEV_TOKEN_VAR {
         return true
     }
     key.starts_with(mill.model_broker.KEY_ENV_PREFIX) && mill.model_broker.key_env_ok(key.clone())

@@ -16,6 +16,9 @@ pub const MAX_PROMPT_BYTES: u64 = 65536u64
 pub const MAX_RESPONSE_BYTES: u64 = 1048576u64
 pub const BROKER_TOKEN_ENV: str = "WEFT_BROKER_TOKEN"
 pub const BODY_ENV: str = "WEFT_BODY"
+pub const GH_BROKER_URL_ENV: str = "WEFT_GH_BROKER_URL"
+pub const GH_BROKER_TOKEN_ENV: str = "WEFT_GH_BROKER_TOKEN"
+pub const GH_BROKER_URL: str = "http://weft-github:8080"
 
 pub const SERVE_SCRIPT: str = "set -eu; d=\"$$HOME/.weft\"; mkdir -p -m 700 \"$$d\"; pw=$$(od -An -N32 -tx1 /dev/urandom | tr -d ' \\n'); [ $${#pw} -eq 64 ]; (umask 077; printf 'user = \"opencode:%s\"\\n' \"$$pw\" >\"$$d/curlrc\"); OPENCODE_SERVER_PASSWORD=\"$$pw\" opencode serve --hostname 127.0.0.1 --port 4096 >\"$$d/serve.log\" 2>&1 </dev/null & p=$$!; i=0; while [ $$i -lt 150 ]; do kill -0 $$p 2>/dev/null || exit 1; curl -fsS -K \"$$d/curlrc\" -o /dev/null --max-time 2 http://127.0.0.1:4096/api/info 2>/dev/null && exit 0; i=$$((i+1)); sleep 0.2; done; exit 1"
 // $1 max seconds, $2 method, $3 path. The body comes from the environment, never argv.
@@ -149,10 +152,27 @@ priv fn by_name(key: str, value: str) -> mill.env.ResolvedEntry {
     mill.env.ResolvedEntry { key: key.clone(), value: value.clone(), secret: true }
 }
 
+/// Per-job GitHub broker client environment: the fixed broker URL and the per-grant opaque
+/// `wgb_` token, added only to the exec environment (never argv, config or job payload).
+pub fn github_broker_env(token: str) -> Option<Vec<mill.env.ResolvedEntry>> {
+    if !mill.github_broker.opaque_token_ok(token.clone()) { return Option.None }
+    Option.Some { value: [
+        literal(GH_BROKER_URL_ENV.clone(), GH_BROKER_URL.clone()),
+        by_name(GH_BROKER_TOKEN_ENV.clone(), token.clone()),
+    ].to_vec() }
+}
+
 /// Starts the server with the job's resolved environment plus the pinned OpenCode settings.
 /// Repository OpenCode config is ignored: it is untrusted and could add providers or plugins.
 pub fn serve_invocation(name: str, job_env: Vec<mill.env.ResolvedEntry>,
     route: BrokerRoute) -> Option<mill.docker_runtime.Invocation> {
+    serve_invocation_with_github(name, job_env, route, Option.None)
+}
+
+/// Same as `serve_invocation`, plus the per-grant GitHub broker URL and token when a grant was
+/// registered for this attempt. The raw GitHub credential never enters the sandbox.
+pub fn serve_invocation_with_github(name: str, job_env: Vec<mill.env.ResolvedEntry>,
+    route: BrokerRoute, github_token: Option<str>) -> Option<mill.docker_runtime.Invocation> {
     if !route_ok(route.clone()) || !mill.docker_runtime.job_env_ok(job_env.clone()) {
         return Option.None
     }
@@ -162,6 +182,13 @@ pub fn serve_invocation(name: str, job_env: Vec<mill.env.ResolvedEntry>,
     env.push(literal("OPENCODE_DISABLE_MODELS_FETCH", "1"))
     env.push(literal("OPENCODE_DISABLE_PROJECT_CONFIG", "1"))
     env.push(by_name(BROKER_TOKEN_ENV.clone(), route.token.clone()))
+    match github_token {
+        Option.Some { value: token } => {
+            let .Some { value: extra } = github_broker_env(token) else { return Option.None }
+            for entry in extra { env.push(entry.clone()) }
+        }
+        Option.None => (),
+    }
     Option.Some { value: mill.docker_runtime.exec_invocation(name, env, SERVE_SCRIPT,
         Vec.new<str>(), 60u64) }
 }

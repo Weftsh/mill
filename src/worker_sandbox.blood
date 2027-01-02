@@ -16,6 +16,8 @@ pub const CLAIM_TIMEOUT_SECS: u64 = 30u64
 priv const CONTAINER_PREFIX: str = "weft-job-"
 priv const FETCH_CONTAINER_PREFIX: str = "weft-fetch-"
 pub const PUBLISH_CONTAINER_PREFIX: str = "weft-push-"
+pub const GITHUB_BROKER_CONTAINER_PREFIX: str = "weft-ghb-"
+pub const GITHUB_BROKER_EGRESS_PREFIX: str = "weft-ghegr-"
 priv const NETWORK_PREFIX: str = "weft-net-"
 
 @derive(Eq)
@@ -44,6 +46,7 @@ pub enum SettingsError {
     InvalidBrokerModels,
     BrokerNeedsDevLocal,
     InvalidBrokerForward,
+    InvalidGithubBrokerImage,
     InvalidCheckoutImage,
     InvalidCheckoutNetwork,
     InvalidCheckoutRemote,
@@ -68,6 +71,18 @@ pub struct BrokerRawEnv {
     pub dev_loopback: Option<str>,
     pub forward_script: Option<str>,
     pub forward_image: Option<str>,
+}
+
+/// Per-attempt GitHub broker settings (ADR-0041). The raw GitHub credential stays in the worker
+/// host environment / broker CLI environment and is never stored here.
+@derive(Eq)
+pub struct GithubBrokerSettings {
+    pub image: str,
+}
+
+@derive(Eq)
+pub struct GithubBrokerRawEnv {
+    pub image: Option<str>,
 }
 
 /// Checkout settings: pinned fetch image, its egress network and the remote base. The remote
@@ -100,6 +115,8 @@ pub struct SandboxSettings {
     pub broker: Option<BrokerSettings>,
     /// Upstream key values for the broker container, read from the worker host environment.
     pub broker_keys: Vec<mill.model_broker_service.KeyEntry>,
+    /// Per-attempt GitHub broker container settings; None disables GitHub API access.
+    pub github_broker: Option<GithubBrokerSettings>,
     /// Repository checkout before prepare; None keeps the empty workspace.
     pub checkout: Option<CheckoutSettings>,
 }
@@ -108,7 +125,8 @@ pub fn empty_sandbox_settings() -> SandboxSettings {
     SandboxSettings {
         config: mill.docker_runtime.default_config(""), dev_local: false,
         stage_command: Option.None, stage_prompt: Option.None, broker: Option.None,
-        broker_keys: Vec.new<mill.model_broker_service.KeyEntry>(), checkout: Option.None,
+        broker_keys: Vec.new<mill.model_broker_service.KeyEntry>(),
+        github_broker: Option.None, checkout: Option.None,
     }
 }
 
@@ -120,7 +138,22 @@ pub fn attach_broker(settings: SandboxSettings, broker: BrokerSettings,
         config: settings.config.clone(), dev_local: settings.dev_local,
         stage_command: settings.stage_command.clone(),
         stage_prompt: settings.stage_prompt.clone(), broker: Option.Some { value: broker.clone() },
-        broker_keys: keys.clone(), checkout: settings.checkout.clone(),
+        broker_keys: keys.clone(), github_broker: settings.github_broker.clone(),
+        checkout: settings.checkout.clone(),
+    } }
+}
+
+/// Attaches validated GitHub broker settings to parsed sandbox settings.
+pub fn attach_github_broker(settings: SandboxSettings,
+    github_broker: GithubBrokerSettings) -> Option<SandboxSettings> {
+    if settings.github_broker is .Some(_) { return Option.None }
+    Option.Some { value: SandboxSettings {
+        config: settings.config.clone(), dev_local: settings.dev_local,
+        stage_command: settings.stage_command.clone(),
+        stage_prompt: settings.stage_prompt.clone(), broker: settings.broker.clone(),
+        broker_keys: settings.broker_keys.clone(),
+        github_broker: Option.Some { value: github_broker.clone() },
+        checkout: settings.checkout.clone(),
     } }
 }
 
@@ -132,6 +165,12 @@ pub const BROKER_HEALTH_SCRIPT: str = "curl -fsS --max-time 2 -o /dev/null http:
 pub const BROKER_STATE_DIR: str = "/var/lib/weft-broker"
 pub const BROKER_CONTAINER_PREFIX: str = "weft-bkr-"
 pub const BROKER_EGRESS_PREFIX: str = "weft-egr-"
+pub const GITHUB_BROKER_ALIAS: str = "weft-github"
+pub const GITHUB_BROKER_MEMORY_MB: u64 = 256u64
+pub const GITHUB_BROKER_ADMIN_PORT: u16 = 8081u16
+pub const GITHUB_BROKER_HEALTH_SCRIPT: str = "curl -fsS --max-time 2 -o /dev/null http://127.0.0.1:8080/healthz"
+// $1 port, $2 method, $3 path. The admin token and body reach curl on stdin, never argv.
+pub const GITHUB_BROKER_ADMIN_SCRIPT: str = "printf 'header = \"Authorization: Bearer %s\"\\n' \"$$WEFT_ADMIN\" | curl -sS -K - --max-time 20 -X \"$$2\" -H 'content-type: application/json' --data-raw \"$${WEFT_BODY:-}\" -w '\\n%{http_code}' \"http://127.0.0.1:$$1$$3\" 2>/dev/null"
 
 priv fn text(value: Option<str>) -> str {
     match value {
@@ -220,7 +259,7 @@ pub fn parse_settings(raw: SandboxRawEnv, image: str, owner: str,
         stage_command: if command.is_empty() { Option.None } else { Option.Some { value: command } },
         stage_prompt: if prompt.is_empty() { Option.None } else { Option.Some { value: prompt } },
         broker: Option.None, broker_keys: Vec.new<mill.model_broker_service.KeyEntry>(),
-        checkout: Option.None,
+        github_broker: Option.None, checkout: Option.None,
     } } }
 }
 
@@ -270,8 +309,34 @@ pub fn attach_checkout(settings: SandboxSettings, checkout: CheckoutSettings) ->
         config: settings.config.clone(), dev_local: settings.dev_local,
         stage_command: settings.stage_command.clone(), stage_prompt: settings.stage_prompt.clone(),
         broker: settings.broker.clone(), broker_keys: settings.broker_keys.clone(),
+        github_broker: settings.github_broker.clone(),
         checkout: Option.Some { value: checkout.clone() },
     } }
+}
+
+/// Parses the GitHub broker image setting. Absent keeps GitHub API access disabled; a configured
+/// image must be immutable (`@sha256:` or `sha256:`).
+pub fn parse_github_broker(raw: GithubBrokerRawEnv, dev_local: bool)
+    -> Result<Option<GithubBrokerSettings>, SettingsError> {
+    let _ = dev_local
+    let image: str = text(raw.image.clone())
+    if image.is_empty() { return Result.Ok { value: Option.None } }
+    if !mill.docker_runtime.image_ok(image.clone()) {
+        return Result.Err { error: SettingsError.InvalidGithubBrokerImage }
+    }
+    Result.Ok { value: Option.Some { value: GithubBrokerSettings { image: image } } }
+}
+
+/// The dev-only GitHub credential source shared with checkout/publish (ADR-0041): explicit local
+/// development mode, `WEFT_DEV_ALLOW_ENV_TOKEN=1` and a valid `WEFT_DEV_CHECKOUT_TOKEN`. Absent
+/// or malformed credentials fail closed; production minting is pending.
+pub fn github_broker_credential(dev_local: bool, flag: Option<str>, token: Option<str>)
+    -> Option<mill.checkout_token.RepoToken> {
+    if !dev_local { return Option.None }
+    match mill.checkout_token.dev_token(flag, token) {
+        Result.Ok { value: repo_token } => Option.Some { value: repo_token },
+        Result.Err { error: _ } => Option.None,
+    }
 }
 
 /// Parses the worker's broker settings. Both `image` and `models` absent keeps the legacy
@@ -376,6 +441,159 @@ pub fn broker_egress_invocation(network: str, owner: str) -> mill.docker_runtime
 
 pub fn broker_egress_remove_invocation(network: str) -> mill.docker_runtime.Invocation {
     invocation(["network", "rm", network.clone()].to_vec(), 60u64)
+}
+
+/// Names of the per-attempt GitHub broker container and its own egress bridge. Both keep the
+/// `weft-ghb-`/`weft-ghegr-` prefixes so the leftover sweep recognises them without touching the
+/// model broker, fetch or push containers.
+pub fn github_broker_name(job_id: str, attempt: u64) -> Option<str> {
+    let .Some { value: sandbox } = mill.docker_runtime.sandbox_name(job_id, attempt) else {
+        return Option.None
+    }
+    Option.Some { value: "${GITHUB_BROKER_CONTAINER_PREFIX}${sandbox[9u64..sandbox.len()]}" }
+}
+
+pub fn github_broker_egress_name(job_id: str, attempt: u64) -> Option<str> {
+    let .Some { value: broker } = github_broker_name(job_id, attempt) else { return Option.None }
+    Option.Some { value: "${GITHUB_BROKER_EGRESS_PREFIX}${broker[GITHUB_BROKER_CONTAINER_PREFIX.len()..broker.len()]}" }
+}
+
+/// Joins the existing internal job network under alias `weft-github`.
+pub fn github_broker_connect_invocation(network: str, broker: str) -> mill.docker_runtime.Invocation {
+    invocation(["network", "connect", "--alias", GITHUB_BROKER_ALIAS.clone(), network.clone(),
+        broker.clone()].to_vec(), 60u64)
+}
+
+pub fn github_broker_disconnect_invocation(network: str,
+    broker: str) -> mill.docker_runtime.Invocation {
+    invocation(["network", "disconnect", "--force", network.clone(), broker.clone()].to_vec(), 60u64)
+}
+
+/// The GitHub broker container: hardened like the model broker, on its own egress bridge for
+/// fixed HTTPS `api.github.com`, with no state volume. The admin token, fixed listen mode and
+/// dev-only credential are passed as `docker run --env NAME` read from the CLI environment; no
+/// secret is ever in argv.
+pub fn github_broker_run_invocation(settings: GithubBrokerSettings, name: str, network: str,
+    owner: str, admin_token: str, credential: str) -> mill.docker_runtime.Invocation {
+    let memory: str = "${GITHUB_BROKER_MEMORY_MB}m"
+    let args: Vec<str> = [
+        "run", "--detach", "--pull", "never", "--name", name.clone(),
+        "--restart", "no", "--read-only", "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges", "--memory", memory.clone(),
+        "--memory-swap", memory, "--network", network.clone(),
+    ].to_vec()
+    let args: Vec<str> = broker_label(args, owner)
+    args.push("--env")
+    args.push("WEFT_GITHUB_BROKER_ADMIN_TOKEN")
+    args.push("--env")
+    args.push("WEFT_GITHUB_BROKER_LISTEN")
+    args.push("--env")
+    args.push(mill.checkout_token.DEV_FLAG_VAR.clone())
+    args.push("--env")
+    args.push(mill.checkout_token.DEV_TOKEN_VAR.clone())
+    args.push(settings.image.clone())
+    let env: Vec<mill.env.ResolvedEntry> = [
+        mill.env.ResolvedEntry { key: "WEFT_GITHUB_BROKER_ADMIN_TOKEN",
+            value: admin_token.clone(), secret: true },
+        mill.env.ResolvedEntry { key: "WEFT_GITHUB_BROKER_LISTEN", value: "any", secret: false },
+        mill.env.ResolvedEntry { key: mill.checkout_token.DEV_FLAG_VAR.clone(), value: "1",
+            secret: false },
+        mill.env.ResolvedEntry { key: mill.checkout_token.DEV_TOKEN_VAR.clone(),
+            value: credential.clone(), secret: true },
+    ].to_vec()
+    mill.docker_runtime.Invocation {
+        args: args, secrets: env, limit_secs: 60u64,
+        max_bytes: mill.docker_runtime.MAX_OUTPUT_BYTES,
+    }
+}
+
+/// Whether the GitHub broker answers its sandbox listener inside the container.
+pub fn github_broker_health_invocation(name: str) -> mill.docker_runtime.Invocation {
+    mill.docker_runtime.exec_invocation(name.clone(), Vec.new<mill.env.ResolvedEntry>(),
+        GITHUB_BROKER_HEALTH_SCRIPT.clone(), Vec.new<str>(), 8u64)
+}
+
+/// The worker's admin call into the loopback admin listener through `docker exec`: the admin
+/// token and body travel as secret environment entries, never argv.
+pub fn github_broker_admin_invocation(name: str, method: str, path: str, body: str,
+    admin_token: str) -> mill.docker_runtime.Invocation {
+    let env: Vec<mill.env.ResolvedEntry> = Vec.new<mill.env.ResolvedEntry>()
+    env.push(mill.env.ResolvedEntry { key: "WEFT_ADMIN", value: admin_token.clone(), secret: true })
+    if !body.is_empty() {
+        env.push(mill.env.ResolvedEntry { key: "WEFT_BODY", value: body.clone(), secret: true })
+    }
+    mill.docker_runtime.exec_invocation(name.clone(), env, GITHUB_BROKER_ADMIN_SCRIPT.clone(),
+        ["${GITHUB_BROKER_ADMIN_PORT.to_u64()}", method.clone(), path.clone()].to_vec(), 40u64)
+}
+
+/// Least-privilege GitHub broker action set for a stage, derived from the policy module's own
+/// role matrix: reads for every role plus that role's writes (no merge action exists).
+pub fn github_broker_actions(stage: str) -> Option<Vec<mill.github_broker.Action>> {
+    let .Some { value: role } = mill.github_broker.role_for_stage_name(stage) else {
+        return Option.None
+    }
+    let out: Vec<mill.github_broker.Action> = Vec.new<mill.github_broker.Action>()
+    for action in mill.github_broker.all_actions() {
+        if mill.github_broker.action_allowed_for_role(role, action) {
+            out.push(action)
+        }
+    }
+    if out.len() == 0u64 { Option.None } else { Option.Some { value: out } }
+}
+
+/// Grant TTL bounded by the job's time cap and the sandbox wall clock remaining, and never above
+/// the policy maximum.
+pub fn github_broker_ttl(max_time_seconds: u64, wall_secs: u64, used_secs: u64) -> u64 {
+    let left: u64 = stage_deadline_secs(max_time_seconds, wall_secs, used_secs)
+    let capped: u64 = std.num.min<u64>(left, mill.github_broker.MAX_TTL_SECS)
+    if capped < 1u64 { 1u64 } else { capped }
+}
+
+/// Builds and policy-validates the grant registration for one leased attempt. None means the
+/// job gets no GitHub broker (unknown stage, unknown kind, untrusted/fork PR, stale or bad head,
+/// invalid repo, or bad TTL), so no broker is started and no token enters the sandbox.
+pub fn github_broker_registration(job_id: str, attempt: u64, repo: str, stage: str,
+    kind: str, head_sha: Option<str>, from_fork: Option<bool>, max_time_seconds: u64,
+    wall_secs: u64, used_secs: u64) -> Option<mill.github_broker.Registration> {
+    let .Some { value: actions } = github_broker_actions(stage.clone()) else {
+        return Option.None
+    }
+    let ttl: u64 = github_broker_ttl(max_time_seconds, wall_secs, used_secs)
+    let reg: mill.github_broker.Registration = mill.github_broker.Registration {
+        job_id: job_id.clone(), attempt: attempt, repo: repo.clone(), stage: stage.clone(),
+        kind: kind.clone(), head_sha: head_sha.clone(), from_fork: from_fork,
+        actions: actions, ttl_seconds: ttl,
+    }
+    match mill.github_broker.register_grant(reg.clone(), 1u64) {
+        Result.Ok { value: _ } => Option.Some { value: reg },
+        Result.Err { error: _ } => Option.None,
+    }
+}
+
+/// Exact JSON body accepted by the broker admin `POST /admin/grants` endpoint.
+pub fn github_broker_registration_body(reg: mill.github_broker.Registration) -> str {
+    let out: str = "{\"job_id\":${mill.github_app_manifest.json_escape(reg.job_id.clone())},"
+    out.push("\"attempt\":${reg.attempt},\"repo\":${mill.github_app_manifest.json_escape(reg.repo.clone())},")
+    out.push("\"stage\":${mill.github_app_manifest.json_escape(reg.stage.clone())},")
+    out.push("\"kind\":${mill.github_app_manifest.json_escape(reg.kind.clone())},")
+    match reg.head_sha.clone() {
+        Option.Some { value: head } => out.push("\"head_sha\":${mill.github_app_manifest.json_escape(head)},"),
+        Option.None => out.push("\"head_sha\":null,"),
+    }
+    match reg.from_fork {
+        Option.Some { value: fork } => {
+            let flag: str = if fork { "true" } else { "false" }
+            out.push("\"from_fork\":${flag},")
+        }
+        Option.None => out.push("\"from_fork\":null,"),
+    }
+    out.push("\"actions\":[")
+    for i: u64 in 0u64..reg.actions.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("${mill.github_app_manifest.json_escape(mill.github_broker.action_name(reg.actions[i]))}")
+    }
+    out.push("],\"ttl_seconds\":${reg.ttl_seconds}}")
+    out
 }
 
 priv fn broker_label(move args: Vec<str>, owner: str) -> Vec<str> {
@@ -516,12 +734,30 @@ pub fn stage_deadline_secs(max_time_seconds: u64, wall_secs: u64, used_secs: u64
 /// OpenCode adapter and its broker route. No secret reaches this invocation.
 pub fn stage_invocation(settings: SandboxSettings, job_id: str, attempt: u64,
     max_time_seconds: u64, used_secs: u64) -> Option<mill.docker_runtime.Invocation> {
+    stage_invocation_with_github(settings, job_id, attempt, max_time_seconds, used_secs,
+        Option.None)
+}
+
+/// Legacy dev stage command with the same optional GitHub broker client environment as the
+/// OpenCode stage (fixed URL and opaque per-grant token only; never the raw credential).
+pub fn stage_invocation_with_github(settings: SandboxSettings, job_id: str, attempt: u64,
+    max_time_seconds: u64, used_secs: u64, github_token: Option<str>)
+    -> Option<mill.docker_runtime.Invocation> {
     let .Some { value: command } = settings.stage_command.clone() else { return Option.None }
     let .Some { value: name } = mill.docker_runtime.sandbox_name(job_id, attempt) else {
         return Option.None
     }
-    Option.Some { value: mill.docker_runtime.exec_step_invocation(name,
-        Vec.new<mill.env.ResolvedEntry>(), command,
+    let env: Vec<mill.env.ResolvedEntry> = Vec.new<mill.env.ResolvedEntry>()
+    match github_token {
+        Option.Some { value: token } => {
+            let .Some { value: extra } = mill.opencode_adapter.github_broker_env(token) else {
+                return Option.None
+            }
+            for entry in extra { env.push(entry.clone()) }
+        }
+        Option.None => (),
+    }
+    Option.Some { value: mill.docker_runtime.exec_step_invocation(name, env, command,
         stage_deadline_secs(max_time_seconds, settings.config.wall_secs, used_secs)) }
 }
 
@@ -584,6 +820,7 @@ pub fn leftover_invocations(config: mill.docker_runtime.DockerConfig, containers
         let name: str = line.trim().clone()
         if object_name_ok(name.clone(), CONTAINER_PREFIX)
             || object_name_ok(name.clone(), BROKER_CONTAINER_PREFIX)
+            || object_name_ok(name.clone(), GITHUB_BROKER_CONTAINER_PREFIX)
             || object_name_ok(name.clone(), FETCH_CONTAINER_PREFIX)
             || object_name_ok(name.clone(), PUBLISH_CONTAINER_PREFIX) {
             out.push(invocation(["rm", "--force", "--volumes", name.clone()].to_vec(), 120u64))
@@ -591,7 +828,8 @@ pub fn leftover_invocations(config: mill.docker_runtime.DockerConfig, containers
     }
     for line in networks.lines() {
         let name: str = line.trim().clone()
-        if object_name_ok(name.clone(), BROKER_EGRESS_PREFIX) {
+        if object_name_ok(name.clone(), BROKER_EGRESS_PREFIX)
+            || object_name_ok(name.clone(), GITHUB_BROKER_EGRESS_PREFIX) {
             out.push(broker_egress_remove_invocation(name))
             continue
         }
@@ -599,6 +837,8 @@ pub fn leftover_invocations(config: mill.docker_runtime.DockerConfig, containers
         match config.network.clone() {
             mill.docker_runtime.Network.Offline => (),
             mill.docker_runtime.Network.Broker { container } => out.push(invocation(
+                ["network", "disconnect", "--force", name.clone(), container].to_vec(), 60u64)),
+            mill.docker_runtime.Network.GithubBroker { container } => out.push(invocation(
                 ["network", "disconnect", "--force", name.clone(), container].to_vec(), 60u64)),
         }
         out.push(invocation(["network", "rm", name.clone()].to_vec(), 60u64))
