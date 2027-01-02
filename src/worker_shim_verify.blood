@@ -683,7 +683,9 @@ test "a lost lease or a dropping error ends the hold while a job runs" {
 
 test "a docker host leases nothing until probed and while leftovers remain" {
     let settings: mill.worker_sandbox.SandboxSettings = mill.worker_sandbox.SandboxSettings {
-        config: mill.docker_runtime.default_config(""), stage_command: Option.None }
+        config: mill.docker_runtime.default_config(""), dev_local: false,
+        stage_command: Option.None, stage_prompt: Option.None, broker: Option.None,
+        broker_keys: Vec.new<mill.model_broker_service.KeyEntry>(), checkout: Option.None }
     let host: Host = Host {
         spy: spy_runtime_new(true), use_docker: true, docker: docker_host_new(settings) }
     assert !host_supported_now(host)
@@ -775,4 +777,35 @@ test "lease frames read while busy are kept, never dropped" {
     ] {
         assert client_apply_busy(mut state, msg.clone(), 20u64, 90u64) == BusyVerdict.Deferred
     }
+}
+
+test "capabilities add the broker's served provider and models without duplicates" {
+    let served: Vec<mill.worker.ModelRef> = [
+        mill.worker.ModelRef { provider: "stub-provider", model: "stub-model" },
+        mill.worker.ModelRef { provider: "splash", model: "muse" },
+    ].to_vec()
+    let caps: Vec<mill.worker.Capability> = default_capabilities(true, "docker-sandbox",
+        served.clone())
+    assert caps.len() == 5u64
+    let mut_stub: u64 = 0u64
+    let mut_splash_p: u64 = 0u64
+    let mut_splash_m: u64 = 0u64
+    for c in caps.clone() {
+        if c.kind == "provider" && c.name == "stub-provider" && c.status == "ready" {
+            mut_stub += 1u64
+        }
+        if c.kind == "provider" && c.name == "splash" && c.status == "ready" {
+            mut_splash_p += 1u64
+        }
+        if c.kind == "model" && c.name == "muse" && c.status == "ready" { mut_splash_m += 1u64 }
+    }
+    assert mut_stub == 1u64 && mut_splash_p == 1u64 && mut_splash_m == 1u64
+    let down: Vec<mill.worker.Capability> = default_capabilities(false, "docker-sandbox", served)
+    let mut_down: bool = false
+    for c in down {
+        if c.kind == "model" && c.name == "muse" { mut_down = c.status == "unsupported" }
+    }
+    assert mut_down
+    let none: Option<mill.worker_sandbox.BrokerSettings> = Option.None
+    assert served_model_refs(none).len() == 0u64
 }

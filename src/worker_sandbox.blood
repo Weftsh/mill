@@ -14,6 +14,7 @@ pub const SWEEP_RETRY_SECS: u64 = 10u64
 /// A claim unanswered for this long drops the connection; it is never claimed over.
 pub const CLAIM_TIMEOUT_SECS: u64 = 30u64
 priv const CONTAINER_PREFIX: str = "weft-job-"
+priv const FETCH_CONTAINER_PREFIX: str = "weft-fetch-"
 priv const NETWORK_PREFIX: str = "weft-net-"
 
 @derive(Eq)
@@ -22,6 +23,8 @@ pub struct SandboxRawEnv {
     pub stage_command: Option<str>,
     pub rootful: Option<str>,
     pub wall_secs: Option<str>,
+    /// Dev-only stage prompt until the worker fetches and renders the real prompt from GitHub.
+    pub stage_prompt: Option<str>,
 }
 
 @derive(Copy, Eq, Show)
@@ -34,15 +37,100 @@ pub enum SettingsError {
     RootfulNeedsDevLocal,
     InvalidWallSecs,
     InvalidImage,
+    InvalidStagePrompt,
+    StagePromptNeedsDevLocal,
+    InvalidBrokerImage,
+    InvalidBrokerModels,
+    BrokerNeedsDevLocal,
+    InvalidBrokerForward,
+    InvalidCheckoutImage,
+    InvalidCheckoutNetwork,
+    InvalidCheckoutRemote,
+    CheckoutRemoteNeedsDevLocal,
+}
+
+/// The worker's credential-broker settings (ADR-0032). Upstream key values are passed to the
+/// broker container from the worker host environment at start, never stored in settings.
+@derive(Eq)
+pub struct BrokerSettings {
+    pub image: str,
+    pub models: str,
+    pub dev_loopback: bool,
+    pub forward_script: str,
+    pub forward_image: str,
+}
+
+@derive(Eq)
+pub struct BrokerRawEnv {
+    pub image: Option<str>,
+    pub models: Option<str>,
+    pub dev_loopback: Option<str>,
+    pub forward_script: Option<str>,
+    pub forward_image: Option<str>,
+}
+
+/// Checkout settings: pinned fetch image, its egress network and the remote base. The remote
+/// override is dev-only and must use a `.test` host (`repo_checkout.Remote.Dev`).
+@derive(Eq, Show)
+pub struct CheckoutSettings {
+    pub image: str,
+    pub network: str,
+    pub remote: mill.repo_checkout.Remote,
+}
+
+@derive(Eq)
+pub struct CheckoutRawEnv {
+    pub image: Option<str>,
+    pub network: Option<str>,
+    pub remote_base: Option<str>,
 }
 
 @derive(Eq)
 pub struct SandboxSettings {
     pub config: mill.docker_runtime.DockerConfig,
+    /// Whether the worker runs in explicit local development mode.
+    pub dev_local: bool,
     /// The stand-in for the model stage until the credential broker lands. Without it the
     /// worker cannot do a job, so it leases none.
     pub stage_command: Option<str>,
+    /// Dev-only prompt handed to the OpenCode stage when the broker is configured.
+    pub stage_prompt: Option<str>,
+    /// Per-attempt broker container settings; None keeps the legacy stage-command mode.
+    pub broker: Option<BrokerSettings>,
+    /// Upstream key values for the broker container, read from the worker host environment.
+    pub broker_keys: Vec<mill.model_broker_service.KeyEntry>,
+    /// Repository checkout before prepare; None keeps the empty workspace.
+    pub checkout: Option<CheckoutSettings>,
 }
+
+pub fn empty_sandbox_settings() -> SandboxSettings {
+    SandboxSettings {
+        config: mill.docker_runtime.default_config(""), dev_local: false,
+        stage_command: Option.None, stage_prompt: Option.None, broker: Option.None,
+        broker_keys: Vec.new<mill.model_broker_service.KeyEntry>(), checkout: Option.None,
+    }
+}
+
+/// Attaches validated broker settings and upstream keys to parsed sandbox settings.
+pub fn attach_broker(settings: SandboxSettings, broker: BrokerSettings,
+    keys: Vec<mill.model_broker_service.KeyEntry>) -> Option<SandboxSettings> {
+    if settings.broker is .Some(_) { return Option.None }
+    Option.Some { value: SandboxSettings {
+        config: settings.config.clone(), dev_local: settings.dev_local,
+        stage_command: settings.stage_command.clone(),
+        stage_prompt: settings.stage_prompt.clone(), broker: Option.Some { value: broker.clone() },
+        broker_keys: keys.clone(), checkout: settings.checkout.clone(),
+    } }
+}
+
+pub const BROKER_MEMORY_MB: u64 = 512u64
+pub const BROKER_FORWARD_MEMORY_MB: u64 = 128u64
+pub const BROKER_FORWARD_UPSTREAM_PORT: str = "8000"
+pub const BROKER_FORWARD_TARGET: str = "host.docker.internal"
+pub const BROKER_HEALTH_SCRIPT: str = "curl -fsS --max-time 2 -o /dev/null http://127.0.0.1:8080/healthz"
+pub const BROKER_STATE_DIR: str = "/var/lib/weft-broker"
+pub const BROKER_CONTAINER_PREFIX: str = "weft-bkr-"
+pub const BROKER_EGRESS_PREFIX: str = "weft-egr-"
 
 priv fn text(value: Option<str>) -> str {
     match value {
@@ -97,6 +185,15 @@ pub fn parse_settings(raw: SandboxRawEnv, image: str, owner: str,
         }
     }
 
+    let prompt: str = text(raw.stage_prompt.clone())
+    if !prompt.is_empty() {
+        if !dev_local { return Result.Err { error: SettingsError.StagePromptNeedsDevLocal } }
+        if prompt.len() > mill.opencode_adapter.MAX_PROMPT_BYTES { return Result.Err { error: SettingsError.InvalidStagePrompt } }
+        for i: u64 in 0u64..prompt.len() {
+            if prompt.byte(i) == 0u8 { return Result.Err { error: SettingsError.InvalidStagePrompt } }
+        }
+    }
+
     let wall_text: str = text(raw.wall_secs.clone())
     let wall: u64 = if wall_text.is_empty() {
         DEFAULT_WALL_SECS
@@ -118,16 +215,292 @@ pub fn parse_settings(raw: SandboxRawEnv, image: str, owner: str,
         return Result.Err { error: SettingsError.InvalidImage }
     }
     Result.Ok { value: Option.Some { value: SandboxSettings {
-        config: config,
+        config: config, dev_local: dev_local,
         stage_command: if command.is_empty() { Option.None } else { Option.Some { value: command } },
+        stage_prompt: if prompt.is_empty() { Option.None } else { Option.Some { value: prompt } },
+        broker: Option.None, broker_keys: Vec.new<mill.model_broker_service.KeyEntry>(),
+        checkout: Option.None,
     } } }
 }
 
-/// Seam for repository checkout: commands run in the started sandbox before `prepare`. The
-/// workspace starts empty.
-pub fn checkout_invocations(job_id: str, attempt: u64,
-    repo_full_name: str) -> Vec<mill.docker_runtime.Invocation> {
-    Vec.new<mill.docker_runtime.Invocation>()
+/// Parses checkout settings. All absent keeps the empty workspace. The fetch image must be
+/// pinned, the network must be a container network name, and a remote override is dev-only and
+/// restricted to a `.test` host by `repo_checkout`.
+pub fn parse_checkout(raw: CheckoutRawEnv, dev_local: bool)
+    -> Result<Option<CheckoutSettings>, SettingsError> {
+    let image: str = text(raw.image.clone())
+    let network_text: str = text(raw.network.clone())
+    let remote_text: str = text(raw.remote_base.clone())
+    if image.is_empty() {
+        if !network_text.is_empty() || !remote_text.is_empty() {
+            return Result.Err { error: SettingsError.InvalidCheckoutImage }
+        }
+        return Result.Ok { value: Option.None }
+    }
+    if !mill.docker_runtime.image_ok(image.clone()) {
+        return Result.Err { error: SettingsError.InvalidCheckoutImage }
+    }
+    let network: str = if network_text.is_empty() { "bridge" } else { network_text.clone() }
+    if !mill.docker_runtime.container_ref_ok(network.clone())
+        || network == "host" || network == "none" {
+        return Result.Err { error: SettingsError.InvalidCheckoutNetwork }
+    }
+    let remote: mill.repo_checkout.Remote = if remote_text.is_empty() {
+        mill.repo_checkout.Remote.GitHub
+    } else {
+        if !dev_local { return Result.Err { error: SettingsError.CheckoutRemoteNeedsDevLocal } }
+        let candidate: mill.repo_checkout.Remote = mill.repo_checkout.Remote.Dev {
+            base: remote_text.clone(),
+        }
+        if mill.repo_checkout.remote_base(candidate.clone()) is .None {
+            return Result.Err { error: SettingsError.InvalidCheckoutRemote }
+        }
+        candidate
+    }
+    Result.Ok { value: Option.Some { value: CheckoutSettings {
+        image: image, network: network, remote: remote,
+    } } }
+}
+
+/// Attaches checkout settings to parsed sandbox settings.
+pub fn attach_checkout(settings: SandboxSettings, checkout: CheckoutSettings) -> Option<SandboxSettings> {
+    if settings.checkout is .Some(_) { return Option.None }
+    Option.Some { value: SandboxSettings {
+        config: settings.config.clone(), dev_local: settings.dev_local,
+        stage_command: settings.stage_command.clone(), stage_prompt: settings.stage_prompt.clone(),
+        broker: settings.broker.clone(), broker_keys: settings.broker_keys.clone(),
+        checkout: Option.Some { value: checkout.clone() },
+    } }
+}
+
+/// Parses the worker's broker settings. Both `image` and `models` absent keeps the legacy
+/// stage-command mode. The image must be pinned and the model list must pass the broker's own
+/// validation; loopback upstreams and the host forwarder are dev-only.
+pub fn parse_broker(raw: BrokerRawEnv, dev_local: bool)
+    -> Result<Option<BrokerSettings>, SettingsError> {
+    let image: str = text(raw.image.clone())
+    let models: str = text(raw.models.clone())
+    if image.is_empty() && models.is_empty() {
+        if !text(raw.forward_script.clone()).is_empty() || !text(raw.forward_image.clone()).is_empty() {
+            return Result.Err { error: SettingsError.InvalidBrokerForward }
+        }
+        return Result.Ok { value: Option.None }
+    }
+    if !mill.docker_runtime.image_ok(image.clone()) {
+        return Result.Err { error: SettingsError.InvalidBrokerImage }
+    }
+    let loop_text: str = text(raw.dev_loopback.clone())
+    if !(loop_text.is_empty() || loop_text == "0" || loop_text == "1") {
+        return Result.Err { error: SettingsError.InvalidBrokerModels }
+    }
+    let dev_loopback: bool = loop_text == "1"
+    if dev_loopback && !dev_local { return Result.Err { error: SettingsError.BrokerNeedsDevLocal } }
+    if mill.model_broker.parse_models(models.clone(), dev_loopback) is .None {
+        return Result.Err { error: SettingsError.InvalidBrokerModels }
+    }
+    let script: str = text(raw.forward_script.clone())
+    let forward_image: str = text(raw.forward_image.clone())
+    if script.is_empty() != forward_image.is_empty() {
+        return Result.Err { error: SettingsError.InvalidBrokerForward }
+    }
+    if !script.is_empty() {
+        if !dev_local || !dev_loopback { return Result.Err { error: SettingsError.InvalidBrokerForward } }
+        if !mill.docker_runtime.image_ok(forward_image.clone())
+            || !mill.env_runner.bounded_visible(script.clone(), 4096u64)
+            || !script.starts_with("/") {
+            return Result.Err { error: SettingsError.InvalidBrokerForward }
+        }
+    }
+    Result.Ok { value: Option.Some { value: BrokerSettings {
+        image: image, models: models, dev_loopback: dev_loopback, forward_script: script,
+        forward_image: forward_image,
+    } } }
+}
+
+/// Names of the worker environment variables holding the broker's upstream keys, in model order,
+/// deduplicated. None when the model list is invalid.
+pub fn broker_key_names(models: str, dev_loopback: bool) -> Option<Vec<str>> {
+    let parsed: Vec<mill.model_broker.ModelConfig> = mill.model_broker.parse_models(models, dev_loopback)?
+    let out: Vec<str> = Vec.new<str>()
+    for m in parsed {
+        if m.key_env.is_empty() { continue }
+        let mut_found: bool = false
+        for existing in out.clone() {
+            if existing == m.key_env { mut_found = true }
+        }
+        if !mut_found { out.push(m.key_env.clone()) }
+    }
+    Option.Some { value: out }
+}
+
+/// Provider and model pairs the configured broker serves, deduplicated in model order, for the
+/// worker's capability report. None when the model list is invalid.
+pub fn broker_model_refs(models: str, dev_loopback: bool)
+    -> Option<Vec<mill.worker.ModelRef>> {
+    let parsed: Vec<mill.model_broker.ModelConfig> = mill.model_broker.parse_models(models, dev_loopback)?
+    let out: Vec<mill.worker.ModelRef> = Vec.new<mill.worker.ModelRef>()
+    for m in parsed {
+        out.push(mill.worker.ModelRef { provider: m.provider.clone(), model: m.model.clone() })
+    }
+    Option.Some { value: out }
+}
+
+/// Names of the per-job broker container and its dev forwarder. Both start with
+/// `weft-bkr-` so the leftover sweep recognises them.
+pub fn broker_name(job_id: str, attempt: u64) -> Option<str> {
+    let .Some { value: sandbox } = mill.docker_runtime.sandbox_name(job_id, attempt) else {
+        return Option.None
+    }
+    Option.Some { value: "${BROKER_CONTAINER_PREFIX}${sandbox[9u64..sandbox.len()]}" }
+}
+
+pub fn broker_forward_name(job_id: str, attempt: u64) -> Option<str> {
+    let .Some { value: broker } = broker_name(job_id, attempt) else { return Option.None }
+    Option.Some { value: "${broker}-fwd" }
+}
+
+/// The per-attempt egress network the broker alone attaches to; the job network is internal
+/// and holds only the sandbox and the broker.
+pub fn broker_egress_name(job_id: str, attempt: u64) -> Option<str> {
+    let .Some { value: broker } = broker_name(job_id, attempt) else { return Option.None }
+    Option.Some { value: "${BROKER_EGRESS_PREFIX}${broker[BROKER_CONTAINER_PREFIX.len()..broker.len()]}" }
+}
+
+pub fn broker_egress_invocation(network: str, owner: str) -> mill.docker_runtime.Invocation {
+    let args: Vec<str> = ["network", "create", "--driver", "bridge"].to_vec()
+    let args: Vec<str> = broker_label(args, owner)
+    args.push(network.clone())
+    invocation(args, 60u64)
+}
+
+pub fn broker_egress_remove_invocation(network: str) -> mill.docker_runtime.Invocation {
+    invocation(["network", "rm", network.clone()].to_vec(), 60u64)
+}
+
+priv fn broker_label(move args: Vec<str>, owner: str) -> Vec<str> {
+    let out: Vec<str> = move args
+    if !owner.is_empty() {
+        out.push("--label")
+        out.push("${mill.docker_runtime.OWNER_LABEL}=${owner.clone()}")
+    }
+    move out
+}
+
+/// The broker container: same hardening as the sandbox, an egress bridge for upstream calls and
+/// one anonymous volume for its state directory (a restart must refuse grants, so it survives).
+/// Upstream keys and the admin token are read by `docker run --env NAME` from the CLI
+/// environment; no value is ever in argv. The secret list is the CLI environment.
+pub fn broker_run_invocation(settings: BrokerSettings, name: str, network: str, owner: str,
+    admin_token: str, keys: Vec<mill.model_broker_service.KeyEntry>) -> mill.docker_runtime.Invocation {
+    let args: Vec<str> = broker_label(broker_base_args(name.clone(), network), owner.clone())
+    args.push("--env")
+    args.push("WEFT_BROKER_MODELS")
+    args.push("--env")
+    args.push("WEFT_BROKER_ADMIN_TOKEN")
+    args.push("--env")
+    args.push("WEFT_BROKER_LISTEN")
+    if settings.dev_loopback {
+        args.push("--env")
+        args.push("WEFT_BROKER_DEV_LOOPBACK")
+    }
+    let env: Vec<mill.env.ResolvedEntry> = Vec.new<mill.env.ResolvedEntry>()
+    env.push(mill.env.ResolvedEntry { key: "WEFT_BROKER_MODELS", value: settings.models.clone(), secret: false })
+    env.push(mill.env.ResolvedEntry { key: "WEFT_BROKER_ADMIN_TOKEN", value: admin_token.clone(), secret: true })
+    env.push(mill.env.ResolvedEntry { key: "WEFT_BROKER_LISTEN", value: "any", secret: false })
+    if settings.dev_loopback {
+        env.push(mill.env.ResolvedEntry { key: "WEFT_BROKER_DEV_LOOPBACK", value: "1", secret: false })
+    }
+    for k in keys {
+        args.push("--env")
+        args.push(k.name.clone())
+        env.push(mill.env.ResolvedEntry { key: k.name.clone(), value: k.value.clone(), secret: true })
+    }
+    args.push(settings.image.clone())
+    mill.docker_runtime.Invocation {
+        args: args, secrets: env, limit_secs: 60u64,
+        max_bytes: mill.docker_runtime.MAX_OUTPUT_BYTES,
+    }
+}
+
+priv fn broker_base_args(name: str, network: str) -> Vec<str> {
+    let memory: str = "${BROKER_MEMORY_MB}m"
+    let args: Vec<str> = [
+        "run", "--detach", "--pull", "never", "--name", name.clone(),
+        "--restart", "no", "--read-only", "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges", "--memory", memory.clone(),
+        "--memory-swap", memory, "--network", network.clone(), "--volume", BROKER_STATE_DIR.clone(),
+    ].to_vec()
+    args
+}
+
+/// Dev-only forwarder sharing the broker's network namespace so a loopback model server on the
+/// host is reachable as the broker's loopback (the broker refuses non-loopback in dev mode).
+pub fn broker_forward_invocation(settings: BrokerSettings, name: str, broker: str,
+    owner: str) -> mill.docker_runtime.Invocation {
+    let memory: str = "${BROKER_FORWARD_MEMORY_MB}m"
+    let args: Vec<str> = [
+        "run", "--detach", "--pull", "never", "--name", name.clone(), "--restart", "no",
+        "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--memory", memory.clone(), "--memory-swap", memory.clone(),
+        "--network", "container:${broker}".clone(),
+    ].to_vec()
+    let args: Vec<str> = broker_label(args, owner)
+    args.push("--volume")
+    args.push("${settings.forward_script.clone()}:/stub.py:ro".clone())
+    args.push(settings.forward_image.clone())
+    args.push("python3")
+    args.push("/stub.py")
+    args.push("forward")
+    args.push(BROKER_FORWARD_UPSTREAM_PORT.clone())
+    args.push(BROKER_FORWARD_TARGET.clone())
+    args.push(BROKER_FORWARD_UPSTREAM_PORT.clone())
+    mill.docker_runtime.Invocation {
+        args: args, secrets: Vec.new<mill.env.ResolvedEntry>(), limit_secs: 60u64,
+        max_bytes: mill.docker_runtime.MAX_OUTPUT_BYTES,
+    }
+}
+
+/// Whether the broker answers its model listener inside the container.
+pub fn broker_health_invocation(name: str) -> mill.docker_runtime.Invocation {
+    mill.docker_runtime.exec_invocation(name.clone(), Vec.new<mill.env.ResolvedEntry>(),
+        BROKER_HEALTH_SCRIPT.clone(), Vec.new<str>(), 8u64)
+}
+
+/// Registration for one leased attempt: the job's ready model chain and its limits.
+pub fn broker_registration(item_job_id: str, attempt: u64,
+    chain: Vec<mill.worker.ModelRef>, max_tokens: u64, max_time_seconds: u64,
+    budget_micro_usd: u64) -> mill.model_broker.Registration {
+    let entries: Vec<mill.model_broker.ChainEntry> = Vec.new<mill.model_broker.ChainEntry>()
+    for m in chain {
+        entries.push(mill.model_broker.ChainEntry { provider: m.provider.clone(), model: m.model.clone() })
+    }
+    let ttl: u64 = if max_time_seconds >= 1u64 && max_time_seconds <= 86400u64 { max_time_seconds } else { 3600u64 }
+    mill.model_broker.Registration {
+        job_id: item_job_id.clone(), attempt: attempt, chain: entries, max_tokens: max_tokens,
+        max_time_seconds: max_time_seconds, budget_micro_usd: budget_micro_usd, ttl_seconds: ttl,
+    }
+}
+
+/// Session trigger metadata for the OpenCode stage, from the leased job (metadata only).
+pub fn stage_session_meta(repo: str, kind: str, number: Option<u64>, sha: Option<str>)
+    -> Option<mill.opencode_adapter.SessionMeta> {
+    if repo.is_empty() || repo.len() > 256u64 { return Option.None }
+    if !(kind == "issue" || kind == "pr" || kind == "schedule") { return Option.None }
+    let sha_text: str = (sha ?? "0000000000000000000000000000000000000000").clone()
+    if sha_text.len() > 64u64 { return Option.None }
+    Option.Some { value: mill.opencode_adapter.SessionMeta {
+        repo: repo.clone(), kind: kind.clone(), number: number ?? 0u64, sha: sha_text.clone(),
+    } }
+}
+
+/// `(outcome, error_class)` of a finished OpenCode session.
+pub fn opencode_outcome(state: mill.opencode_adapter.Outcome) -> (str, str) {
+    match state {
+        mill.opencode_adapter.Outcome.Succeeded => ("succeeded", ""),
+        mill.opencode_adapter.Outcome.Failed => ("failed", "runtime_error"),
+        mill.opencode_adapter.Outcome.Interrupted => ("timed_out", "timeout"),
+        mill.opencode_adapter.Outcome.Running => ("timed_out", "timeout"),
+    }
 }
 
 /// The job's own time limit, bounded by what is left of the sandbox wall clock, so that the
@@ -208,12 +581,18 @@ pub fn leftover_invocations(config: mill.docker_runtime.DockerConfig, containers
     let out: Vec<mill.docker_runtime.Invocation> = Vec.new<mill.docker_runtime.Invocation>()
     for line in containers.lines() {
         let name: str = line.trim().clone()
-        if object_name_ok(name.clone(), CONTAINER_PREFIX) {
+        if object_name_ok(name.clone(), CONTAINER_PREFIX)
+            || object_name_ok(name.clone(), BROKER_CONTAINER_PREFIX)
+            || object_name_ok(name.clone(), FETCH_CONTAINER_PREFIX) {
             out.push(invocation(["rm", "--force", "--volumes", name.clone()].to_vec(), 120u64))
         }
     }
     for line in networks.lines() {
         let name: str = line.trim().clone()
+        if object_name_ok(name.clone(), BROKER_EGRESS_PREFIX) {
+            out.push(broker_egress_remove_invocation(name))
+            continue
+        }
         if !object_name_ok(name.clone(), NETWORK_PREFIX) { continue }
         match config.network.clone() {
             mill.docker_runtime.Network.Offline => (),

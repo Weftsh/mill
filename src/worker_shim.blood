@@ -12,7 +12,8 @@ namespace mill.worker_shim
 // (heartbeat, renewal, lease_renewed/lease_lost/error). `pump` only does protocol work, never
 // Docker. When it reports the lease gone the CLI child is killed and the sandbox removed.
 //
-// The credential broker, repository checkout, secret refs and durable lease state are pending.
+// The per-attempt credential broker and repository checkout are wired for local development
+// (ADR-0034); secret refs and durable lease state are pending.
 // `runtime_supported` is false unless explicitly configured and, for Docker, the host, image and
 // stage pass their checks, so unsupported hosts lease nothing. The raw credential and
 // Authorization headers are never logged; the shim logs only metadata event names/results.
@@ -902,14 +903,45 @@ fn send_json<T: std.Json>(mut conn: http.WsConn, value: T) -> bool needs {
     send_text(mut conn, text)
 }
 
-// Provider and model stay stubs until the credential broker reports real ones.
-fn default_capabilities(supported: bool, runtime: str) -> Vec<mill.worker.Capability> {
+// The stub provider/model are always advertised; a configured broker adds the provider and
+// model pairs it serves (ADR-0034), deduplicated, so the gateway can claim those jobs here.
+fn default_capabilities(supported: bool, runtime: str,
+    served: Vec<mill.worker.ModelRef>) -> Vec<mill.worker.Capability> {
     let status: str = if supported { "ready" } else { "unsupported" }
-    [
+    let caps: Vec<mill.worker.Capability> = [
         mill.worker.Capability { kind: "runtime", name: runtime.clone(), status: status.clone() },
         mill.worker.Capability { kind: "provider", name: "stub-provider", status: status.clone() },
         mill.worker.Capability { kind: "model", name: "stub-model", status: status.clone() },
     ].to_vec()
+    for m in served {
+        let mut_provider: bool = false
+        let mut_model: bool = false
+        for c in caps.clone() {
+            if c.kind == "provider" && c.name == m.provider { mut_provider = true }
+            if c.kind == "model" && c.name == m.model { mut_model = true }
+        }
+        if !mut_provider {
+            caps.push(mill.worker.Capability { kind: "provider", name: m.provider.clone(),
+                status: status.clone() })
+        }
+        if !mut_model {
+            caps.push(mill.worker.Capability { kind: "model", name: m.model.clone(),
+                status: status.clone() })
+        }
+    }
+    caps
+}
+
+fn served_model_refs(broker: Option<mill.worker_sandbox.BrokerSettings>)
+    -> Vec<mill.worker.ModelRef> {
+    match broker {
+        Option.Some { value: b } => match mill.worker_sandbox.broker_model_refs(
+            b.models.clone(), b.dev_loopback) {
+            Option.Some { value: refs } => refs,
+            Option.None => Vec.new<mill.worker.ModelRef>(),
+        },
+        Option.None => Vec.new<mill.worker.ModelRef>(),
+    }
 }
 
 fn env_u64(name: str, default_value: u64) -> u64 needs { std.sys.Env } {
@@ -1012,12 +1044,13 @@ pub fn main() -> u8 needs {
         Option.Some { value: v } => mut_runtime.env_cancel_at = v,
         Option.None => (),
     }
-    let settings: Option<mill.worker_sandbox.SandboxSettings> = match mill.worker_sandbox.parse_settings(
+    let settings_opt: Option<mill.worker_sandbox.SandboxSettings> = match mill.worker_sandbox.parse_settings(
         mill.worker_sandbox.SandboxRawEnv {
             runtime: std.sys.Env.var("WEFT_WORKER_RUNTIME"),
             stage_command: std.sys.Env.var("WEFT_WORKER_SANDBOX_STAGE_COMMAND"),
             rootful: std.sys.Env.var("WEFT_WORKER_SANDBOX_ROOTFUL"),
             wall_secs: std.sys.Env.var("WEFT_WORKER_SANDBOX_WALL_SECS"),
+            stage_prompt: std.sys.Env.var("WEFT_WORKER_SANDBOX_STAGE_PROMPT"),
         },
         cfg.opencode_image.clone(),
         mill.worker_sandbox.owner_label(cfg.server_id.clone(), cfg.worker_id.clone()),
@@ -1028,10 +1061,88 @@ pub fn main() -> u8 needs {
             return 1u8
         }
     }
+    let broker_cfg: Option<mill.worker_sandbox.BrokerSettings> = match mill.worker_sandbox.parse_broker(
+        mill.worker_sandbox.BrokerRawEnv {
+            image: std.sys.Env.var("WEFT_WORKER_BROKER_IMAGE"),
+            models: std.sys.Env.var("WEFT_WORKER_BROKER_MODELS"),
+            dev_loopback: std.sys.Env.var("WEFT_WORKER_BROKER_DEV_LOOPBACK"),
+            forward_script: std.sys.Env.var("WEFT_WORKER_BROKER_FORWARD_SCRIPT"),
+            forward_image: std.sys.Env.var("WEFT_WORKER_BROKER_FORWARD_IMAGE"),
+        }, cfg.dev_local) {
+        Result.Ok { value } => value,
+        Result.Err { error: e } => {
+            std.sys.Stdio.eprintln("weft-worker-shim config error: broker ${e}")
+            return 1u8
+        }
+    }
+    if broker_cfg is .Some(_) {
+        if settings_opt is .None {
+            std.sys.Stdio.eprintln("weft-worker-shim config error: broker_requires_docker")
+            return 1u8
+        }
+        let .Some { value: b } = broker_cfg.clone() else { return 1u8 }
+        if settings_opt.clone() is Option.Some { value: s0 } {
+            if s0.stage_prompt is .None {
+                std.sys.Stdio.eprintln("weft-worker-shim config error: broker_needs_stage_prompt")
+                return 1u8
+            }
+        }
+        let .Some { value: names } = mill.worker_sandbox.broker_key_names(b.models.clone(), b.dev_loopback) else {
+            std.sys.Stdio.eprintln("weft-worker-shim config error: broker models invalid")
+            return 1u8
+        }
+        let keys: Vec<mill.model_broker_service.KeyEntry> = Vec.new<mill.model_broker_service.KeyEntry>()
+        for n in names {
+            match std.sys.Env.var(n.clone()) {
+                Option.Some { value: v } => {
+                    if v.is_empty() || v.len() > 4096u64 {
+                        std.sys.Stdio.eprintln("weft-worker-shim config error: broker_key_invalid ${n}")
+                        return 1u8
+                    }
+                    keys.push(mill.model_broker_service.KeyEntry { name: n.clone(), value: v })
+                }
+                Option.None => {
+                    std.sys.Stdio.eprintln("weft-worker-shim config error: broker_key_missing ${n}")
+                    return 1u8
+                },
+            }
+        }
+        settings_opt = mill.worker_sandbox.attach_broker(
+            settings_opt.clone() ?? mill.worker_sandbox.empty_sandbox_settings(), b.clone(), keys)
+    }
+    let checkout_cfg: Option<mill.worker_sandbox.CheckoutSettings> = match mill.worker_sandbox.parse_checkout(
+        mill.worker_sandbox.CheckoutRawEnv {
+            image: std.sys.Env.var("WEFT_WORKER_CHECKOUT_IMAGE"),
+            network: std.sys.Env.var("WEFT_WORKER_CHECKOUT_NETWORK"),
+            remote_base: std.sys.Env.var("WEFT_WORKER_CHECKOUT_REMOTE_BASE"),
+        }, cfg.dev_local) {
+        Result.Ok { value } => value,
+        Result.Err { error: e } => {
+            std.sys.Stdio.eprintln("weft-worker-shim config error: checkout ${e}")
+            return 1u8
+        }
+    }
+    if checkout_cfg is .Some(_) {
+        let .Some { value: c } = checkout_cfg.clone() else { return 1u8 }
+        let attached: Option<mill.worker_sandbox.SandboxSettings> =
+            mill.worker_sandbox.attach_checkout(
+                settings_opt.clone() ?? mill.worker_sandbox.empty_sandbox_settings(), c)
+        match attached {
+            Option.Some { value: ok } => settings_opt = Option.Some { value: ok },
+            Option.None => {
+                std.sys.Stdio.eprintln("weft-worker-shim config error: checkout_attach_failed")
+                return 1u8
+            },
+        }
+    }
+    if broker_cfg is .Some(_) && checkout_cfg is .None {
+        std.sys.Stdio.eprintln("weft-worker-shim config error: broker_needs_checkout")
+        return 1u8
+    }
+    let settings: Option<mill.worker_sandbox.SandboxSettings> = settings_opt
     let use_docker: bool = settings is .Some(_)
     let docker: DockerHost = match settings {
-        Option.None => docker_host_new(mill.worker_sandbox.SandboxSettings {
-            config: mill.docker_runtime.default_config(""), stage_command: Option.None }),
+        Option.None => docker_host_new(mill.worker_sandbox.empty_sandbox_settings()),
         Option.Some { value } => docker_host_new(value.clone()),
     }
     let host: Host = Host { spy: mut_runtime, use_docker: use_docker, docker: docker }
@@ -1045,7 +1156,8 @@ pub fn main() -> u8 needs {
     // Capabilities follow the probe; a later dirty state is reported as runtime_supported.
     let supported: bool = if use_docker { host.docker.probed } else { host_supported_now(host) }
     let caps: Vec<mill.worker.Capability> = default_capabilities(
-        supported, if use_docker { "docker-sandbox" } else { "spy-runtime" })
+        supported, if use_docker { "docker-sandbox" } else { "spy-runtime" },
+        served_model_refs(broker_cfg.clone()))
     provide {
         crypto.awslc.Sys, crypto.awslc.Live,
         tls.awslc.Sys, tls.awslc.Live,
@@ -1086,6 +1198,13 @@ pub struct DockerHost {
     pub last_sweep_secs: u64,
     /// When the current job's sandbox was started, for its wall clock.
     pub started_secs: u64,
+    /// Per-job broker container and forwarder names ("" when none is live), the admin token
+    /// generated for this attempt, and the job's model route (holds the per-job broker token;
+    /// never logged).
+    pub broker_name: str,
+    pub broker_forward: str,
+    pub broker_admin_token: str,
+    pub route: Option<mill.opencode_adapter.BrokerRoute>,
 }
 
 /// The runtime the worker was configured with: the spy, or with `use_docker` the sandbox.
@@ -1099,6 +1218,7 @@ pub fn docker_host_new(settings: mill.worker_sandbox.SandboxSettings) -> DockerH
     DockerHost {
         settings: settings.clone(), probed: false, dirty: false, sweep_due: false, job_id: "", attempt: 0u64,
         last_sweep_secs: 0u64, started_secs: 0u64,
+        broker_name: "", broker_forward: "", broker_admin_token: "", route: Option.None,
     }
 }
 
@@ -1287,6 +1407,377 @@ fn docker_run_leased(inv: mill.docker_runtime.Invocation, mut conn: http.WsConn,
     }
 }
 
+@derive(Copy, Eq, Show)
+pub enum BrokerStart {
+    Started,
+    Failed,
+    Lost,
+}
+
+fn random_admin_token() -> Option<str> needs { std.sys.Random } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        std.os.Errno { .. } => return Option.None,
+    }
+    Option.Some { value: std.enc.hex_str(raw.view_of()) }
+}
+
+/// Sleeps in short slices while keeping the lease alive; false when the lease is no longer held.
+fn sleep_leased(ms: u64, mut conn: http.WsConn, mut state: ClientState, mut link: Link,
+    job_id: str, attempt: u64) -> bool needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls,
+} {
+    let left: u64 = ms
+    loop {
+        if !pump(mut conn, mut state, mut link, job_id, attempt) { break false }
+        if left == 0u64 { break true }
+        let step: u64 = std.num.min<u64>(left, 100u64)
+        sleep_ms(step)
+        left -= step
+    }
+}
+
+priv fn checkout_exit_code(status: Option<std.sys.Exit>) -> u64 {
+    match status {
+        Option.Some { value } => match value {
+            std.sys.Exit.Code { code } => code.to_u64(),
+            std.sys.Exit.Signal { number } => 128u64 + number.to_u64(),
+            std.sys.Exit.Unknown => 255u64,
+        },
+        Option.None => 255u64,
+    }
+}
+
+priv fn checkout_broken(bytes: u64, timed_out: bool, overflow: bool) -> mill.repo_checkout.RelayResult {
+    mill.repo_checkout.RelayResult {
+        source_code: 255u64, sink_code: 255u64, bytes: bytes, timed_out: timed_out,
+        overflow: overflow,
+    }
+}
+
+/// Streams the fetch container's pack into the sandbox, renewing the lease between 100 ms read
+/// slices. None means the lease was lost; both commands are killed.
+priv fn checkout_relay_leased(source_inv: mill.docker_runtime.Invocation,
+    sink_inv: mill.docker_runtime.Invocation, mut conn: http.WsConn, mut state: ClientState,
+    mut link: Link, job_id: str, attempt: u64)
+    -> Option<mill.repo_checkout.RelayResult> needs {
+    std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    tls.Tls,
+} {
+    let .Some { value: source_cmd } = mill.docker_runtime.invocation_command(source_inv.clone()) else {
+        return Option.Some { value: checkout_broken(0u64, false, false) }
+    }
+    let .Some { value: sink_cmd } = mill.docker_runtime.invocation_command(sink_inv.clone()) else {
+        return Option.Some { value: checkout_broken(0u64, false, false) }
+    }
+    let read: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null, own_group: true, reset_sigpipe: false,
+    }
+    let write: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe, stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.MergeStdout, own_group: true, reset_sigpipe: false,
+    }
+    let deadline: u64 = std.sys.Clock.now() + source_inv.limit_secs * 1000000000u64
+    let max_bytes: u64 = source_inv.max_bytes
+    let total: u64 = 0u64
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    try {
+        let from: std.sys.IoChild = std.sys.spawn_io(source_cmd, read)?
+        let into: std.sys.IoChild = match try std.sys.spawn_io(sink_cmd, write) {
+            Result.Ok { value } => value,
+            Result.Err { error: _ } => {
+                std.sys.IoChild.abort(move from)
+                return Option.Some { value: checkout_broken(0u64, false, false) }
+            },
+        }
+        loop {
+            if !pump(mut conn, mut state, mut link, job_id, attempt) {
+                std.sys.IoChild.abort(move from)
+                std.sys.IoChild.abort(move into)
+                return Option.None
+            }
+            if std.sys.Clock.now() >= deadline {
+                std.sys.IoChild.abort(move from)
+                std.sys.IoChild.abort(move into)
+                return Option.Some { value: checkout_broken(total, true, false) }
+            }
+            match try std.sys.IoChild.read_stdout_within(mut from, mut buf, 100000000u64) {
+                Result.Ok { value: n } => {
+                    if n == 0u64 { break }
+                    total += buf.len()
+                    if total > max_bytes {
+                        std.sys.IoChild.abort(move from)
+                        std.sys.IoChild.abort(move into)
+                        return Option.Some { value: checkout_broken(total, false, true) }
+                    }
+                    match try std.sys.IoChild.write_all(mut into, buf.view_of()) {
+                        Result.Ok { value } => (),
+                        Result.Err { error: _ } => {
+                            std.sys.IoChild.abort(move from)
+                            std.sys.IoChild.abort(move into)
+                            return Option.Some { value: checkout_broken(total, false, false) }
+                        },
+                    }
+                    buf.clear()
+                }
+                Result.Err { error: std.sys.IoError { kind, path } } => {
+                    if kind != std.sys.IoKind.TimedOut {
+                        std.sys.IoChild.abort(move from)
+                        std.sys.IoChild.abort(move into)
+                        return Option.Some { value: checkout_broken(total, false, false) }
+                    }
+                },
+            }
+        }
+        std.sys.IoChild.close_stdin(mut into)
+        let sent: Option<std.sys.Exit> = Option.None
+        let received: Option<std.sys.Exit> = Option.None
+        while (sent is .None || received is .None) && std.sys.Clock.now() < deadline {
+            if !pump(mut conn, mut state, mut link, job_id, attempt) {
+                std.sys.IoChild.abort(move from)
+                std.sys.IoChild.abort(move into)
+                return Option.None
+            }
+            if sent is .None {
+                match try std.sys.IoChild.wait_within(mut from, 100000000u64) {
+                    Result.Ok { value } => sent = value,
+                    Result.Err { error: _ } => break,
+                }
+            }
+            if received is .None {
+                match try std.sys.IoChild.wait_within(mut into, 100000000u64) {
+                    Result.Ok { value } => received = value,
+                    Result.Err { error: _ } => break,
+                }
+            }
+        }
+        std.sys.IoChild.abort(move from)
+        std.sys.IoChild.abort(move into)
+        Option.Some { value: mill.repo_checkout.RelayResult {
+            source_code: checkout_exit_code(sent), sink_code: checkout_exit_code(received),
+            bytes: total, timed_out: std.sys.Clock.now() >= deadline, overflow: false,
+        } }
+    } catch {
+        std.sys.IoError { kind, path } => Option.Some { value: checkout_broken(total, false, false) },
+    }
+}
+
+/// Removes a fetch container this run created after the lease was lost, using an unleased
+/// command (the lease can no longer be renewed). Only removes it when its run label matches.
+priv fn checkout_cleanup_lost(drive: mill.repo_checkout.CheckoutDrive) -> () needs {
+    std.sys.Process, std.sys.Env, std.sys.Clock,
+} {
+    if !drive.created { return }
+    let owner: mill.docker_runtime.CliResult = docker_run(
+        mill.repo_checkout.owner_invocation(drive.name.clone()))
+    if owner.timed_out || owner.overflow || owner.code != 0u64 { return }
+    let found: str = ""
+    for line in owner.out.lines() {
+        if !line.trim().is_empty() { found = line.trim().clone() }
+    }
+    if found != drive.run_id { return }
+    let _ = docker_run(mill.repo_checkout.remove_invocation(drive.name.clone()))
+}
+
+priv fn checkout_log(job_id: str, result: str) -> () needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(shim_runtime_log("checkout", job_id, result))
+}
+
+/// Runs repository checkout in the started, empty sandbox under the lease (ADR-0033, ADR-0034).
+/// None means the lease was lost; any fetch container this run created is removed first.
+fn docker_checkout(mut docker: DockerHost, mut conn: http.WsConn, mut state: ClientState,
+    mut link: Link, job_id: str, attempt: u64, repo: str, default_branch: str, kind: str,
+    head_sha: Option<str>)
+    -> Option<Result<mill.repo_checkout.CheckoutReport, mill.repo_checkout.CheckoutError>> needs {
+    std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, tls.Tls,
+} {
+    let .Some { value: cs } = docker.settings.checkout.clone() else {
+        return Option.Some { value: Result.Err { error: mill.repo_checkout.CheckoutError.InvalidConfig } }
+    }
+    let base: mill.repo_checkout.CheckoutConfig = mill.repo_checkout.default_config(cs.image.clone())
+    let cfg: mill.repo_checkout.CheckoutConfig = mill.repo_checkout.CheckoutConfig {
+        image: base.image.clone(), network: cs.network.clone(), remote: cs.remote.clone(),
+        memory_mb: base.memory_mb, cpus_milli: base.cpus_milli, tmp_mb: base.tmp_mb,
+        pids: base.pids, timeout_secs: base.timeout_secs, max_files: base.max_files,
+        max_bytes: base.max_bytes, require_rootless: docker.settings.config.require_rootless,
+    }
+    let token: Result<mill.checkout_token.RepoToken, mill.checkout_token.TokenError> =
+        if docker.settings.dev_local {
+            mill.checkout_token.dev_token(
+                std.sys.Env.var(mill.checkout_token.DEV_FLAG_VAR),
+                std.sys.Env.var(mill.checkout_token.DEV_TOKEN_VAR))
+        } else {
+            Result.Err { error: mill.checkout_token.TokenError.ProductionUnavailable }
+        }
+    let .Some { value: rid } = mill.repo_checkout.run_id() else {
+        return Option.Some { value: Result.Err {
+            error: mill.repo_checkout.CheckoutError.FetchContainer } }
+    }
+    let req: mill.repo_checkout.CheckoutRequest = mill.repo_checkout.CheckoutRequest {
+        job_id: job_id.clone(), attempt: attempt, repo: repo.clone(),
+        default_branch: default_branch.clone(), kind: kind.clone(),
+        head_sha: head_sha.clone(), from_fork: Option.None,
+    }
+    let drive: mill.repo_checkout.CheckoutDrive =
+        mill.repo_checkout.checkout_drive_begin(cfg, req, token, rid,
+            docker.settings.config.owner.clone())
+    let next: mill.repo_checkout.CheckoutNext = mill.repo_checkout.checkout_drive_next(
+        mut drive, Option.None, Option.None)
+    loop {
+        match next {
+            mill.repo_checkout.CheckoutNext.Run { inv } => {
+                match docker_run_leased(inv, mut conn, mut state, mut link,
+                    job_id, attempt, true) {
+                    Option.Some { value: r } => {
+                        next = mill.repo_checkout.checkout_drive_next(
+                            mut drive, Option.Some { value: r }, Option.None)
+                    }
+                    Option.None => {
+                        checkout_cleanup_lost(drive)
+                        return Option.None
+                    },
+                }
+            }
+            mill.repo_checkout.CheckoutNext.Relay { source, sink } => {
+                match checkout_relay_leased(source, sink, mut conn, mut state, mut link,
+                    job_id, attempt) {
+                    Option.Some { value: moved } => {
+                        next = mill.repo_checkout.checkout_drive_next(
+                            mut drive, Option.None, Option.Some { value: moved })
+                    }
+                    Option.None => {
+                        checkout_cleanup_lost(drive)
+                        return Option.None
+                    },
+                }
+            }
+            mill.repo_checkout.CheckoutNext.Done { outcome } => {
+                match outcome.clone() {
+                    Result.Ok { value: report } => checkout_log(job_id,
+                        "ok files=${report.files} bytes=${report.bytes} symlinks=${report.symlinks}"),
+                    Result.Err { error } => checkout_log(job_id, "failed ${error}"),
+                }
+                return Option.Some { value: outcome }
+            },
+        }
+    }
+}
+
+priv fn broker_log(job_id: str, result: str) -> () needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(shim_runtime_log("broker", job_id, result))
+}
+
+/// Starts this attempt's broker container (with the dev forwarder when configured), waits for
+/// its health endpoint and registers the job's grant. Failed setup leaves the broker fields set
+/// so teardown removes whatever was created.
+fn docker_broker_start(mut docker: DockerHost, mut conn: http.WsConn, mut state: ClientState,
+    mut link: Link, item: WorkItem) -> BrokerStart needs {
+    std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, tls.Tls,
+} {
+    let .Some { value: b } = docker.settings.broker.clone() else { return BrokerStart.Started }
+    let job: str = item.job_id.clone()
+    let attempt: u64 = item.attempt
+    let .Some { value: name } = mill.worker_sandbox.broker_name(job.clone(), attempt) else {
+        return BrokerStart.Failed
+    }
+    let .Some { value: token } = random_admin_token() else { return BrokerStart.Failed }
+    docker.broker_name = name.clone()
+    docker.broker_admin_token = token.clone()
+    docker.settings.config.network = mill.docker_runtime.Network.Broker { container: name.clone() }
+    let .Some { value: egress } = mill.worker_sandbox.broker_egress_name(
+        job, attempt) else {
+        return BrokerStart.Failed
+    }
+    let net_inv: mill.docker_runtime.Invocation = mill.worker_sandbox.broker_egress_invocation(
+        egress.clone(), docker.settings.config.owner.clone())
+    match docker_run_leased(net_inv, mut conn, mut state, mut link, job,
+        attempt, true) {
+        Option.None => return BrokerStart.Lost,
+        Option.Some { value: r } => if r.code != 0u64 || r.timed_out || r.overflow {
+            broker_log(job, "network_failed")
+            return BrokerStart.Failed
+        },
+    }
+    let run_inv: mill.docker_runtime.Invocation = mill.worker_sandbox.broker_run_invocation(
+        b.clone(), name.clone(), egress.clone(), docker.settings.config.owner.clone(), token.clone(),
+        docker.settings.broker_keys.clone())
+    let launched: bool = true
+    match docker_run_leased(run_inv, mut conn, mut state, mut link, job,
+        attempt, true) {
+        Option.None => return BrokerStart.Lost,
+        Option.Some { value: r } => if r.code != 0u64 || r.timed_out || r.overflow { launched = false },
+    }
+    if launched && !b.forward_script.is_empty() {
+        let .Some { value: fname } = mill.worker_sandbox.broker_forward_name(
+            job, attempt) else {
+            return BrokerStart.Failed
+        }
+        docker.broker_forward = fname.clone()
+        let fwd: mill.docker_runtime.Invocation = mill.worker_sandbox.broker_forward_invocation(
+            b.clone(), fname, name.clone(), docker.settings.config.owner.clone())
+        match docker_run_leased(fwd, mut conn, mut state, mut link, job,
+            attempt, true) {
+            Option.None => return BrokerStart.Lost,
+            Option.Some { value: r } => if r.code != 0u64 || r.timed_out || r.overflow { launched = false },
+        }
+    }
+    let mut_ready: bool = false
+    if launched {
+        for i: u64 in 0u64..50u64 {
+            match docker_run_leased(mill.worker_sandbox.broker_health_invocation(name),
+                mut conn, mut state, mut link, job, attempt, true) {
+                Option.None => return BrokerStart.Lost,
+                Option.Some { value: r } => if r.code == 0u64 && !r.timed_out && !r.overflow {
+                    mut_ready = true
+                    break
+                },
+            }
+            if !sleep_leased(200u64, mut conn, mut state, mut link, job, attempt) {
+                return BrokerStart.Lost
+            }
+        }
+    }
+    if !launched || !mut_ready {
+        broker_log(job, "start_failed")
+        return BrokerStart.Failed
+    }
+    let reg: mill.model_broker.Registration = mill.worker_sandbox.broker_registration(
+        job, attempt, item.model_chain.clone(), item.max_tokens,
+        item.max_time_seconds, item.budget_amount_micro_usd)
+    let body: str = std.json.encode<mill.model_broker.Registration>(reg.clone())
+    let inv: mill.docker_runtime.Invocation = mill.model_broker_service.admin_invocation(
+        name.clone(), mill.model_broker_service.DEFAULT_ADMIN_PORT, "POST", "/admin/jobs",
+        body, token.clone())
+    let result: mill.docker_runtime.CliResult = match docker_run_leased(inv, mut conn, mut state,
+        mut link, job, attempt, true) {
+        Option.Some { value: r } => r,
+        Option.None => return BrokerStart.Lost,
+    }
+    let reply: str = match mill.model_broker_service.admin_body(result) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => {
+            broker_log(job, "register_failed")
+            return BrokerStart.Failed
+        }
+    }
+    let .Some { value: grant } = decode_typed<mill.model_broker_service.Grant>(reply) else {
+        broker_log(job, "register_protocol")
+        return BrokerStart.Failed
+    }
+    let .Some { value: route } = mill.model_broker_service.route_for(
+        reg.clone(), mill.model_broker_service.DEFAULT_PORT, grant) else {
+        broker_log(job, "route_failed")
+        return BrokerStart.Failed
+    }
+    docker.route = Option.Some { value: route }
+    broker_log(job, "started")
+    BrokerStart.Started
+}
+
 /// Removes every object this worker created. Only called when it holds no sandbox of its own
 /// that should survive. Returns false if anything may remain.
 fn docker_sweep(docker: DockerHost) -> bool needs {
@@ -1326,18 +1817,31 @@ fn docker_boot(mut docker: DockerHost, enabled: bool) -> () needs {
         info.out.clone(), docker.settings.config.require_rootless)
     let image_ok: bool = docker_run(mill.worker_sandbox.image_invocation(
         docker.settings.config.image.clone())).code == 0u64
+    let broker_image_ok: bool = match docker.settings.broker.clone() {
+        Option.Some { value: b } => {
+            let fwd_ok: bool = b.forward_image.is_empty()
+                || docker_run(mill.worker_sandbox.image_invocation(
+                    b.forward_image.clone())).code == 0u64
+            fwd_ok && docker_run(mill.worker_sandbox.image_invocation(
+                b.image.clone())).code == 0u64
+        }
+        Option.None => true,
+    }
     let stage_ok: bool = docker.settings.stage_command is .Some(_)
-    docker.probed = enabled && host_ok && image_ok && stage_ok
+        || docker.settings.broker is .Some(_)
+    docker.probed = enabled && host_ok && image_ok && broker_image_ok && stage_ok
     std.sys.Stdio.eprintln(shim_log("sandbox_probe",
         if !enabled { "disabled" }
         else if !host_ok { "unsupported_host" }
         else if !image_ok { "image_missing" }
+        else if !broker_image_ok { "broker_image_missing" }
         else if !stage_ok { "no_stage" }
         else if docker.dirty { "leftovers" }
         else { "ok" }))
 }
 
-/// Removes the current job's sandbox, renewing the lease meanwhile. A no-op when none exists.
+/// Removes the current job's sandbox and its per-attempt broker (revoking the grant first),
+/// renewing the lease meanwhile. A no-op when none exists.
 fn docker_teardown(mut docker: DockerHost, mut conn: http.WsConn, mut state: ClientState,
     mut link: Link, job_id: str, attempt: u64) -> () needs {
     std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock,
@@ -1345,13 +1849,20 @@ fn docker_teardown(mut docker: DockerHost, mut conn: http.WsConn, mut state: Cli
 } {
     if docker.job_id != job_id || docker.attempt != attempt { return }
     docker.job_id = ""
+    let broker: str = docker.broker_name.clone()
+    let forward: str = docker.broker_forward.clone()
+    let admin_token: str = docker.broker_admin_token.clone()
+    docker.broker_name = ""
+    docker.broker_forward = ""
+    docker.broker_admin_token = ""
+    docker.route = Option.None
+    let ok: bool = true
     let .Some { value: name } = mill.docker_runtime.sandbox_name(job_id.clone(), attempt) else {
         return
     }
     let .Some { value: network } = mill.docker_runtime.network_name(job_id.clone(), attempt) else {
         return
     }
-    let ok: bool = true
     for inv in mill.docker_runtime.cleanup_invocations(docker.settings.config.clone(), name, network) {
         match docker_run_leased(inv.clone(), mut conn, mut state, mut link, job_id, attempt,
             false) {
@@ -1359,6 +1870,51 @@ fn docker_teardown(mut docker: DockerHost, mut conn: http.WsConn, mut state: Cli
             Option.None => ok = false,
         }
     }
+    match mill.repo_checkout.fetch_name(job_id.clone(), attempt) {
+        Option.Some { value: fetch } => {
+            let inv: mill.docker_runtime.Invocation = mill.repo_checkout.remove_invocation(fetch)
+            match docker_run_leased(inv.clone(), mut conn, mut state, mut link, job_id.clone(),
+                attempt, false) {
+                Option.Some { value } => if !mill.docker_runtime.removed(inv, value) { ok = false },
+                Option.None => ok = false,
+            }
+        }
+        Option.None => (),
+    }
+    if !broker.is_empty() {
+        // Revoke first so a still-live broker locks the grant at once; a dead broker dies with
+        // the grant anyway, so the reply is not required.
+        let revoke: mill.docker_runtime.Invocation = mill.model_broker_service.admin_invocation(
+            broker.clone(), mill.model_broker_service.DEFAULT_ADMIN_PORT, "DELETE",
+            "/admin/jobs/${job_id}/${attempt}", "", admin_token)
+        let _ = docker_run_leased(revoke, mut conn, mut state, mut link, job_id.clone(), attempt,
+            false)
+        let clean: Vec<mill.docker_runtime.Invocation> = Vec.new<mill.docker_runtime.Invocation>()
+        if !forward.is_empty() {
+            clean.push(mill.docker_runtime.remove_container_invocation(forward))
+        }
+        clean.push(mill.docker_runtime.remove_container_invocation(broker))
+        for inv in clean {
+            match docker_run_leased(inv.clone(), mut conn, mut state, mut link, job_id,
+                attempt, false) {
+                Option.Some { value } => if !mill.docker_runtime.removed(inv, value) { ok = false },
+                Option.None => ok = false,
+            }
+        }
+        match mill.worker_sandbox.broker_egress_name(job_id.clone(), attempt) {
+            Option.Some { value: egress } => {
+                let inv: mill.docker_runtime.Invocation =
+                    mill.worker_sandbox.broker_egress_remove_invocation(egress)
+                match docker_run_leased(inv.clone(), mut conn, mut state, mut link, job_id.clone(),
+                    attempt, false) {
+                    Option.Some { value } => if !mill.docker_runtime.removed(inv, value) { ok = false },
+                    Option.None => ok = false,
+                }
+            }
+            Option.None => (),
+        }
+    }
+    docker.settings.config.network = mill.docker_runtime.Network.Offline
     docker.sweep_due = true
     if !ok { docker.dirty = true }
     std.sys.Stdio.eprintln(shim_runtime_log(
@@ -1383,10 +1939,33 @@ fn docker_prepare_env(mut docker: DockerHost, mut conn: http.WsConn, mut state: 
                 outcome: "environment_failed", error_class: "environment_failed" } } }
         }
     }
-    let drive: mill.docker_runtime.EnvDrive = mill.docker_runtime.env_drive(
-        docker.settings.config.clone(), plan, Vec.new<mill.env.SecretValue>(),
-        mill.worker_sandbox.checkout_invocations(
-            item.job_id.clone(), item.attempt, item.repo_full_name.clone()))
+    match docker_broker_start(mut docker, mut conn, mut state, mut link, item.clone()) {
+        BrokerStart.Started => (),
+        BrokerStart.Lost => {
+            std.sys.Stdio.eprintln(shim_runtime_log(
+                "sandbox_abort", item.job_id.clone(), "lease_not_held"))
+            docker_teardown(mut docker, mut conn, mut state, mut link, item.job_id.clone(), item.attempt)
+            return Option.None
+        }
+        BrokerStart.Failed => {
+            docker_teardown(mut docker, mut conn, mut state, mut link, item.job_id.clone(), item.attempt)
+            return Option.Some { value: EnvPrepareOutcome.Failed { completion: Completion {
+                outcome: "failed", error_class: "sandbox_failed" } } }
+        },
+    }
+    let c_job: str = item.job_id.clone()
+    let c_attempt: u64 = item.attempt
+    let c_repo: str = item.repo_full_name.clone()
+    let c_branch: str = item.default_branch.clone()
+    let c_kind: str = item.kind.clone()
+    let c_sha: Option<str> = item.head_sha.clone()
+    let drive: mill.docker_runtime.EnvDrive = if docker.settings.checkout is .Some(_) {
+        mill.docker_runtime.env_drive_checkout(docker.settings.config.clone(), plan,
+            Vec.new<mill.env.SecretValue>(), Vec.new<mill.docker_runtime.Invocation>())
+    } else {
+        mill.docker_runtime.env_drive(docker.settings.config.clone(), plan,
+            Vec.new<mill.env.SecretValue>(), Vec.new<mill.docker_runtime.Invocation>())
+    }
     loop {
         match mill.docker_runtime.env_next(drive) {
             mill.docker_runtime.EnvNext.Run { inv } => {
@@ -1400,6 +1979,28 @@ fn docker_prepare_env(mut docker: DockerHost, mut conn: http.WsConn, mut state: 
                             item.job_id.clone(), item.attempt)
                         return Option.None
                     }
+                }
+            }
+            mill.docker_runtime.EnvNext.Checkout => {
+                match docker_checkout(mut docker, mut conn, mut state, mut link, c_job, c_attempt,
+                    c_repo, c_branch, c_kind, c_sha) {
+                    Option.None => {
+                        std.sys.Stdio.eprintln(shim_runtime_log(
+                            "sandbox_abort", item.job_id.clone(), "lease_not_held"))
+                        docker_teardown(mut docker, mut conn, mut state, mut link,
+                            item.job_id.clone(), item.attempt)
+                        return Option.None
+                    }
+                    Option.Some { value: Result.Ok { value: report } } => {
+                        let _ = report
+                        mill.docker_runtime.env_feed(mut drive, mill.docker_runtime.CliResult {
+                            code: 0u64, out: "", timed_out: false, overflow: false })
+                    }
+                    Option.Some { value: Result.Err { error } } => {
+                        let msg: str = "checkout_failed:${error}\n"
+                        mill.docker_runtime.env_feed(mut drive, mill.docker_runtime.CliResult {
+                            code: 1u64, out: msg, timed_out: false, overflow: false })
+                    },
                 }
             }
             mill.docker_runtime.EnvNext.Done { outcome, cleanup_failed } => {
@@ -1433,6 +2034,9 @@ fn docker_stage(mut docker: DockerHost, mut conn: http.WsConn, mut state: Client
     std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock,
     std.sys.Random, tls.Tls,
 } {
+    if docker.settings.broker is .Some(_) {
+        return docker_stage_opencode(mut docker, mut conn, mut state, mut link, item)
+    }
     let .Some { value: inv } = mill.worker_sandbox.stage_invocation(docker.settings,
         item.job_id.clone(), item.attempt, item.max_time_seconds,
         now_secs() - docker.started_secs) else {
@@ -1458,6 +2062,195 @@ fn docker_stage(mut docker: DockerHost, mut conn: http.WsConn, mut state: Client
             Option.None
         }
     }
+}
+
+/// One OpenCode API call inside the sandbox, keeping the lease alive. None means the lease was
+/// lost (the caller must tear down and report nothing).
+fn opencode_api(mut docker: DockerHost, mut conn: http.WsConn, mut state: ClientState,
+    mut link: Link, job: str, attempt: u64, req: mill.opencode_adapter.ApiRequest)
+    -> Option<Result<str, mill.opencode_adapter.AgentError>> needs {
+    std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, tls.Tls,
+} {
+    let .Some { value: name } = mill.docker_runtime.sandbox_name(job, attempt) else {
+        return Option.Some { value: Result.Err { error: mill.opencode_adapter.AgentError.InvalidRequest } }
+    }
+    let inv: mill.docker_runtime.Invocation = mill.opencode_adapter.api_invocation(name, req)
+    match docker_run_leased(inv, mut conn, mut state, mut link, job, attempt,
+        true) {
+        Option.None => Option.None,
+        Option.Some { value: result } => Option.Some {
+            value: mill.opencode_adapter.response_body(result, false) },
+    }
+}
+
+/// Runs the model stage through the per-attempt broker and OpenCode (ADR-0030, ADR-0032):
+/// start the sandboxed server with the broker route, create a session for the job's trigger,
+/// submit the prompt and wait for the session outcome under the stage deadline.
+fn docker_stage_opencode(mut docker: DockerHost, mut conn: http.WsConn, mut state: ClientState,
+    mut link: Link, item: WorkItem) -> Option<Completion> needs {
+    std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, tls.Tls,
+} {
+    let job: str = item.job_id.clone();
+    let attempt: u64 = item.attempt;
+    let .Some { value: route } = docker.route.clone() else {
+        return Option.Some { value: Completion { outcome: "failed", error_class: "sandbox_failed" } }
+    };
+    let prompt: str = docker.settings.stage_prompt.clone() ?? "";
+    let .Some { value: name } = mill.docker_runtime.sandbox_name(job.clone(), attempt) else {
+        return Option.Some { value: Completion { outcome: "failed", error_class: "sandbox_failed" } }
+    };
+    let .Some { value: meta } = mill.worker_sandbox.stage_session_meta(
+        item.repo_full_name.clone(), item.kind.clone(), item.number, item.head_sha.clone()) else {
+        return Option.Some { value: Completion { outcome: "failed", error_class: "sandbox_failed" } }
+    };
+    let budget_secs: u64 = mill.worker_sandbox.stage_deadline_secs(
+        item.max_time_seconds, docker.settings.config.wall_secs,
+        now_secs() - docker.started_secs);
+    let end_secs: u64 = now_secs() + budget_secs;
+    std.sys.Stdio.eprintln(shim_runtime_log("stage", job.clone(), "running"))
+    let .Some { value: serve } = mill.opencode_adapter.serve_invocation(
+        name.clone(), Vec.new<mill.env.ResolvedEntry>(), route.clone()) else {
+        return Option.Some { value: Completion { outcome: "failed", error_class: "sandbox_failed" } }
+    };
+    match docker_run_leased(serve, mut conn, mut state, mut link, job.clone(), attempt, true) {
+        Option.None => {
+            std.sys.Stdio.eprintln(shim_runtime_log("sandbox_abort", job.clone(), "lease_not_held"))
+            docker_teardown(mut docker, mut conn, mut state, mut link, job.clone(), attempt)
+            return Option.None
+        }
+        Option.Some { value: r } => if r.code != 0u64 || r.timed_out || r.overflow {
+            std.sys.Stdio.eprintln(shim_runtime_log("stage", job.clone(), "failed"))
+            return Option.Some { value: Completion { outcome: "failed", error_class: "runtime_error" } }
+        },
+    }
+    let info: Result<str, mill.opencode_adapter.AgentError> =
+        match opencode_api(mut docker, mut conn, mut state, mut link, job, attempt,
+            mill.opencode_adapter.info_request()) {
+            Option.None => {
+                std.sys.Stdio.eprintln(shim_runtime_log("sandbox_abort", job.clone(), "lease_not_held"))
+                docker_teardown(mut docker, mut conn, mut state, mut link, job.clone(), attempt)
+                return Option.None
+            }
+            Option.Some { value: r } => r,
+        }
+    let info_ok: bool = match info {
+        Result.Ok { value: body } => mill.opencode_adapter.check_version(body) is .Ok(_),
+        Result.Err { error: _ } => false,
+    }
+    if !info_ok {
+        std.sys.Stdio.eprintln(shim_runtime_log("stage", job.clone(), "failed"))
+        return Option.Some { value: Completion { outcome: "failed", error_class: "runtime_error" } }
+    }
+    let .Some { value: create_req } = mill.opencode_adapter.create_session_request(
+        route.clone(), meta.clone()) else {
+        return Option.Some { value: Completion { outcome: "failed", error_class: "runtime_error" } }
+    };
+    let session: str = match opencode_api(mut docker, mut conn, mut state, mut link, job, attempt,
+        create_req) {
+        Option.None => {
+            std.sys.Stdio.eprintln(shim_runtime_log("sandbox_abort", job.clone(), "lease_not_held"))
+            docker_teardown(mut docker, mut conn, mut state, mut link, job.clone(), attempt)
+            return Option.None
+        }
+        Option.Some { value: Result.Ok { value: body } } =>
+            match mill.opencode_adapter.created_session_id(body) {
+                Result.Ok { value: id } => id,
+                Result.Err { error: _ } => {
+                    std.sys.Stdio.eprintln(shim_runtime_log("stage", job.clone(), "failed"))
+                    return Option.Some { value: Completion { outcome: "failed", error_class: "runtime_error" } }
+                },
+            },
+        Option.Some { value: Result.Err { error: _ } } => {
+            std.sys.Stdio.eprintln(shim_runtime_log("stage", job.clone(), "failed"))
+            return Option.Some { value: Completion { outcome: "failed", error_class: "runtime_error" } }
+        },
+    }
+    let .Some { value: prompt_req } = mill.opencode_adapter.prompt_request(
+        session.clone(), prompt.clone()) else {
+        return Option.Some { value: Completion { outcome: "failed", error_class: "runtime_error" } }
+    };
+    match opencode_api(mut docker, mut conn, mut state, mut link, job, attempt, prompt_req) {
+        Option.None => {
+            std.sys.Stdio.eprintln(shim_runtime_log("sandbox_abort", job.clone(), "lease_not_held"))
+            docker_teardown(mut docker, mut conn, mut state, mut link, job.clone(), attempt)
+            return Option.None
+        }
+        Option.Some { value: Result.Ok { value: _ } } => (),
+        Option.Some { value: Result.Err { error: _ } } => {
+            std.sys.Stdio.eprintln(shim_runtime_log("stage", job.clone(), "failed"))
+            return Option.Some { value: Completion { outcome: "failed", error_class: "runtime_error" } }
+        },
+    }
+    let mut_outcome: str = "timed_out";
+    let mut_error: str = "timeout";
+    let mut_done: bool = false;
+    while !mut_done {
+        let now: u64 = now_secs();
+        let left: u64 = if end_secs > now { end_secs - now } else { 0u64 };
+        if left == 0u64 { break }
+        let chunk: u64 = std.num.min<u64>(left, 20u64);
+        let wait_req: mill.opencode_adapter.ApiRequest =
+            mill.opencode_adapter.wait_request(session, chunk) ?? mill.opencode_adapter.wait_request(session, 1u64) ?? {
+                break
+            };
+        match opencode_api(mut docker, mut conn, mut state, mut link, job, attempt, wait_req) {
+            Option.None => {
+                std.sys.Stdio.eprintln(shim_runtime_log("sandbox_abort", job.clone(), "lease_not_held"))
+                docker_teardown(mut docker, mut conn, mut state, mut link, job.clone(), attempt)
+                return Option.None
+            }
+            Option.Some { value: _ } => (),
+        }
+        let .Some { value: state_req } = mill.opencode_adapter.session_request(session) else {
+            break
+        };
+        match opencode_api(mut docker, mut conn, mut state, mut link, job, attempt, state_req) {
+            Option.None => {
+                std.sys.Stdio.eprintln(shim_runtime_log("sandbox_abort", job.clone(), "lease_not_held"))
+                docker_teardown(mut docker, mut conn, mut state, mut link, job.clone(), attempt)
+                return Option.None
+            }
+            Option.Some { value: Result.Ok { value: body } } => {
+                match mill.opencode_adapter.parse_session(body) {
+                    Result.Ok { value: st } => match st.outcome {
+                        mill.opencode_adapter.Outcome.Running => (),
+                        mill.opencode_adapter.Outcome.Succeeded => {
+                            let (o, e) = mill.worker_sandbox.opencode_outcome(st.outcome)
+                            mut_outcome = o
+                            mut_error = e
+                            mut_done = true
+                        }
+                        mill.opencode_adapter.Outcome.Failed => {
+                            let (o, e) = mill.worker_sandbox.opencode_outcome(st.outcome)
+                            mut_outcome = o
+                            mut_error = e
+                            mut_done = true
+                        }
+                        mill.opencode_adapter.Outcome.Interrupted => {
+                            let (o, e) = mill.worker_sandbox.opencode_outcome(st.outcome)
+                            mut_outcome = o
+                            mut_error = e
+                            mut_done = true
+                        },
+                    },
+                    Result.Err { error: _ } => {
+                        mut_outcome = "failed"
+                        mut_error = "runtime_error"
+                        mut_done = true
+                    },
+                }
+            }
+            Option.Some { value: Result.Err { error: _ } } => {
+                mut_outcome = "failed"
+                mut_error = "runtime_error"
+                mut_done = true
+            },
+        }
+    }
+    std.sys.Stdio.eprintln(shim_runtime_log("stage", job.clone(), mut_outcome.clone()))
+    Option.Some { value: Completion { outcome: mut_outcome, error_class: mut_error } }
 }
 
 fn host_prepare(mut host: Host, item: WorkItem) -> bool {

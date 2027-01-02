@@ -12,6 +12,15 @@ priv fn raw(runtime: str, command: str, rootful: str, wall: str) -> SandboxRawEn
         stage_command: Option.Some { value: command.clone() },
         rootful: Option.Some { value: rootful.clone() },
         wall_secs: Option.Some { value: wall.clone() },
+        stage_prompt: Option.None,
+    }
+}
+
+priv fn empty_settings() -> SandboxSettings {
+    SandboxSettings {
+        config: mill.docker_runtime.default_config(""), dev_local: false,
+        stage_command: Option.None, stage_prompt: Option.None, broker: Option.None,
+        broker_keys: Vec.new<mill.model_broker_service.KeyEntry>(), checkout: Option.None,
     }
 }
 
@@ -26,11 +35,9 @@ priv fn settings(command: str) -> SandboxSettings {
     match parse_settings(raw("docker", command, "1", "120"), IMAGE, "srv.w", true, true) {
         Result.Ok { value } => match value {
             Option.Some { value: found } => found.clone(),
-            Option.None => SandboxSettings {
-                config: mill.docker_runtime.default_config(""), stage_command: Option.None },
+            Option.None => empty_settings(),
         },
-        Result.Err { .. } => SandboxSettings {
-            config: mill.docker_runtime.default_config(""), stage_command: Option.None },
+        Result.Err { .. } => empty_settings(),
     }
 }
 
@@ -91,7 +98,6 @@ test "the stage runs as a bounded step in the job's sandbox" {
     assert inv.args[inv.args.len() - 1u64] == "make stage"
     assert inv.secrets.is_empty()
     assert stage_invocation(settings("true"), "bad id", 1u64, 60u64, 0u64) is .None
-    assert checkout_invocations("job-1", 1u64, "Weftsh/mill").is_empty()
 }
 
 priv fn result(code: u64, timed_out: bool, overflow: bool) -> mill.docker_runtime.CliResult {
@@ -148,4 +154,241 @@ test "a failed removal is retried unless a sandbox should live" {
     assert !sweep_wanted(false, false, true, 109u64, 100u64)
     assert sweep_wanted(false, false, true, 110u64, 100u64)
     assert !sweep_wanted(false, false, false, 200u64, 0u64)
+}
+
+priv const BROKER_IMAGE: str = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const FORWARD_IMAGE: str = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+priv const MODELS: str = "[{\"provider\":\"stub\",\"model\":\"stub-model\",\"base_url\":\"https://api.example.com/v1\",\"key_env\":\"WEFT_UPSTREAM_KEY_STUB\",\"input_rate\":1000000,\"cached_rate\":100000,\"output_rate\":2000000,\"max_output_tokens\":256,\"input_overhead_tokens\":0}]"
+priv const LOOP_MODELS: str = "[{\"provider\":\"splash\",\"model\":\"m\",\"base_url\":\"http://127.0.0.1:8000/v1\",\"key_env\":\"\",\"input_rate\":1000000,\"cached_rate\":100000,\"output_rate\":2000000,\"max_output_tokens\":2048,\"input_overhead_tokens\":512}]"
+
+priv fn braw(image: str, models: str, devloop: str, script: str, fimage: str) -> BrokerRawEnv {
+    BrokerRawEnv {
+        image: if image.is_empty() { Option.None } else { Option.Some { value: image.clone() } },
+        models: if models.is_empty() { Option.None } else { Option.Some { value: models.clone() } },
+        dev_loopback: if devloop.is_empty() { Option.None } else { Option.Some { value: devloop.clone() } },
+        forward_script: if script.is_empty() { Option.None } else { Option.Some { value: script.clone() } },
+        forward_image: if fimage.is_empty() { Option.None } else { Option.Some { value: fimage.clone() } },
+    }
+}
+
+priv fn broker_refused(raw: BrokerRawEnv, dev: bool) -> Option<SettingsError> {
+    match parse_broker(raw, dev) {
+        Result.Ok { .. } => Option.None,
+        Result.Err { error } => Option.Some { value: error },
+    }
+}
+
+test "broker settings keep the legacy mode when unset and refuse unpinned or unsafe setups" {
+    assert broker_refused(braw("", "", "", "", ""), false) is .None
+    assert broker_refused(braw("weft-broker:latest", MODELS, "", "", ""), true)
+        == Option.Some { value: SettingsError.InvalidBrokerImage }
+    assert broker_refused(braw(BROKER_IMAGE, "", "", "", ""), true)
+        == Option.Some { value: SettingsError.InvalidBrokerModels }
+    assert broker_refused(braw(BROKER_IMAGE, MODELS, "1", "", ""), false)
+        == Option.Some { value: SettingsError.BrokerNeedsDevLocal }
+    // Plain HTTP loopback upstreams need dev mode; a public HTTP upstream is refused even in it.
+    assert broker_refused(braw(BROKER_IMAGE, LOOP_MODELS, "", "", ""), true)
+        == Option.Some { value: SettingsError.InvalidBrokerModels }
+    assert broker_refused(braw(BROKER_IMAGE, LOOP_MODELS, "1", "", ""), false)
+        == Option.Some { value: SettingsError.BrokerNeedsDevLocal }
+    assert broker_refused(braw(BROKER_IMAGE, LOOP_MODELS.replace("127.0.0.1", "example.com"), "1", "", ""), true)
+        == Option.Some { value: SettingsError.InvalidBrokerModels }
+    // The forwarder needs dev mode, loopback mode and a pinned image.
+    assert broker_refused(braw(BROKER_IMAGE, MODELS, "1", "/tmp/stub.py", FORWARD_IMAGE), false)
+        == Option.Some { value: SettingsError.BrokerNeedsDevLocal }
+    assert broker_refused(braw(BROKER_IMAGE, MODELS, "", "/tmp/stub.py", FORWARD_IMAGE), true)
+        == Option.Some { value: SettingsError.InvalidBrokerForward }
+    assert broker_refused(braw(BROKER_IMAGE, LOOP_MODELS, "1", "relative.py", FORWARD_IMAGE), true)
+        == Option.Some { value: SettingsError.InvalidBrokerForward }
+    assert broker_refused(braw(BROKER_IMAGE, LOOP_MODELS, "1", "", FORWARD_IMAGE), true)
+        == Option.Some { value: SettingsError.InvalidBrokerForward }
+    match parse_broker(braw(BROKER_IMAGE, LOOP_MODELS, "1", "/tmp/stub.py", FORWARD_IMAGE), true) {
+        Result.Ok { value } => match value {
+            Option.Some { value: found } =>
+                assert found.dev_loopback && found.forward_script == "/tmp/stub.py"
+                    && found.forward_image == FORWARD_IMAGE,
+            Option.None => assert false,
+        },
+        Result.Err { .. } => assert false,
+    }
+}
+
+test "broker key names are deduplicated and the stage prompt is dev-only and bounded" {
+    let two: str = "[{\"provider\":\"a\",\"model\":\"m\",\"base_url\":\"https://a.example/v1\",\"key_env\":\"WEFT_UPSTREAM_KEY_A\",\"input_rate\":1,\"cached_rate\":1,\"output_rate\":1,\"max_output_tokens\":1,\"input_overhead_tokens\":0},"
+    two.push("{\"provider\":\"b\",\"model\":\"n\",\"base_url\":\"https://b.example/v1\",\"key_env\":\"WEFT_UPSTREAM_KEY_A\",\"input_rate\":1,\"cached_rate\":1,\"output_rate\":1,\"max_output_tokens\":1,\"input_overhead_tokens\":0}]")
+    match broker_key_names(two, false) {
+        Option.Some { value: names } => assert names.len() == 1u64 && names[0u64] == "WEFT_UPSTREAM_KEY_A",
+        Option.None => assert false,
+    }
+    match broker_key_names(LOOP_MODELS.clone(), true) {
+        Option.Some { value: v } => assert v.len() == 0u64,
+        Option.None => assert false,
+    }
+    let with_prompt: SandboxRawEnv = SandboxRawEnv {
+        runtime: Option.Some { value: "docker" }, stage_command: Option.None,
+        rootful: Option.None, wall_secs: Option.None,
+        stage_prompt: Option.Some { value: "do the work\nsecond line" },
+    }
+    assert match parse_settings(with_prompt, IMAGE, "srv.w", false, true) {
+        Result.Err { error: e } => e == SettingsError.StagePromptNeedsDevLocal,
+        _ => false,
+    }
+    let long: str = ""
+    for i: u64 in 0u64..65537u64 { long.push("x") }
+    let too_long: SandboxRawEnv = SandboxRawEnv {
+        runtime: Option.Some { value: "docker" }, stage_command: Option.None,
+        rootful: Option.None, wall_secs: Option.None,
+        stage_prompt: Option.Some { value: long },
+    }
+    assert match parse_settings(too_long, IMAGE, "srv.w", true, true) {
+        Result.Err { error: e } => e == SettingsError.InvalidStagePrompt,
+        _ => false,
+    }
+}
+
+test "broker model refs are the served provider and model pairs, deduplicated" {
+    let one: str = "[{\"provider\":\"splash\",\"model\":\"m\",\"base_url\":\"http://127.0.0.1:8000/v1\",\"key_env\":\"\",\"input_rate\":1,\"cached_rate\":1,\"output_rate\":1,\"max_output_tokens\":1,\"input_overhead_tokens\":0},"
+    one.push("{\"provider\":\"splash\",\"model\":\"n\",\"base_url\":\"http://127.0.0.1:8000/v1\",\"key_env\":\"\",\"input_rate\":1,\"cached_rate\":1,\"output_rate\":1,\"max_output_tokens\":1,\"input_overhead_tokens\":0}]")
+    match broker_model_refs(one, true) {
+        Option.Some { value: refs } => assert refs.len() == 2u64
+            && refs[0u64].provider == "splash" && refs[0u64].model == "m"
+            && refs[1u64].provider == "splash" && refs[1u64].model == "n",
+        Option.None => assert false,
+    }
+    match broker_model_refs(LOOP_MODELS.clone(), true) {
+        Option.Some { value: refs } => assert refs.len() == 1u64
+            && refs[0u64].provider == "splash" && refs[0u64].model == "m",
+        Option.None => assert false,
+    }
+    assert broker_model_refs(LOOP_MODELS, false) is .None
+    assert broker_model_refs("bad", true) is .None
+}
+
+test "broker and forward container invocations never put secrets in argv" {
+    let b: BrokerSettings = match parse_broker(braw(BROKER_IMAGE, MODELS, "1", "/tmp/stub.py", FORWARD_IMAGE), true) {
+        Result.Ok { value: Option.Some { value: found } } => found,
+        _ => BrokerSettings { image: BROKER_IMAGE, models: MODELS, dev_loopback: false, forward_script: "", forward_image: "" },
+    }
+    let token: str = "admin-token-sentinel-0123456789abcdef0123456789abcdef"
+    let key: str = "sk-upstream-sentinel-0123456789"
+    let keys: Vec<mill.model_broker_service.KeyEntry> = [
+        mill.model_broker_service.KeyEntry { name: "WEFT_UPSTREAM_KEY_STUB", value: key.clone() },
+    ].to_vec()
+    let inv: mill.docker_runtime.Invocation = broker_run_invocation(b.clone(),
+        "weft-bkr-job-1-a1", "weft-egr-job-1-a1", "1.srv.w", token.clone(), keys)
+    for a in inv.args.clone() {
+        assert !a.contains(token) && !a.contains(key) && !a.contains("127.0.0.1")
+    }
+    // The values travel in the CLI environment under fixed names read by `--env NAME`.
+    let mut_found_admin: bool = false
+    let mut_found_key: bool = false
+    for e in inv.secrets.clone() {
+        assert !e.key.contains("WEFT_SECRET_")
+        if e.key == "WEFT_BROKER_ADMIN_TOKEN" && e.value == token { mut_found_admin = true }
+        if e.key == "WEFT_UPSTREAM_KEY_STUB" && e.value == key { mut_found_key = true }
+    }
+    assert mut_found_admin && mut_found_key
+    assert inv.args.contains("--read-only") && inv.args.contains("no-new-privileges")
+        && inv.args.contains("/var/lib/weft-broker") && inv.args.contains("--env")
+        && inv.args.contains("WEFT_BROKER_MODELS")
+    assert inv.args.contains("weft-egr-job-1-a1") && !inv.args.contains("bridge")
+    let fwd: mill.docker_runtime.Invocation = broker_forward_invocation(b.clone(), "weft-bkr-job-1-a1-fwd",
+        "weft-bkr-job-1-a1", "1.srv.w")
+    assert fwd.args.contains("container:weft-bkr-job-1-a1") && fwd.secrets.len() == 0u64
+    let reg: mill.model_broker.Registration = broker_registration("job-1", 1u64,
+        [mill.worker.ModelRef { provider: "p", model: "m" }].to_vec(), 100u64, 600u64, 5000u64)
+    assert reg.ttl_seconds == 600u64 && reg.chain.len() == 1u64 && reg.max_tokens == 100u64
+    assert stage_session_meta("Weftsh/mill", "issue", Option.Some { value: 7u64 }, Option.None)
+        is Option.Some { value: _ }
+    assert stage_session_meta("Weftsh/mill", "other", Option.None, Option.None) is Option.None
+    assert opencode_outcome(mill.opencode_adapter.Outcome.Succeeded) == ("succeeded", "")
+    assert opencode_outcome(mill.opencode_adapter.Outcome.Failed) == ("failed", "runtime_error")
+    assert opencode_outcome(mill.opencode_adapter.Outcome.Interrupted) == ("timed_out", "timeout")
+    assert opencode_outcome(mill.opencode_adapter.Outcome.Running) == ("timed_out", "timeout")
+}
+
+test "broker and forward names share the swept weft-bkr- prefix" {
+    assert broker_name("job-1", 1u64) == Option.Some { value: "weft-bkr-job-1-a1" }
+    assert broker_forward_name("job-1", 1u64) == Option.Some { value: "weft-bkr-job-1-a1-fwd" }
+    assert broker_egress_name("job-1", 1u64) == Option.Some { value: "weft-egr-job-1-a1" }
+    let cfg: mill.docker_runtime.DockerConfig = mill.docker_runtime.default_config(IMAGE)
+    let invs: Vec<mill.docker_runtime.Invocation> = leftover_invocations(cfg,
+        "weft-job-job-1-a1\nweft-bkr-job-2-a1\nweft-bkr-job-2-a1-fwd\nnot-ours\n",
+        "weft-net-job-3-a1\nweft-egr-job-2-a1\nweft-other\n")
+    assert invs.len() == 5u64
+    assert invs[1u64].args.contains("weft-bkr-job-2-a1")
+    assert invs[2u64].args.contains("weft-bkr-job-2-a1-fwd")
+    assert invs[3u64].args.contains("weft-net-job-3-a1")
+    assert invs[4u64].args.contains("weft-egr-job-2-a1")
+    assert broker_health_invocation("weft-bkr-job-1-a1").args[0u64] == "exec"
+    assert !mill.docker_runtime.broker_env_ok("PATH") && mill.docker_runtime.broker_env_ok("WEFT_UPSTREAM_KEY_STUB")
+        && !mill.docker_runtime.broker_env_ok("WEFT_UPSTREAM_KEY_") && mill.docker_runtime.broker_env_ok("WEFT_BROKER_ADMIN_TOKEN")
+        && !mill.docker_runtime.broker_env_ok("WEFT_BROKER_STATE_DIR")
+}
+
+test "checkout settings fail closed on images, networks and dev-only remotes" {
+    let none: CheckoutRawEnv = CheckoutRawEnv {
+        image: Option.None, network: Option.None, remote_base: Option.None }
+    assert parse_checkout(none, false) is .Ok(.None)
+    let extra_net: CheckoutRawEnv = CheckoutRawEnv {
+        image: Option.None, network: Option.Some { value: "bridge" }, remote_base: Option.None }
+    assert match parse_checkout(extra_net, false) {
+        Result.Err { error: e } => e == SettingsError.InvalidCheckoutImage,
+        _ => false,
+    }
+    let tagged: CheckoutRawEnv = CheckoutRawEnv {
+        image: Option.Some { value: "weft-fetch:latest" }, network: Option.None,
+        remote_base: Option.None }
+    assert match parse_checkout(tagged, true) {
+        Result.Err { error: e } => e == SettingsError.InvalidCheckoutImage,
+        _ => false,
+    }
+    let host_net: CheckoutRawEnv = CheckoutRawEnv {
+        image: Option.Some { value: IMAGE }, network: Option.Some { value: "host" },
+        remote_base: Option.None }
+    assert match parse_checkout(host_net, true) {
+        Result.Err { error: e } => e == SettingsError.InvalidCheckoutNetwork,
+        _ => false,
+    }
+    let dev_remote: CheckoutRawEnv = CheckoutRawEnv {
+        image: Option.Some { value: IMAGE }, network: Option.Some { value: "weft-checkout" },
+        remote_base: Option.Some { value: "https://git.test/" } }
+    assert match parse_checkout(dev_remote.clone(), false) {
+        Result.Err { error: e } => e == SettingsError.CheckoutRemoteNeedsDevLocal,
+        _ => false,
+    }
+    assert match parse_checkout(dev_remote.clone(), true) {
+        Result.Ok { value: Option.Some { value: found } } =>
+            found.image == IMAGE && found.network == "weft-checkout"
+                && mill.repo_checkout.remote_base(found.remote.clone()) is .Some { value: "https://git.test/" },
+        _ => false,
+    }
+    let prod_remote: CheckoutRawEnv = CheckoutRawEnv {
+        image: Option.Some { value: IMAGE }, network: Option.None,
+        remote_base: Option.Some { value: "https://github.com/" } }
+    assert match parse_checkout(prod_remote, true) {
+        Result.Err { error: e } => e == SettingsError.InvalidCheckoutRemote,
+        _ => false,
+    }
+    let plain: CheckoutRawEnv = CheckoutRawEnv {
+        image: Option.Some { value: IMAGE }, network: Option.None, remote_base: Option.None }
+    match parse_checkout(plain, false) {
+        Result.Ok { value: Option.Some { value: found } } =>
+            assert found.network == "bridge" && found.remote == mill.repo_checkout.Remote.GitHub,
+        _ => assert false,
+    }
+}
+
+test "checkout settings attach once and keep the other settings" {
+    let checkout: CheckoutSettings = CheckoutSettings {
+        image: IMAGE, network: "bridge", remote: mill.repo_checkout.Remote.GitHub }
+    let base: SandboxSettings = settings("true")
+    match attach_checkout(base.clone(), checkout.clone()) {
+        Option.Some { value: attached } => {
+            assert attached.checkout is .Some { value: _ }
+            assert attached.config.owner == base.config.owner
+            assert attach_checkout(attached, checkout) is .None
+        }
+        Option.None => assert false,
+    }
 }
