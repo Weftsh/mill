@@ -987,6 +987,81 @@ priv fn github_broker_smoke() -> bool {
         && mill.github_broker.register_error_code(mill.github_broker.RegisterError.InvalidJob) == "invalid_job"
 }
 
+/// Checks the pure host-side Slack notification policy (ADR-0043, INV-SEC-8) without any I/O,
+/// webhook URL or pinned plugin execution.
+priv fn slack_notify_smoke() -> bool {
+    let event = mill.slack_notify.NotifyEvent {
+        event_id: "outbox-1",
+        outbox_id: 1i64,
+        event_type: "job.succeeded",
+        session_id: "ses_abc123",
+        job_id: "job_1",
+        workspace_id: "ws_1",
+        project_id: "proj_1",
+        repo_owner: "Weftsh",
+        repo_name: "mill",
+        kind: "pull_request",
+        number: 34u64,
+        sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        stage: "builder",
+        agent: "builder",
+        source: "opencode-github-triggers",
+        title: "",
+    }
+    let policy = mill.slack_notify.default_policy()
+    let valid = match mill.slack_notify.validate_event(event, policy) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => return false,
+    }
+    let env = match mill.slack_notify.envelope(valid.clone(), policy) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => return false,
+    }
+    let json = match mill.slack_notify.envelope_json(valid, policy) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => return false,
+    }
+    let log = mill.slack_notify.NotifyLog {
+        outbox_id: 1i64,
+        event_id: "outbox-1",
+        job_id: "job_1",
+        project_id: "proj_1",
+        event: mill.slack_notify.PluginEvent.Succeeded,
+        outcome: mill.slack_notify.NotifyOutcome.Sent,
+    }
+    let log_ok = match mill.slack_notify.log_line(log) {
+        Option.Some { value } => value,
+        Option.None => return false,
+    }
+    let defaults = mill.slack_notify.default_source_filter()
+    let allow = mill.slack_notify.default_allowlist()
+    let all = mill.slack_notify.all_events_policy()
+    env.plugin_event == "session.execution.succeeded"
+        && env.repo == "Weftsh/mill"
+        && json.contains("\"repo\":\"Weftsh/mill\"")
+        && log_ok.contains("outcome=sent")
+        && mill.slack_notify.plugin_event_name(mill.slack_notify.PluginEvent.Failed) == "session.execution.failed"
+        && (mill.slack_notify.plugin_event_from_name("session.execution.failed")
+            is Option.Some { value: mill.slack_notify.PluginEvent.Failed })
+        && mill.slack_notify.supported_event_names().len() == 5u64
+        && mill.slack_notify.allowlist_mask(allow) == 23u8
+        && (mill.slack_notify.allowlist_from_mask(31u8) is Option.Some { .. })
+        && mill.slack_notify.event_allowed(mill.slack_notify.all_events_allowlist(),
+            mill.slack_notify.PluginEvent.Failed)
+        && !mill.slack_notify.event_allowed(allow, mill.slack_notify.PluginEvent.Failed)
+        && mill.slack_notify.decide_outbox_event("job.succeeded", allow)
+            == mill.slack_notify.OutboxDecision.Notify { event: mill.slack_notify.PluginEvent.Succeeded }
+        && mill.slack_notify.decide_outbox_event("job.failed", allow)
+            == mill.slack_notify.OutboxDecision.Skip
+        && mill.slack_notify.decide_outbox_event("job.failed", all.allowlist)
+            == mill.slack_notify.OutboxDecision.Notify { event: mill.slack_notify.PluginEvent.Failed }
+        && mill.slack_notify.decide_outbox_event("job.bogus", all.allowlist)
+            == mill.slack_notify.OutboxDecision.Reject
+        && mill.slack_notify.source_matches("opencode-github-triggers")
+        && mill.slack_notify.source_filter_ok("opencode-github-triggers", defaults)
+        && mill.slack_notify.reject_label(mill.slack_notify.Reject.InvalidRepo) == "invalid_repo"
+}
+
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     assert budget_self_check()
     if !sample_builder_starts() {
@@ -1039,5 +1114,6 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
         if !kms_signer_smoke() { kms_signer = " kms-signer=broken" }
     }
     let artifacts_bridge: str = if artifacts_bridge_smoke() { "" } else { " artifacts-bridge=broken" }
-    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${console_tui}${hook}${env}${env_runner}${broker}${usage}${posthog}${store}${http_service}${ledger}${auth}${manifest}${github_app_credentials}${github_broker}${kms_signer}${artifacts_bridge}\n")?
+    let slack_notify: str = if slack_notify_smoke() { "" } else { " slack-notify=broken" }
+    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${console_tui}${hook}${env}${env_runner}${broker}${usage}${posthog}${store}${http_service}${ledger}${auth}${manifest}${github_app_credentials}${github_broker}${kms_signer}${artifacts_bridge}${slack_notify}\n")?
 }

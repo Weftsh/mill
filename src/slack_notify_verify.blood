@@ -1,0 +1,450 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.slack_notify
+
+// Verification for the host-side Slack notifier policy (ADR-0043, INV-SEC-8, INV-META-1).
+// Contract/unit tests plus a seeded decision property; no `.Proved` finite-state model is
+// claimed in this slice (the policy is a pure validation/mapping contract, not a state machine).
+
+priv fn sha40() -> str {
+    let out: str = ""
+    for _i: u64 in 0u64..40u64 { out.push("a") }
+    out
+}
+
+priv fn token_like() -> str {
+    let out: str = "ghp_"
+    for _i: u64 in 0u64..24u64 { out.push("a") }
+    out
+}
+
+priv fn sample_issue() -> NotifyEvent {
+    NotifyEvent {
+        event_id: "outbox-1",
+        outbox_id: 1i64,
+        event_type: "job.running",
+        session_id: "ses_abc123",
+        job_id: "job_1",
+        workspace_id: "ws_1",
+        project_id: "proj_1",
+        repo_owner: "Weftsh",
+        repo_name: "mill",
+        kind: "issue",
+        number: 7u64,
+        sha: "",
+        stage: "builder",
+        agent: "builder",
+        source: "opencode-github-triggers",
+        title: "",
+    }
+}
+
+priv fn sample_pr() -> NotifyEvent {
+    NotifyEvent {
+        event_id: "outbox-2",
+        outbox_id: 2i64,
+        event_type: "job.succeeded",
+        session_id: "ses_def456",
+        job_id: "job_2",
+        workspace_id: "ws_1",
+        project_id: "proj_1",
+        repo_owner: "Weftsh",
+        repo_name: "mill",
+        kind: "pull_request",
+        number: 34u64,
+        sha: sha40(),
+        stage: "builder",
+        agent: "builder",
+        source: "opencode-github-triggers",
+        title: "",
+    }
+}
+
+priv fn state_code(code: u8) -> mill.jobs.JobState {
+    if code == 0u8 { return mill.jobs.JobState.Queued }
+    if code == 1u8 { return mill.jobs.JobState.Leased }
+    if code == 2u8 { return mill.jobs.JobState.Running }
+    if code == 3u8 { return mill.jobs.JobState.Succeeded }
+    if code == 4u8 { return mill.jobs.JobState.Failed }
+    if code == 5u8 { return mill.jobs.JobState.TimedOut }
+    if code == 6u8 { return mill.jobs.JobState.Cancelled }
+    if code == 7u8 { return mill.jobs.JobState.Skipped }
+    mill.jobs.JobState.EnvironmentFailed
+}
+
+priv fn expected_event_name(state: mill.jobs.JobState) -> str {
+    match state {
+        mill.jobs.JobState.Queued => "",
+        mill.jobs.JobState.Leased => "session.created",
+        mill.jobs.JobState.Running => "session.execution.started",
+        mill.jobs.JobState.Succeeded => "session.execution.succeeded",
+        mill.jobs.JobState.Failed => "session.execution.failed",
+        mill.jobs.JobState.TimedOut => "session.execution.failed",
+        mill.jobs.JobState.Cancelled => "session.execution.interrupted",
+        mill.jobs.JobState.Skipped => "",
+        mill.jobs.JobState.EnvironmentFailed => "session.execution.failed",
+    }
+}
+
+priv fn event_for_state(state: mill.jobs.JobState) -> NotifyEvent {
+    let e: NotifyEvent = sample_issue()
+    e.event_type = mill.store.job_event_type(state)
+    e
+}
+
+priv fn expect_valid(event: NotifyEvent, policy: Policy) -> NotifyEvent {
+    match validate_event(event, policy) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => { assert false; sample_issue() }
+    }
+}
+
+priv fn expect_envelope(event: NotifyEvent, policy: Policy) -> HostEnvelope {
+    match envelope(event, policy) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => {
+            assert false
+            HostEnvelope {
+                outbox_id: 1i64, event_id: "", job_id: "", plugin_event: "",
+                session_id: "", project_id: "", source: "", repo: "", kind: "",
+                number: 0u64, sha: "", stage: "", agent: "", title: "",
+            }
+        }
+    }
+}
+
+priv fn expect_envelope_json(event: NotifyEvent, policy: Policy) -> str {
+    match envelope_json(event, policy) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => { assert false; "" }
+    }
+}
+
+test "state mapping covers every job state and allowlist mask" {
+    for code: u8 in 0u8..9u8 {
+        let state: mill.jobs.JobState = state_code(code)
+        let event_type: str = mill.store.job_event_type(state)
+        match event_type_state(event_type.clone()) {
+            Option.Some { value: parsed } => assert mill.store.state_name(parsed) == mill.store.state_name(state),
+            Option.None => assert false,
+        }
+        match map_state(state) {
+            Option.Some { value: mapped } => assert plugin_event_name(mapped) == expected_event_name(state),
+            Option.None => assert expected_event_name(state) == "",
+        }
+    }
+    assert plugin_event_from_name("session.created") is Option.Some { value: PluginEvent.Created }
+    assert plugin_event_from_name("session.execution.started") is Option.Some { value: PluginEvent.Started }
+    assert plugin_event_from_name("session.execution.succeeded") is Option.Some { value: PluginEvent.Succeeded }
+    assert plugin_event_from_name("session.execution.failed") is Option.Some { value: PluginEvent.Failed }
+    assert plugin_event_from_name("session.execution.interrupted") is Option.Some { value: PluginEvent.Interrupted }
+    assert plugin_event_from_name("session.bogus") is Option.None
+    assert supported_event_names().len() == 5u64
+
+    // Default allowlist excludes failed; all-events enables it.
+    assert decide_outbox_event("job.queued", default_allowlist()) == OutboxDecision.Skip
+    assert decide_outbox_event("job.skipped", default_allowlist()) == OutboxDecision.Skip
+    assert decide_outbox_event("job.leased", default_allowlist()) == OutboxDecision.Notify { event: PluginEvent.Created }
+    assert decide_outbox_event("job.running", default_allowlist()) == OutboxDecision.Notify { event: PluginEvent.Started }
+    assert decide_outbox_event("job.succeeded", default_allowlist()) == OutboxDecision.Notify { event: PluginEvent.Succeeded }
+    assert decide_outbox_event("job.cancelled", default_allowlist()) == OutboxDecision.Notify { event: PluginEvent.Interrupted }
+    assert decide_outbox_event("job.failed", default_allowlist()) == OutboxDecision.Skip
+    assert decide_outbox_event("job.timed_out", default_allowlist()) == OutboxDecision.Skip
+    assert decide_outbox_event("job.environment_failed", default_allowlist()) == OutboxDecision.Skip
+    assert decide_outbox_event("job.failed", all_events_allowlist()) == OutboxDecision.Notify { event: PluginEvent.Failed }
+    assert decide_outbox_event("job.timed_out", all_events_allowlist()) == OutboxDecision.Notify { event: PluginEvent.Failed }
+    assert decide_outbox_event("job.environment_failed", all_events_allowlist()) == OutboxDecision.Notify { event: PluginEvent.Failed }
+    assert decide_outbox_event("job.bogus", all_events_allowlist()) == OutboxDecision.Reject
+    assert decide_outbox_event("queued", all_events_allowlist()) == OutboxDecision.Reject
+    assert decide_outbox_event("job.", all_events_allowlist()) == OutboxDecision.Reject
+
+    for mask: u8 in 0u8..32u8 {
+        let allow = allowlist_from_mask(mask) ?? Allowlist { created: false, started: false, succeeded: false, failed: false, interrupted: false }
+        assert allowlist_mask(allow) == mask
+    }
+    assert allowlist_from_mask(32u8) is Option.None
+    assert allowlist_mask(default_allowlist()) == 23u8
+    assert event_allowed(all_events_allowlist(), PluginEvent.Failed)
+    assert !event_allowed(default_allowlist(), PluginEvent.Failed)
+}
+
+test "valid metadata events validate and build fixed host envelopes" {
+    let issue: NotifyEvent = sample_issue()
+    let ok: NotifyEvent = expect_valid(issue.clone(), default_policy())
+    assert ok.event_id == "outbox-1" && ok.repo_owner == "Weftsh"
+    let env: HostEnvelope = expect_envelope(issue.clone(), default_policy())
+    assert env.outbox_id == 1i64 && env.job_id == "job_1" && env.plugin_event == "session.execution.started"
+    assert env.repo == "Weftsh/mill" && env.title == "" && env.source == "opencode-github-triggers"
+
+    let pr: NotifyEvent = sample_pr()
+    let pr_env: HostEnvelope = expect_envelope(pr.clone(), default_policy())
+    assert pr_env.plugin_event == "session.execution.succeeded" && pr_env.kind == "pull_request"
+    assert pr_env.number == 34u64 && pr_env.sha.len() == 40u64
+
+    // Failed events validate only under an explicit allowlist, and still carry no error field.
+    let failed: NotifyEvent = sample_issue()
+    failed.event_type = "job.failed"
+    assert validate_event(failed.clone(), default_policy()) == Result.Err { error: Reject.EventNotAllowed }
+    let failed_env: HostEnvelope = expect_envelope(failed.clone(), all_events_policy())
+    assert failed_env.plugin_event == "session.execution.failed"
+    let failed_json: str = expect_envelope_json(failed.clone(), all_events_policy())
+    assert failed_json.contains("\"plugin_event\":\"session.execution.failed\"")
+    assert !failed_json.contains("error")
+    assert !failed_json.contains("prompt")
+    assert !failed_json.contains("body")
+    assert !failed_json.contains("url")
+
+    // Unmapped states reject validation; unknown event types reject too.
+    assert validate_event(event_for_state(mill.jobs.JobState.Queued), default_policy())
+        == Result.Err { error: Reject.EventNotMapped }
+    assert validate_event(event_for_state(mill.jobs.JobState.Skipped), default_policy())
+        == Result.Err { error: Reject.EventNotMapped }
+
+    // Title is rejected unless explicitly allowed; when allowed it is bounded and carried in the
+    // metadata envelope (never in the log line).
+    let titled: NotifyEvent = sample_pr()
+    titled.title = "Fix checkout flow"
+    assert validate_event(titled.clone(), default_policy()) == Result.Err { error: Reject.InvalidTitle }
+    let allowed_policy = Policy { allowlist: default_allowlist(), allow_title: true }
+    let title_env: HostEnvelope = expect_envelope(titled.clone(), allowed_policy)
+    assert title_env.title == "Fix checkout flow"
+    let titled_json: str = expect_envelope_json(titled.clone(), allowed_policy)
+    assert titled_json.contains("\"title\":\"Fix checkout flow\"")
+    assert titled_json.contains("\"repo\":\"Weftsh/mill\"")
+    assert !titled_json.contains("\"webhook\"")
+    assert !titled_json.contains("\"prompt\"")
+}
+
+test "validation rejects controls, oversize, malformed and secret-like inputs" {
+    let policy = default_policy()
+    let allow_title = Policy { allowlist: default_allowlist(), allow_title: true }
+
+    let e: NotifyEvent = sample_issue()
+    e.event_id = ""
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidEventId }
+    let e: NotifyEvent = sample_issue()
+    e.event_id = "bad id"
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidEventId }
+    let e: NotifyEvent = sample_issue()
+    e.event_id = "bad\nid"
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidEventId }
+    let e: NotifyEvent = sample_issue()
+    let long_id: str = "a"
+    for _i: u64 in 0u64..129u64 { long_id.push("a") }
+    e.event_id = long_id
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidEventId }
+    let e: NotifyEvent = sample_issue()
+    e.event_id = token_like()
+    assert validate_event(e, policy) == Result.Err { error: Reject.SecretLikeInput }
+
+    let e: NotifyEvent = sample_issue()
+    e.outbox_id = 0i64
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidOutboxId }
+    let e: NotifyEvent = sample_issue()
+    e.outbox_id = -1i64
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidOutboxId }
+
+    let e: NotifyEvent = sample_issue()
+    e.event_type = "job.bogus"
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidEventType }
+    let e: NotifyEvent = sample_issue()
+    e.event_type = "queued"
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidEventType }
+    let e: NotifyEvent = sample_issue()
+    e.event_type = "job.queued"
+    assert validate_event(e, policy) == Result.Err { error: Reject.EventNotMapped }
+
+    let e: NotifyEvent = sample_issue()
+    e.session_id = "bad"
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidSessionId }
+    let e: NotifyEvent = sample_issue()
+    e.session_id = "ses_bad-id"
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidSessionId }
+
+    let e: NotifyEvent = sample_issue()
+    e.job_id = ""
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidJobId }
+    let e: NotifyEvent = sample_issue()
+    e.job_id = "job 1"
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidJobId }
+    let e: NotifyEvent = sample_issue()
+    e.workspace_id = "ws/1"
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidWorkspaceId }
+    let e: NotifyEvent = sample_issue()
+    e.project_id = "proj\n1"
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidProjectId }
+
+    let e: NotifyEvent = sample_issue()
+    e.repo_owner = "-bad"
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidRepo }
+    let e: NotifyEvent = sample_issue()
+    e.repo_name = "bad name"
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidRepo }
+    let e: NotifyEvent = sample_issue()
+    e.repo_name = ".."
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidRepo }
+
+    let e: NotifyEvent = sample_issue()
+    e.kind = "pr"
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidKind }
+    let e: NotifyEvent = sample_issue()
+    e.number = 0u64
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidNumber }
+    let e: NotifyEvent = sample_issue()
+    e.number = MAX_NUMBER + 1u64
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidNumber }
+
+    let e: NotifyEvent = sample_pr()
+    e.sha = ""
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidSha }
+    let e: NotifyEvent = sample_pr()
+    e.sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidSha }
+    let e: NotifyEvent = sample_pr()
+    e.sha = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidSha }
+    let e: NotifyEvent = sample_issue()
+    e.sha = "abc"
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidSha }
+
+    let e: NotifyEvent = sample_issue()
+    e.stage = "Builder"
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidStage }
+    let e: NotifyEvent = sample_issue()
+    e.stage = ""
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidStage }
+    let e: NotifyEvent = sample_issue()
+    e.agent = "builder 1"
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidAgent }
+
+    let e: NotifyEvent = sample_issue()
+    e.source = "other-plugin"
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidSource }
+    let e: NotifyEvent = sample_issue()
+    e.source = token_like()
+    assert validate_event(e, policy) == Result.Err { error: Reject.SecretLikeInput }
+
+    // Title rules: disallowed by default, bounded/single-line when explicitly allowed.
+    let e: NotifyEvent = sample_issue()
+    e.title = "a title"
+    assert validate_event(e, policy) == Result.Err { error: Reject.InvalidTitle }
+    let e: NotifyEvent = sample_issue()
+    e.title = "line\nbreak"
+    assert validate_event(e, allow_title) == Result.Err { error: Reject.InvalidTitle }
+    let e: NotifyEvent = sample_issue()
+    let long_title: str = "a"
+    for _i: u64 in 0u64..201u64 { long_title.push("a") }
+    e.title = long_title
+    assert validate_event(e, allow_title) == Result.Err { error: Reject.InvalidTitle }
+    let e: NotifyEvent = sample_issue()
+    e.title = token_like()
+    assert validate_event(e, allow_title) == Result.Err { error: Reject.SecretLikeInput }
+    let e: NotifyEvent = sample_issue()
+    e.title = "Fix checkout flow"
+    assert validate_event(e, allow_title) is Result.Ok { .. }
+    assert validate_event(e.clone(), policy) == Result.Err { error: Reject.InvalidTitle }
+
+    // Every reject reason has a stable bounded label.
+    for label in [
+        reject_label(Reject.InvalidEventId), reject_label(Reject.InvalidOutboxId),
+        reject_label(Reject.InvalidEventType), reject_label(Reject.EventNotMapped),
+        reject_label(Reject.EventNotAllowed), reject_label(Reject.InvalidSessionId),
+        reject_label(Reject.InvalidJobId), reject_label(Reject.InvalidWorkspaceId),
+        reject_label(Reject.InvalidProjectId), reject_label(Reject.InvalidRepo),
+        reject_label(Reject.InvalidKind), reject_label(Reject.InvalidNumber),
+        reject_label(Reject.InvalidSha), reject_label(Reject.InvalidStage),
+        reject_label(Reject.InvalidAgent), reject_label(Reject.InvalidSource),
+        reject_label(Reject.InvalidTitle), reject_label(Reject.SecretLikeInput),
+    ] {
+        assert label.len() > 0u64 && label.len() <= 32u64
+    }
+}
+
+test "source filter helper requires the exact factory source" {
+    assert source_ok("opencode-github-triggers")
+    assert source_matches("opencode-github-triggers")
+    assert !source_matches("opencode-webhooks")
+    assert !source_matches("")
+    assert !source_matches(token_like())
+    assert !source_matches("bad source")
+    let defaults: Vec<str> = default_source_filter()
+    assert defaults.len() == 1u64 && defaults[0u64] == SESSION_SOURCE
+    assert source_filter_ok("opencode-github-triggers", defaults.clone())
+    assert !source_filter_ok("opencode-webhooks", defaults.clone())
+    assert !source_filter_ok("opencode-github-triggers", Vec.new<str>())
+    assert source_filter_ok("opencode-github-triggers",
+        ["opencode-github-triggers", "other"].to_vec())
+    assert !source_filter_ok("opencode-github-triggers",
+        ["opencode-github-triggers", "bad source"].to_vec())
+    assert !source_filter_ok(token_like(), ["opencode-github-triggers"].to_vec())
+}
+
+test "metadata-only log line has fixed fields and no title or webhook" {
+    let log = NotifyLog {
+        outbox_id: 9i64,
+        event_id: "outbox-9",
+        job_id: "job_1",
+        project_id: "proj_1",
+        event: PluginEvent.Succeeded,
+        outcome: NotifyOutcome.Sent,
+    }
+    let line: str = match log_line(log.clone()) {
+        Option.Some { value } => value,
+        Option.None => { assert false; "" }
+    }
+    assert line == "weft-slack notify outbox=9 event=outbox-9 job=job_1 project=proj_1 event_type=session.execution.succeeded outcome=sent"
+    assert !line.contains("title")
+    assert !line.contains("http")
+    assert !line.contains("prompt")
+    let bad: NotifyLog = log.clone()
+    bad.outbox_id = 0i64
+    assert log_line(bad) is Option.None
+    let bad: NotifyLog = log.clone()
+    bad.event_id = "bad id"
+    assert log_line(bad) is Option.None
+    let bad: NotifyLog = log.clone()
+    bad.job_id = token_like()
+    assert log_line(bad) is Option.None
+    let bad: NotifyLog = log.clone()
+    bad.project_id = ""
+    assert log_line(bad) is Option.None
+    assert outcome_name(NotifyOutcome.Sent) == "sent"
+    assert outcome_name(NotifyOutcome.Skipped) == "skipped"
+    assert outcome_name(NotifyOutcome.Failed) == "failed"
+    assert outcome_name(NotifyOutcome.Disabled) == "disabled"
+}
+
+test "seeded property: allowlist decision matches validation for every state and mask" {
+    verify.property(name: "slack_notify_decision", seed: 43u64, trials: 256u64, shrink_replays: 16u64) { mut t =>
+        let code: u8 = t.pick(9u64).to_u8()
+        let mask: u8 = t.pick(32u64).to_u8()
+        let allow = allowlist_from_mask(mask) ?? Allowlist {
+            created: false, started: false, succeeded: false, failed: false, interrupted: false,
+        }
+        let state: mill.jobs.JobState = state_code(code)
+        let event: NotifyEvent = event_for_state(state)
+        let policy = Policy { allowlist: allow, allow_title: false }
+        let decision: OutboxDecision = decide_outbox_event(event.event_type.clone(), allow)
+        match decision {
+            OutboxDecision.Notify { event: mapped } => {
+                let result = validate_event(event.clone(), policy)
+                match result {
+                    Result.Ok { value } => {
+                        let env = envelope(value, policy)
+                        match env {
+                            Result.Ok { value: e } => {
+                                e.plugin_event == plugin_event_name(mapped)
+                                    && e.repo == "Weftsh/mill"
+                                    && e.title == ""
+                            }
+                            Result.Err { error: _ } => false,
+                        }
+                    }
+                    Result.Err { error: _ } => false,
+                }
+            }
+            OutboxDecision.Skip => validate_event(event, policy) is Result.Err { .. },
+            OutboxDecision.Reject => validate_event(event, policy) is Result.Err { .. },
+        }
+    }
+    assert validate_event(sample_issue(), default_policy()) is Result.Ok { .. }
+}

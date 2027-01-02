@@ -99,6 +99,7 @@ Read [`AGENTS.md`](../AGENTS.md) first. Then load only the context packet and ca
 | [`adr/0040-review-qa-verdicts-and-merger-gate.md`](adr/0040-review-qa-verdicts-and-merger-gate.md) | Reviewer/QA verdict files posted as head-bound PR comments; merger script stage checks PASS/PASS + green CI on exact head before squash merge |
 | [`adr/0041-broker-scoped-github-access.md`](adr/0041-broker-scoped-github-access.md) | Per-attempt sandbox GitHub broker: narrow allowlisted API actions, lease/role/repo/head-bound grants, opaque per-job token, pure policy/model first; alternatives evaluated and reuse notes |
 | [`adr/0042-open-artifacts-per-user-bridge.md`](adr/0042-open-artifacts-per-user-bridge.md) | Opt-in per-user Open Artifacts bridge policy: default-off two-key connection, metadata-only boundary, per-job relay `woa_` token, action/path/quota rules; service/relay/live test pending |
+| [`adr/0043-host-side-slack-outbound-notifier.md`](adr/0043-host-side-slack-outbound-notifier.md) | Host-side outbound Slack notifier on pinned `opencode-slack-notify`: metadata-only event policy/mapping, host-only webhook URL boundary, thin host bridge, no interactive/digest claims |
 | [`adr/0044-aws-kms-github-app-signing.md`](adr/0044-aws-kms-github-app-signing.md) | AWS KMS RS256 GitHub App JWT signer boundary (private key never in worker/control plane), grant-scoped signing, GitHub installation ownership verification and metadata-only pending-to-installed promotion contract |
 
 ## Invariants and context packets
