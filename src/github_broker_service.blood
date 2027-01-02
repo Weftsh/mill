@@ -1,0 +1,1171 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.github_broker_service
+
+// Worker GitHub broker service (ADR-0041, INV-SEC-7). Two listeners in one process:
+// - the sandbox listener (default 8080, internal job network in production, loopback by
+//   default) exposes only `/healthz` and the six allowlisted policy actions with a per-grant
+//   opaque `wgb_` bearer token; every decision and quota update comes from
+//   `mill.github_broker` policy functions;
+// - the admin listener (default 8081, always loopback) is protected by the worker's random
+//   admin token and registers/revokes/meters one grant per job attempt. The admin API takes
+//   stage + trust metadata (never a caller-chosen role/repo URL) and validates it through
+//   `mill.github_broker.register_grant`.
+// `Settings` carries the admin token and the raw GitHub credential (development-only
+// `WEFT_DEV_ALLOW_ENV_TOKEN=1` + `WEFT_DEV_CHECKOUT_TOKEN`); neither is `Show`, logged,
+// returned, placed in argv or stored. The sandbox listener never forwards sandbox headers, and
+// upstream requests always target the fixed `https://api.github.com` base (or a loopback HTTP
+// fixture base only under `WEFT_DEV_LOCAL=1`) with audited `tls.awslc` wired at the root.
+// Logs carry job/attempt/role/action/status metadata only: no repo, head, label, body, token,
+// credential or upstream error text.
+
+pub const ROUTE_HEALTH: u32 = 0u32
+pub const ROUTE_READ_ISSUE: u32 = 1u32
+pub const ROUTE_READ_PULL: u32 = 2u32
+pub const ROUTE_READ_PULL_FILES: u32 = 3u32
+pub const ROUTE_CREATE_COMMENT: u32 = 4u32
+pub const ROUTE_ADD_LABEL: u32 = 5u32
+pub const ROUTE_REMOVE_LABEL: u32 = 6u32
+pub const ADMIN_ROUTE_HEALTH: u32 = 0u32
+pub const ADMIN_ROUTE_GRANTS: u32 = 1u32
+pub const ADMIN_ROUTE_GRANT: u32 = 2u32
+pub const ADMIN_ROUTE_REVOKE: u32 = 3u32
+
+pub const HEALTH_PATH: str = "/healthz"
+pub const ISSUE_PATH: str = "/v1/issues/{number}"
+pub const PULL_PATH: str = "/v1/pulls/{number}"
+pub const PULL_FILES_PATH: str = "/v1/pulls/{number}/files"
+pub const COMMENTS_PATH: str = "/v1/issues/{number}/comments"
+pub const LABELS_PATH: str = "/v1/issues/{number}/labels"
+pub const ADMIN_GRANTS_PATH: str = "/admin/grants"
+pub const ADMIN_GRANT_PATH: str = "/admin/grants/{job}/{attempt}"
+
+pub const HEADER_HEAD: str = "X-Weft-Head"
+pub const GITHUB_ACCEPT: str = "application/vnd.github+json"
+pub const GITHUB_API_VERSION: str = "2022-11-28"
+pub const USER_AGENT: str = "weft-github-broker/0.1"
+pub const PROD_API_BASE: str = "https://api.github.com"
+pub const API_BASE_ENV: str = "WEFT_GITHUB_BROKER_API_BASE"
+pub const ADMIN_TOKEN_ENV: str = "WEFT_GITHUB_BROKER_ADMIN_TOKEN"
+pub const LISTEN_ENV: str = "WEFT_GITHUB_BROKER_LISTEN"
+pub const PORT_ENV: str = "WEFT_GITHUB_BROKER_PORT"
+pub const ADMIN_PORT_ENV: str = "WEFT_GITHUB_BROKER_ADMIN_PORT"
+pub const UPSTREAM_TIMEOUT_ENV: str = "WEFT_GITHUB_BROKER_UPSTREAM_TIMEOUT_MS"
+pub const IDLE_TIMEOUT_ENV: str = "WEFT_GITHUB_BROKER_IDLE_TIMEOUT_MS"
+pub const DEV_LOCAL_ENV: str = "WEFT_DEV_LOCAL"
+
+pub const DEFAULT_PORT: u16 = 8080u16
+pub const DEFAULT_ADMIN_PORT: u16 = 8081u16
+pub const DEFAULT_UPSTREAM_TIMEOUT_MS: u64 = 30000u64
+pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 10000u64
+pub const MAX_TIMEOUT_MS: u64 = 3600000u64
+pub const MAX_ADMIN_BODY: u64 = 65536u64
+/// JSON envelope for the 64 KiB policy comment-body cap plus small wrapper overhead.
+pub const MAX_SANDBOX_BODY: u64 = mill.github_broker.MAX_BODY_BYTES + 4096u64
+pub const MAX_RESPONSE_BYTES: u64 = 1048576u64
+pub const MAX_GRANTS: u64 = 4096u64
+pub const MIN_ADMIN_TOKEN_BYTES: u64 = 32u64
+pub const MAX_CONNS: u64 = 32u64
+pub const READ_DEADLINE_SECS: u64 = 30u64
+pub const READ_PROGRESS_MS: u64 = 10000u64
+pub const LINGER_MS: u64 = 500u64
+pub const LINGER_MAX_BYTES: u64 = 65536u64
+
+/// Startup configuration. Holds the admin token and raw GitHub credential, so it is
+/// deliberately not `Show`.
+@derive(Eq)
+pub struct Settings {
+    pub admin_token: str,
+    pub credential: str,
+    pub dev_local: bool,
+    pub listen_any: bool,
+    pub api_base: str,
+    pub port: u16,
+    pub admin_port: u16,
+    pub upstream_timeout_ms: u64,
+    pub idle_timeout_ms: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingsError {
+    AdminToken,
+    Credential,
+    ApiBase,
+    Port,
+    Listen,
+    Timeout,
+}
+
+@derive(Eq)
+pub struct RawSettings {
+    pub admin_token: Option<str> = Option.None,
+    pub dev_local: Option<str> = Option.None,
+    pub api_base: Option<str> = Option.None,
+    pub port: Option<str> = Option.None,
+    pub admin_port: Option<str> = Option.None,
+    pub listen: Option<str> = Option.None,
+    pub upstream_timeout_ms: Option<str> = Option.None,
+    pub idle_timeout_ms: Option<str> = Option.None,
+    pub dev_allow_env_token: Option<str> = Option.None,
+}
+
+priv fn number(raw: Option<str>, fallback: u64, max: u64) -> Option<u64> {
+    let .Some { value: text } = raw else { return Option.Some { value: fallback } }
+    let parsed: u64 = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => return Option.None,
+        std.Overflow { .. } => return Option.None,
+    }
+    if parsed == 0u64 || parsed > max { Option.None } else { Option.Some { value: parsed } }
+}
+
+pub fn visible_token(value: str, min: u64) -> bool {
+    if value.len() < min || value.len() > 4096u64 { return false }
+    for i: u64 in 0u64..value.len() {
+        if value.byte(i) <= 32u8 || value.byte(i) >= 127u8 { return false }
+    }
+    true
+}
+
+/// Parses bounded service settings. Production fixes the API base to `https://api.github.com`;
+/// only explicit `WEFT_DEV_LOCAL=1` allows the loopback HTTP fixture base accepted by
+/// `mill.prompt_source.api_base_ok`. The raw credential comes from the dev-only environment
+/// source (`WEFT_DEV_ALLOW_ENV_TOKEN=1` + `WEFT_DEV_CHECKOUT_TOKEN`) through `lookup`; absent or
+/// malformed credentials fail startup closed.
+pub fn parse_settings(raw: RawSettings, lookup: |str| -> Option<str>) -> Result<Settings, SettingsError> {
+    let admin: str = raw.admin_token.clone() ?? ""
+    if !visible_token(admin.clone(), MIN_ADMIN_TOKEN_BYTES) {
+        return Result.Err { error: SettingsError.AdminToken }
+    }
+    let raw_credential: Option<str> = lookup(mill.github_broker.DEV_TOKEN_VAR)
+    let token: mill.checkout_token.RepoToken = match mill.checkout_token.dev_token(
+        raw.dev_allow_env_token.clone(), raw_credential) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => return Result.Err { error: SettingsError.Credential },
+    }
+    let credential: str = mill.checkout_token.expose(token)
+    let dev: bool = (raw.dev_local.clone() ?? "") == "1"
+    let base: str = match raw.api_base.clone() {
+        Option.None => PROD_API_BASE,
+        Option.Some { value } => {
+            if !mill.prompt_source.api_base_ok(value.clone(), dev) {
+                return Result.Err { error: SettingsError.ApiBase }
+            }
+            mill.prompt_source.normalize_base(value)
+        }
+    }
+    let listen_any: bool = match raw.listen.clone() {
+        Option.None => false,
+        Option.Some { value } => {
+            if value == "any" {
+                true
+            } else if value == "loopback" || value.is_empty() {
+                false
+            } else {
+                return Result.Err { error: SettingsError.Listen }
+            }
+        }
+    }
+    let .Some { value: port } = number(raw.port.clone(), DEFAULT_PORT.to_u64(), 65535u64) else {
+        return Result.Err { error: SettingsError.Port }
+    }
+    let .Some { value: admin_port } = number(raw.admin_port.clone(), DEFAULT_ADMIN_PORT.to_u64(), 65535u64) else {
+        return Result.Err { error: SettingsError.Port }
+    }
+    if port == admin_port { return Result.Err { error: SettingsError.Port } }
+    let .Some { value: upstream } = number(raw.upstream_timeout_ms.clone(),
+        DEFAULT_UPSTREAM_TIMEOUT_MS, MAX_TIMEOUT_MS) else {
+        return Result.Err { error: SettingsError.Timeout }
+    }
+    let .Some { value: idle } = number(raw.idle_timeout_ms.clone(),
+        DEFAULT_IDLE_TIMEOUT_MS, MAX_TIMEOUT_MS) else {
+        return Result.Err { error: SettingsError.Timeout }
+    }
+    Result.Ok { value: Settings {
+        admin_token: admin, credential: credential, dev_local: dev, listen_any: listen_any,
+        api_base: base, port: port.to_u16(), admin_port: admin_port.to_u16(),
+        upstream_timeout_ms: upstream, idle_timeout_ms: idle,
+    } }
+}
+
+/// Admin bearer check: both the presented and configured admin tokens are HMAC-digested with
+/// the per-process key and compared in fixed work. The raw token never enters logs or errors.
+pub fn admin_authorized(authorization: Option<str>, admin_token: str, process_key: [u8]) -> bool
+    needs { crypto.Crypto } {
+    let presented: str = mill.worker.bearer_credential(authorization) ?? ""
+    let given: str = keyed_digest(process_key, presented) ?? ""
+    let expected: str = keyed_digest(process_key, admin_token) ?? ""
+    mill.worker.digest_eq(given, expected)
+}
+
+/// Per-request metadata settings for the sandbox listener.
+pub fn serve_options() -> http.ServeOptions {
+    http.ServeOptions {
+        config: http.Config {
+            max_body: MAX_SANDBOX_BODY,
+            idle_ms: READ_DEADLINE_SECS * 1000u64,
+            read_progress_ms: READ_PROGRESS_MS,
+            linger_ms: LINGER_MS,
+            linger_max_bytes: LINGER_MAX_BYTES,
+        },
+        max_conns: MAX_CONNS,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON parsing (strict, duplicate-key rejecting).
+
+priv fn unique_keys(v: std.json.Value) -> bool {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let seen: std.Set<str> = std.Set.new<str>()
+            for i: u64 in 0u64..keys.len() {
+                if !seen.insert(keys[i].clone()) { return false }
+                if !unique_keys(values[i]) { return false }
+            }
+            true
+        }
+        std.json.Value.List { items } => {
+            for i: u64 in 0u64..items.len() {
+                if !unique_keys(items[i].clone()) { return false }
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+priv fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            for i: u64 in 0u64..keys.len() {
+                if keys[i] == key { return Option.Some { value: values[i].clone() } }
+            }
+            Option.None
+        }
+        _ => Option.None,
+    }
+}
+
+priv fn str_field(v: std.json.Value, key: str) -> Option<str> {
+    match field(v, key) {
+        Option.Some { value: node } => node.as_str(),
+        Option.None => Option.None,
+    }
+}
+
+priv fn u64_field(v: std.json.Value, key: str) -> Option<u64> {
+    match field(v, key) {
+        Option.Some { value: node } => node.as_u64(),
+        Option.None => Option.None,
+    }
+}
+
+priv fn opt_str_field(v: std.json.Value, key: str) -> Option<Option<str>> {
+    match field(v, key) {
+        Option.None => Option.Some { value: Option.None },
+        Option.Some { value: node } => {
+            if node.is_null() {
+                Option.Some { value: Option.None }
+            } else {
+                match node.as_str() {
+                    Option.Some { value: text } => Option.Some { value: Option.Some { value: text } },
+                    Option.None => Option.None,
+                }
+            }
+        }
+    }
+}
+
+priv fn opt_bool_field(v: std.json.Value, key: str) -> Option<Option<bool>> {
+    match field(v, key) {
+        Option.None => Option.Some { value: Option.None },
+        Option.Some { value: node } => match node {
+            std.json.Value.Bool { value: flag } =>
+                Option.Some { value: Option.Some { value: flag } },
+            std.json.Value.Null => Option.Some { value: Option.None },
+            _ => Option.None,
+        },
+    }
+}
+
+pub fn parse_action_name(name: str) -> Option<mill.github_broker.Action> {
+    match name {
+        "read_issue" => Option.Some { value: mill.github_broker.Action.ReadIssue },
+        "read_pull" => Option.Some { value: mill.github_broker.Action.ReadPull },
+        "read_pull_files" => Option.Some { value: mill.github_broker.Action.ReadPullFiles },
+        "create_comment" => Option.Some { value: mill.github_broker.Action.CreateComment },
+        "add_label" => Option.Some { value: mill.github_broker.Action.AddLabel },
+        "remove_label" => Option.Some { value: mill.github_broker.Action.RemoveLabel },
+        _ => Option.None,
+    }
+}
+
+/// Strict admin registration body: exact metadata keys, string action names and bounded size.
+pub fn parse_registration(body: [u8]) -> Option<mill.github_broker.Registration> {
+    if body.len() == 0u64 || body.len() > MAX_ADMIN_BODY { return Option.None }
+    let root: std.json.Value = try {
+        std.json.Value.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => return Option.None,
+    }
+    if !unique_keys(root.clone()) { return Option.None }
+    match root.clone() {
+        std.json.Value.Object { keys, values: _ } => {
+            for i: u64 in 0u64..keys.len() {
+                let key: str = keys[i].clone()
+                if !(key == "job_id" || key == "attempt" || key == "repo" || key == "stage"
+                    || key == "kind" || key == "head_sha" || key == "from_fork"
+                    || key == "actions" || key == "ttl_seconds") {
+                    return Option.None
+                }
+            }
+        }
+        _ => return Option.None,
+    }
+    let .Some { value: job_id } = str_field(root.clone(), "job_id") else { return Option.None }
+    let .Some { value: attempt } = u64_field(root.clone(), "attempt") else { return Option.None }
+    let .Some { value: repo } = str_field(root.clone(), "repo") else { return Option.None }
+    let .Some { value: stage } = str_field(root.clone(), "stage") else { return Option.None }
+    let .Some { value: kind } = str_field(root.clone(), "kind") else { return Option.None }
+    let .Some { value: ttl_seconds } = u64_field(root.clone(), "ttl_seconds") else { return Option.None }
+    let .Some { value: head_sha } = opt_str_field(root.clone(), "head_sha") else { return Option.None }
+    let .Some { value: from_fork } = opt_bool_field(root.clone(), "from_fork") else { return Option.None }
+    let .Some { value: actions_node } = field(root.clone(), "actions") else { return Option.None }
+    let actions: Vec<mill.github_broker.Action> = Vec.new<mill.github_broker.Action>()
+    match actions_node {
+        std.json.Value.List { items } => {
+            for i: u64 in 0u64..items.len() {
+                let .Some { value: name } = items[i].clone().as_str() else { return Option.None }
+                let .Some { value: action } = parse_action_name(name) else { return Option.None }
+                actions.push(action)
+            }
+        }
+        _ => return Option.None,
+    }
+    Option.Some { value: mill.github_broker.Registration {
+        job_id: job_id, attempt: attempt, repo: repo, stage: stage, kind: kind,
+        head_sha: head_sha, from_fork: from_fork, actions: actions, ttl_seconds: ttl_seconds,
+    } }
+}
+
+/// Strict sandbox request payload. Reads carry no body; writes carry exactly one string field.
+@derive(Eq)
+pub enum Payload {
+    Empty,
+    Comment { text: str },
+    Label { name: str },
+}
+
+pub fn parse_request_body(action: mill.github_broker.Action, body: [u8]) -> Option<Payload> {
+    match action {
+        mill.github_broker.Action.ReadIssue | mill.github_broker.Action.ReadPull
+        | mill.github_broker.Action.ReadPullFiles => {
+            if body.len() == 0u64 { Option.Some { value: Payload.Empty } } else { Option.None }
+        }
+        mill.github_broker.Action.CreateComment => {
+            let .Some { value: text } = single_string(body, "body") else { return Option.None }
+            Option.Some { value: Payload.Comment { text: text } }
+        }
+        mill.github_broker.Action.AddLabel | mill.github_broker.Action.RemoveLabel => {
+            let .Some { value: name } = single_string(body, "label") else { return Option.None }
+            Option.Some { value: Payload.Label { name: name } }
+        }
+    }
+}
+
+priv fn single_string(body: [u8], key: str) -> Option<str> {
+    if body.len() == 0u64 || body.len() > MAX_SANDBOX_BODY { return Option.None }
+    let root: std.json.Value = try {
+        std.json.Value.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => return Option.None,
+    }
+    if !unique_keys(root.clone()) { return Option.None }
+    match root.clone() {
+        std.json.Value.Object { keys, values: _ } => {
+            if keys.len() != 1u64 || keys[0u64] != key { return Option.None }
+        }
+        _ => return Option.None,
+    }
+    let .Some { value: node } = field(root, key) else { return Option.None }
+    node.as_str()
+}
+
+/// Maps raw sandbox route input to the pure policy request. Malformed JSON is
+/// `Deny.InvalidRequest`; label/body content rules and all quota checks stay in `admit_request`.
+pub fn build_request(action: mill.github_broker.Action, grant: mill.github_broker.Grant,
+    number: u64, head: Option<str>, body: [u8]) -> Result<mill.github_broker.Request, mill.github_broker.Deny> {
+    let .Some { value: payload } = parse_request_body(action, body) else {
+        return Result.Err { error: mill.github_broker.Deny.InvalidRequest }
+    }
+    let repo: str = grant.repo.clone()
+    let is_pull: bool = grant.pr
+    match action {
+        mill.github_broker.Action.ReadIssue => match payload {
+            Payload.Empty => Result.Ok { value: mill.github_broker.Request {
+                action: action, repo: repo, number: number, is_pull: false,
+                head_sha: head.clone(), label: "", body: "",
+            } },
+            _ => Result.Err { error: mill.github_broker.Deny.InvalidRequest },
+        },
+        mill.github_broker.Action.ReadPull | mill.github_broker.Action.ReadPullFiles => match payload {
+            Payload.Empty => Result.Ok { value: mill.github_broker.Request {
+                action: action, repo: repo, number: number, is_pull: true,
+                head_sha: head.clone(), label: "", body: "",
+            } },
+            _ => Result.Err { error: mill.github_broker.Deny.InvalidRequest },
+        },
+        mill.github_broker.Action.CreateComment => match payload {
+            Payload.Comment { text } => Result.Ok { value: mill.github_broker.Request {
+                action: action, repo: repo, number: number, is_pull: is_pull,
+                head_sha: head.clone(), label: "", body: text,
+            } },
+            _ => Result.Err { error: mill.github_broker.Deny.InvalidRequest },
+        },
+        mill.github_broker.Action.AddLabel | mill.github_broker.Action.RemoveLabel => match payload {
+            Payload.Label { name } => Result.Ok { value: mill.github_broker.Request {
+                action: action, repo: repo, number: number, is_pull: is_pull,
+                head_sha: head.clone(), label: name, body: "",
+            } },
+            _ => Result.Err { error: mill.github_broker.Deny.InvalidRequest },
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Upstream request construction (fixed method/path/headers, no sandbox data copied).
+
+pub fn upstream_url(base: str, action: mill.github_broker.Action, repo: str, number: u64,
+    label: str) -> Option<str> {
+    if !mill.github_app_credentials.repo_ok(repo.clone()) { return Option.None }
+    if number < 1u64 || number > mill.github_broker.MAX_ATTEMPT { return Option.None }
+    let trimmed: str = mill.prompt_source.normalize_base(base)
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") { return Option.None }
+    let path: str = match action {
+        mill.github_broker.Action.ReadIssue => "repos/${repo}/issues/${number}",
+        mill.github_broker.Action.ReadPull => "repos/${repo}/pulls/${number}",
+        mill.github_broker.Action.ReadPullFiles => "repos/${repo}/pulls/${number}/files",
+        mill.github_broker.Action.CreateComment => "repos/${repo}/issues/${number}/comments",
+        mill.github_broker.Action.AddLabel => "repos/${repo}/issues/${number}/labels",
+        mill.github_broker.Action.RemoveLabel => {
+            if !mill.github_app_manifest.label_name_ok(label.clone()) { return Option.None }
+            let encoded: str = ""
+            std.url.encode_component(mut encoded, label)
+            "repos/${repo}/issues/${number}/labels/${encoded}"
+        }
+    }
+    Option.Some { value: "${trimmed}/${path}" }
+}
+
+pub fn upstream_body(action: mill.github_broker.Action, comment: str, label: str) -> str {
+    match action {
+        mill.github_broker.Action.CreateComment =>
+            "{\"body\":${mill.github_app_manifest.json_escape(comment)}}",
+        mill.github_broker.Action.AddLabel =>
+            "{\"labels\":[${mill.github_app_manifest.json_escape(label)}]}",
+        mill.github_broker.Action.RemoveLabel
+        | mill.github_broker.Action.ReadIssue | mill.github_broker.Action.ReadPull
+        | mill.github_broker.Action.ReadPullFiles => "",
+    }
+}
+
+priv fn request_timeout(total_ms: u64, idle_ms: u64) -> http.ClientTimeout {
+    let total: u64 = if total_ms == 0u64 { DEFAULT_UPSTREAM_TIMEOUT_MS } else { total_ms }
+    let idle: u64 = if idle_ms == 0u64 { 1u64 } else { std.num.min(idle_ms, total) }
+    http.ClientTimeout {
+        connect_ms: std.num.min(5000u64, total),
+        headers_ms: std.num.min(15000u64, total),
+        total_ms: total,
+        idle_ms: idle,
+    }
+}
+
+pub fn upstream_request(action: mill.github_broker.Action, repo: str, number: u64,
+    label: str, comment: str, base: str, credential: str, timeout_ms: u64,
+    idle_ms: u64) -> Option<http.ClientRequest> {
+    let .Some { value: url } = upstream_url(base, action, repo, number, label.clone()) else {
+        return Option.None
+    }
+    let body: str = upstream_body(action, comment, label)
+    let built: Option<http.ClientRequest> = try {
+        let base_req: http.ClientRequest = match action {
+            mill.github_broker.Action.ReadIssue | mill.github_broker.Action.ReadPull
+            | mill.github_broker.Action.ReadPullFiles => http.ClientRequest.get(url),
+            mill.github_broker.Action.CreateComment | mill.github_broker.Action.AddLabel =>
+                http.ClientRequest.post(url),
+            mill.github_broker.Action.RemoveLabel => http.ClientRequest.delete(url),
+        }
+        let with_headers: http.ClientRequest = base_req
+            .with_header("Accept", GITHUB_ACCEPT)?
+            .with_header("X-GitHub-Api-Version", GITHUB_API_VERSION)?
+            .with_header("User-Agent", USER_AGENT)?
+        let with_type: http.ClientRequest = if action == mill.github_broker.Action.CreateComment
+            || action == mill.github_broker.Action.AddLabel {
+            with_headers.with_header("Content-Type", "application/json")?
+        } else {
+            with_headers
+        }
+        let with_body: http.ClientRequest = if body.is_empty() {
+            with_type
+        } else {
+            with_type.with_text_body(body.clone())
+        }
+        Option.Some { value: with_body
+            .with_timeout(request_timeout(timeout_ms, idle_ms))
+            .with_max_response_bytes(MAX_RESPONSE_BYTES)
+            .with_bearer(credential.clone())? }
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => Option.None,
+    }
+    built
+}
+
+// ---------------------------------------------------------------------------
+// Error mapping and metadata-only audit lines.
+
+pub fn error_body(code: str) -> str {
+    "{\"error\":${mill.github_app_manifest.json_escape(code)}}"
+}
+
+pub fn error_reply(status: u16, code: str) -> http.Response {
+    http.Response.text(status, error_body(code))
+        .with_content_type("application/json")
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+pub fn deny_reply(deny: mill.github_broker.Deny) -> http.Response {
+    error_reply(mill.github_broker.deny_status(deny), mill.github_broker.deny_code(deny))
+}
+
+priv fn metadata_response(move response: http.Response) -> http.Response {
+    response
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+pub fn json_reply<T: std.Json>(status: u16, value: T) -> http.Response {
+    metadata_response(http.Response.json<T>(status, value))
+}
+
+pub fn upstream_ok(status: u16, raw_bytes: u64) -> bool {
+    status >= 200u16 && status < 300u16 && raw_bytes <= MAX_RESPONSE_BYTES
+}
+
+pub fn upstream_error_code(status: u16, raw_bytes: u64) -> Option<str> {
+    if upstream_ok(status, raw_bytes) {
+        Option.None
+    } else if status >= 200u16 && status < 300u16 {
+        Option.Some { value: "upstream_too_large" }
+    } else {
+        Option.Some { value: "upstream_error" }
+    }
+}
+
+/// Returns an upstream 2xx body only when bounded; redirects and upstream errors are mapped to
+/// fixed safe 502 errors without relaying upstream headers or bodies.
+pub fn sandbox_response(status: u16, body: Vec<u8>) -> http.Response {
+    let len: u64 = body.len()
+    match upstream_error_code(status, len) {
+        Option.Some { value: code } => error_reply(502u16, code),
+        Option.None => metadata_response(http.Response.bytes(status, body.clone()))
+            .with_content_type("application/json"),
+    }
+}
+
+pub fn action_for_route(route: u32) -> Option<mill.github_broker.Action> {
+    match route {
+        ROUTE_READ_ISSUE => Option.Some { value: mill.github_broker.Action.ReadIssue },
+        ROUTE_READ_PULL => Option.Some { value: mill.github_broker.Action.ReadPull },
+        ROUTE_READ_PULL_FILES => Option.Some { value: mill.github_broker.Action.ReadPullFiles },
+        ROUTE_CREATE_COMMENT => Option.Some { value: mill.github_broker.Action.CreateComment },
+        ROUTE_ADD_LABEL => Option.Some { value: mill.github_broker.Action.AddLabel },
+        ROUTE_REMOVE_LABEL => Option.Some { value: mill.github_broker.Action.RemoveLabel },
+        _ => Option.None,
+    }
+}
+
+pub fn call_log(job_id: str, attempt: u64, role: mill.broker.Role,
+    action: mill.github_broker.Action, status: str) -> Option<str> {
+    mill.github_broker.log_line(job_id, attempt, role, action, status)
+}
+
+pub fn admin_log_line(action: str, job_id: str, attempt: u64, role: str) -> Option<str> {
+    if action != "grant" && action != "revoke" { return Option.None }
+    if !mill.worker.id_ok(job_id) || attempt == 0u64 || attempt > mill.github_broker.MAX_ATTEMPT {
+        return Option.None
+    }
+    if !(role == "build" || role == "qa" || role == "review" || role == "merge" || role == "ops") {
+        return Option.None
+    }
+    Option.Some { value:
+        "weft-github-broker admin action=${action} job=${job_id} attempt=${attempt} role=${role} status=ok"
+    }
+}
+
+priv fn log_call(job_id: str, attempt: u64, role: mill.broker.Role,
+    action: mill.github_broker.Action, status: str) needs { std.sys.Stdio } {
+    match call_log(job_id, attempt, role, action, status) {
+        Option.Some { value: line } => std.sys.Stdio.eprintln(line),
+        Option.None => (),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Token digest and grant state.
+
+pub fn keyed_digest(process_key: [u8], value: str) -> Option<str> needs { crypto.Crypto } {
+    let message: str = "${mill.github_broker.TOKEN_DOMAIN}:${value}"
+    let bytes: [u8] = message
+    try {
+        let tag: [u8; 32] = crypto.hmac.sha256(process_key, bytes)?
+        let tag_bytes: [u8] = tag
+        Option.Some { value: std.enc.hex_str(tag_bytes) }
+    } catch {
+        crypto.Error.AuthFailed | crypto.Error.InputTooLong | crypto.Error.InvalidKeyLength
+        | crypto.Error.InvalidNonceLength | crypto.Error.InvalidSignatureLength
+        | crypto.Error.InvalidOutputLength | crypto.Error.InvalidParams
+        | crypto.Error.Unsupported | crypto.Error.Backend => Option.None,
+    }
+}
+
+@derive(Eq)
+pub struct StoredGrant {
+    pub grant: mill.github_broker.Grant,
+    pub digest: str,
+}
+
+@derive(Eq)
+pub struct Core {
+    pub grants: Vec<StoredGrant>,
+    pub limit: u64,
+}
+
+pub fn new_core(limit: u64) -> Core {
+    Core { grants: Vec.new<StoredGrant>(), limit: limit }
+}
+
+pub fn grant_limit(dev_local: bool) -> u64 {
+    if dev_local { MAX_GRANTS } else { 1u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CoreRegisterError {
+    Invalid { error: mill.github_broker.RegisterError },
+    AlreadyRegistered,
+    Full,
+    InUse,
+    Unavailable,
+}
+
+priv fn grant_index(core: Core, digest: str) -> Option<u64> {
+    for i: u64 in 0u64..core.grants.len() {
+        if mill.worker.digest_eq(core.grants[i].digest, digest) {
+            return Option.Some { value: i }
+        }
+    }
+    Option.None
+}
+
+priv fn grant_index_by_attempt(core: Core, job_id: str, attempt: u64) -> Option<u64> {
+    for i: u64 in 0u64..core.grants.len() {
+        if core.grants[i].grant.job_id == job_id && core.grants[i].grant.attempt == attempt {
+            return Option.Some { value: i }
+        }
+    }
+    Option.None
+}
+
+pub fn lookup_grant(core: Core, digest: str) -> Option<mill.github_broker.Grant> {
+    let .Some { value: i } = grant_index(core, digest) else { return Option.None }
+    Option.Some { value: core.grants[i].grant.clone() }
+}
+
+pub fn register_grant_in_core(mut core: Core, move reg: mill.github_broker.Registration,
+    digest: str, now: u64) -> Option<CoreRegisterError> {
+    if digest.len() != 64u64 { return Option.Some { value: CoreRegisterError.Unavailable } }
+    let grant: mill.github_broker.Grant = match mill.github_broker.register_grant(move reg, now) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Option.Some { value: CoreRegisterError.Invalid { error: error } },
+    }
+    if grant_index_by_attempt(core, grant.job_id.clone(), grant.attempt) is Option.Some { value: _ } {
+        return Option.Some { value: CoreRegisterError.AlreadyRegistered }
+    }
+    if core.limit == 0u64 { return Option.Some { value: CoreRegisterError.InUse } }
+    if core.grants.len() >= core.limit {
+        return Option.Some { value:
+            if core.limit == 1u64 { CoreRegisterError.InUse } else { CoreRegisterError.Full } }
+    }
+    core.grants.push(StoredGrant { grant: grant, digest: digest.clone() })
+    Option.None
+}
+
+pub fn inactive_deny(grant: mill.github_broker.Grant, now: u64) -> Option<mill.github_broker.Deny> {
+    if grant.revoked { Option.Some { value: mill.github_broker.Deny.Revoked } }
+    else if !mill.github_broker.grant_active(grant, now) {
+        Option.Some { value: mill.github_broker.Deny.Expired }
+    } else {
+        Option.None
+    }
+}
+
+/// Policy decision for one authenticated sandbox request. Only an allowed decision updates the
+/// grant's quota counters, and it does so through `mill.github_broker.admit_request`.
+@derive(Eq)
+pub enum Decision {
+    Unauthorized,
+    Denied {
+        job_id: str,
+        attempt: u64,
+        role: mill.broker.Role,
+        action: mill.github_broker.Action,
+        deny: mill.github_broker.Deny,
+    },
+    Allowed {
+        job_id: str,
+        attempt: u64,
+        role: mill.broker.Role,
+        action: mill.github_broker.Action,
+        grant: mill.github_broker.Grant,
+    },
+}
+
+pub fn admit_decision(mut core: Core, digest: str, req: mill.github_broker.Request,
+    now: u64) -> Decision {
+    let .Some { value: i } = grant_index(core, digest) else { return Decision.Unauthorized }
+    let current: mill.github_broker.Grant = core.grants[i].grant.clone()
+    let job_id: str = current.job_id.clone()
+    let attempt: u64 = current.attempt
+    let role: mill.broker.Role = current.role
+    let action: mill.github_broker.Action = req.action
+    match mill.github_broker.admit_request(current, req, now) {
+        Result.Ok { value: next } => {
+            core.grants[i].grant = next.clone()
+            Decision.Allowed {
+                job_id: job_id, attempt: attempt, role: role, action: action, grant: next,
+            }
+        }
+        Result.Err { error: deny } => Decision.Denied {
+            job_id: job_id, attempt: attempt, role: role, action: action, deny: deny,
+        },
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Meter {
+    pub job_id: str,
+    pub attempt: u64,
+    pub role: str,
+    pub pr: bool,
+    pub revoked: bool,
+    pub requests_used: u64,
+    pub body_bytes_used: u64,
+    pub expires_at: u64,
+}
+
+pub fn meter_of(grant: mill.github_broker.Grant) -> Meter {
+    Meter {
+        job_id: grant.job_id.clone(), attempt: grant.attempt,
+        role: mill.worker_grant.role_name(grant.role), pr: grant.pr,
+        revoked: grant.revoked, requests_used: grant.requests_used,
+        body_bytes_used: grant.body_bytes_used, expires_at: grant.expires_at,
+    }
+}
+
+pub fn meter(core: Core, job_id: str, attempt: u64) -> Option<Meter> {
+    let .Some { value: i } = grant_index_by_attempt(core, job_id, attempt) else {
+        return Option.None
+    }
+    Option.Some { value: meter_of(core.grants[i].grant.clone()) }
+}
+
+pub fn revoke_in_core(mut core: Core, job_id: str, attempt: u64) -> Option<Meter> {
+    let .Some { value: i } = grant_index_by_attempt(core, job_id.clone(), attempt) else {
+        return Option.None
+    }
+    let current: mill.github_broker.Grant = core.grants[i].grant.clone()
+    let next: mill.github_broker.Grant = mill.github_broker.revoke_grant(current)
+    core.grants[i].grant = next.clone()
+    Option.Some { value: meter_of(next) }
+}
+
+// ---------------------------------------------------------------------------
+// Broker state and listeners.
+
+pub struct BrokerState {
+    pub core: std.sync.Shared<std.sync.Mutex<Core>>,
+}
+
+pub fn state_new(core: Core) -> BrokerState {
+    BrokerState { core: std.sync.Shared.new_mutex<Core>(core.clone()) }
+}
+
+pub fn state_share(state: BrokerState) -> BrokerState {
+    BrokerState { core: std.sync.Shared.share<std.sync.Mutex<Core>>(state.core) }
+}
+
+priv fn state_release(move state: BrokerState) {
+    std.sync.Shared.release_mutex_with<Core>(move state.core, |move core: Core| { let _ = core })
+}
+
+priv fn now_secs() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000000u64
+}
+
+priv fn parse_number(text: str) -> u64 {
+    try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+}
+
+priv fn lookup_shared(state: BrokerState, digest: str) -> Option<mill.github_broker.Grant> {
+    std.sync.Shared.with_mutex<Core, Option<mill.github_broker.Grant>>(state.core,
+        |mut core: Core| -> Option<mill.github_broker.Grant> {
+            lookup_grant(core, digest.clone())
+        })
+}
+
+priv fn admit_shared(state: BrokerState, digest: str, req: mill.github_broker.Request,
+    now: u64) -> Decision {
+    std.sync.Shared.with_mutex<Core, Decision>(state.core,
+        |mut core: Core| -> Decision {
+            admit_decision(mut core, digest.clone(), req, now)
+        })
+}
+
+priv fn handle_call(settings: Settings, state: BrokerState, process_key: Vec<u8>,
+    action: mill.github_broker.Action, req: http.Request) -> http.Response needs {
+    std.sys.Clock, std.sys.Stdio, crypto.Crypto, http.Client,
+} {
+    let now: u64 = now_secs()
+    let token: str = mill.worker.bearer_credential(req.header("Authorization")) ?? ""
+    if !mill.github_broker.opaque_token_ok(token.clone()) {
+        std.sys.Stdio.eprintln("weft-github-broker refused code=unauthorized")
+        return error_reply(401u16, "unauthorized")
+    }
+    let .Some { value: digest } = keyed_digest(process_key.view_of(), token) else {
+        return error_reply(503u16, "unavailable")
+    }
+    let .Some { value: grant } = lookup_shared(state, digest.clone()) else {
+        std.sys.Stdio.eprintln("weft-github-broker refused code=unauthorized")
+        return error_reply(401u16, "unauthorized")
+    }
+    if inactive_deny(grant.clone(), now) is Option.Some { value: deny } {
+        log_call(grant.job_id.clone(), grant.attempt, grant.role, action,
+            mill.github_broker.deny_code(deny))
+        return deny_reply(deny)
+    }
+    let number: u64 = parse_number(req.param(0u64) ?? "")
+    let head: Option<str> = req.header(HEADER_HEAD)
+    let policy_req: mill.github_broker.Request =
+        match build_request(action, grant.clone(), number, head, req.body_bytes()) {
+            Result.Ok { value } => value,
+            Result.Err { error: deny } => {
+                log_call(grant.job_id.clone(), grant.attempt, grant.role, action,
+                    mill.github_broker.deny_code(deny))
+                return deny_reply(deny)
+            }
+        }
+    let number_tag: u64 = policy_req.number
+    let label: str = policy_req.label.clone()
+    let comment: str = policy_req.body.clone()
+    match admit_shared(state, digest.clone(), policy_req, now) {
+        Decision.Unauthorized => {
+            std.sys.Stdio.eprintln("weft-github-broker refused code=unauthorized")
+            error_reply(401u16, "unauthorized")
+        }
+        Decision.Denied { job_id, attempt, role, action: act, deny } => {
+            log_call(job_id, attempt, role, act, mill.github_broker.deny_code(deny))
+            deny_reply(deny)
+        }
+        Decision.Allowed { job_id, attempt, role, action: act, grant: admitted } => {
+            let request_opt: Option<http.ClientRequest> = upstream_request(act,
+                admitted.repo.clone(), number_tag, label, comment, settings.api_base.clone(),
+                settings.credential.clone(), settings.upstream_timeout_ms, settings.idle_timeout_ms)
+            let .Some { value: upstream } = request_opt else {
+                log_call(job_id, attempt, role, act, "upstream_error")
+                return error_reply(502u16, "upstream_error")
+            }
+            let response_opt: Option<http.ClientResponse> = try {
+                Option.Some { value: http.Client.execute(upstream)? }
+            } catch {
+                http.ClientError.Request { .. } | http.ClientError.Response { .. } => Option.None,
+            }
+            let .Some { value: response } = response_opt else {
+                log_call(job_id, attempt, role, act, "upstream_error")
+                return error_reply(502u16, "upstream_error")
+            }
+            let status: u16 = response.status
+            let length: u64 = response.body.len()
+            let body: Vec<u8> = response.body.clone()
+            match upstream_error_code(status, length) {
+                Option.Some { value: code } => {
+                    log_call(job_id, attempt, role, act, code.clone())
+                    error_reply(502u16, code)
+                }
+                Option.None => {
+                    log_call(job_id, attempt, role, act, "ok")
+                    sandbox_response(status, body)
+                }
+            }
+        }
+    }
+}
+
+layer SandboxApp(settings: Settings, state: BrokerState, process_key: Vec<u8>): http.App needs {
+    std.sys.Clock, std.sys.Stdio, crypto.Crypto, http.Client,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, HEALTH_PATH, ROUTE_HEALTH)?
+        b.add(http.Method.Get, ISSUE_PATH, ROUTE_READ_ISSUE)?
+        b.add(http.Method.Get, PULL_PATH, ROUTE_READ_PULL)?
+        b.add(http.Method.Get, PULL_FILES_PATH, ROUTE_READ_PULL_FILES)?
+        b.add(http.Method.Post, COMMENTS_PATH, ROUTE_CREATE_COMMENT, http.RoutePolicy {
+            max_body: Option.Some { value: MAX_SANDBOX_BODY },
+        })?
+        b.add(http.Method.Post, LABELS_PATH, ROUTE_ADD_LABEL, http.RoutePolicy {
+            max_body: Option.Some { value: MAX_SANDBOX_BODY },
+        })?
+        b.add(http.Method.Delete, LABELS_PATH, ROUTE_REMOVE_LABEL, http.RoutePolicy {
+            max_body: Option.Some { value: MAX_SANDBOX_BODY },
+        })?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is Option.Some { value: answer } { return answer }
+        if req.route_id() == ROUTE_HEALTH {
+            return metadata_response(http.Response.text(200u16, "ok"))
+        }
+        let action: mill.github_broker.Action = match action_for_route(req.route_id()) {
+            Option.Some { value } => value,
+            Option.None => return error_reply(404u16, "not_found"),
+        }
+        handle_call(settings.clone(), state, process_key.clone(), action, req)
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IssuedGrant {
+    pub token: str,
+    pub expires_in: u64,
+}
+
+pub fn register_error_reply(error: CoreRegisterError) -> http.Response {
+    match error {
+        CoreRegisterError.Invalid { error: why } => match why {
+            mill.github_broker.RegisterError.UntrustedJob =>
+                error_reply(403u16, mill.github_broker.register_error_code(why)),
+            _ => error_reply(400u16, mill.github_broker.register_error_code(why)),
+        },
+        CoreRegisterError.AlreadyRegistered => error_reply(409u16, "already_registered"),
+        CoreRegisterError.InUse => error_reply(409u16, "broker_in_use"),
+        CoreRegisterError.Full | CoreRegisterError.Unavailable =>
+            error_reply(503u16, "unavailable"),
+    }
+}
+
+priv fn register_reply(settings: Settings, state: BrokerState, process_key: Vec<u8>,
+    body: [u8]) -> http.Response needs {
+    std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto,
+} {
+    let .Some { value: reg } = parse_registration(body) else {
+        return error_reply(400u16, "invalid_request")
+    }
+    let job_id: str = reg.job_id.clone()
+    let attempt: u64 = reg.attempt
+    let ttl: u64 = reg.ttl_seconds
+    let role: Option<mill.broker.Role> = mill.github_broker.role_for_stage_name(reg.stage.clone())
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        std.os.Errno { .. } => return error_reply(503u16, "unavailable"),
+    }
+    let token: str = "${mill.github_broker.TOKEN_PREFIX}${std.enc.hex_str(raw.view_of())}"
+    if !mill.github_broker.opaque_token_ok(token.clone()) {
+        return error_reply(503u16, "unavailable")
+    }
+    let .Some { value: digest } = keyed_digest(process_key.view_of(), token.clone()) else {
+        return error_reply(503u16, "unavailable")
+    }
+    let now: u64 = now_secs()
+    let refused: Option<CoreRegisterError> = std.sync.Shared.with_mutex<Core, Option<CoreRegisterError>>(
+        state.core, |mut core: Core| -> Option<CoreRegisterError> {
+            register_grant_in_core(mut core, move reg, digest.clone(), now)
+        })
+    match refused {
+        Option.Some { value: error } => register_error_reply(error),
+        Option.None => {
+            let role_name: str = match role {
+                Option.Some { value: found } => mill.worker_grant.role_name(found),
+                Option.None => "",
+            }
+            match admin_log_line("grant", job_id, attempt, role_name) {
+                Option.Some { value: line } => std.sys.Stdio.eprintln(line),
+                Option.None => (),
+            }
+            json_reply<IssuedGrant>(201u16, IssuedGrant {
+                token: token, expires_in: ttl,
+            })
+        }
+    }
+}
+
+priv fn grant_reply(state: BrokerState, job_id: str, attempt_text: str,
+    revoke: bool) -> http.Response needs { std.sys.Stdio } {
+    let attempt: u64 = try {
+        std.num.parse_u64(attempt_text)?
+    } catch {
+        std.Malformed { .. } => return error_reply(404u16, "not_found"),
+        std.Overflow { .. } => return error_reply(404u16, "not_found"),
+    }
+    let found: Option<Meter> = std.sync.Shared.with_mutex<Core, Option<Meter>>(state.core,
+        |mut core: Core| -> Option<Meter> {
+            if revoke {
+                revoke_in_core(mut core, job_id.clone(), attempt)
+            } else {
+                meter(core, job_id.clone(), attempt)
+            }
+        })
+    match found {
+        Option.Some { value } => {
+            if revoke {
+                match admin_log_line("revoke", job_id, attempt, value.role.clone()) {
+                    Option.Some { value: line } => std.sys.Stdio.eprintln(line),
+                    Option.None => (),
+                }
+            }
+            json_reply<Meter>(200u16, value)
+        }
+        Option.None => error_reply(404u16, "not_found"),
+    }
+}
+
+layer AdminApp(settings: Settings, state: BrokerState, process_key: Vec<u8>): http.App needs {
+    std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, HEALTH_PATH, ADMIN_ROUTE_HEALTH)?
+        b.add(http.Method.Post, ADMIN_GRANTS_PATH, ADMIN_ROUTE_GRANTS, http.RoutePolicy {
+            max_body: Option.Some { value: MAX_ADMIN_BODY },
+        })?
+        b.add(http.Method.Get, ADMIN_GRANT_PATH, ADMIN_ROUTE_GRANT)?
+        b.add(http.Method.Delete, ADMIN_GRANT_PATH, ADMIN_ROUTE_REVOKE)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if !admin_authorized(req.header("Authorization"), settings.admin_token.clone(),
+            process_key.view_of()) {
+            return error_reply(401u16, "unauthorized")
+        }
+        if http.unmatched_response(req) is Option.Some { value: answer } { return answer }
+        if req.route_id() == ADMIN_ROUTE_HEALTH {
+            return metadata_response(http.Response.text(200u16, "ok"))
+        }
+        if req.route_id() == ADMIN_ROUTE_GRANTS {
+            return register_reply(settings, state, process_key.clone(), req.body_bytes())
+        }
+        if req.route_id() == ADMIN_ROUTE_GRANT || req.route_id() == ADMIN_ROUTE_REVOKE {
+            return grant_reply(state, req.param(0u64) ?? "", req.param(1u64) ?? "",
+                req.route_id() == ADMIN_ROUTE_REVOKE)
+        }
+        error_reply(404u16, "not_found")
+    }
+}
+
+priv fn serve_admin(settings: Settings, move state: BrokerState, process_key: Vec<u8>) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, crypto.Crypto,
+} {
+    provide { AdminApp(settings, state, process_key) } {
+        try {
+            http.serve(settings.admin_port)?
+        } catch {
+            _ => std.sys.Stdio.eprintln("weft-github-broker admin listener failed"),
+        }
+    }
+    state_release(move state)
+}
+
+priv fn raw_settings() -> RawSettings needs { std.sys.Env } {
+    RawSettings {
+        admin_token: std.sys.Env.var(ADMIN_TOKEN_ENV),
+        dev_local: std.sys.Env.var(DEV_LOCAL_ENV),
+        api_base: std.sys.Env.var(API_BASE_ENV),
+        port: std.sys.Env.var(PORT_ENV),
+        admin_port: std.sys.Env.var(ADMIN_PORT_ENV),
+        listen: std.sys.Env.var(LISTEN_ENV),
+        upstream_timeout_ms: std.sys.Env.var(UPSTREAM_TIMEOUT_ENV),
+        idle_timeout_ms: std.sys.Env.var(IDLE_TIMEOUT_ENV),
+        dev_allow_env_token: std.sys.Env.var(mill.github_broker.DEV_FLAG_VAR),
+    }
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.TlsRoots,
+} {
+    let raw: RawSettings = raw_settings()
+    let raw_credential: Option<str> = std.sys.Env.var(mill.github_broker.DEV_TOKEN_VAR)
+    let settings: Settings = match parse_settings(raw, |name: str| -> Option<str> {
+        if name == mill.github_broker.DEV_TOKEN_VAR {
+            raw_credential.clone()
+        } else {
+            Option.None
+        }
+    }) {
+        Result.Ok { value } => value,
+        Result.Err { error } => {
+            std.sys.Stdio.eprintln("weft-github-broker config error: ${error}")
+            return 1u8
+        }
+    }
+    let process_key: Vec<u8> = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        std.os.Errno { .. } => {
+            std.sys.Stdio.eprintln("weft-github-broker has no randomness")
+            return 1u8
+        }
+    }
+    let state: BrokerState = state_new(new_core(grant_limit(settings.dev_local)))
+    let fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {
+        allow_http: settings.dev_local,
+        allow_private_ips: settings.dev_local,
+    }
+    let status: u8 = 0u8
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        crypto.awslc.Sys, crypto.awslc.Live,
+        tls.awslc.Sys, tls.awslc.Live,
+        http.DnsLookup, http.ClientFetch(fetch_cfg),
+        SandboxApp(settings.clone(), state, process_key.clone()),
+    } {
+        scope {
+            let admin: std.tasks.Task<(), std.tasks.NoError> = fork {
+                serve_admin(settings.clone(), state_share(state), process_key.clone())
+            }
+            try {
+                let listener: std.os.Fd = if settings.listen_any {
+                    http.listen_on(http.ANY_ADDR, settings.port)?
+                } else {
+                    http.listen(settings.port)?
+                }
+                defer { std.sys.Net.close(move listener) ?? () }
+                std.sys.Stdio.eprintln("weft-github-broker ready port=${settings.port} admin_port=${settings.admin_port} dev_local=${settings.dev_local} listen_any=${settings.listen_any}")
+                http.serve_on(listener, serve_options(), { _ms: u64 => http.TickAction.Continue })?
+            } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("weft-github-broker sandbox listener failed")
+                    status = 1u8
+                },
+            }
+            std.tasks.Task.cancel(move admin)
+        }
+    }
+    state_release(move state)
+    status
+}
