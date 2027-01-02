@@ -66,9 +66,15 @@ REQUIRED_TABLES = {
     "github_app_grant_issue",
     "job_intake_config",
     "job_intake_model",
+    "open_artifacts_connection",
 }
 
 REQUIRED_COLUMNS = {
+    "open_artifacts_connection": {
+        "connection_id", "workspace_id", "github_user_id", "status",
+        "control_plane_enabled", "local_enrollment_present", "created_at", "updated_at",
+        "enabled_at", "disabled_at", "revoked_at",
+    },
     "job_intake_config": {
         "workspace_id", "project_id", "repo_id", "stage", "budget_reserve_micro_usd", "max_tokens",
         "max_time_seconds", "environment_name", "codex_first", "updated_at",
@@ -1302,6 +1308,199 @@ VALUES ('ws_console', 4242, 'owner');
         return "32-table metadata schema; console auth digest/session/membership constraints enforced with no email/avatar/OAuth-token/cookie columns"
 
     checks.record("console auth metadata and membership constraints", console_auth_constraints)
+
+    def open_artifacts_connection_constraints() -> str:
+        expected = (
+            "connection_id,control_plane_enabled,created_at,disabled_at,enabled_at,"
+            "github_user_id,local_enrollment_present,revoked_at,status,updated_at,workspace_id"
+        )
+        actual = psql.scalar(
+            "SELECT string_agg(column_name, ',' ORDER BY column_name) "
+            "FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = 'open_artifacts_connection';"
+        )
+        if actual != expected:
+            raise CheckFailure(f"open_artifacts_connection columns are not metadata-only: {actual}")
+        psql.run(
+            """
+INSERT INTO workspace (id, name) VALUES
+    ('ws_artifacts', 'Artifacts Workspace'),
+    ('ws_artifacts_other', 'Other Artifacts Workspace'),
+    ('ws_artifacts_del', 'Deleted Artifacts Workspace');
+INSERT INTO console_user (github_user_id, login) VALUES
+    (5301, 'artifact-owner'),
+    (5302, 'artifact-outsider'),
+    (5303, 'artifact-member'),
+    (5304, 'artifact-delete');
+INSERT INTO workspace_member (workspace_id, github_user_id, role) VALUES
+    ('ws_artifacts', 5301, 'owner'),
+    ('ws_artifacts', 5303, 'member'),
+    ('ws_artifacts_other', 5302, 'owner'),
+    ('ws_artifacts_del', 5304, 'owner');
+INSERT INTO open_artifacts_connection (connection_id, workspace_id, github_user_id)
+VALUES ('conn_default', 'ws_artifacts', 5301);
+"""
+        )
+        default_row = psql.scalar(
+            "SELECT status || ':' || control_plane_enabled || ':' || local_enrollment_present || ':' || "
+            "(enabled_at IS NULL) || ':' || (disabled_at IS NULL) || ':' || (revoked_at IS NULL) "
+            "FROM open_artifacts_connection WHERE connection_id = 'conn_default' "
+            "AND workspace_id = 'ws_artifacts' AND github_user_id = 5301;"
+        )
+        if default_row != "not_connected:false:false:true:true:true":
+            raise CheckFailure(f"default connection is not default-off: {default_row}")
+        negatives = [
+            (
+                "duplicate connection_id",
+                "INSERT INTO open_artifacts_connection (connection_id, workspace_id, github_user_id) "
+                "VALUES ('conn_default', 'ws_artifacts', 5301)",
+                "unique_violation",
+            ),
+            (
+                "non-member user",
+                "INSERT INTO open_artifacts_connection (connection_id, workspace_id, github_user_id) "
+                "VALUES ('conn_outsider', 'ws_artifacts', 5302)",
+                "foreign_key_violation",
+            ),
+            (
+                "cross-workspace member mismatch",
+                "INSERT INTO open_artifacts_connection (connection_id, workspace_id, github_user_id) "
+                "VALUES ('conn_cross', 'ws_artifacts_other', 5301)",
+                "foreign_key_violation",
+            ),
+            (
+                "invalid connection id",
+                "INSERT INTO open_artifacts_connection (connection_id, workspace_id, github_user_id) "
+                "VALUES ('conn..bad', 'ws_artifacts', 5301)",
+                "check_violation",
+            ),
+            (
+                "invalid status",
+                "INSERT INTO open_artifacts_connection "
+                "(connection_id, workspace_id, github_user_id, status) "
+                "VALUES ('conn_status', 'ws_artifacts', 5301, 'bogus')",
+                "check_violation",
+            ),
+            (
+                "enabled without two keys",
+                "INSERT INTO open_artifacts_connection "
+                "(connection_id, workspace_id, github_user_id, status, enabled_at) "
+                "VALUES ('conn_enabled_bad', 'ws_artifacts', 5301, 'enabled', now())",
+                "check_violation",
+            ),
+            (
+                "enabled without enabled_at",
+                "INSERT INTO open_artifacts_connection "
+                "(connection_id, workspace_id, github_user_id, status, control_plane_enabled, "
+                "local_enrollment_present) "
+                "VALUES ('conn_enabled_ts', 'ws_artifacts', 5301, 'enabled', true, true)",
+                "check_violation",
+            ),
+            (
+                "host_ready with control-plane key",
+                "INSERT INTO open_artifacts_connection "
+                "(connection_id, workspace_id, github_user_id, status, control_plane_enabled, "
+                "local_enrollment_present) "
+                "VALUES ('conn_host_bad', 'ws_artifacts', 5301, 'host_ready', true, true)",
+                "check_violation",
+            ),
+            (
+                "disabled without timestamps",
+                "INSERT INTO open_artifacts_connection "
+                "(connection_id, workspace_id, github_user_id, status, local_enrollment_present) "
+                "VALUES ('conn_disabled_bad', 'ws_artifacts', 5301, 'disabled', true)",
+                "check_violation",
+            ),
+            (
+                "revoked without revoked_at",
+                "INSERT INTO open_artifacts_connection "
+                "(connection_id, workspace_id, github_user_id, status) "
+                "VALUES ('conn_revoked_bad', 'ws_artifacts', 5301, 'revoked')",
+                "check_violation",
+            ),
+            (
+                "not_connected with control-plane key",
+                "UPDATE open_artifacts_connection SET control_plane_enabled = true "
+                "WHERE connection_id = 'conn_default'",
+                "check_violation",
+            ),
+        ]
+        for label, statement, sqlstate in negatives:
+            psql.run(expect_failure_block(statement, sqlstate, f"{label} was accepted"))
+        psql.run(
+            """
+UPDATE open_artifacts_connection
+SET status = 'host_ready', local_enrollment_present = true, updated_at = now()
+WHERE connection_id = 'conn_default' AND workspace_id = 'ws_artifacts' AND github_user_id = 5301;
+UPDATE open_artifacts_connection
+SET status = 'enabled', control_plane_enabled = true, enabled_at = now(),
+    disabled_at = NULL, revoked_at = NULL, updated_at = now()
+WHERE connection_id = 'conn_default' AND workspace_id = 'ws_artifacts' AND github_user_id = 5301;
+UPDATE open_artifacts_connection
+SET status = 'disabled', control_plane_enabled = false, disabled_at = now(), updated_at = now()
+WHERE connection_id = 'conn_default' AND workspace_id = 'ws_artifacts' AND github_user_id = 5301;
+UPDATE open_artifacts_connection
+SET status = 'enabled', control_plane_enabled = true, enabled_at = now(),
+    disabled_at = NULL, updated_at = now()
+WHERE connection_id = 'conn_default' AND workspace_id = 'ws_artifacts' AND github_user_id = 5301;
+UPDATE open_artifacts_connection
+SET status = 'revoked', control_plane_enabled = false, local_enrollment_present = false,
+    enabled_at = NULL, disabled_at = NULL, revoked_at = now(), updated_at = now()
+WHERE connection_id = 'conn_default' AND workspace_id = 'ws_artifacts' AND github_user_id = 5301;
+INSERT INTO open_artifacts_connection (connection_id, workspace_id, github_user_id)
+VALUES ('conn_identity', 'ws_artifacts', 5301);
+INSERT INTO open_artifacts_connection (connection_id, workspace_id, github_user_id)
+VALUES ('conn_member', 'ws_artifacts', 5303);
+INSERT INTO open_artifacts_connection (connection_id, workspace_id, github_user_id)
+VALUES ('conn_workspace', 'ws_artifacts_del', 5304);
+DELETE FROM workspace_member WHERE workspace_id = 'ws_artifacts' AND github_user_id = 5303;
+DELETE FROM workspace WHERE id = 'ws_artifacts_del';
+"""
+        )
+        life = psql.scalar(
+            "SELECT status || ':' || control_plane_enabled || ':' || local_enrollment_present || ':' || "
+            "(enabled_at IS NULL) || ':' || (disabled_at IS NULL) || ':' || (revoked_at IS NOT NULL) "
+            "FROM open_artifacts_connection WHERE connection_id = 'conn_default';"
+        )
+        if life != "revoked:false:false:true:true:true":
+            raise CheckFailure(f"connection lifecycle did not end revoked/fail-closed: {life}")
+        cascade = psql.scalar(
+            "SELECT (SELECT count(*) FROM open_artifacts_connection WHERE connection_id = 'conn_member') || ':' || "
+            "(SELECT count(*) FROM open_artifacts_connection WHERE connection_id = 'conn_workspace');"
+        )
+        if cascade != "0:0":
+            raise CheckFailure(f"connection metadata was not removed with member/workspace: {cascade}")
+        terminal_negatives = [
+            (
+                "revoked connection update",
+                "UPDATE open_artifacts_connection SET updated_at = now() WHERE connection_id = 'conn_default'",
+                "check_violation",
+            ),
+            (
+                "revoked connection re-enable",
+                "UPDATE open_artifacts_connection SET status = 'enabled', control_plane_enabled = true, "
+                "local_enrollment_present = true, enabled_at = now(), revoked_at = NULL, updated_at = now() "
+                "WHERE connection_id = 'conn_default'",
+                "check_violation",
+            ),
+            (
+                "connection identity change",
+                "UPDATE open_artifacts_connection SET connection_id = 'conn_renamed' "
+                "WHERE connection_id = 'conn_identity'",
+                "check_violation",
+            ),
+            (
+                "connection tenant move",
+                "UPDATE open_artifacts_connection SET workspace_id = 'ws_artifacts_other' "
+                "WHERE connection_id = 'conn_identity'",
+                "check_violation",
+            ),
+        ]
+        for label, statement, sqlstate in terminal_negatives:
+            psql.run(expect_failure_block(statement, sqlstate, f"{label} was accepted"))
+        return "metadata-only default-off connection, two-key/status checks, membership FK, terminal revocation trigger and member/workspace cascade"
+
+    checks.record("Open Artifacts connection metadata and lifecycle constraints", open_artifacts_connection_constraints)
 
     def github_apps_constraints() -> str:
         expected = {
