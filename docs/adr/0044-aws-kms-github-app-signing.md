@@ -117,7 +117,7 @@ without real credentials, a migration, new dependencies or protected gate change
   deterministic HTTP stub with audited `crypto.awslc` wired at the root and no network or real
   credentials; smoke output is unchanged on success.
 - Verification matrix: INV-SEC-3 / INV-META-1 -> pure/client contract + stubbed HTTP flow tests
-  and SQL contract -> `./scripts/gates.sh` (646 Blood tests total, Blood check/lint/test/build
+  and SQL contract -> `./scripts/gates.sh` (647 Blood tests total, Blood check/lint/test/build
   smoke, rule checker 85 self-tests, merge guard 116 tests) -> pass; no `.Proved` model is
   claimed (no new critical finite-state model in this slice; existing models unchanged).
 
