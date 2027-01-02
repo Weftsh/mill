@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
 # Per-job sandbox image (ADR-0030). Holds no secrets. OpenCode is MIT (anomalyco/opencode); the
 # release archive is verified against the checksum pinned in src/opencode_adapter.blood.
-# The Debian packages come from the live trixie archive and are not version pinned.
+# The Debian packages (including python3 for running repository tests) come from the live
+# trixie archive and are not version pinned.
 FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS base
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl git \
+    && apt-get install -y --no-install-recommends ca-certificates curl git python3 \
     && rm -rf /var/lib/apt/lists/*
 
 FROM base AS opencode

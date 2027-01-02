@@ -80,6 +80,10 @@ def main() -> None:
         image = docker("image", "inspect", tag, "--format", "{{.Id}}")
         check(docker("image", "inspect", image, "--format", "{{.Config.User}}") == "10001:10001",
               "image user is non-root")
+        py = run(["docker", "run", "--rm", "--entrypoint", "python3", image, "-c",
+                  "import sys; print(sys.version_info[0])"])
+        check(py.returncode == 0 and py.stdout.strip() == "3",
+              "image includes python3 for repository tests", py.stderr[-1000:])
 
         docker("network", "create", "--internal", broker_net)
         docker("run", "--detach", "--name", broker, "--network", broker_net,

@@ -5,7 +5,7 @@
 Runs the real control-plane job hook HTTP service, worker gateway, worker shim and Docker
 runtime against a disposable local Postgres schema and the real GitHub repository:
 
-  issue #1 -> job hook -> builder job -> sandbox -> checkout -> prompt fetch -> broker
+  issue (default #1, `--issue N`) -> job hook -> builder job -> sandbox -> checkout -> prompt fetch -> broker
   (hosted `iceman-contributor-free`) -> OpenCode -> branch push -> PR
   -> reviewer PR job (posts VERDICT comment) -> QA PR job (posts TEST VERDICT comment)
   -> merger PR job (requires PASS/PASS on exact head + green CI, then merges).
@@ -17,11 +17,12 @@ argv. Not part of `scripts/gates.sh` or CI.
 
 Usage:
   WEFT_TEST_DATABASE_URL='<local Postgres connection URL>' \
-    python3 scripts/testing/factory_e2e.py [--keep-images]
+    python3 scripts/testing/factory_e2e.py [--issue N] [--keep-images]
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -49,7 +50,6 @@ MODEL_PROVIDER = "opencode_go"
 MODEL_ID = "iceman-contributor-free"
 MODEL_BASE_URL = "https://opencode.ai/inference/go/v1"
 MODEL_KEY_ENV = "WEFT_UPSTREAM_KEY_OPENCODE_GO"
-BRANCH = "weft-builder-1-a1"
 
 
 class Failure(Exception):
@@ -131,6 +131,12 @@ class GitHub:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--issue", type=int, default=1, help="open sandbox-test issue number")
+    parser.add_argument("--keep-images", action="store_true")
+    args = parser.parse_args()
+    issue = args.issue
+    branch = f"weft-builder-{issue}-a1"
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     url = os.environ.get("WEFT_TEST_DATABASE_URL")
     if not url:
@@ -316,25 +322,25 @@ INSERT INTO job_intake_model (workspace_id, project_id, repo_id, tier, position,
                          f"WHERE id = '{job_id}' AND kind = 'pr';")
 
             # Clean any branch/PR from a previous run of this fixed test branch.
-            status, existing = gh.call("GET", f"/repos/{REPO}/git/ref/heads/{BRANCH}")
+            status, existing = gh.call("GET", f"/repos/{REPO}/git/ref/heads/{branch}")
             if status == 200 and isinstance(existing, dict):
-                gh.call("DELETE", f"/repos/{REPO}/git/refs/heads/{BRANCH}")
-            open_prs = gh("GET", f"/repos/{REPO}/pulls?state=open&head=Weftsh:{BRANCH}")
+                gh.call("DELETE", f"/repos/{REPO}/git/refs/heads/{branch}")
+            open_prs = gh("GET", f"/repos/{REPO}/pulls?state=open&head=Weftsh:{branch}")
             for pr in open_prs or []:
                 gh.call("PATCH", f"/repos/{REPO}/pulls/{pr['number']}", {"state": "closed"})
 
             # 1. Builder issue job through the job hook.
             builder_shim = start_shim("w-builder")
-            builder_job = hook("builder", "issue", 1, "", "weft-builder")
+            builder_job = hook("builder", "issue", issue, "", "weft-builder")
             state = wait_job(builder_job, builder_shim)
             builder_shim.stop()
-            check(state == "succeeded", "builder job on issue #1 succeeds", redact(builder_shim.log()))
-            prs = gh("GET", f"/repos/{REPO}/pulls?state=open&head=Weftsh:{BRANCH}")
+            check(state == "succeeded", f"builder job on issue #{issue} succeeds", redact(builder_shim.log()))
+            prs = gh("GET", f"/repos/{REPO}/pulls?state=open&head=Weftsh:{branch}")
             check(len(prs) == 1, "builder opened one pull request", str(prs)[:500])
             pr = prs[0]
             pr_number = int(pr["number"])
             head = str(pr["head"]["sha"])
-            check(pr["head"]["ref"] == BRANCH and pr["base"]["ref"] == "main" and len(head) == 40,
+            check(pr["head"]["ref"] == branch and pr["base"]["ref"] == "main" and len(head) == 40,
                   "pull request is against main at the pushed head", str(pr)[:500])
 
             # 2. Reviewer and QA PR jobs (worker stopped so fork status is set before claim).
@@ -389,7 +395,7 @@ INSERT INTO job_intake_model (workspace_id, project_id, repo_id, tier, position,
             docker("rm", "--force", "--volumes", name, must=False)
         for name in docker("network", "ls", "--filter", f"label={OWNER}={owner}", "--format", "{{.Name}}", must=False).splitlines():
             docker("network", "rm", "--force", name, must=False)
-        if "--keep-images" not in sys.argv:
+        if not args.keep_images:
             for tag in tags.values():
                 docker("rmi", tag, must=False)
         if created_schema:
