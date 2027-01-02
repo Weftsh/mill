@@ -710,6 +710,103 @@ priv fn github_app_credentials_smoke() -> bool {
         && production_closed
 }
 
+/// Checks the opt-in Open Artifacts bridge policy (ADR-0042, INV-ART-1) without any I/O,
+/// daemon token, artifact content or relay wiring.
+priv fn artifacts_bridge_smoke() -> bool {
+    let now: u64 = 1000u64
+    let conn = match mill.artifacts_bridge.default_connection("conn_1", "ws_1", 42u64) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => return false,
+    }
+    if mill.artifacts_bridge.connection_usable(conn.clone()) { return false }
+    if !mill.artifacts_bridge.connection_shape_ok(conn.clone()) { return false }
+    if mill.artifacts_bridge.connection_flags_usable(
+        mill.artifacts_bridge.ConnectionStatus.Enabled, true, true) == false { return false }
+    if mill.artifacts_bridge.effective_status(conn.clone())
+        != mill.artifacts_bridge.ConnectionStatus.NotConnected { return false }
+    if mill.artifacts_bridge.status_name(mill.artifacts_bridge.ConnectionStatus.Enabled) != "enabled"
+        || mill.artifacts_bridge.status_from_name("enabled") is Option.None { return false }
+    if !mill.artifacts_bridge.can_transition(
+        mill.artifacts_bridge.ConnectionStatus.HostReady, mill.artifacts_bridge.ConnectionStatus.Enabled)
+        || mill.artifacts_bridge.apply_connection_action(
+            mill.artifacts_bridge.ConnectionStatus.NotConnected,
+            mill.artifacts_bridge.ConnectionAction.HostReady)
+            is Result.Err { .. } { return false }
+    if mill.artifacts_bridge.connection_access_error(conn.clone()) is Option.None { return false }
+    let view = match mill.artifacts_bridge.connection_view(conn) {
+        Option.Some { value } => value,
+        Option.None => return false,
+    }
+    if view.usable { return false }
+    if mill.artifacts_bridge.connection_folder("conn_1")
+        != (Option.Some { value: "connections/conn_1" }) { return false }
+    if !mill.artifacts_bridge.id_ok("job_1") || !mill.artifacts_bridge.role_ok("build")
+        || !mill.artifacts_bridge.repo_ok("Weftsh/mill") { return false }
+    let token: str = "woa_"
+    for _i: u64 in 0u64..32u64 { token.push("a") }
+    if !mill.artifacts_bridge.token_shape_ok(token) { return false }
+    let digest: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    if !mill.artifacts_bridge.token_digest_ok(digest.clone())
+        || !mill.artifacts_bridge.token_digest_eq(digest.clone(), digest) { return false }
+    let grant = mill.artifacts_bridge.ArtifactGrant {
+        connection_id: "conn_1", workspace_id: "ws_1", user_id: 42u64, project_id: "proj_1",
+        job_id: "job_1", attempt: 1u64, role: "build", repo: "Weftsh/mill",
+        ttl_secs: 600u64, expires_at: 1600u64,
+    }
+    let lease = mill.artifacts_bridge.ArtifactLease {
+        connection_id: "conn_1", workspace_id: "ws_1", user_id: 42u64, project_id: "proj_1",
+        job_id: "job_1", attempt: 1u64, role: "build", repo: "Weftsh/mill",
+        expires_at: 5000u64, revoked: false,
+    }
+    if !mill.artifacts_bridge.grant_shape_ok(grant.clone())
+        || !mill.artifacts_bridge.lease_shape_ok(lease.clone()) { return false }
+    if mill.artifacts_bridge.validate_grant_shape(grant.clone()) is Result.Err { return false }
+    if mill.artifacts_bridge.validate_grant(grant.clone(), now) is Result.Err { return false }
+    if mill.artifacts_bridge.validate_grant_binding(grant.clone(), lease.clone(), now)
+        is Result.Err { return false }
+    let action = mill.artifacts_bridge.action_from_name("read")
+    if !mill.artifacts_bridge.action_allowed(action)
+        || mill.artifacts_bridge.action_name(action) != "read" { return false }
+    if !mill.artifacts_bridge.relative_path_ok("designs/a.png") { return false }
+    let plan = mill.artifacts_bridge.RequestPlan {
+        action: action, request_bytes: 128u64, files: 0u64, max_file_bytes: 0u64,
+        timeout_secs: 10u64,
+    }
+    let quota = mill.artifacts_bridge.new_quota()
+    if mill.artifacts_bridge.request_plan_error(plan) is Option.Some { return false }
+    if !mill.artifacts_bridge.quota_allows(quota, plan) { return false }
+    let admitted = match mill.artifacts_bridge.admit_plan(quota, plan) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => return false,
+    }
+    if mill.artifacts_bridge.finish_action(admitted).in_flight != 0u64 { return false }
+    let enabled = mill.artifacts_bridge.ArtifactConnection {
+        connection_id: "conn_1", workspace_id: "ws_1", user_id: 42u64,
+        status: mill.artifacts_bridge.ConnectionStatus.Enabled,
+        control_plane_enabled: true, local_enrollment_present: true,
+    }
+    if mill.artifacts_bridge.authorize_request(enabled, lease, grant, plan, "designs/a.png",
+        quota, now) is Result.Err { return false }
+    let input = mill.artifacts_bridge.AccessInput {
+        connection_usable: true, lease_revoked: false, lease_expired: false,
+        grant_expired: false, ttl_bounded: true, connection_matches: true,
+        workspace_matches: true, user_matches: true, project_matches: true,
+        job_matches: true, attempt_matches: true, role_matches: true, repo_matches: true,
+        action_allowed: true, path_allowed: true, quota_ok: true,
+    }
+    if !mill.artifacts_bridge.access_allowed(input)
+        || mill.artifacts_bridge.gate_error(input) is Option.Some
+        || mill.artifacts_bridge.error_label(mill.artifacts_bridge.ArtifactError.PathDenied)
+            != "path_denied" { return false }
+    let outcome = mill.artifacts_bridge.AccessOutcome.Ok
+    if mill.artifacts_bridge.outcome_label(outcome) != "ok" { return false }
+    let log = mill.artifacts_bridge.AccessLog {
+        connection_id: "conn_1", job_id: "job_1", attempt: 1u64, action: action, outcome: outcome,
+    }
+    if mill.artifacts_bridge.access_log_line(log) is Option.None { return false }
+    true
+}
+
 /// Checks the pure environment runner plan boundary (empty explicit untrusted profile, no
 /// cache key) without driving a real runtime.
 priv fn env_runner_smoke() -> bool {
@@ -817,5 +914,6 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let manifest: str = if github_app_manifest_smoke() { "" } else { " manifest=broken" }
     let github_app_credentials: str = if github_app_credentials_smoke() { "" } else { " github-app-credentials=broken" }
     let github_broker: str = if github_broker_smoke() { "" } else { " github-broker=broken" }
-    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${console_tui}${hook}${env}${env_runner}${broker}${usage}${posthog}${store}${http_service}${ledger}${auth}${manifest}${github_app_credentials}${github_broker}\n")?
+    let artifacts_bridge: str = if artifacts_bridge_smoke() { "" } else { " artifacts-bridge=broken" }
+    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${console_tui}${hook}${env}${env_runner}${broker}${usage}${posthog}${store}${http_service}${ledger}${auth}${manifest}${github_app_credentials}${github_broker}${artifacts_bridge}\n")?
 }

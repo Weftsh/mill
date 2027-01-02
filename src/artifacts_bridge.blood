@@ -1,0 +1,838 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.artifacts_bridge
+
+// Pure policy for opt-in, per-user Open Artifacts access by sandbox agents (ADR-0042,
+// INV-ART-1, ADR-0001, ADR-0002, TRD-04, TRD-08).
+//
+// No I/O, no clock reads, no database access and no cryptography are implemented here. The host
+// bridge owns the local Open Artifacts daemon token and connection; the sandbox receives only a
+// short-lived per-job `woa_` token carried to a per-job relay container. A later service stores
+// only an HMAC-SHA256 digest of that token (audited crypto.awslc) and compares it with fixed-work
+// equality. Artifact content, comments, titles, URLs, paths, files and the daemon token never
+// appear in control-plane metadata or logs.
+
+pub const MAX_ID_BYTES: u64 = 128u64
+pub const MAX_PATH_BYTES: u64 = 512u64
+pub const MAX_PATH_DEPTH: u64 = 32u64
+pub const MAX_ATTEMPT: u64 = 2147483647u64
+pub const MAX_EPOCH_SECS: u64 = 9000000000u64
+
+pub const TOKEN_PREFIX: str = "woa_"
+pub const TOKEN_MIN_BYTES: u64 = 36u64
+pub const TOKEN_MAX_BYTES: u64 = 132u64
+pub const MIN_TOKEN_TTL_SECS: u64 = 1u64
+pub const MAX_TOKEN_TTL_SECS: u64 = 3600u64
+
+pub const MAX_REQUEST_BYTES: u64 = 1048576u64
+pub const MAX_RESPONSE_BYTES: u64 = 4194304u64
+pub const MAX_FILE_BYTES: u64 = 1048576u64
+pub const MAX_FILES_PER_REQUEST: u64 = 32u64
+pub const MAX_FILES_PER_JOB: u64 = 128u64
+pub const MAX_BYTES_PER_JOB: u64 = 16777216u64
+pub const MAX_ACTIONS_PER_JOB: u64 = 500u64
+pub const MAX_IN_FLIGHT_PER_JOB: u64 = 2u64
+pub const MAX_REQUEST_SECS: u64 = 30u64
+
+// ---------------------------------------------------------------------------
+// Connection metadata and two-key opt-in lifecycle.
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ConnectionStatus {
+    NotConnected,
+    HostReady,
+    Enabled,
+    Disabled,
+    Revoked,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ConnectionAction {
+    HostReady,
+    Enable,
+    Disable,
+    Revoke,
+}
+
+pub fn status_name(status: ConnectionStatus) -> str {
+    match status {
+        ConnectionStatus.NotConnected => "not_connected",
+        ConnectionStatus.HostReady => "host_ready",
+        ConnectionStatus.Enabled => "enabled",
+        ConnectionStatus.Disabled => "disabled",
+        ConnectionStatus.Revoked => "revoked",
+    }
+}
+
+pub fn status_from_name(name: str) -> Option<ConnectionStatus> {
+    if name == "not_connected" { return Option.Some { value: ConnectionStatus.NotConnected } }
+    if name == "host_ready" { return Option.Some { value: ConnectionStatus.HostReady } }
+    if name == "enabled" { return Option.Some { value: ConnectionStatus.Enabled } }
+    if name == "disabled" { return Option.Some { value: ConnectionStatus.Disabled } }
+    if name == "revoked" { return Option.Some { value: ConnectionStatus.Revoked } }
+    Option.None
+}
+
+pub fn can_transition(from: ConnectionStatus, to: ConnectionStatus) -> bool {
+    match from {
+        ConnectionStatus.NotConnected => to == ConnectionStatus.HostReady || to == ConnectionStatus.Revoked,
+        ConnectionStatus.HostReady => to == ConnectionStatus.Enabled || to == ConnectionStatus.Revoked,
+        ConnectionStatus.Enabled => to == ConnectionStatus.Disabled || to == ConnectionStatus.Revoked,
+        ConnectionStatus.Disabled => to == ConnectionStatus.Enabled || to == ConnectionStatus.Revoked,
+        ConnectionStatus.Revoked => false,
+    }
+}
+
+/// Applies one explicit lifecycle action. Revocation is terminal: no action moves a revoked
+/// connection anywhere. Disabling control-plane access or removing local enrollment is handled
+/// by metadata flags and makes the connection unusable without a status transition.
+pub fn apply_connection_action(
+    from: ConnectionStatus,
+    action: ConnectionAction,
+) -> Result<ConnectionStatus, ArtifactError> {
+    let to: ConnectionStatus = match action {
+        ConnectionAction.HostReady => ConnectionStatus.HostReady,
+        ConnectionAction.Enable => ConnectionStatus.Enabled,
+        ConnectionAction.Disable => ConnectionStatus.Disabled,
+        ConnectionAction.Revoke => ConnectionStatus.Revoked,
+    };
+    if from == ConnectionStatus.Revoked {
+        return Result.Err { error: ArtifactError.ConnectionRevoked }
+    }
+    if !can_transition(from, to) {
+        return Result.Err { error: ArtifactError.InvalidConnectionState }
+    }
+    Result.Ok { value: to }
+}
+
+/// Metadata-only connection record. It has no daemon token, no token file path, no local
+/// filesystem path and no artifact content fields. Status starts `NotConnected` and both keys
+/// start off.
+@derive(Eq, Show)
+pub struct ArtifactConnection {
+    pub connection_id: str,
+    pub workspace_id: str,
+    pub user_id: u64,
+    pub status: ConnectionStatus,
+    pub control_plane_enabled: bool,
+    pub local_enrollment_present: bool,
+}
+
+/// Metadata-only status view exposed to the console/API. No token, path or content field exists.
+@derive(Eq, Show, std.Json)
+pub struct ConnectionView {
+    pub connection_id: str,
+    pub workspace_id: str,
+    pub user_id: u64,
+    pub status: str,
+    pub usable: bool,
+    pub control_plane_enabled: bool,
+    pub local_enrollment_present: bool,
+}
+
+pub fn default_connection(
+    connection_id: str,
+    workspace_id: str,
+    user_id: u64,
+) -> Result<ArtifactConnection, ArtifactError> {
+    if !id_ok(connection_id.clone()) { return Result.Err { error: ArtifactError.InvalidConnectionId } }
+    if !id_ok(workspace_id.clone()) { return Result.Err { error: ArtifactError.InvalidWorkspaceId } }
+    if user_id == 0u64 { return Result.Err { error: ArtifactError.InvalidUserId } }
+    Result.Ok { value: ArtifactConnection {
+        connection_id: connection_id.clone(),
+        workspace_id: workspace_id.clone(),
+        user_id: user_id,
+        status: ConnectionStatus.NotConnected,
+        control_plane_enabled: false,
+        local_enrollment_present: false,
+    } }
+}
+
+pub fn connection_shape_ok(conn: ArtifactConnection) -> bool {
+    id_ok(conn.connection_id.clone()) && id_ok(conn.workspace_id.clone()) && conn.user_id > 0u64
+}
+
+/// Two-key availability: both the control-plane connection enable and the local worker
+/// enrollment must be present, the status must be `Enabled`, and the connection must not be
+/// revoked or disabled.
+pub fn connection_flags_usable(status: ConnectionStatus, control_plane_enabled: bool,
+    local_enrollment_present: bool) -> bool {
+    status == ConnectionStatus.Enabled && control_plane_enabled && local_enrollment_present
+}
+
+pub fn connection_usable(conn: ArtifactConnection) -> bool {
+    connection_shape_ok(conn.clone())
+        && connection_flags_usable(conn.status, conn.control_plane_enabled,
+            conn.local_enrollment_present)
+}
+
+/// Effective status with fail-closed precedence: revocation wins, then control-plane disable,
+/// then a missing local enrollment, then the recorded lifecycle status.
+pub fn effective_status(conn: ArtifactConnection) -> ConnectionStatus {
+    if conn.status == ConnectionStatus.Revoked { return ConnectionStatus.Revoked }
+    if conn.status == ConnectionStatus.NotConnected { return ConnectionStatus.NotConnected }
+    if !conn.control_plane_enabled { return ConnectionStatus.Disabled }
+    if conn.status == ConnectionStatus.Disabled { return ConnectionStatus.Disabled }
+    if !conn.local_enrollment_present { return ConnectionStatus.HostReady }
+    if conn.status == ConnectionStatus.HostReady { return ConnectionStatus.HostReady }
+    ConnectionStatus.Enabled
+}
+
+pub fn connection_access_error(conn: ArtifactConnection) -> Option<ArtifactError> {
+    if !id_ok(conn.connection_id.clone()) {
+        return Option.Some { value: ArtifactError.InvalidConnectionId }
+    }
+    if !id_ok(conn.workspace_id.clone()) {
+        return Option.Some { value: ArtifactError.InvalidWorkspaceId }
+    }
+    if conn.user_id == 0u64 { return Option.Some { value: ArtifactError.InvalidUserId } }
+    if conn.status == ConnectionStatus.Revoked {
+        return Option.Some { value: ArtifactError.ConnectionRevoked }
+    }
+    if conn.status == ConnectionStatus.NotConnected {
+        return Option.Some { value: ArtifactError.ConnectionNotReady }
+    }
+    if !conn.control_plane_enabled {
+        return Option.Some { value: ArtifactError.ControlPlaneDisabled }
+    }
+    if conn.status == ConnectionStatus.Disabled {
+        return Option.Some { value: ArtifactError.ConnectionDisabled }
+    }
+    if !conn.local_enrollment_present {
+        return Option.Some { value: ArtifactError.EnrollmentMissing }
+    }
+    if conn.status == ConnectionStatus.HostReady {
+        return Option.Some { value: ArtifactError.ConnectionNotReady }
+    }
+    Option.None
+}
+
+pub fn connection_view(conn: ArtifactConnection) -> Option<ConnectionView> {
+    if !connection_shape_ok(conn.clone()) { return Option.None }
+    let status: ConnectionStatus = effective_status(conn.clone())
+    Option.Some { value: ConnectionView {
+        connection_id: conn.connection_id.clone(),
+        workspace_id: conn.workspace_id.clone(),
+        user_id: conn.user_id,
+        status: status_name(status),
+        usable: connection_flags_usable(conn.status, conn.control_plane_enabled,
+            conn.local_enrollment_present),
+        control_plane_enabled: conn.control_plane_enabled,
+        local_enrollment_present: conn.local_enrollment_present,
+    } }
+}
+
+/// Dedicated per-connection artifact root folder name, relative to the Open Artifacts home.
+/// Connection ids are strict path-safe ids, so two connections never share a folder.
+pub fn connection_folder(connection_id: str) -> Option<str> {
+    if !id_ok(connection_id) { return Option.None }
+    Option.Some { value: "connections/${connection_id}" }
+}
+
+// ---------------------------------------------------------------------------
+// Ids, role/repo scope and per-job token shape.
+
+pub fn id_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > MAX_ID_BYTES { return false }
+    let first: u8 = value.byte(0u64)
+    if !ascii_alnum(first) { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        let allowed: bool = ascii_alnum(b) || b == 95u8 || b == 45u8 || b == 46u8
+        if !allowed { return false }
+    }
+    !value.contains("..")
+}
+
+pub fn role_ok(role: str) -> bool {
+    role == "build" || role == "qa" || role == "review" || role == "merge" || role == "ops"
+}
+
+pub fn repo_ok(repo: str) -> bool {
+    mill.github_app_credentials.repo_ok(repo)
+}
+
+/// Per-job relay token shape: `woa_` plus a bounded URL-safe random body. The actual secret is
+/// never stored or logged; the service later hashes it with audited crypto.awslc. No crypto or
+/// token minting is implemented here.
+pub fn token_shape_ok(token: str) -> bool {
+    let n: u64 = token.len()
+    if n < TOKEN_MIN_BYTES || n > TOKEN_MAX_BYTES { return false }
+    if !token.starts_with(TOKEN_PREFIX) { return false }
+    for i: u64 in 4u64..n {
+        let b: u8 = token.byte(i)
+        let allowed: bool = ascii_alnum(b) || b == 95u8 || b == 45u8
+        if !allowed { return false }
+    }
+    true
+}
+
+pub fn token_digest_ok(digest: str) -> bool {
+    mill.worker.hex64_ok(digest)
+}
+
+/// Fixed-work equality for the 64-hex digest; reuses the worker helper. No crypto here.
+pub fn token_digest_eq(candidate: str, expected: str) -> bool {
+    mill.worker.digest_eq(candidate, expected)
+}
+
+// ---------------------------------------------------------------------------
+// Per-job grant and lease binding.
+
+@derive(Eq, Show)
+pub struct ArtifactGrant {
+    pub connection_id: str,
+    pub workspace_id: str,
+    pub user_id: u64,
+    pub project_id: str,
+    pub job_id: str,
+    pub attempt: u64,
+    pub role: str,
+    pub repo: str,
+    pub ttl_secs: u64,
+    pub expires_at: u64,
+}
+
+@derive(Eq, Show)
+pub struct ArtifactLease {
+    pub connection_id: str,
+    pub workspace_id: str,
+    pub user_id: u64,
+    pub project_id: str,
+    pub job_id: str,
+    pub attempt: u64,
+    pub role: str,
+    pub repo: str,
+    pub expires_at: u64,
+    pub revoked: bool,
+}
+
+pub fn grant_shape_ok(grant: ArtifactGrant) -> bool {
+    id_ok(grant.connection_id.clone()) && id_ok(grant.workspace_id.clone())
+        && grant.user_id > 0u64 && id_ok(grant.project_id.clone())
+        && id_ok(grant.job_id.clone()) && grant.attempt >= 1u64 && grant.attempt <= MAX_ATTEMPT
+        && role_ok(grant.role.clone()) && repo_ok(grant.repo.clone())
+        && grant.ttl_secs >= MIN_TOKEN_TTL_SECS && grant.ttl_secs <= MAX_TOKEN_TTL_SECS
+        && grant.expires_at > 0u64 && grant.expires_at <= MAX_EPOCH_SECS
+}
+
+pub fn lease_shape_ok(lease: ArtifactLease) -> bool {
+    id_ok(lease.connection_id.clone()) && id_ok(lease.workspace_id.clone())
+        && lease.user_id > 0u64 && id_ok(lease.project_id.clone())
+        && id_ok(lease.job_id.clone()) && lease.attempt >= 1u64 && lease.attempt <= MAX_ATTEMPT
+        && role_ok(lease.role.clone()) && repo_ok(lease.repo.clone())
+        && lease.expires_at > 0u64 && lease.expires_at <= MAX_EPOCH_SECS
+}
+
+pub fn validate_grant_shape(grant: ArtifactGrant) -> Result<ArtifactGrant, ArtifactError> {
+    if !id_ok(grant.connection_id.clone()) {
+        return Result.Err { error: ArtifactError.InvalidConnectionId }
+    }
+    if !id_ok(grant.workspace_id.clone()) {
+        return Result.Err { error: ArtifactError.InvalidWorkspaceId }
+    }
+    if grant.user_id == 0u64 { return Result.Err { error: ArtifactError.InvalidUserId } }
+    if !id_ok(grant.project_id.clone()) {
+        return Result.Err { error: ArtifactError.InvalidProjectId }
+    }
+    if !id_ok(grant.job_id.clone()) { return Result.Err { error: ArtifactError.InvalidJobId } }
+    if grant.attempt < 1u64 || grant.attempt > MAX_ATTEMPT {
+        return Result.Err { error: ArtifactError.InvalidAttempt }
+    }
+    if !role_ok(grant.role.clone()) { return Result.Err { error: ArtifactError.InvalidRole } }
+    if !repo_ok(grant.repo.clone()) { return Result.Err { error: ArtifactError.InvalidRepo } }
+    if grant.ttl_secs < MIN_TOKEN_TTL_SECS || grant.ttl_secs > MAX_TOKEN_TTL_SECS {
+        return Result.Err { error: ArtifactError.InvalidTtl }
+    }
+    if grant.expires_at == 0u64 || grant.expires_at > MAX_EPOCH_SECS {
+        return Result.Err { error: ArtifactError.InvalidExpiresAt }
+    }
+    Result.Ok { value: grant.clone() }
+}
+
+pub fn validate_grant(grant: ArtifactGrant, now: u64) -> Result<ArtifactGrant, ArtifactError> {
+    let checked: ArtifactGrant = match validate_grant_shape(grant) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: error },
+    }
+    if now > MAX_EPOCH_SECS { return Result.Err { error: ArtifactError.InvalidExpiresAt } }
+    if checked.expires_at <= now { return Result.Err { error: ArtifactError.GrantExpired } }
+    if checked.expires_at - now > checked.ttl_secs {
+        return Result.Err { error: ArtifactError.InvalidExpiresAt }
+    }
+    Result.Ok { value: checked }
+}
+
+pub fn validate_grant_binding(
+    grant: ArtifactGrant,
+    lease: ArtifactLease,
+    now: u64,
+) -> Result<ArtifactGrant, ArtifactError> {
+    let checked: ArtifactGrant = match validate_grant_shape(grant) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: error },
+    }
+    if !lease_shape_ok(lease.clone()) { return Result.Err { error: ArtifactError.InvalidLease } }
+    if now > MAX_EPOCH_SECS { return Result.Err { error: ArtifactError.InvalidExpiresAt } }
+    let input: AccessInput = AccessInput {
+        connection_usable: true,
+        lease_revoked: lease.revoked,
+        lease_expired: lease.expires_at <= now,
+        grant_expired: checked.expires_at <= now,
+        ttl_bounded: checked.expires_at <= lease.expires_at
+            && checked.ttl_secs <= lease.expires_at - now
+            && checked.expires_at - now <= checked.ttl_secs,
+        connection_matches: checked.connection_id == lease.connection_id,
+        workspace_matches: checked.workspace_id == lease.workspace_id,
+        user_matches: checked.user_id == lease.user_id,
+        project_matches: checked.project_id == lease.project_id,
+        job_matches: checked.job_id == lease.job_id,
+        attempt_matches: checked.attempt == lease.attempt,
+        role_matches: checked.role == lease.role,
+        repo_matches: checked.repo == lease.repo,
+        action_allowed: true,
+        path_allowed: true,
+        quota_ok: true,
+    };
+    match gate_error(input) {
+        Option.Some { value: error } => Result.Err { error: error },
+        Option.None => Result.Ok { value: checked },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Action allowlist and relative artifact paths.
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Action {
+    Read,
+    List,
+    Create,
+    Update,
+    Comment,
+    Delete,
+    Share,
+    Move,
+    Send,
+    Import,
+    Sync,
+    Open,
+    External,
+    Marketplace,
+    Shell,
+    Publish,
+    Unknown,
+}
+
+pub fn action_name(action: Action) -> str {
+    match action {
+        Action.Read => "read",
+        Action.List => "list",
+        Action.Create => "create",
+        Action.Update => "update",
+        Action.Comment => "comment",
+        Action.Delete => "delete",
+        Action.Share => "share",
+        Action.Move => "move",
+        Action.Send => "send",
+        Action.Import => "import",
+        Action.Sync => "sync",
+        Action.Open => "open",
+        Action.External => "external",
+        Action.Marketplace => "marketplace",
+        Action.Shell => "shell",
+        Action.Publish => "publish",
+        Action.Unknown => "unknown",
+    }
+}
+
+/// Maps an untrusted action name to the fixed allowlist matrix. Anything not exactly listed is
+/// `Unknown` and denied.
+pub fn action_from_name(name: str) -> Action {
+    if name == "read" { return Action.Read }
+    if name == "list" { return Action.List }
+    if name == "create" { return Action.Create }
+    if name == "update" { return Action.Update }
+    if name == "comment" { return Action.Comment }
+    if name == "delete" { return Action.Delete }
+    if name == "share" { return Action.Share }
+    if name == "move" { return Action.Move }
+    if name == "send" { return Action.Send }
+    if name == "import" { return Action.Import }
+    if name == "sync" { return Action.Sync }
+    if name == "open" { return Action.Open }
+    if name == "external" { return Action.External }
+    if name == "marketplace" { return Action.Marketplace }
+    if name == "shell" { return Action.Shell }
+    if name == "publish" { return Action.Publish }
+    Action.Unknown
+}
+
+/// Deny-by-default action matrix. Destructive, sharing/visibility, movement, outbound sending,
+/// importing, syncing, opening/launching, marketplace/external, shell and unknown actions are
+/// always refused.
+pub fn action_allowed(action: Action) -> bool {
+    match action {
+        Action.Read | Action.List | Action.Create | Action.Update | Action.Comment => true,
+        Action.Delete | Action.Share | Action.Move | Action.Send | Action.Import | Action.Sync
+            | Action.Open | Action.External | Action.Marketplace | Action.Shell | Action.Publish
+            | Action.Unknown => false,
+    }
+}
+
+/// Relative artifact path under the dedicated per-connection root. Rejects absolute paths,
+/// empty/`.`/`..` components, empty components, `.git`, backslashes, colons, NUL/control bytes,
+/// non-ASCII bytes, trailing slashes and overlong or too-deep paths.
+pub fn relative_path_ok(path: str) -> bool {
+    let n: u64 = path.len()
+    if n == 0u64 || n > MAX_PATH_BYTES { return false }
+    if path.starts_with("/") || path.ends_with("/") || path.starts_with("-") { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = path.byte(i)
+        let allowed: bool = ascii_alnum(b) || b == 46u8 || b == 95u8 || b == 45u8 || b == 47u8
+        if !allowed { return false }
+    }
+    let parts: Vec<str> = std.text.split(path, "/")
+    if parts.len() == 0u64 || parts.len() > MAX_PATH_DEPTH { return false }
+    for part in parts {
+        if part.is_empty() || part == "." || part == ".." { return false }
+        if std.text.ascii_lower_str(part.clone()) == ".git" { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Bounded requests and per-job quotas.
+
+@derive(Copy, Eq, Show)
+pub struct RequestPlan {
+    pub action: Action,
+    pub request_bytes: u64,
+    pub files: u64,
+    pub max_file_bytes: u64,
+    pub timeout_secs: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct QuotaUsage {
+    pub actions: u64,
+    pub in_flight: u64,
+    pub files: u64,
+    pub bytes_written: u64,
+}
+
+pub fn new_quota() -> QuotaUsage {
+    QuotaUsage { actions: 0u64, in_flight: 0u64, files: 0u64, bytes_written: 0u64 }
+}
+
+priv fn plus_within(a: u64, b: u64, cap: u64) -> bool {
+    if a > cap || b > cap { return false }
+    b <= cap - a
+}
+
+pub fn request_plan_error(plan: RequestPlan) -> Option<ArtifactError> {
+    if !action_allowed(plan.action) { return Option.Some { value: ArtifactError.ActionDenied } }
+    if plan.request_bytes > MAX_REQUEST_BYTES {
+        return Option.Some { value: ArtifactError.RequestTooLarge }
+    }
+    if plan.files > MAX_FILES_PER_REQUEST {
+        return Option.Some { value: ArtifactError.TooManyFiles }
+    }
+    if plan.max_file_bytes > MAX_FILE_BYTES {
+        return Option.Some { value: ArtifactError.FileTooLarge }
+    }
+    if plan.timeout_secs < 1u64 || plan.timeout_secs > MAX_REQUEST_SECS {
+        return Option.Some { value: ArtifactError.TimeoutTooLong }
+    }
+    Option.None
+}
+
+pub fn quota_allows(quota: QuotaUsage, plan: RequestPlan) -> bool {
+    if request_plan_error(plan) is .Some { return false }
+    if quota.actions >= MAX_ACTIONS_PER_JOB || quota.in_flight >= MAX_IN_FLIGHT_PER_JOB {
+        return false
+    }
+    if !plus_within(quota.files, plan.files, MAX_FILES_PER_JOB) { return false }
+    if !plus_within(quota.bytes_written, plan.request_bytes, MAX_BYTES_PER_JOB) { return false }
+    true
+}
+
+/// Admits one bounded request and returns the updated job quota. Callers call `finish_action`
+/// when the in-flight relay request completes. Body bytes count against both request and job
+/// byte bounds; file count and max single-file size are bounded before any content is read.
+pub fn admit_plan(quota: QuotaUsage, plan: RequestPlan) -> Result<QuotaUsage, ArtifactError> {
+    match request_plan_error(plan) {
+        Option.Some { value: error } => return Result.Err { error: error },
+        Option.None => (),
+    }
+    if quota.actions >= MAX_ACTIONS_PER_JOB {
+        return Result.Err { error: ArtifactError.QuotaExceeded }
+    }
+    if quota.in_flight >= MAX_IN_FLIGHT_PER_JOB {
+        return Result.Err { error: ArtifactError.InFlightLimit }
+    }
+    if !plus_within(quota.files, plan.files, MAX_FILES_PER_JOB)
+        || !plus_within(quota.bytes_written, plan.request_bytes, MAX_BYTES_PER_JOB) {
+        return Result.Err { error: ArtifactError.QuotaExceeded }
+    }
+    Result.Ok { value: QuotaUsage {
+        actions: quota.actions + 1u64,
+        in_flight: quota.in_flight + 1u64,
+        files: quota.files + plan.files,
+        bytes_written: quota.bytes_written + plan.request_bytes,
+    } }
+}
+
+pub fn finish_action(quota: QuotaUsage) -> QuotaUsage {
+    QuotaUsage {
+        actions: quota.actions,
+        in_flight: if quota.in_flight > 0u64 { quota.in_flight - 1u64 } else { 0u64 },
+        files: quota.files,
+        bytes_written: quota.bytes_written,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fixed safe access gate, error taxonomy and metadata-only log builder.
+
+@derive(Copy, Eq, Hash, Show)
+pub struct AccessInput {
+    pub connection_usable: bool,
+    pub lease_revoked: bool,
+    pub lease_expired: bool,
+    pub grant_expired: bool,
+    pub ttl_bounded: bool,
+    pub connection_matches: bool,
+    pub workspace_matches: bool,
+    pub user_matches: bool,
+    pub project_matches: bool,
+    pub job_matches: bool,
+    pub attempt_matches: bool,
+    pub role_matches: bool,
+    pub repo_matches: bool,
+    pub action_allowed: bool,
+    pub path_allowed: bool,
+    pub quota_ok: bool,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ArtifactError {
+    InvalidConnectionId,
+    InvalidWorkspaceId,
+    InvalidUserId,
+    InvalidProjectId,
+    InvalidJobId,
+    InvalidAttempt,
+    InvalidRole,
+    InvalidRepo,
+    InvalidTtl,
+    InvalidExpiresAt,
+    InvalidLease,
+    InvalidAction,
+    InvalidPath,
+    InvalidToken,
+    InvalidConnectionState,
+    ConnectionRevoked,
+    ControlPlaneDisabled,
+    ConnectionDisabled,
+    EnrollmentMissing,
+    ConnectionNotReady,
+    LeaseRevoked,
+    LeaseExpired,
+    GrantExpired,
+    TtlExceedsLease,
+    ConnectionMismatch,
+    WorkspaceMismatch,
+    UserMismatch,
+    ProjectMismatch,
+    JobMismatch,
+    AttemptMismatch,
+    RoleMismatch,
+    RepoMismatch,
+    ActionDenied,
+    PathDenied,
+    QuotaExceeded,
+    RequestTooLarge,
+    FileTooLarge,
+    TooManyFiles,
+    TimeoutTooLong,
+    InFlightLimit,
+}
+
+/// Fixed safe error labels. Errors never carry paths, artifact ids, titles, URLs, bodies,
+/// tokens or other content.
+pub fn error_label(error: ArtifactError) -> str {
+    match error {
+        ArtifactError.InvalidConnectionId => "invalid_connection_id",
+        ArtifactError.InvalidWorkspaceId => "invalid_workspace_id",
+        ArtifactError.InvalidUserId => "invalid_user_id",
+        ArtifactError.InvalidProjectId => "invalid_project_id",
+        ArtifactError.InvalidJobId => "invalid_job_id",
+        ArtifactError.InvalidAttempt => "invalid_attempt",
+        ArtifactError.InvalidRole => "invalid_role",
+        ArtifactError.InvalidRepo => "invalid_repo",
+        ArtifactError.InvalidTtl => "invalid_ttl",
+        ArtifactError.InvalidExpiresAt => "invalid_expires_at",
+        ArtifactError.InvalidLease => "invalid_lease",
+        ArtifactError.InvalidAction => "invalid_action",
+        ArtifactError.InvalidPath => "invalid_path",
+        ArtifactError.InvalidToken => "invalid_token",
+        ArtifactError.InvalidConnectionState => "invalid_connection_state",
+        ArtifactError.ConnectionRevoked => "connection_revoked",
+        ArtifactError.ControlPlaneDisabled => "control_plane_disabled",
+        ArtifactError.ConnectionDisabled => "connection_disabled",
+        ArtifactError.EnrollmentMissing => "enrollment_missing",
+        ArtifactError.ConnectionNotReady => "connection_not_ready",
+        ArtifactError.LeaseRevoked => "lease_revoked",
+        ArtifactError.LeaseExpired => "lease_expired",
+        ArtifactError.GrantExpired => "grant_expired",
+        ArtifactError.TtlExceedsLease => "ttl_exceeds_lease",
+        ArtifactError.ConnectionMismatch => "connection_mismatch",
+        ArtifactError.WorkspaceMismatch => "workspace_mismatch",
+        ArtifactError.UserMismatch => "user_mismatch",
+        ArtifactError.ProjectMismatch => "project_mismatch",
+        ArtifactError.JobMismatch => "job_mismatch",
+        ArtifactError.AttemptMismatch => "attempt_mismatch",
+        ArtifactError.RoleMismatch => "role_mismatch",
+        ArtifactError.RepoMismatch => "repo_mismatch",
+        ArtifactError.ActionDenied => "action_denied",
+        ArtifactError.PathDenied => "path_denied",
+        ArtifactError.QuotaExceeded => "quota_exceeded",
+        ArtifactError.RequestTooLarge => "request_too_large",
+        ArtifactError.FileTooLarge => "file_too_large",
+        ArtifactError.TooManyFiles => "too_many_files",
+        ArtifactError.TimeoutTooLong => "timeout_too_long",
+        ArtifactError.InFlightLimit => "in_flight_limit",
+    }
+}
+
+/// Fixed-order fail-closed gate. Connection usability, lease/grant state, exact binding,
+/// action allowlist, relative path and quota all have to pass; the first failing check returns
+/// its fixed safe label.
+pub fn gate_error(input: AccessInput) -> Option<ArtifactError> {
+    if !input.connection_usable {
+        return Option.Some { value: ArtifactError.ConnectionNotReady }
+    }
+    if input.lease_revoked { return Option.Some { value: ArtifactError.LeaseRevoked } }
+    if input.lease_expired { return Option.Some { value: ArtifactError.LeaseExpired } }
+    if input.grant_expired { return Option.Some { value: ArtifactError.GrantExpired } }
+    if !input.ttl_bounded { return Option.Some { value: ArtifactError.TtlExceedsLease } }
+    if !input.connection_matches {
+        return Option.Some { value: ArtifactError.ConnectionMismatch }
+    }
+    if !input.workspace_matches {
+        return Option.Some { value: ArtifactError.WorkspaceMismatch }
+    }
+    if !input.user_matches { return Option.Some { value: ArtifactError.UserMismatch } }
+    if !input.project_matches {
+        return Option.Some { value: ArtifactError.ProjectMismatch }
+    }
+    if !input.job_matches { return Option.Some { value: ArtifactError.JobMismatch } }
+    if !input.attempt_matches { return Option.Some { value: ArtifactError.AttemptMismatch } }
+    if !input.role_matches { return Option.Some { value: ArtifactError.RoleMismatch } }
+    if !input.repo_matches { return Option.Some { value: ArtifactError.RepoMismatch } }
+    if !input.action_allowed { return Option.Some { value: ArtifactError.ActionDenied } }
+    if !input.path_allowed { return Option.Some { value: ArtifactError.PathDenied } }
+    if !input.quota_ok { return Option.Some { value: ArtifactError.QuotaExceeded } }
+    Option.None
+}
+
+pub fn access_allowed(input: AccessInput) -> bool {
+    gate_error(input) is .None
+}
+
+/// Full request authorization used by the per-job relay. Connection lifecycle/opt-in errors
+/// are reported specifically; shape errors fail closed; every other security condition goes
+/// through `gate_error` and returns its fixed safe label. On success returns the checked,
+/// metadata-only grant. No token or artifact content is returned or logged.
+pub fn authorize_request(
+    connection: ArtifactConnection,
+    lease: ArtifactLease,
+    grant: ArtifactGrant,
+    plan: RequestPlan,
+    path: str,
+    quota: QuotaUsage,
+    now: u64,
+) -> Result<ArtifactGrant, ArtifactError> {
+    match connection_access_error(connection.clone()) {
+        Option.Some { value: error } => return Result.Err { error: error },
+        Option.None => (),
+    }
+    let checked: ArtifactGrant = match validate_grant_shape(grant) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: error },
+    }
+    if !lease_shape_ok(lease.clone()) { return Result.Err { error: ArtifactError.InvalidLease } }
+    if now > MAX_EPOCH_SECS { return Result.Err { error: ArtifactError.InvalidExpiresAt } }
+    let lease_expired: bool = lease.expires_at <= now
+    let grant_expired: bool = checked.expires_at <= now
+    let ttl_bounded: bool = !lease_expired && !grant_expired
+        && checked.expires_at <= lease.expires_at
+        && checked.ttl_secs <= lease.expires_at - now
+        && checked.expires_at - now <= checked.ttl_secs
+    let input: AccessInput = AccessInput {
+        connection_usable: connection_usable(connection),
+        lease_revoked: lease.revoked,
+        lease_expired: lease_expired,
+        grant_expired: grant_expired,
+        ttl_bounded: ttl_bounded,
+        connection_matches: checked.connection_id == lease.connection_id,
+        workspace_matches: checked.workspace_id == lease.workspace_id,
+        user_matches: checked.user_id == lease.user_id,
+        project_matches: checked.project_id == lease.project_id,
+        job_matches: checked.job_id == lease.job_id,
+        attempt_matches: checked.attempt == lease.attempt,
+        role_matches: checked.role == lease.role,
+        repo_matches: checked.repo == lease.repo,
+        action_allowed: action_allowed(plan.action),
+        path_allowed: relative_path_ok(path),
+        quota_ok: quota_allows(quota, plan),
+    };
+    match gate_error(input) {
+        Option.Some { value: error } => Result.Err { error: error },
+        Option.None => Result.Ok { value: checked },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Metadata-only access log.
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AccessOutcome {
+    Ok,
+    Denied { error: ArtifactError },
+}
+
+pub fn outcome_label(outcome: AccessOutcome) -> str {
+    match outcome {
+        AccessOutcome.Ok => "ok",
+        AccessOutcome.Denied { error } => error_label(error),
+    }
+}
+
+@derive(Eq, Show)
+pub struct AccessLog {
+    pub connection_id: str,
+    pub job_id: str,
+    pub attempt: u64,
+    pub action: Action,
+    pub outcome: AccessOutcome,
+}
+
+/// Fixed metadata-only log line: connection_id, job, attempt, action and fixed result label.
+/// It has no artifact id/title/url/path/file/comment/body/token field and rejects invalid ids,
+/// attempts or unknown action names instead of echoing untrusted text.
+pub fn access_log_line(log: AccessLog) -> Option<str> {
+    if !id_ok(log.connection_id.clone()) || !id_ok(log.job_id.clone()) {
+        return Option.None
+    }
+    if log.attempt < 1u64 || log.attempt > MAX_ATTEMPT { return Option.None }
+    if log.action == Action.Unknown { return Option.None }
+    let action: str = action_name(log.action)
+    let result: str = outcome_label(log.outcome)
+    Option.Some { value: "weft-open-artifacts access connection=${log.connection_id} job=${log.job_id} attempt=${log.attempt} action=${action} result=${result}" }
+}
+
+priv fn ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
