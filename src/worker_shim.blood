@@ -1090,12 +1090,6 @@ pub fn main() -> u8 needs {
             return 1u8
         }
         let .Some { value: b } = broker_cfg.clone() else { return 1u8 }
-        if settings_opt.clone() is Option.Some { value: s0 } {
-            if s0.stage_prompt is .None {
-                std.sys.Stdio.eprintln("weft-worker-shim config error: broker_needs_stage_prompt")
-                return 1u8
-            }
-        }
         let .Some { value: names } = mill.worker_sandbox.broker_key_names(b.models.clone(), b.dev_loopback) else {
             std.sys.Stdio.eprintln("weft-worker-shim config error: broker models invalid")
             return 1u8
@@ -1171,10 +1165,14 @@ pub fn main() -> u8 needs {
     let caps: Vec<mill.worker.Capability> = default_capabilities(
         supported, if use_docker { "docker-sandbox" } else { "spy-runtime" },
         served_model_refs(broker_cfg.clone()))
+    let fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {
+        allow_http: cfg.dev_local,
+        allow_private_ips: cfg.dev_local,
+    }
     provide {
         crypto.awslc.Sys, crypto.awslc.Live,
         tls.awslc.Sys, tls.awslc.Live,
-        http.DnsLookup,
+        http.DnsLookup, http.ClientFetch(fetch_cfg),
     } {
         run_shim(cfg, mut host, heartbeat_secs, renew_secs, lease_secs, cores, mem_gb, disk_gb, caps)
     }
@@ -2046,7 +2044,7 @@ fn docker_prepare_env(mut docker: DockerHost, mut conn: http.WsConn, mut state: 
 fn docker_stage(mut docker: DockerHost, mut conn: http.WsConn, mut state: ClientState,
     mut link: Link, item: WorkItem) -> Option<Completion> needs {
     std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock,
-    std.sys.Random, tls.Tls,
+    std.sys.Random, tls.Tls, http.Client,
 } {
     if docker.settings.broker is .Some(_) {
         return docker_stage_opencode(mut docker, mut conn, mut state, mut link, item)
@@ -2104,14 +2102,35 @@ fn opencode_api(mut docker: DockerHost, mut conn: http.WsConn, mut state: Client
 fn docker_stage_opencode(mut docker: DockerHost, mut conn: http.WsConn, mut state: ClientState,
     mut link: Link, item: WorkItem) -> Option<Completion> needs {
     std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock,
-    std.sys.Random, tls.Tls,
+    std.sys.Random, tls.Tls, http.Client,
 } {
     let job: str = item.job_id.clone();
     let attempt: u64 = item.attempt;
     let .Some { value: route } = docker.route.clone() else {
         return Option.Some { value: Completion { outcome: "failed", error_class: "sandbox_failed" } }
     };
-    let prompt: str = docker.settings.stage_prompt.clone() ?? "";
+    let prompt: str = match docker.settings.stage_prompt.clone() {
+        Option.Some { value: text } => text,
+        Option.None => {
+            let .Some { value: number } = item.number else {
+                std.sys.Stdio.eprintln(shim_runtime_log("prompt", job.clone(), "invalid_request"))
+                return Option.Some { value: Completion { outcome: "failed", error_class: "runtime_error" } }
+            };
+            match mill.prompt_source.fetch_stage_prompt(docker.settings.dev_local,
+                item.stage.clone(), item.repo_full_name.clone(), item.default_branch.clone(),
+                item.kind.clone(), number, item.head_sha.clone()) {
+                Result.Ok { value: text } => {
+                    std.sys.Stdio.eprintln(shim_runtime_log("prompt", job.clone(), "ok"))
+                    text
+                }
+                Result.Err { error: e } => {
+                    std.sys.Stdio.eprintln(shim_runtime_log("prompt", job.clone(),
+                        mill.prompt_source.error_name(e)))
+                    return Option.Some { value: Completion { outcome: "failed", error_class: "runtime_error" } }
+                },
+            }
+        },
+    };
     let .Some { value: name } = mill.docker_runtime.sandbox_name(job.clone(), attempt) else {
         return Option.Some { value: Completion { outcome: "failed", error_class: "sandbox_failed" } }
     };
@@ -2293,7 +2312,7 @@ fn host_start(mut host: Host, item: WorkItem) -> bool {
 fn host_take_completion(mut host: Host, mut conn: http.WsConn, mut state: ClientState,
     mut link: Link, item: WorkItem, elapsed_secs: u64) -> Option<Completion> needs {
     std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock,
-    std.sys.Random, tls.Tls,
+    std.sys.Random, tls.Tls, http.Client,
 } {
     if host.use_docker {
         return docker_stage(mut host.docker, mut conn, mut state, mut link, item)
@@ -2367,7 +2386,7 @@ fn run_shim(cfg: mill.worker.WorkerConfig, mut host: Host, heartbeat_secs: u64,
     renew_secs: u64, lease_secs: u64, cores: u64, mem_gb: u64, disk_gb: u64,
     caps: Vec<mill.worker.Capability>) -> u8 needs {
     std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
-    std.sys.TlsRoots, tls.Tls, http.HostLookup, std.sys.Process, std.sys.Env,
+    std.sys.TlsRoots, tls.Tls, http.HostLookup, std.sys.Process, std.sys.Env, http.Client,
 } {
     let mut_state: ClientState = client_new(cfg.worker_id.clone())
     let backoff_ms: u64 = RECONNECT_MIN_MS

@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.prompt_source
+
+// Offline contract tests for the worker-side stage prompt source (ADR-0037): API base policy,
+// item URLs, bounded response parsing and prompt rendering. Live fetch with a fixture HTTP
+// server is exercised by scripts/testing/shim_broker.py.
+
+test "prompt api base allows default and dev loopback only" {
+    assert api_base_ok(DEFAULT_API_BASE.clone(), false)
+    assert api_base_ok("https://api.github.com/", false)
+    assert !api_base_ok("http://127.0.0.1:8000", false)
+    assert !api_base_ok("https://api.github.com/extra", false)
+    assert api_base_ok("http://127.0.0.1:8000", true)
+    assert api_base_ok("http://127.0.0.1:8000/", true)
+    assert !api_base_ok("http://127.0.0.1:0", true)
+    assert !api_base_ok("http://127.0.0.1:70000", true)
+    assert !api_base_ok("http://127.0.0.1:8000/path", true)
+    assert !api_base_ok("http://localhost:8000", true)
+    assert !api_base_ok("https://user@127.0.0.1:8000", true)
+    assert normalize_base("http://127.0.0.1:8000///") == "http://127.0.0.1:8000"
+    assert normalize_base("https://api.github.com/") == "https://api.github.com"
+}
+
+test "prompt item urls are built only for validated repos, kinds and numbers" {
+    match item_url(DEFAULT_API_BASE.clone(), "Weftsh/mill", "issue", 7u64) {
+        Option.Some { value: url } => assert url == "https://api.github.com/repos/Weftsh/mill/issues/7",
+        Option.None => assert false,
+    }
+    match item_url(DEFAULT_API_BASE.clone(), "Weftsh/mill", "pr", 9u64) {
+        Option.Some { value: url } => assert url == "https://api.github.com/repos/Weftsh/mill/pulls/9",
+        Option.None => assert false,
+    }
+    match item_url("http://127.0.0.1:8123/", "acme/chainok", "issue", 1u64) {
+        Option.Some { value: url } => assert url == "http://127.0.0.1:8123/repos/acme/chainok/issues/1",
+        Option.None => assert false,
+    }
+    assert item_url(DEFAULT_API_BASE.clone(), "Weftsh/mill", "schedule", 1u64) is Option.None
+    assert item_url(DEFAULT_API_BASE.clone(), "Weftsh/mill", "issue", 0u64) is Option.None
+    assert item_url(DEFAULT_API_BASE.clone(), "bad repo", "issue", 1u64) is Option.None
+    assert item_url("ftp://api.github.com", "Weftsh/mill", "issue", 1u64) is Option.None
+}
+
+test "prompt item parser reads a bounded title and optional body" {
+    let simple: str = "{\"title\":\"Add multiply\",\"body\":\"Please add multiply.\",\"extra\":1}"
+    let simple_bytes: Vec<u8> = std.bytes.of_str(simple)
+    match parse_item(simple_bytes.view_of()) {
+        Option.Some { value: c } => {
+            assert c.title == "Add multiply"
+            assert c.body == "Please add multiply."
+        }
+        Option.None => assert false,
+    }
+    for raw: str in [
+        "{\"title\":\"Only title\"}",
+        "{\"title\":\"Null body\",\"body\":null}",
+    ] {
+        let bytes: Vec<u8> = std.bytes.of_str(raw.clone())
+        match parse_item(bytes.view_of()) {
+            Option.Some { value: c } => assert c.body.is_empty() && !c.title.is_empty(),
+            Option.None => assert false,
+        }
+    }
+    for bad in [
+        "not json",
+        "[]",
+        "{}",
+        "{\"title\":\"\"}",
+        "{\"title\":5}",
+        "{\"title\":\"T\",\"body\":5}",
+        "{\"title\":\"T\",\"body\":[\"x\"]}",
+    ] {
+        let bytes: Vec<u8> = std.bytes.of_str(bad)
+        assert parse_item(bytes.view_of()) is Option.None
+    }
+    let long_title: str = "{\"title\":\""
+    for _i: u64 in 0u64..1025u64 { long_title.push("a") }
+    long_title.push("\"}")
+    let lt: Vec<u8> = std.bytes.of_str(long_title)
+    assert parse_item(lt.view_of()) is Option.None
+    let long_body: str = "{\"title\":\"T\",\"body\":\""
+    for _i: u64 in 0u64..49153u64 { long_body.push("b") }
+    long_body.push("\"}")
+    let lb: Vec<u8> = std.bytes.of_str(long_body)
+    assert parse_item(lb.view_of()) is Option.None
+    let nul_title: str = "{\"title\":\"a\\u0000b\"}"
+    let nt: Vec<u8> = std.bytes.of_str(nul_title)
+    assert parse_item(nt.view_of()) is Option.None
+}
+
+test "prompt renderer frames issue and PR metadata and rejects bad inputs" {
+    let sha: str = "0123456789abcdef0123456789abcdef01234567"
+    let issue: PromptContent = PromptContent { title: "Add multiply", body: "Please add multiply." }
+    match render_prompt("builder", "Weftsh/mill", "main", "issue", 3u64, Option.None,
+        PromptContent { title: issue.title.clone(), body: issue.body.clone() }) {
+        Option.Some { value: p } => {
+            assert p.starts_with("You are the builder agent for Weftsh/mill.\n")
+            assert p.contains("Issue #3:\nTitle: Add multiply\n\nPlease add multiply.\n\n")
+            assert p.contains("Repository: /workspace (default branch main).\n")
+        }
+        Option.None => assert false,
+    }
+    match render_prompt("reviewer", "Weftsh/mill", "main", "pr", 4u64,
+        Option.Some { value: sha.clone() }, PromptContent { title: "Fix bug", body: "" }) {
+        Option.Some { value: p } => {
+            assert p.contains("Pull request #4 (head ${sha}):\nTitle: Fix bug\n\n")
+        }
+        Option.None => assert false,
+    }
+    assert render_prompt("reviewer", "Weftsh/mill", "main", "pr", 4u64, Option.None,
+        PromptContent { title: "T", body: "" }) is Option.None
+    assert render_prompt("reviewer", "Weftsh/mill", "main", "pr", 4u64,
+        Option.Some { value: "abc" }, PromptContent { title: "T", body: "" }) is Option.None
+    assert render_prompt("bad stage", "Weftsh/mill", "main", "issue", 3u64, Option.None,
+        PromptContent { title: "T", body: "" }) is Option.None
+    assert render_prompt("builder", "bad repo", "main", "issue", 3u64, Option.None,
+        PromptContent { title: "T", body: "" }) is Option.None
+    assert render_prompt("builder", "Weftsh/mill", "main", "schedule", 3u64, Option.None,
+        PromptContent { title: "T", body: "" }) is Option.None
+    assert render_prompt("builder", "Weftsh/mill", "main", "issue", 0u64, Option.None,
+        PromptContent { title: "T", body: "" }) is Option.None
+    assert error_name(PromptError.TokenUnavailable) == "token_unavailable"
+    assert error_name(PromptError.InvalidBase) == "invalid_base"
+}

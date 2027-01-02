@@ -33,8 +33,8 @@ the relay, removes an owner-labelled fetch container (`checkout_cleanup_lost`) a
 nothing. The fetch container is created with a per-run owner label (`create_owned_invocation`)
 so a timed-out create can be cleaned only when the label matches.
 
-**One broker per attempt.** Broker settings require checkout and a stage prompt; anything else
-fails startup. For each job `docker_broker_start`:
+**One broker per attempt.** Broker settings require checkout; anything else fails startup. The
+stage prompt is a dev override or the worker-side fetch of `ADR-0037`. For each job `docker_broker_start`:
 
 - creates the egress bridge `weft-egr-<job>-a<attempt>` with the worker owner label;
 - starts the broker `weft-bkr-<job>-a<attempt>` on that bridge — hardened like the sandbox
@@ -92,13 +92,15 @@ internal job network as `weft-broker` only, OpenCode calls the model through bro
 forwarder and runs a shell tool on the checked-out file, the job succeeds, nothing leaks into
 the sandbox or logs, every object is removed, and a `kill -9` mid-stage is swept by a restart.
 
-Not proven: a real GitHub token (fetch image + dev token are test-only), a real prompt fetched
-from an issue/PR, a paid HTTPS model provider, rootless Docker, x64 or a Linux worker.
+Not proven (this ADR): a real GitHub token (fetch image + dev token are test-only), a paid
+HTTPS model provider, rootless Docker, x64 or a Linux worker. The worker-side prompt fetch is
+`ADR-0037`; hosted free-model broker use is `ADR-0038`.
 
 ## Limits and follow-ups
 
-- The checkout token and stage prompt are dev-only environment variables; production must
-  fetch the prompt worker-side and mint the token via an audited signer (`ADR-0021`).
+- The checkout and prompt tokens use dev-only environment sources; production must mint them
+  via an audited signer (`ADR-0021`). `WEFT_WORKER_SANDBOX_STAGE_PROMPT` is a dev-only override;
+  the prompt fetch is `ADR-0037`.
 - `lease_granted` initially carried no fork status; `ADR-0036` adds head-bound `from_fork`, so
   checkout accepts only PR jobs classified same-repo at their head.
 - The fetch container's network egress is unrestricted; it runs only git.

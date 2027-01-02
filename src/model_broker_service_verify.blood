@@ -50,8 +50,12 @@ test "the upstream request is built from the allowlist alone" {
         body: "{}",
     }
     assert chat_url(admission.base_url.clone()) == "https://a.example/v1/chat/completions"
-    assert upstream_request(admission.clone(), "sk-0123456789", 1000u64, 1000u64) is .Some(_)
-    assert upstream_request(admission, "bad\nkey-0123456789", 1000u64, 1000u64) is .None
+    assert upstream_request(admission.clone(), "sk-0123456789", 1000u64, 1000u64,
+        "weft-job-1-a1") is .Some(_)
+    assert upstream_request(admission.clone(), "bad\nkey-0123456789", 1000u64, 1000u64,
+        "weft-job-1-a1") is .None
+    assert upstream_request(admission, "sk-0123456789", 1000u64, 1000u64,
+        "bad\nheader") is .None
     assert key_value([KeyEntry { name: "A", value: "v" }].to_vec(), "B") == ""
 }
 

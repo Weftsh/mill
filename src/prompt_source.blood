@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.prompt_source
+
+// Worker-side stage prompt from the leased issue/PR (ADR-0037). The issue/PR title and body
+// are read from GitHub on the worker host with the host-side token and kept in memory only:
+// they are never stored in the control plane, logged, put in argv or placed in the sandbox
+// environment. The development token source is the same explicit dev flag/token as checkout
+// (ADR-0033); production fails closed until a minted credential source exists.
+
+pub const DEFAULT_API_BASE: str = "https://api.github.com"
+pub const API_BASE_VAR: str = "WEFT_WORKER_PROMPT_API_BASE"
+pub const MAX_TITLE_BYTES: u64 = 1024u64
+pub const MAX_BODY_BYTES: u64 = 49152u64
+pub const MAX_RESPONSE_BYTES: u64 = 262144u64
+pub const MAX_PROMPT_BYTES: u64 = 65536u64
+priv const LOOPBACK_PREFIX: str = "http://127.0.0.1:"
+
+@derive(Eq)
+pub struct PromptContent {
+    pub title: str,
+    pub body: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PromptError {
+    InvalidRequest,
+    InvalidBase,
+    TokenUnavailable,
+    RequestFailed,
+    ResponseStatus,
+    MalformedResponse,
+    PromptTooLarge,
+}
+
+pub fn error_name(error: PromptError) -> str {
+    match error {
+        PromptError.InvalidRequest => "invalid_request",
+        PromptError.InvalidBase => "invalid_base",
+        PromptError.TokenUnavailable => "token_unavailable",
+        PromptError.RequestFailed => "request_failed",
+        PromptError.ResponseStatus => "response_status",
+        PromptError.MalformedResponse => "malformed_response",
+        PromptError.PromptTooLarge => "prompt_too_large",
+    }
+}
+
+pub fn normalize_base(base: str) -> str {
+    let end: u64 = base.len()
+    while end > 0u64 && base.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    base[0u64..end].clone()
+}
+
+priv fn port_ok(text: str) -> bool {
+    if text.is_empty() || text.len() > 5u64 { return false }
+    let parsed: Option<u64> = try {
+        Option.Some { value: std.num.parse_u64(text.clone())? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    match parsed {
+        Option.Some { value: port } => port >= 1u64 && port <= 65535u64,
+        Option.None => false,
+    }
+}
+
+/// Production only reads the fixed GitHub API over HTTPS. Development may additionally point
+/// at a loopback HTTP fixture server (`http://127.0.0.1:<port>`).
+pub fn api_base_ok(base: str, dev_local: bool) -> bool {
+    let trimmed: str = normalize_base(base)
+    if trimmed == DEFAULT_API_BASE { return true }
+    if !dev_local { return false }
+    if !trimmed.starts_with(LOOPBACK_PREFIX) { return false }
+    let port: str = trimmed[LOOPBACK_PREFIX.len()..].clone()
+    port_ok(port)
+}
+
+/// The item endpoint for one leased issue or PR. Requires a validated repository name, kind
+/// and positive number; the base must already have passed `api_base_ok`.
+pub fn item_url(base: str, repo_full_name: str, kind: str, number: u64) -> Option<str> {
+    if !mill.github_app_credentials.repo_ok(repo_full_name.clone()) { return Option.None }
+    if number < 1u64 || number > 2_147_483_647u64 { return Option.None }
+    let path: str = if kind == "issue" {
+        "issues"
+    } else if kind == "pr" {
+        "pulls"
+    } else {
+        return Option.None
+    }
+    let trimmed: str = normalize_base(base)
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") { return Option.None }
+    Option.Some { value: "${trimmed}/repos/${repo_full_name}/${path}/${number}" }
+}
+
+/// Extracts the title and optional body from a GitHub issue or pull request JSON response. The
+/// body may be absent or null; anything other than a string title and (when present) a string
+/// body is rejected. Only bounded metadata is read; other fields are ignored.
+pub fn parse_item(body: [u8]) -> Option<PromptContent> {
+    if body.len() == 0u64 || body.len() > MAX_RESPONSE_BYTES { return Option.None }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => return Option.None,
+    }
+    let root = doc.root()
+    if !root.is_object() { return Option.None }
+    let .Some { value: title_node } = root.get("title") else { return Option.None }
+    let .Some { value: title_ref } = title_node.as_str() else { return Option.None }
+    let title: str = title_ref.clone()
+    if title.is_empty() || title.len() > MAX_TITLE_BYTES { return Option.None }
+    for i: u64 in 0u64..title.len() {
+        if title.byte(i) == 0u8 { return Option.None }
+    }
+    let body_text: str = match root.get("body") {
+        Option.None => "",
+        Option.Some { value: node } => {
+            if node.is_null() {
+                ""
+            } else {
+                match node.as_str() {
+                    Option.Some { value: raw } => {
+                        let text: str = raw.clone()
+                        if text.len() > MAX_BODY_BYTES { return Option.None }
+                        for i: u64 in 0u64..text.len() {
+                            if text.byte(i) == 0u8 { return Option.None }
+                        }
+                        text
+                    }
+                    Option.None => return Option.None,
+                }
+            }
+        }
+    }
+    Option.Some { value: PromptContent { title: title, body: body_text } }
+}
+
+/// Renders the stage prompt from validated lease metadata and the fetched item content. The
+/// prompt is plain text; the OpenCode adapter JSON-escapes it for the prompt request body. It
+/// must fit the adapter's prompt limit.
+pub fn render_prompt(stage: str, repo_full_name: str, default_branch: str, kind: str,
+    number: u64, head_sha: Option<str>, content: PromptContent) -> Option<str> {
+    if !mill.worker.id_ok(stage.clone()) { return Option.None }
+    if !mill.github_app_credentials.repo_ok(repo_full_name.clone()) { return Option.None }
+    if !mill.env_runner.bounded_visible(default_branch.clone(), 200u64) { return Option.None }
+    if number < 1u64 || number > 2_147_483_647u64 { return Option.None }
+    if content.title.is_empty() || content.title.len() > MAX_TITLE_BYTES { return Option.None }
+    if content.body.len() > MAX_BODY_BYTES { return Option.None }
+    let out: str = "You are the ${stage} agent for ${repo_full_name}.\n"
+    if kind == "pr" {
+        let .Some { value: sha } = head_sha else { return Option.None }
+        if sha.len() != 40u64 { return Option.None }
+        out.push("Pull request #${number} (head ${sha}):\n")
+    } else if kind == "issue" {
+        out.push("Issue #${number}:\n")
+    } else {
+        return Option.None
+    }
+    out.push("Title: ${content.title}\n\n")
+    if !content.body.is_empty() { out.push("${content.body}\n\n") }
+    out.push("Repository: /workspace (default branch ${default_branch}).\n")
+    if out.len() > MAX_PROMPT_BYTES { return Option.None }
+    Option.Some { value: out }
+}
+
+/// Explicit development token source: the flag must be exactly `1` and the token must pass the
+/// checkout token grammar. Production has no prompt credential and fails closed.
+pub fn dev_token(dev_local: bool) -> Result<mill.checkout_token.RepoToken, PromptError> needs {
+    std.sys.Env,
+} {
+    if !dev_local { return Result.Err { error: PromptError.TokenUnavailable } }
+    match mill.checkout_token.dev_token(
+        std.sys.Env.var(mill.checkout_token.DEV_FLAG_VAR),
+        std.sys.Env.var(mill.checkout_token.DEV_TOKEN_VAR)) {
+        Result.Ok { value } => Result.Ok { value: value },
+        Result.Err { error: _ } => Result.Err { error: PromptError.TokenUnavailable },
+    }
+}
+
+/// One bounded GET of the item endpoint with the token only in the request header. Redirects
+/// are not followed (3xx is a non-200 response) and the token is zeroized after the request.
+pub fn fetch_item(token: mill.checkout_token.RepoToken, url: str)
+    -> Result<PromptContent, PromptError> needs { http.Client } {
+    let raw: str = mill.checkout_token.expose(token)
+    defer std.text.zeroize(mut raw)
+    let built: Option<http.ClientRequest> = try {
+        Option.Some { value: http.ClientRequest.get(url.clone())
+            .with_header("Accept", "application/vnd.github+json")?
+            .with_header("X-GitHub-Api-Version", "2022-11-28")?
+            .with_header("User-Agent", "weft-factory-worker")?
+            .with_timeout(http.ClientTimeout {
+                connect_ms: 5000u64, headers_ms: 15000u64, total_ms: 20000u64, idle_ms: 5000u64,
+            })
+            .with_max_response_bytes(MAX_RESPONSE_BYTES)
+            .with_bearer(raw.clone())? }
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken =>
+            Option.None,
+    }
+    let .Some { value: request } = built else {
+        return Result.Err { error: PromptError.InvalidRequest }
+    }
+    let response: http.ClientResponse = try {
+        http.Client.execute(request)?
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } =>
+            return Result.Err { error: PromptError.RequestFailed },
+    }
+    if response.status != 200u16 { return Result.Err { error: PromptError.ResponseStatus } }
+    match parse_item(response.bytes()) {
+        Option.Some { value } => Result.Ok { value: value },
+        Option.None => Result.Err { error: PromptError.MalformedResponse },
+    }
+}
+
+/// Fetches and renders one stage prompt: validates the API base (default GitHub, dev loopback
+/// override only), gets the dev token, fetches the item and renders the prompt.
+pub fn fetch_stage_prompt(dev_local: bool, stage: str, repo_full_name: str,
+    default_branch: str, kind: str, number: u64, head_sha: Option<str>)
+    -> Result<str, PromptError> needs { http.Client, std.sys.Env } {
+    let raw_base: Option<str> = std.sys.Env.var(API_BASE_VAR)
+    let base: str = match raw_base {
+        Option.Some { value: text } => if text.is_empty() { DEFAULT_API_BASE.clone() } else { text },
+        Option.None => DEFAULT_API_BASE.clone(),
+    }
+    if !api_base_ok(base.clone(), dev_local) {
+        return Result.Err { error: PromptError.InvalidBase }
+    }
+    let token: mill.checkout_token.RepoToken = match dev_token(dev_local) {
+        Result.Ok { value } => value,
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    let .Some { value: url } = item_url(base, repo_full_name.clone(), kind.clone(), number) else {
+        return Result.Err { error: PromptError.InvalidRequest }
+    }
+    let content: PromptContent = match fetch_item(token, url) {
+        Result.Ok { value } => value,
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    match render_prompt(stage, repo_full_name, default_branch, kind, number, head_sha, content) {
+        Option.Some { value } => Result.Ok { value: value },
+        Option.None => Result.Err { error: PromptError.PromptTooLarge },
+    }
+}
