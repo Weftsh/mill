@@ -96,6 +96,7 @@ Read [`AGENTS.md`](../AGENTS.md) first. Then load only the context packet and ca
 | [`adr/0037-worker-stage-prompt-fetch.md`](adr/0037-worker-stage-prompt-fetch.md) | Worker-side stage prompt from the leased issue/PR on the host with the dev token; bounded parse/render, never logged or stored |
 | [`adr/0038-broker-upstream-identity-headers.md`](adr/0038-broker-upstream-identity-headers.md) | Broker upstream requests add fixed `User-Agent` and per-attempt `x-opencode-session` headers for hosted routing |
 | [`adr/0039-worker-builder-publish.md`](adr/0039-worker-builder-publish.md) | Worker-side builder publish: pumped diff into a hardened push container, unique branch push, host GitHub API PR |
+| [`adr/0040-review-qa-verdicts-and-merger-gate.md`](adr/0040-review-qa-verdicts-and-merger-gate.md) | Reviewer/QA verdict files posted as head-bound PR comments; merger script stage checks PASS/PASS + green CI on exact head before squash merge |
 
 ## Invariants and context packets
 

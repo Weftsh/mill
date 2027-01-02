@@ -1979,19 +1979,21 @@ fn docker_prepare_env(mut docker: DockerHost, mut conn: http.WsConn, mut state: 
                 outcome: "environment_failed", error_class: "environment_failed" } } }
         }
     }
-    match docker_broker_start(mut docker, mut conn, mut state, mut link, item.clone()) {
-        BrokerStart.Started => (),
-        BrokerStart.Lost => {
-            std.sys.Stdio.eprintln(shim_runtime_log(
-                "sandbox_abort", item.job_id.clone(), "lease_not_held"))
-            docker_teardown(mut docker, mut conn, mut state, mut link, item.job_id.clone(), item.attempt)
-            return Option.None
+    if item.model_chain.len() > 0u64 {
+        match docker_broker_start(mut docker, mut conn, mut state, mut link, item.clone()) {
+            BrokerStart.Started => (),
+            BrokerStart.Lost => {
+                std.sys.Stdio.eprintln(shim_runtime_log(
+                    "sandbox_abort", item.job_id.clone(), "lease_not_held"))
+                docker_teardown(mut docker, mut conn, mut state, mut link, item.job_id.clone(), item.attempt)
+                return Option.None
+            }
+            BrokerStart.Failed => {
+                docker_teardown(mut docker, mut conn, mut state, mut link, item.job_id.clone(), item.attempt)
+                return Option.Some { value: EnvPrepareOutcome.Failed { completion: Completion {
+                    outcome: "failed", error_class: "sandbox_failed" } } }
+            },
         }
-        BrokerStart.Failed => {
-            docker_teardown(mut docker, mut conn, mut state, mut link, item.job_id.clone(), item.attempt)
-            return Option.Some { value: EnvPrepareOutcome.Failed { completion: Completion {
-                outcome: "failed", error_class: "sandbox_failed" } } }
-        },
     }
     let c_job: str = item.job_id.clone()
     let c_attempt: u64 = item.attempt
@@ -2075,6 +2077,9 @@ fn docker_stage(mut docker: DockerHost, mut conn: http.WsConn, mut state: Client
     std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock,
     std.sys.Random, tls.Tls, http.Client,
 } {
+    if item.stage == "merger" {
+        return docker_merger(mut docker, mut conn, mut state, mut link, item)
+    }
     if docker.settings.broker is .Some(_) {
         return docker_stage_opencode(mut docker, mut conn, mut state, mut link, item)
     }
@@ -2279,6 +2284,115 @@ fn docker_publish(mut docker: DockerHost, mut conn: http.WsConn, mut state: Clie
     match mill.publish.create_pr(api_base, pr_token, item.repo_full_name.clone(), pr_cfg) {
         Result.Ok { value: pr } => Option.Some { value: PublishReport.Published { pr: pr } },
         Result.Err { error: e } => Option.Some { value: PublishReport.Failed { error: e } },
+    }
+}
+
+priv fn verdict_read_invocation(sandbox: str) -> mill.docker_runtime.Invocation {
+    mill.docker_runtime.Invocation {
+        args: ["exec", sandbox.clone(), "cat", "/workspace/.weft/verdict.txt"].to_vec(),
+        secrets: Vec.new<mill.env.ResolvedEntry>(), limit_secs: 60u64, max_bytes: 32768u64,
+    }
+}
+
+/// Reads the reviewer/QA verdict file from the sandbox and posts it as a head-bound PR comment.
+/// None means the lease was lost.
+fn docker_verdict(mut docker: DockerHost, mut conn: http.WsConn, mut state: ClientState,
+    mut link: Link, item: WorkItem) -> Option<Result<(), mill.publish.PublishError>> needs {
+    std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, tls.Tls, http.Client,
+} {
+    let .Some { value: number } = item.number else {
+        return Option.Some { value: Result.Err { error: mill.publish.PublishError.InvalidRequest } }
+    };
+    let .Some { value: head } = item.head_sha.clone() else {
+        return Option.Some { value: Result.Err { error: mill.publish.PublishError.InvalidRequest } }
+    };
+    let .Some { value: sandbox } = mill.docker_runtime.sandbox_name(item.job_id.clone(), item.attempt) else {
+        return Option.Some { value: Result.Err { error: mill.publish.PublishError.InvalidRequest } }
+    };
+    let read: mill.docker_runtime.CliResult = match docker_run_leased(
+        verdict_read_invocation(sandbox), mut conn, mut state, mut link, item.job_id.clone(),
+        item.attempt, true) {
+        Option.None => return Option.None,
+        Option.Some { value: r } => r,
+    }
+    if read.code != 0u64 || read.timed_out || read.overflow {
+        return Option.Some { value: Result.Err { error: mill.publish.PublishError.InvalidRequest } }
+    }
+    let .Some { value: comment } = mill.publish.verdict_comment(read.out.clone(),
+        item.stage.clone(), head) else {
+        return Option.Some { value: Result.Err { error: mill.publish.PublishError.InvalidRequest } }
+    };
+    let token = match publish_token(docker.settings.dev_local) {
+        Result.Ok { value: t } => t,
+        Result.Err { error: e } => return Option.Some { value: Result.Err { error: e } },
+    }
+    let api_base: str = match mill.prompt_source.resolve_api_base(docker.settings.dev_local) {
+        Result.Ok { value: v } => v,
+        Result.Err { error: _ } => return Option.Some { value: Result.Err { error: mill.publish.PublishError.InvalidRequest } },
+    }
+    Option.Some { value: mill.publish.post_issue_comment(api_base, token,
+        item.repo_full_name.clone(), number, comment) }
+}
+
+/// Host-side merger stage: merge only when the head has PASS reviewer and QA comment markers
+/// and at least one completed successful check run on the exact head.
+fn docker_merger(mut docker: DockerHost, mut conn: http.WsConn, mut state: ClientState,
+    mut link: Link, item: WorkItem) -> Option<Completion> needs {
+    std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, tls.Tls, http.Client,
+} {
+    let job: str = item.job_id.clone()
+    let .Some { value: number } = item.number else {
+        std.sys.Stdio.eprintln(shim_runtime_log("merge", job, "invalid_request"))
+        return Option.Some { value: Completion { outcome: "failed", error_class: "runtime_error" } }
+    };
+    let .Some { value: head } = item.head_sha.clone() else {
+        std.sys.Stdio.eprintln(shim_runtime_log("merge", job, "invalid_request"))
+        return Option.Some { value: Completion { outcome: "failed", error_class: "runtime_error" } }
+    };
+    let api_base: str = match mill.prompt_source.resolve_api_base(docker.settings.dev_local) {
+        Result.Ok { value: v } => v,
+        Result.Err { .. } => {
+            std.sys.Stdio.eprintln(shim_runtime_log("merge", job, "invalid_request"))
+            return Option.Some { value: Completion { outcome: "failed", error_class: "runtime_error" } }
+        },
+    }
+    let token = match publish_token(docker.settings.dev_local) {
+        Result.Ok { value: t } => t,
+        Result.Err { error: e } => {
+            std.sys.Stdio.eprintln(shim_runtime_log("merge", job,
+                mill.publish.error_name(e)))
+            return Option.Some { value: Completion { outcome: "failed", error_class: "runtime_error" } }
+        },
+    }
+    let ready: bool = match mill.publish.merge_ready(api_base.clone(), token, item.repo_full_name.clone(), number, head.clone()) {
+        Result.Ok { value: b } => b,
+        Result.Err { error: e } => {
+            std.sys.Stdio.eprintln(shim_runtime_log("merge", job, mill.publish.error_name(e)))
+            return Option.Some { value: Completion { outcome: "failed", error_class: "runtime_error" } }
+        },
+    }
+    if !ready {
+        std.sys.Stdio.eprintln(shim_runtime_log("merge", job, "blocked"))
+        return Option.Some { value: Completion { outcome: "failed", error_class: "runtime_error" } }
+    }
+    let token2 = match publish_token(docker.settings.dev_local) {
+        Result.Ok { value: t } => t,
+        Result.Err { error: e } => {
+            std.sys.Stdio.eprintln(shim_runtime_log("merge", job, mill.publish.error_name(e)))
+            return Option.Some { value: Completion { outcome: "failed", error_class: "runtime_error" } }
+        },
+    }
+    match mill.publish.merge_pull(api_base, token2, item.repo_full_name.clone(), number, head) {
+        Result.Ok { .. } => {
+            std.sys.Stdio.eprintln(shim_runtime_log("merge", job, "merged"))
+            Option.Some { value: Completion { outcome: "succeeded", error_class: "" } }
+        }
+        Result.Err { error: e } => {
+            std.sys.Stdio.eprintln(shim_runtime_log("merge", job, mill.publish.error_name(e)))
+            Option.Some { value: Completion { outcome: "failed", error_class: "runtime_error" } }
+        },
     }
 }
 
@@ -2488,6 +2602,23 @@ fn docker_stage_opencode(mut docker: DockerHost, mut conn: http.WsConn, mut stat
                     return Option.Some { value: Completion { outcome: "failed", error_class: "runtime_error" } }
                 },
             },
+        }
+        if item.stage == "reviewer" || item.stage == "qa_tester" {
+            match docker_verdict(mut docker, mut conn, mut state, mut link, item.clone()) {
+                Option.None => {
+                    std.sys.Stdio.eprintln(shim_runtime_log("sandbox_abort", job.clone(), "lease_not_held"))
+                    docker_teardown(mut docker, mut conn, mut state, mut link, job.clone(), attempt)
+                    return Option.None
+                }
+                Option.Some { value: Result.Err { error } } => {
+                    std.sys.Stdio.eprintln(shim_runtime_log("verdict", job.clone(),
+                        mill.publish.error_name(error)))
+                    return Option.Some { value: Completion { outcome: "failed", error_class: "runtime_error" } }
+                }
+                Option.Some { value: Result.Ok { .. } } => {
+                    std.sys.Stdio.eprintln(shim_runtime_log("verdict", job.clone(), "posted"))
+                },
+            }
         }
     }
     Option.Some { value: Completion { outcome: mut_outcome, error_class: mut_error } }

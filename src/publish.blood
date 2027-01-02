@@ -228,6 +228,233 @@ pub fn create_pr(api_base: str, token: mill.checkout_token.RepoToken, repo_full_
     }
 }
 
+/// Turns a verdict file into a PR comment starting with its signed verdict line and the exact
+/// head commit. Only the stage's two first-line forms are accepted; text is bounded.
+pub fn verdict_comment(text: str, stage: str, head_sha: str) -> Option<str> {
+    if !mill.repo_checkout.sha_ok(head_sha.clone()) { return Option.None }
+    if text.len() == 0u64 || text.len() > 32768u64 { return Option.None }
+    let pass: str = if stage == "reviewer" { "VERDICT: PASS" } else if stage == "qa_tester" { "TEST VERDICT: PASS" } else { return Option.None }
+    let fail: str = if stage == "reviewer" { "VERDICT: BLOCK" } else { "TEST VERDICT: FAIL" }
+    let nl: u64 = text.find("\n") ?? text.len()
+    let first: str = text[0u64..nl].trim().clone()
+    if !(first == pass || first == fail) { return Option.None }
+    let rest: str = if nl < text.len() { text[(nl + 1u64)..].trim().clone() } else { "" }
+    for i: u64 in 0u64..rest.len() {
+        if rest.byte(i) == 0u8 { return Option.None }
+    }
+    let out: str = "${first}\nCommit `${head_sha}`\n\n${rest}"
+    if out.len() > 32768u64 { return Option.None }
+    Option.Some { value: out }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CommentCreate {
+    pub body: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MergeCreate {
+    pub sha: str,
+    pub merge_method: str,
+}
+
+pub fn parse_comment_verdicts(body: [u8], head_sha: str) -> (bool, bool) {
+    if body.len() == 0u64 || body.len() > mill.prompt_source.MAX_RESPONSE_BYTES { return (false, false) }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => return (false, false),
+    }
+    let root = doc.root()
+    if !root.is_array() { return (false, false) }
+    let review_tag: str = "VERDICT: PASS\nCommit `${head_sha}`"
+    let qa_tag: str = "TEST VERDICT: PASS\nCommit `${head_sha}`"
+    let mut_review: bool = false
+    let mut_qa: bool = false
+    let elems = root.elems()
+    loop {
+        match elems.next(root) {
+            Option.Some { value: item } => {
+                if !item.is_object() { continue }
+                let .Some { value: body_node } = item.get("body") else { continue }
+                let is_review: bool = match body_node.as_str() {
+                    Option.Some { value: t } => t.starts_with(review_tag),
+                    Option.None => false,
+                }
+                let is_qa: bool = match body_node.as_str() {
+                    Option.Some { value: t } => t.starts_with(qa_tag),
+                    Option.None => false,
+                }
+                if is_review { mut_review = true }
+                if is_qa { mut_qa = true }
+            }
+            Option.None => break,
+        }
+    }
+    (mut_review, mut_qa)
+}
+
+pub fn parse_checks_green(body: [u8], head_sha: str) -> bool {
+    if body.len() == 0u64 || body.len() > mill.prompt_source.MAX_RESPONSE_BYTES { return false }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    let root = doc.root()
+    if !root.is_object() { return false }
+    let .Some { value: total_node } = root.get("total_count") else { return false }
+    let .Some { value: total } = total_node.as_u64() else { return false }
+    if total < 1u64 { return false }
+    let .Some { value: runs_node } = root.get("check_runs") else { return false }
+    if !runs_node.is_array() { return false }
+    let saw: u64 = 0u64
+    let elems = runs_node.elems()
+    loop {
+        match elems.next(runs_node) {
+            Option.Some { value: run } => {
+                if !run.is_object() { return false }
+                let .Some { value: sha_node } = run.get("head_sha") else { return false }
+                let .Some { value: sha_ref } = sha_node.as_str() else { return false }
+                if sha_ref.clone() != head_sha { return false }
+                let .Some { value: status_node } = run.get("status") else { return false }
+                let .Some { value: status_ref } = status_node.as_str() else { return false }
+                let .Some { value: conclusion_node } = run.get("conclusion") else { return false }
+                let .Some { value: conclusion_ref } = conclusion_node.as_str() else { return false }
+                if status_ref.clone() != "completed" || conclusion_ref.clone() != "success" { return false }
+                saw += 1u64
+            }
+            Option.None => break,
+        }
+    }
+    saw >= 1u64 && saw == total
+}
+
+priv fn github_call(method: str, url: str, token: mill.checkout_token.RepoToken,
+    body: Option<str>) -> Result<(u16, str), PublishError> needs { http.Client } {
+    let raw: str = mill.checkout_token.expose(token)
+    defer std.text.zeroize(mut raw)
+    let built: Option<http.ClientRequest> = try {
+        let base = if method == "GET" {
+            http.ClientRequest.get(url.clone())
+        } else if method == "POST" {
+            http.ClientRequest.post(url.clone())
+        } else {
+            http.ClientRequest.put(url.clone())
+        }
+        let with_headers = base
+            .with_header("Accept", "application/vnd.github+json")?
+            .with_header("X-GitHub-Api-Version", "2022-11-28")?
+            .with_header("User-Agent", "weft-factory-worker")?
+            .with_header("Content-Type", "application/json")?
+            .with_timeout(http.ClientTimeout {
+                connect_ms: 5000u64, headers_ms: 15000u64, total_ms: 20000u64, idle_ms: 5000u64,
+            })
+            .with_max_response_bytes(262144u64)
+            .with_bearer(raw.clone())?
+        let with_body = match body {
+            Option.Some { value: text } => with_headers.with_text_body(text),
+            Option.None => with_headers,
+        }
+        Option.Some { value: with_body }
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken =>
+            Option.None,
+    }
+    let .Some { value: request } = built else {
+        return Result.Err { error: PublishError.InvalidRequest }
+    }
+    let response: http.ClientResponse = try {
+        http.Client.execute(request)?
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } =>
+            return Result.Err { error: PublishError.RequestFailed },
+    }
+    let status: u16 = response.status
+    let text: str = try {
+        std.bytes.to_str(response.bytes())?
+    } catch {
+        std.Malformed { .. } => return Result.Err { error: PublishError.MalformedResponse },
+    }
+    Result.Ok { value: (status, text) }
+}
+
+pub fn post_issue_comment(api_base: str, token: mill.checkout_token.RepoToken,
+    repo_full_name: str, number: u64, body: str) -> Result<(), PublishError> needs { http.Client } {
+    if !mill.github_app_credentials.repo_ok(repo_full_name.clone())
+        || number < 1u64 || number > 2_147_483_647u64 || body.is_empty() || body.len() > 32768u64 {
+        return Result.Err { error: PublishError.InvalidRequest }
+    }
+    let url: str = "${mill.prompt_source.normalize_base(api_base)}/repos/${repo_full_name}/issues/${number}/comments"
+    let payload: str = std.json.encode<CommentCreate>(CommentCreate { body: body.clone() })
+    match github_call("POST", url, token, Option.Some { value: payload }) {
+        Result.Ok { value: (status, _) } => if status == 200u16 || status == 201u16 {
+            Result.Ok { value: () }
+        } else {
+            Result.Err { error: PublishError.ResponseStatus }
+        },
+        Result.Err { error: e } => Result.Err { error: e },
+    }
+}
+
+pub fn merge_ready(api_base: str, token: mill.checkout_token.RepoToken,
+    repo_full_name: str, number: u64, head_sha: str) -> Result<bool, PublishError> needs { http.Client } {
+    if !mill.github_app_credentials.repo_ok(repo_full_name.clone())
+        || !mill.repo_checkout.sha_ok(head_sha.clone())
+        || number < 1u64 || number > 2_147_483_647u64 {
+        return Result.Err { error: PublishError.InvalidRequest }
+    }
+    let base: str = mill.prompt_source.normalize_base(api_base)
+    let comments_url: str = "${base}/repos/${repo_full_name}/issues/${number}/comments?per_page=100"
+    let t1: mill.checkout_token.RepoToken = match mill.checkout_token.parse_token(mill.checkout_token.expose(token)) {
+        Result.Ok { value: v } => v,
+        Result.Err { .. } => return Result.Err { error: PublishError.InvalidRequest },
+    }
+    let comments: str = match github_call("GET", comments_url, token, Option.None) {
+        Result.Ok { value: (status, text) } => if status == 200u16 {
+            text
+        } else {
+            return Result.Err { error: PublishError.ResponseStatus }
+        },
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    let comments_bytes: Vec<u8> = std.bytes.of_str(comments)
+    let (review_ok, qa_ok) = parse_comment_verdicts(comments_bytes.view_of(), head_sha.clone())
+    if !(review_ok && qa_ok) { return Result.Ok { value: false } }
+    let checks_url: str = "${base}/repos/${repo_full_name}/commits/${head_sha}/check-runs"
+    let checks: str = match github_call("GET", checks_url, t1, Option.None) {
+        Result.Ok { value: (status, text) } => if status == 200u16 {
+            text
+        } else {
+            return Result.Err { error: PublishError.ResponseStatus }
+        },
+        Result.Err { error: e } => return Result.Err { error: e },
+    }
+    let checks_bytes: Vec<u8> = std.bytes.of_str(checks)
+    Result.Ok { value: parse_checks_green(checks_bytes.view_of(), head_sha) }
+}
+
+pub fn merge_pull(api_base: str, token: mill.checkout_token.RepoToken,
+    repo_full_name: str, number: u64, head_sha: str) -> Result<(), PublishError> needs { http.Client } {
+    if !mill.github_app_credentials.repo_ok(repo_full_name.clone())
+        || !mill.repo_checkout.sha_ok(head_sha.clone())
+        || number < 1u64 || number > 2_147_483_647u64 {
+        return Result.Err { error: PublishError.InvalidRequest }
+    }
+    let url: str = "${mill.prompt_source.normalize_base(api_base)}/repos/${repo_full_name}/pulls/${number}/merge"
+    let payload: str = std.json.encode<MergeCreate>(MergeCreate {
+        sha: head_sha.clone(), merge_method: "squash" })
+    match github_call("PUT", url, token, Option.Some { value: payload }) {
+        Result.Ok { value: (status, _) } => if status == 200u16 {
+            Result.Ok { value: () }
+        } else {
+            Result.Err { error: PublishError.ResponseStatus }
+        },
+        Result.Err { error: e } => Result.Err { error: e },
+    }
+}
+
 priv const GIT_SAFE: str = "export HOME=/tmp/home XDG_CONFIG_HOME=/tmp/home GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https; mkdir -p /tmp/home /tmp/push || exit 70; H='!f() { test \"$$1\" = get && printf \"username=x-access-token\\npassword=%s\\n\" \"$$WEFT_SECRET_0\"; }; f'; g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false -c http.sslVerify=true -c http.proactiveAuth=basic -c credential.helper= -c \"credential.$$SCOPE.helper=$$H\" \"$$@\"; }; "
 
 pub const PREP_SCRIPT: str = "umask 022; URL=$$1; BASE=$$2; SCOPE=$$3; ${GIT_SAFE}git init -q --template= ${REPO_DIR} || exit 70; cd ${REPO_DIR} || exit 70; g fetch -q --depth=1 --no-tags --no-recurse-submodules -- \"$$URL\" \"$$BASE\" || exit 71; got=$$(g rev-parse --verify 'FETCH_HEAD^{commit}') || exit 72; test \"$$got\" = \"$$BASE\" || exit 72; git checkout -q --detach \"$$BASE\" || exit 73; printf ok"

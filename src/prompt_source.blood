@@ -158,6 +158,13 @@ pub fn render_prompt(stage: str, repo_full_name: str, default_branch: str, kind:
     out.push("Title: ${content.title}\n\n")
     if !content.body.is_empty() { out.push("${content.body}\n\n") }
     out.push("Repository: /workspace (default branch ${default_branch}).\n")
+    if stage == "builder" && kind == "issue" {
+        out.push("Implement the requested change in /workspace, run the relevant tests, and leave the changes in the working tree.\n")
+    } else if stage == "reviewer" && kind == "pr" {
+        out.push("Review the pull request changes in /workspace. Do not modify repository files. Write your verdict to /workspace/.weft/verdict.txt: first line `VERDICT: PASS` or `VERDICT: BLOCK`, then findings.\n")
+    } else if stage == "qa_tester" && kind == "pr" {
+        out.push("Test the pull request in /workspace. Do not modify repository files. Write your verdict to /workspace/.weft/verdict.txt: first line `TEST VERDICT: PASS` or `TEST VERDICT: FAIL`, then your checks.\n")
+    }
     if out.len() > MAX_PROMPT_BYTES { return Option.None }
     Option.Some { value: out }
 }
