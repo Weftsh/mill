@@ -1,0 +1,550 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.slack_notify
+
+// Pure policy for the host-side outbound Slack session notifier (ADR-0043, ADR-0013,
+// INV-SEC-8, INV-META-1, ADR-0001, ADR-0002).
+//
+// No I/O, no environment reads, no network and no webhook URL are handled here. This module
+// owns only the metadata-only event contract, validation, job/outbox state mapping, source
+// filter helper and the fixed-field log line. The pinned MIT `Weftsh/opencode-slack-notify`
+// plugin under `scripts/slack_notifier/` performs the actual Slack rendering, queue, retry and
+// webhook POST outside every job sandbox. Raw error text, prompts, transcripts, diffs, logs and
+// titles (unless explicitly allowed) are never part of the outbound event contract.
+
+pub const SESSION_SOURCE: str = "opencode-github-triggers"
+pub const MAX_EVENT_ID_BYTES: u64 = 128u64
+pub const MAX_ID_BYTES: u64 = 128u64
+pub const MAX_STAGE_BYTES: u64 = 64u64
+pub const MAX_AGENT_BYTES: u64 = 100u64
+pub const MAX_TITLE_BYTES: u64 = 200u64
+pub const MAX_SOURCE_BYTES: u64 = 128u64
+pub const MAX_NUMBER: u64 = 2147483647u64
+
+// ---------------------------------------------------------------------------
+// Plugin event types mirrored from pinned opencode-slack-notify v0.1.0
+// (`src/config.ts` SUPPORTED_EVENTS).
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PluginEvent {
+    Created,
+    Started,
+    Succeeded,
+    Failed,
+    Interrupted,
+}
+
+pub fn plugin_event_name(event: PluginEvent) -> str {
+    match event {
+        PluginEvent.Created => "session.created",
+        PluginEvent.Started => "session.execution.started",
+        PluginEvent.Succeeded => "session.execution.succeeded",
+        PluginEvent.Failed => "session.execution.failed",
+        PluginEvent.Interrupted => "session.execution.interrupted",
+    }
+}
+
+pub fn plugin_event_from_name(name: str) -> Option<PluginEvent> {
+    if name == "session.created" { return Option.Some { value: PluginEvent.Created } }
+    if name == "session.execution.started" { return Option.Some { value: PluginEvent.Started } }
+    if name == "session.execution.succeeded" { return Option.Some { value: PluginEvent.Succeeded } }
+    if name == "session.execution.failed" { return Option.Some { value: PluginEvent.Failed } }
+    if name == "session.execution.interrupted" { return Option.Some { value: PluginEvent.Interrupted } }
+    Option.None
+}
+
+pub fn supported_event_names() -> Vec<str> {
+    [
+        "session.created",
+        "session.execution.started",
+        "session.execution.succeeded",
+        "session.execution.failed",
+        "session.execution.interrupted",
+    ].to_vec()
+}
+
+/// Configurable event allowlist. Failed notifications are off by default until error-text
+/// classification/scrubbing is designed: even when enabled the metadata-only event contract has
+/// no error text field, so the pinned renderer prints its fixed `unknown: unknown error` line.
+@derive(Copy, Eq, Show)
+pub struct Allowlist {
+    pub created: bool,
+    pub started: bool,
+    pub succeeded: bool,
+    pub failed: bool,
+    pub interrupted: bool,
+}
+
+pub fn default_allowlist() -> Allowlist {
+    Allowlist {
+        created: true,
+        started: true,
+        succeeded: true,
+        failed: false,
+        interrupted: true,
+    }
+}
+
+pub fn all_events_allowlist() -> Allowlist {
+    Allowlist {
+        created: true,
+        started: true,
+        succeeded: true,
+        failed: true,
+        interrupted: true,
+    }
+}
+
+pub fn allowlist_from_mask(mask: u8) -> Option<Allowlist> {
+    if mask > 31u8 { return Option.None }
+    Option.Some { value: Allowlist {
+        created: (mask & 1u8) != 0u8,
+        started: (mask & 2u8) != 0u8,
+        succeeded: (mask & 4u8) != 0u8,
+        failed: (mask & 8u8) != 0u8,
+        interrupted: (mask & 16u8) != 0u8,
+    } }
+}
+
+pub fn allowlist_mask(allow: Allowlist) -> u8 {
+    let mask: u8 = 0u8
+    if allow.created { mask = mask | 1u8 }
+    if allow.started { mask = mask | 2u8 }
+    if allow.succeeded { mask = mask | 4u8 }
+    if allow.failed { mask = mask | 8u8 }
+    if allow.interrupted { mask = mask | 16u8 }
+    mask
+}
+
+pub fn event_allowed(allow: Allowlist, event: PluginEvent) -> bool {
+    match event {
+        PluginEvent.Created => allow.created,
+        PluginEvent.Started => allow.started,
+        PluginEvent.Succeeded => allow.succeeded,
+        PluginEvent.Failed => allow.failed,
+        PluginEvent.Interrupted => allow.interrupted,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Policy {
+    pub allowlist: Allowlist,
+    pub allow_title: bool,
+}
+
+pub fn default_policy() -> Policy {
+    Policy { allowlist: default_allowlist(), allow_title: false }
+}
+
+pub fn all_events_policy() -> Policy {
+    Policy { allowlist: all_events_allowlist(), allow_title: false }
+}
+
+// ---------------------------------------------------------------------------
+// Job/outbox state mapping to plugin event types.
+
+/// Maps one job state to the OpenCode session event the plugin renders. `queued` and `skipped`
+/// have no session lifecycle event; terminal failures/timeouts map to `failed` (excluded by the
+/// default allowlist) and cancellation maps to `interrupted`.
+pub fn map_state(state: mill.jobs.JobState) -> Option<PluginEvent> {
+    match state {
+        mill.jobs.JobState.Queued => Option.None,
+        mill.jobs.JobState.Leased => Option.Some { value: PluginEvent.Created },
+        mill.jobs.JobState.Running => Option.Some { value: PluginEvent.Started },
+        mill.jobs.JobState.Succeeded => Option.Some { value: PluginEvent.Succeeded },
+        mill.jobs.JobState.Failed => Option.Some { value: PluginEvent.Failed },
+        mill.jobs.JobState.TimedOut => Option.Some { value: PluginEvent.Failed },
+        mill.jobs.JobState.Cancelled => Option.Some { value: PluginEvent.Interrupted },
+        mill.jobs.JobState.Skipped => Option.None,
+        mill.jobs.JobState.EnvironmentFailed => Option.Some { value: PluginEvent.Failed },
+    }
+}
+
+/// Parses a typed outbox event type (`job.<state>`) back to its job state. Unknown prefixes,
+/// unknown states and non-canonical names are rejected.
+pub fn event_type_state(event_type: str) -> Option<mill.jobs.JobState> {
+    if !event_type.starts_with("job.") { return Option.None }
+    let name: str = event_type[4u64..].clone()
+    match mill.store.parse_state(name) {
+        Option.Some { value: state } => {
+            if mill.store.job_event_type(state) == event_type {
+                Option.Some { value: state }
+            } else {
+                Option.None
+            }
+        }
+        Option.None => Option.None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum OutboxDecision {
+    Notify { event: PluginEvent },
+    Skip,
+    Reject,
+}
+
+/// Decides whether an outbox job event should notify Slack under an allowlist. Unknown event
+/// types are rejected; unmapped states (`queued`/`skipped`) and disallowed events are skipped.
+pub fn decide_outbox_event(event_type: str, allow: Allowlist) -> OutboxDecision {
+    let .Some { value: state } = event_type_state(event_type) else {
+        return OutboxDecision.Reject
+    }
+    let .Some { value: mapped } = map_state(state) else {
+        return OutboxDecision.Skip
+    }
+    if !event_allowed(allow, mapped) { return OutboxDecision.Skip }
+    OutboxDecision.Notify { event: mapped }
+}
+
+// ---------------------------------------------------------------------------
+// Metadata-only outbound event DTO and strict validation.
+
+@derive(Eq, Show)
+pub struct NotifyEvent {
+    pub event_id: str,
+    pub outbox_id: i64,
+    pub event_type: str,
+    pub session_id: str,
+    pub job_id: str,
+    pub workspace_id: str,
+    pub project_id: str,
+    pub repo_owner: str,
+    pub repo_name: str,
+    pub kind: str,
+    pub number: u64,
+    pub sha: str,
+    pub stage: str,
+    pub agent: str,
+    pub source: str,
+    pub title: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Reject {
+    InvalidEventId,
+    InvalidOutboxId,
+    InvalidEventType,
+    EventNotMapped,
+    EventNotAllowed,
+    InvalidSessionId,
+    InvalidJobId,
+    InvalidWorkspaceId,
+    InvalidProjectId,
+    InvalidRepo,
+    InvalidKind,
+    InvalidNumber,
+    InvalidSha,
+    InvalidStage,
+    InvalidAgent,
+    InvalidSource,
+    InvalidTitle,
+    SecretLikeInput,
+}
+
+pub fn reject_label(error: Reject) -> str {
+    match error {
+        Reject.InvalidEventId => "invalid_event_id",
+        Reject.InvalidOutboxId => "invalid_outbox_id",
+        Reject.InvalidEventType => "invalid_event_type",
+        Reject.EventNotMapped => "event_not_mapped",
+        Reject.EventNotAllowed => "event_not_allowed",
+        Reject.InvalidSessionId => "invalid_session_id",
+        Reject.InvalidJobId => "invalid_job_id",
+        Reject.InvalidWorkspaceId => "invalid_workspace_id",
+        Reject.InvalidProjectId => "invalid_project_id",
+        Reject.InvalidRepo => "invalid_repo",
+        Reject.InvalidKind => "invalid_kind",
+        Reject.InvalidNumber => "invalid_number",
+        Reject.InvalidSha => "invalid_sha",
+        Reject.InvalidStage => "invalid_stage",
+        Reject.InvalidAgent => "invalid_agent",
+        Reject.InvalidSource => "invalid_source",
+        Reject.InvalidTitle => "invalid_title",
+        Reject.SecretLikeInput => "secret_like_input",
+    }
+}
+
+priv fn ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn ascii_lower_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 122u8)
+}
+
+/// Strict event/job/workspace/project identifier: 1..max bytes, printable non-space ASCII plus
+/// common identifier punctuation, no controls and no secret shapes. Kept stricter than generic
+/// text because these values appear in logs and plugin event ids.
+pub fn id_ok(value: str, max: u64) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > max { return false }
+    if mill.github_app_manifest.secret_like(value.clone()) { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        let allowed: bool = ascii_alnum(b) || b == 95u8 || b == 45u8 || b == 46u8 || b == 58u8
+        if !allowed { return false }
+    }
+    true
+}
+
+/// Lowercase stage/agent name: 1..max bytes, `[a-z0-9_-]`, starts/ends alphanumeric, no secret
+/// shape.
+pub fn name_ok(value: str, max: u64) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > max { return false }
+    if mill.github_app_manifest.secret_like(value.clone()) { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        let lower: bool = ascii_lower_alnum(b)
+        if i == 0u64 || i == n - 1u64 {
+            if !lower { return false }
+        } else if !(lower || b == 95u8 || b == 45u8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hex40_ok(value: str) -> bool {
+    if value.len() != 40u64 { return false }
+    for i: u64 in 0u64..40u64 {
+        let b: u8 = value.byte(i)
+        let digit: bool = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !digit { return false }
+    }
+    true
+}
+
+/// Bounded single-line title: printable non-control bytes, at most 200 bytes, no secret shapes.
+pub fn title_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > MAX_TITLE_BYTES { return false }
+    if mill.github_app_manifest.secret_like(value.clone()) { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+    }
+    true
+}
+
+pub fn source_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > MAX_SOURCE_BYTES { return false }
+    if mill.github_app_manifest.secret_like(value.clone()) { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b < 0x21u8 || b > 0x7eu8 { return false }
+    }
+    true
+}
+
+pub fn source_matches(source: str) -> bool {
+    source_ok(source.clone()) && source == SESSION_SOURCE
+}
+
+/// Source filter helper matching pinned plugin `sources` semantics: exact match against a
+/// non-empty bounded source list. An absent/empty filter matches nothing (fail closed).
+pub fn source_filter_ok(source: str, sources: Vec<str>) -> bool {
+    if !source_ok(source.clone()) { return false }
+    let n: u64 = sources.len()
+    if n == 0u64 || n > 16u64 { return false }
+    let matched: bool = false
+    for entry in sources {
+        if !source_ok(entry.clone()) { return false }
+        if entry == source { matched = true }
+    }
+    matched
+}
+
+pub fn default_source_filter() -> Vec<str> {
+    [SESSION_SOURCE].to_vec()
+}
+
+/// Validates the metadata-only outbound event and applies the allowlist/title policy. Raw error
+/// text is impossible by construction: there is no error/message/body/prompt field on
+/// `NotifyEvent`.
+pub fn validate_event(event: NotifyEvent, policy: Policy) -> Result<NotifyEvent, Reject> {
+    if mill.github_app_manifest.secret_like(event.event_id.clone())
+        || mill.github_app_manifest.secret_like(event.event_type.clone())
+        || mill.github_app_manifest.secret_like(event.session_id.clone())
+        || mill.github_app_manifest.secret_like(event.job_id.clone())
+        || mill.github_app_manifest.secret_like(event.workspace_id.clone())
+        || mill.github_app_manifest.secret_like(event.project_id.clone())
+        || mill.github_app_manifest.secret_like(event.repo_owner.clone())
+        || mill.github_app_manifest.secret_like(event.repo_name.clone())
+        || mill.github_app_manifest.secret_like(event.kind.clone())
+        || mill.github_app_manifest.secret_like(event.sha.clone())
+        || mill.github_app_manifest.secret_like(event.stage.clone())
+        || mill.github_app_manifest.secret_like(event.agent.clone())
+        || mill.github_app_manifest.secret_like(event.source.clone())
+        || mill.github_app_manifest.secret_like(event.title.clone()) {
+        return Result.Err { error: Reject.SecretLikeInput }
+    }
+    if !id_ok(event.event_id.clone(), MAX_EVENT_ID_BYTES) {
+        return Result.Err { error: Reject.InvalidEventId }
+    }
+    if event.outbox_id <= 0i64 {
+        return Result.Err { error: Reject.InvalidOutboxId }
+    }
+    let state = match event_type_state(event.event_type.clone()) {
+        Option.Some { value: state } => state,
+        Option.None => return Result.Err { error: Reject.InvalidEventType },
+    }
+    let mapped = match map_state(state) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: Reject.EventNotMapped },
+    };
+    if !event_allowed(policy.allowlist, mapped) {
+        return Result.Err { error: Reject.EventNotAllowed }
+    }
+    if !mill.opencode_adapter.session_id_ok(event.session_id.clone()) {
+        return Result.Err { error: Reject.InvalidSessionId }
+    }
+    if !id_ok(event.job_id.clone(), MAX_ID_BYTES) {
+        return Result.Err { error: Reject.InvalidJobId }
+    }
+    if !id_ok(event.workspace_id.clone(), MAX_ID_BYTES) {
+        return Result.Err { error: Reject.InvalidWorkspaceId }
+    }
+    if !id_ok(event.project_id.clone(), MAX_ID_BYTES) {
+        return Result.Err { error: Reject.InvalidProjectId }
+    }
+    let repo: str = "${event.repo_owner}/${event.repo_name}"
+    if !mill.github_app_manifest.repo_ok(repo) {
+        return Result.Err { error: Reject.InvalidRepo }
+    }
+    if event.kind != "issue" && event.kind != "pull_request" {
+        return Result.Err { error: Reject.InvalidKind }
+    }
+    if event.number == 0u64 || event.number > MAX_NUMBER {
+        return Result.Err { error: Reject.InvalidNumber }
+    }
+    if event.kind == "issue" {
+        if !event.sha.is_empty() {
+            return Result.Err { error: Reject.InvalidSha }
+        }
+    } else {
+        if !hex40_ok(event.sha.clone()) {
+            return Result.Err { error: Reject.InvalidSha }
+        }
+    }
+    if !name_ok(event.stage.clone(), MAX_STAGE_BYTES) {
+        return Result.Err { error: Reject.InvalidStage }
+    }
+    if !name_ok(event.agent.clone(), MAX_AGENT_BYTES) {
+        return Result.Err { error: Reject.InvalidAgent }
+    }
+    if !source_matches(event.source.clone()) {
+        return Result.Err { error: Reject.InvalidSource }
+    }
+    if !event.title.is_empty() {
+        if !policy.allow_title || !title_ok(event.title.clone()) {
+            return Result.Err { error: Reject.InvalidTitle }
+        }
+    }
+    Result.Ok { value: event.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Host-side envelope consumed by scripts/slack_notifier/host_notifier.mjs. It carries only
+// fixed metadata fields; the host wrapper maps them to the pinned plugin's session/event DTOs
+// and never reimplements rendering, queueing, retry or redaction.
+
+@derive(Eq, Show, std.Json)
+pub struct HostEnvelope {
+    pub outbox_id: i64,
+    pub event_id: str,
+    pub job_id: str,
+    pub plugin_event: str,
+    pub session_id: str,
+    pub project_id: str,
+    pub source: str,
+    pub repo: str,
+    pub kind: str,
+    pub number: u64,
+    pub sha: str,
+    pub stage: str,
+    pub agent: str,
+    pub title: str,
+}
+
+pub fn envelope(event: NotifyEvent, policy: Policy) -> Result<HostEnvelope, Reject> {
+    let valid = match validate_event(event, policy) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: error },
+    }
+    let state = match event_type_state(valid.event_type.clone()) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: Reject.InvalidEventType },
+    };
+    let mapped = match map_state(state) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: Reject.EventNotMapped },
+    };
+    Result.Ok { value: HostEnvelope {
+        outbox_id: valid.outbox_id,
+        event_id: valid.event_id.clone(),
+        job_id: valid.job_id.clone(),
+        plugin_event: plugin_event_name(mapped),
+        session_id: valid.session_id.clone(),
+        project_id: valid.project_id.clone(),
+        source: valid.source.clone(),
+        repo: "${valid.repo_owner}/${valid.repo_name}",
+        kind: valid.kind.clone(),
+        number: valid.number,
+        sha: valid.sha.clone(),
+        stage: valid.stage.clone(),
+        agent: valid.agent.clone(),
+        title: valid.title.clone(),
+    } }
+}
+
+pub fn envelope_json(event: NotifyEvent, policy: Policy) -> Result<str, Reject> {
+    match envelope(event, policy) {
+        Result.Ok { value } => Result.Ok { value: std.json.encode(value) },
+        Result.Err { error } => Result.Err { error: error },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Metadata-only fixed-field log line. There is no field for title, prompt, body, error text or
+// the webhook URL; only validated identifiers and bounded labels can be rendered.
+
+@derive(Copy, Eq, Show)
+pub enum NotifyOutcome {
+    Sent,
+    Skipped,
+    Failed,
+    Disabled,
+}
+
+pub fn outcome_name(outcome: NotifyOutcome) -> str {
+    match outcome {
+        NotifyOutcome.Sent => "sent",
+        NotifyOutcome.Skipped => "skipped",
+        NotifyOutcome.Failed => "failed",
+        NotifyOutcome.Disabled => "disabled",
+    }
+}
+
+@derive(Eq, Show)
+pub struct NotifyLog {
+    pub outbox_id: i64,
+    pub event_id: str,
+    pub job_id: str,
+    pub project_id: str,
+    pub event: PluginEvent,
+    pub outcome: NotifyOutcome,
+}
+
+pub fn log_line(log: NotifyLog) -> Option<str> {
+    if log.outbox_id <= 0i64 { return Option.None }
+    if !id_ok(log.event_id.clone(), MAX_EVENT_ID_BYTES)
+        || !id_ok(log.job_id.clone(), MAX_ID_BYTES)
+        || !id_ok(log.project_id.clone(), MAX_ID_BYTES) {
+        return Option.None
+    }
+    let event_type: str = plugin_event_name(log.event)
+    let outcome: str = outcome_name(log.outcome)
+    Option.Some { value: "weft-slack notify outbox=${log.outbox_id} event=${log.event_id} job=${log.job_id} project=${log.project_id} event_type=${event_type} outcome=${outcome}" }
+}
