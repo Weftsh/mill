@@ -710,6 +710,115 @@ priv fn github_app_credentials_smoke() -> bool {
         && production_closed
 }
 
+/// Checks the AWS KMS App JWT signer + GitHub installation verification boundary end to end
+/// against the deterministic HTTP stub (ADR-0044) with no network or real credentials.
+priv fn kms_signer_smoke() -> bool needs { crypto.Crypto, http.Client, http.ClientStubCtrl } {
+    let cfg = match mill.kms_signer.parse_kms_config(mill.kms_signer.KmsRawEnv {
+        aws_region: Option.Some { value: "us-east-1" },
+        key_id: Option.Some { value: "11111111-2222-3333-4444-555555555555" },
+        key_spec: Option.Some { value: mill.kms_signer.KEY_SPEC_RSA_2048.clone() },
+        endpoint: Option.None,
+        dev_local: Option.None,
+    }) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => return false,
+    }
+    let creds = match mill.kms_signer.parse_aws_credentials(mill.kms_signer.AwsRawCredentials {
+        access_key_id: Option.Some { value: "TESTACCESSKEY123" },
+        secret_access_key: Option.Some { value: "weft-kms-smoke-fixture-0001" },
+        session_token: Option.None,
+    }) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => return false,
+    }
+    let claims = match mill.kms_signer.new_app_jwt_claims(101u64, 1700000000u64, 300u64) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => return false,
+    }
+    let input: str = match mill.kms_signer.app_jwt_signing_input(claims, 1700000000u64) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => return false,
+    }
+    if !input.starts_with("eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.") { return false }
+    let sig: Vec<u8> = Vec.filled<u8>(256, 5u8)
+    let sig_b64: str = mill.kms_signer.base64Standard(sig.view_of())
+    let kms_response: str = "{\"KeyId\":\"arn:aws:kms:us-east-1:123456789012:key/11111111-2222-3333-4444-555555555555\",\"Signature\":\"${sig_b64}\",\"SigningAlgorithm\":\"${mill.kms_signer.AWS_KMS_ALGORITHM}\"}"
+    let app_json: str = "{\"id\":101,\"slug\":\"weft-factory-build\",\"permissions\":{\"metadata\":\"read\",\"contents\":\"write\"}}"
+    let install_json: str = "{\"id\":555,\"app_id\":101,\"app_slug\":\"weft-factory-build\",\"target_id\":999,\"target_type\":\"User\",\"account\":{\"id\":999,\"login\":\"octocat\",\"type\":\"User\"},\"repository_selection\":\"selected\",\"permissions\":{\"metadata\":\"read\",\"contents\":\"write\"},\"suspended_at\":null}"
+    http.ClientStubCtrl.on_post("/", 200u16, kms_response)
+    http.ClientStubCtrl.on_get("/app", 200u16, app_json)
+    http.ClientStubCtrl.on_get("/app/installations/555", 200u16, install_json)
+    let jwt = match mill.kms_signer.sign_app_jwt(cfg.clone(), creds, claims, 1700000000u64) {
+            Result.Ok { value } => value,
+            Result.Err { error } => {
+                return mill.kms_signer.sign_log_line(101u64, mill.kms_signer.error_label(error)).is_empty()
+            }
+        }
+        let api = match mill.github_app_install.parse_api_config(Option.None, false) {
+            Result.Ok { value } => value,
+            Result.Err { error: _ } => return false,
+        }
+        let expected = mill.github_app_install.ExpectedInstallation {
+            role: "build",
+            app_id: 101u64,
+            app_slug: Option.Some { value: "weft-factory-build" },
+            installation_id: 555u64,
+            account_id: Option.Some { value: 999u64 },
+            account_login: Option.Some { value: "octocat" },
+            target_type: Option.Some { value: "User" },
+            repository_selection: Option.Some { value: "selected" },
+        }
+    let grant = mill.github_app_credentials.GithubAppGrant {
+        job_id: "job_smoke",
+        lease_id: "lease_smoke",
+        workspace_id: "ws_smoke",
+        role: "build",
+        source: "hosted",
+        app_id: 101u64,
+        installation_id: 555u64,
+        repo: "weftsh/mill",
+        signing_key_ref: "kms://weft/build",
+        ttl_secs: 600u64,
+        expires_at: 1700000600u64,
+    }
+    let lease = mill.github_app_credentials.LeaseBinding {
+        job_id: "job_smoke",
+        lease_id: "lease_smoke",
+        workspace_id: "ws_smoke",
+        role: "build",
+        repo: "weftsh/mill",
+        app_id: 101u64,
+        installation_id: 555u64,
+        expires_at: 1700000900u64,
+        revoked: false,
+    }
+    let grant_claims_ok: bool = mill.kms_signer.grant_app_jwt_claims(
+        grant.clone(), lease.clone(), 1700000000u64) is Result.Ok { value: _ }
+    let grant_creds = match mill.kms_signer.parse_aws_credentials(mill.kms_signer.AwsRawCredentials {
+        access_key_id: Option.Some { value: "TESTACCESSKEY123" },
+        secret_access_key: Option.Some { value: "weft-kms-smoke-fixture-0001" },
+        session_token: Option.None,
+    }) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => return false,
+    }
+    let grant_signed_ok: bool = mill.kms_signer.sign_grant_app_jwt(
+        cfg.clone(), grant_creds, grant.clone(), lease, 1700000000u64) is Result.Ok { value: _ }
+    let grant_log_ok: bool = !mill.kms_signer.grant_sign_log_line(grant, "ok").contains("kms://")
+    match mill.github_app_install.verify_installation(api, jwt, expected) {
+        Result.Ok { value: verified } => {
+            let line: str = mill.github_app_install.verified_log_line(verified)
+            line.contains("outcome=verified")
+                && mill.github_app_install.error_label(mill.github_app_install.InstallError.Suspended) == "suspended"
+                && !mill.github_app_install.error_log_line(mill.github_app_install.InstallError.Suspended).is_empty()
+                && grant_claims_ok && grant_signed_ok && grant_log_ok
+        }
+        Result.Err { error } => {
+            mill.github_app_install.error_log_line(error).is_empty()
+        }
+    }
+}
+
 /// Checks the opt-in Open Artifacts bridge policy (ADR-0042, INV-ART-1) without any I/O,
 /// daemon token, artifact content or relay wiring.
 priv fn artifacts_bridge_smoke() -> bool {
@@ -922,6 +1031,13 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let manifest: str = if github_app_manifest_smoke() { "" } else { " manifest=broken" }
     let github_app_credentials: str = if github_app_credentials_smoke() { "" } else { " github-app-credentials=broken" }
     let github_broker: str = if github_broker_smoke() { "" } else { " github-broker=broken" }
+    let kms_signer: str = ""
+    provide {
+        crypto.awslc.Sys, crypto.awslc.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        if !kms_signer_smoke() { kms_signer = " kms-signer=broken" }
+    }
     let artifacts_bridge: str = if artifacts_bridge_smoke() { "" } else { " artifacts-bridge=broken" }
-    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${console_tui}${hook}${env}${env_runner}${broker}${usage}${posthog}${store}${http_service}${ledger}${auth}${manifest}${github_app_credentials}${github_broker}${artifacts_bridge}\n")?
+    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${console_tui}${hook}${env}${env_runner}${broker}${usage}${posthog}${store}${http_service}${ledger}${auth}${manifest}${github_app_credentials}${github_broker}${kms_signer}${artifacts_bridge}\n")?
 }

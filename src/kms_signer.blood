@@ -1,0 +1,916 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.kms_signer
+
+// Production GitHub App JWT signing through an AWS KMS asymmetric Sign API (ADR-0044,
+// ADR-0021, ADR-0002, R-13, INV-SEC-3).
+//
+// The GitHub App private key never exists in the control plane or worker: AWS KMS holds an
+// RSA_2048/RSA_4096 key and performs `RSASSA_PKCS1_V1_5_SHA_256` signing over the SHA-256
+// digest of the bounded App JWT signing input. This module implements the pure config/JWT/
+// SigV4/request/response boundary and the single-hop HTTP call through the injected
+// `http.Client` (audited `tls.awslc` at the root, no redirects, bounded timeouts/response).
+// AWS access credentials are host-side env/secret-store values in a non-Show type and are
+// never logged, placed in argv or serialized.
+//
+// SigV4 HMAC-SHA256 comes from `crypto.hmac.sha256` over the injected `crypto.Crypto` service
+// (root-wired to audited `crypto.awslc`). Non-secret SHA-256 hashing of the canonical request
+// and payload uses the pinned standard library `std.crypto.sha256` (FIPS 180-4); no
+// hand-written crypto, RSA or ASN.1 exists here.
+//
+// Production requests always go to `https://kms.<aws_region>.amazonaws.com`; a loopback HTTP
+// endpoint (`http://127.0.0.1:<port>`) is accepted only with explicit `WEFT_DEV_LOCAL=1`.
+// No real AWS credentials or `AKIA...` key literals belong in this repository.
+
+pub const AWS_SERVICE: str = "kms"
+pub const AWS_ALGORITHM: str = "AWS4-HMAC-SHA256"
+pub const AWS_KMS_ALGORITHM: str = "RSASSA_PKCS1_V1_5_SHA_256"
+pub const AWS_KMS_TARGET: str = "TrentService.Sign"
+pub const AWS_KMS_CONTENT_TYPE: str = "application/x-amz-json-1.1"
+pub const AWS_KMS_SIGN_PATH: str = "/"
+pub const KEY_SPEC_RSA_2048: str = "RSA_2048"
+pub const KEY_SPEC_RSA_4096: str = "RSA_4096"
+pub const MAX_ACCESS_KEY_LEN: u64 = 128u64
+pub const MIN_ACCESS_KEY_LEN: u64 = 16u64
+pub const MAX_SECRET_KEY_LEN: u64 = 256u64
+pub const MIN_SECRET_KEY_LEN: u64 = 16u64
+pub const MAX_SESSION_TOKEN_LEN: u64 = 4096u64
+pub const MAX_KEY_ID_LEN: u64 = 256u64
+pub const MAX_REGION_LEN: u64 = 32u64
+pub const MAX_KMS_REQUEST: u64 = 4096u64
+pub const MAX_KMS_RESPONSE: u64 = 16384u64
+pub const MAX_JWT_TOKEN_LEN: u64 = 8192u64
+pub const MAX_EPOCH_SECS: u64 = 9_000_000_000u64
+pub const APP_JWT_HEADER_JSON: str = "{\"alg\":\"RS256\",\"typ\":\"JWT\"}"
+pub const DEV_LOCAL_VAR: str = "WEFT_DEV_LOCAL"
+
+@derive(Copy, Eq, Show)
+pub enum KmsKeySpec {
+    Rsa2048,
+    Rsa4096,
+}
+
+pub fn key_spec_name(spec: KmsKeySpec) -> str {
+    match spec {
+        KmsKeySpec.Rsa2048 => KEY_SPEC_RSA_2048,
+        KmsKeySpec.Rsa4096 => KEY_SPEC_RSA_4096,
+    }
+}
+
+pub fn signature_len(spec: KmsKeySpec) -> u64 {
+    match spec {
+        KmsKeySpec.Rsa2048 => 256u64,
+        KmsKeySpec.Rsa4096 => 512u64,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum KmsError {
+    MissingRegion,
+    InvalidRegion,
+    MissingKeyId,
+    InvalidKeyId,
+    MissingKeySpec,
+    InvalidKeySpec,
+    InvalidEndpoint,
+    MissingCredentials,
+    InvalidAccessKey,
+    InvalidSecretKey,
+    InvalidSessionToken,
+    InvalidClaims,
+    ClaimsExpired,
+    DigestFailed,
+    SigningFailed,
+    InvalidAmzDate,
+    RequestFailed,
+    ResponseTooLarge,
+    ResponseStatus,
+    MalformedResponse,
+    AlgorithmMismatch,
+    KeyIdMismatch,
+    InvalidSignature,
+    InvalidToken,
+    InvalidGrant,
+}
+
+pub fn error_label(error: KmsError) -> str {
+    match error {
+        KmsError.MissingRegion => "missing_region",
+        KmsError.InvalidRegion => "invalid_region",
+        KmsError.MissingKeyId => "missing_key_id",
+        KmsError.InvalidKeyId => "invalid_key_id",
+        KmsError.MissingKeySpec => "missing_key_spec",
+        KmsError.InvalidKeySpec => "invalid_key_spec",
+        KmsError.InvalidEndpoint => "invalid_endpoint",
+        KmsError.MissingCredentials => "missing_credentials",
+        KmsError.InvalidAccessKey => "invalid_access_key",
+        KmsError.InvalidSecretKey => "invalid_secret_key",
+        KmsError.InvalidSessionToken => "invalid_session_token",
+        KmsError.InvalidClaims => "invalid_claims",
+        KmsError.ClaimsExpired => "claims_expired",
+        KmsError.DigestFailed => "digest_failed",
+        KmsError.SigningFailed => "signing_failed",
+        KmsError.InvalidAmzDate => "invalid_amz_date",
+        KmsError.RequestFailed => "request_failed",
+        KmsError.ResponseTooLarge => "response_too_large",
+        KmsError.ResponseStatus => "response_status",
+        KmsError.MalformedResponse => "malformed_response",
+        KmsError.AlgorithmMismatch => "algorithm_mismatch",
+        KmsError.KeyIdMismatch => "key_id_mismatch",
+        KmsError.InvalidSignature => "invalid_signature",
+        KmsError.InvalidToken => "invalid_token",
+        KmsError.InvalidGrant => "invalid_grant",
+    }
+}
+
+/// Validated AWS KMS signer configuration. Contains no credentials; the AWS key ID/aws_region are
+/// metadata only. No `Show` derive is needed and no secret is ever a field here.
+@derive(Eq)
+pub struct KmsRawEnv {
+    pub aws_region: Option<str> = Option.None,
+    pub key_id: Option<str> = Option.None,
+    pub key_spec: Option<str> = Option.None,
+    pub endpoint: Option<str> = Option.None,
+    pub dev_local: Option<str> = Option.None,
+}
+
+@derive(Eq)
+pub struct KmsConfig {
+    pub aws_region: str,
+    pub key_id: str,
+    pub key_spec: KmsKeySpec,
+    pub endpoint: str,
+    pub host: str,
+    pub dev_local: bool,
+}
+
+/// Host-side AWS credentials. Deliberately neither `Show` nor serializable.
+@derive(Eq)
+pub struct AwsRawCredentials {
+    pub access_key_id: Option<str> = Option.None,
+    pub secret_access_key: Option<str> = Option.None,
+    pub session_token: Option<str> = Option.None,
+}
+
+@derive(Eq)
+pub struct AwsCredentials {
+    priv access_key_id: str,
+    priv secret_access_key: str,
+    priv session_token: Option<str>,
+}
+
+/// Bounded App JWT claims validated by the existing credential contract. Signing happens in
+/// KMS; this struct only carries metadata claims.
+@derive(Copy, Eq, Show)
+pub struct AppJwtClaims {
+    pub app_id: u64,
+    pub iat: u64,
+    pub exp: u64,
+}
+
+/// A signed GitHub App JWT. Deliberately neither `Show` nor serializable; callers expose the
+/// bearer value only to the outbound Authorization header and never log or persist it.
+@derive(Eq)
+pub struct GithubAppJwt {
+    priv token: str,
+}
+
+/// Consumes/borrows the signed JWT only for an Authorization header. The returned string is a
+/// copy the caller must zeroize after use.
+pub fn expose_jwt(jwt: GithubAppJwt) -> str {
+    jwt.token.clone()
+}
+
+/// Metadata-only response after a KMS Sign call. The signature bytes are not a token yet and
+/// are never shown/logged.
+@derive(Eq)
+pub struct KmsSignResponse {
+    pub key_id: str,
+    pub signature: Vec<u8>,
+    pub signing_algorithm: str,
+}
+
+/// Fixed metadata-only log line; never includes credentials, key material, JWT, request or
+/// response bodies.
+pub fn sign_log_line(app_id: u64, outcome: str) -> str {
+    "weft-kms-sign app_id=${app_id} outcome=${outcome}"
+}
+
+/// Metadata-only audit line for a grant-scoped signing request. Never includes the signing
+/// reference name, repository, token or credentials.
+pub fn grant_sign_log_line(grant: mill.github_app_credentials.GithubAppGrant, outcome: str) -> str {
+    "weft-kms-sign-grant role=${grant.role} source=${grant.source} app_id=${grant.app_id} installation_id=${grant.installation_id} ttl_secs=${grant.ttl_secs} outcome=${outcome}"
+}
+
+priv fn optional_nonempty(value: Option<str>) -> Option<str> {
+    match value {
+        Option.Some { value: inner } => if inner.is_empty() { Option.None } else { Option.Some { value: inner.clone() } },
+        Option.None => Option.None,
+    }
+}
+
+priv fn ascii_lower_alnum(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+}
+
+pub fn region_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n < 4u64 || n > MAX_REGION_LEN { return false }
+    let first: u8 = value.byte(0u64)
+    let last: u8 = value.byte(n - 1u64)
+    if first < 97u8 || first > 122u8 { return false }
+    if last < 48u8 || last > 57u8 { return false }
+    let hyphens: u64 = 0u64
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b == 45u8 {
+            hyphens += 1u64
+            if i == 0u64 || i == n - 1u64 || value.byte(i - 1u64) == 45u8 { return false }
+        } else if !ascii_lower_alnum(b) {
+            return false
+        }
+    }
+    hyphens > 0u64
+}
+
+pub fn key_spec_ok(name: str) -> bool {
+    name == KEY_SPEC_RSA_2048 || name == KEY_SPEC_RSA_4096
+}
+
+pub fn key_spec_from_name(name: str) -> Option<KmsKeySpec> {
+    if name == KEY_SPEC_RSA_2048 { Option.Some { value: KmsKeySpec.Rsa2048 } }
+    else if name == KEY_SPEC_RSA_4096 { Option.Some { value: KmsKeySpec.Rsa4096 } }
+    else { Option.None }
+}
+
+priv fn lower_hex_digit(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+}
+
+pub fn key_uuid_ok(value: str) -> bool {
+    if value.len() != 36u64 { return false }
+    for i: u64 in 0u64..36u64 {
+        let b: u8 = value.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != 45u8 { return false }
+        } else if !lower_hex_digit(b) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_digits(value: str) -> bool {
+    if value.len() == 0u64 { return false }
+    for i: u64 in 0u64..value.len() {
+        let b: u8 = value.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+priv fn arn_prefix(aws_region: str) -> str {
+    "arn:aws:kms:${aws_region}:"
+}
+
+pub fn key_id_valid_for_region(key_id: str, aws_region: str) -> bool {
+    if key_id.len() == 0u64 || key_id.len() > MAX_KEY_ID_LEN { return false }
+    if key_id.starts_with("arn:") {
+        if !region_ok(aws_region.clone()) { return false }
+        let prefix: str = arn_prefix(aws_region.clone())
+        if !key_id.starts_with(prefix.clone()) { return false }
+        let rest: str = key_id[prefix.len()..key_id.len()].clone()
+        let colon: u64 = rest.find(":") ?? rest.len()
+        if colon >= rest.len() { return false }
+        let account: str = rest[0u64..colon].clone()
+        if account.len() != 12u64 || !ascii_digits(account) { return false }
+        let tail: str = rest[colon + 1u64..rest.len()].clone()
+        if !tail.starts_with("key/") { return false }
+        return key_uuid_ok(tail[4u64..tail.len()].clone())
+    }
+    key_uuid_ok(key_id)
+}
+
+/// Whether the KeyId returned by KMS matches the configured key identifier. A configured UUID
+/// matches either the identical UUID or a well-formed KMS ARN in the same aws_region ending in
+/// `/key/<uuid>`. A configured ARN must match exactly.
+pub fn key_id_matches(configured: str, aws_region: str, returned: str) -> bool {
+    if configured == returned { return true }
+    if configured.starts_with("arn:") { return false }
+    if !key_uuid_ok(configured.clone()) || !region_ok(aws_region.clone()) { return false }
+    let prefix: str = arn_prefix(aws_region.clone())
+    if !returned.starts_with(prefix.clone()) { return false }
+    let rest: str = returned[prefix.len()..returned.len()].clone()
+    let colon: u64 = rest.find(":") ?? rest.len()
+    if colon >= rest.len() { return false }
+    let account: str = rest[0u64..colon].clone()
+    if account.len() != 12u64 || !ascii_digits(account) { return false }
+    let tail: str = rest[colon + 1u64..rest.len()].clone()
+    if tail != "key/${configured}" { return false }
+    returned.len() <= MAX_KEY_ID_LEN
+}
+
+priv fn port_ok_text(text: str) -> bool {
+    if text.is_empty() || text.len() > 5u64 { return false }
+    let parsed: Option<u64> = try {
+        Option.Some { value: std.num.parse_u64(text.clone())? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    match parsed {
+        Option.Some { value: port } => port >= 1u64 && port <= 65535u64,
+        Option.None => false,
+    }
+}
+
+/// Production endpoint is fixed to `https://kms.<aws_region>.amazonaws.com`; loopback HTTP
+/// (`http://127.0.0.1:<port>`) is allowed only under explicit `dev_local`.
+pub fn endpoint_ok(aws_region: str, endpoint: str, dev_local: bool) -> bool {
+    let default_endpoint: str = "https://kms.${aws_region}.amazonaws.com"
+    if endpoint == default_endpoint { return true }
+    if !dev_local { return false }
+    let prefix: str = "http://127.0.0.1:"
+    if !endpoint.starts_with(prefix.clone()) { return false }
+    let port: str = endpoint[prefix.len()..endpoint.len()].clone()
+    port_ok_text(port)
+}
+
+pub fn parse_kms_config(move raw: KmsRawEnv) -> Result<KmsConfig, KmsError> {
+    let dev_local: bool = match raw.dev_local {
+        Option.Some { value } => value == "1",
+        Option.None => false,
+    }
+    let aws_region: str = match optional_nonempty(raw.aws_region) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: KmsError.MissingRegion },
+    }
+    if !region_ok(aws_region.clone()) {
+        return Result.Err { error: KmsError.InvalidRegion }
+    }
+    let key_id: str = match optional_nonempty(raw.key_id) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: KmsError.MissingKeyId },
+    }
+    if !key_id_valid_for_region(key_id.clone(), aws_region.clone()) {
+        return Result.Err { error: KmsError.InvalidKeyId }
+    }
+    let key_spec_text: str = match optional_nonempty(raw.key_spec) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: KmsError.MissingKeySpec },
+    }
+    let key_spec: KmsKeySpec = match key_spec_from_name(key_spec_text) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: KmsError.InvalidKeySpec },
+    }
+    let default_endpoint: str = "https://kms.${aws_region}.amazonaws.com"
+    let endpoint: str = match optional_nonempty(raw.endpoint) {
+        Option.Some { value } => {
+            if !endpoint_ok(aws_region.clone(), value.clone(), dev_local) {
+                return Result.Err { error: KmsError.InvalidEndpoint }
+            }
+            value
+        }
+        Option.None => default_endpoint.clone(),
+    }
+    let host: str = if endpoint == default_endpoint {
+        "kms.${aws_region}.amazonaws.com"
+    } else {
+        let prefix: str = "http://"
+        endpoint[prefix.len()..endpoint.len()].clone()
+    }
+    Result.Ok { value: KmsConfig {
+        aws_region: aws_region,
+        key_id: key_id,
+        key_spec: key_spec,
+        endpoint: endpoint,
+        host: host,
+        dev_local: dev_local,
+    } }
+}
+
+priv fn access_key_ok(value: str) -> bool {
+    let n: u64 = value.len()
+    if n < MIN_ACCESS_KEY_LEN || n > MAX_ACCESS_KEY_LEN { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn printable_secret_ok(value: str, min_len: u64, max_len: u64) -> bool {
+    let n: u64 = value.len()
+    if n < min_len || n > max_len { return false }
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b <= 0x20u8 || b >= 0x7fu8 { return false }
+    }
+    true
+}
+
+/// Parses host-side AWS credentials from explicit env values. Errors are fixed labels and
+/// never include a credential value.
+pub fn parse_aws_credentials(move raw: AwsRawCredentials) -> Result<AwsCredentials, KmsError> {
+    let access_key_id: str = match optional_nonempty(raw.access_key_id) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: KmsError.MissingCredentials },
+    }
+    if !access_key_ok(access_key_id.clone()) {
+        return Result.Err { error: KmsError.InvalidAccessKey }
+    }
+    let secret_access_key: str = match optional_nonempty(raw.secret_access_key) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: KmsError.MissingCredentials },
+    }
+    if !printable_secret_ok(secret_access_key.clone(), MIN_SECRET_KEY_LEN, MAX_SECRET_KEY_LEN) {
+        return Result.Err { error: KmsError.InvalidSecretKey }
+    }
+    let session_token: Option<str> = match optional_nonempty(raw.session_token) {
+        Option.Some { value } => {
+            if !printable_secret_ok(value.clone(), 1u64, MAX_SESSION_TOKEN_LEN) {
+                return Result.Err { error: KmsError.InvalidSessionToken }
+            }
+            Option.Some { value: value }
+        }
+        Option.None => Option.None,
+    }
+    Result.Ok { value: AwsCredentials {
+        access_key_id: access_key_id,
+        secret_access_key: secret_access_key,
+        session_token: session_token,
+    } }
+}
+
+// ---------------------------------------------------------------------------
+// App JWT shape and KMS Sign request/response (no network).
+
+pub fn new_app_jwt_claims(app_id: u64, now: u64, ttl_secs: u64) -> Result<AppJwtClaims, KmsError> {
+    if app_id == 0u64 || app_id > mill.github_apps.MAX_APP_ID {
+        return Result.Err { error: KmsError.InvalidClaims }
+    }
+    if ttl_secs == 0u64
+        || ttl_secs > mill.github_app_credentials.APP_JWT_MAX_EXP_SECS
+        || now > MAX_EPOCH_SECS
+        || ttl_secs > MAX_EPOCH_SECS - now {
+        return Result.Err { error: KmsError.InvalidClaims }
+    }
+    let claims: AppJwtClaims = AppJwtClaims { app_id: app_id, iat: now, exp: now + ttl_secs }
+    match mill.github_app_credentials.validate_app_jwt_claims(
+        mill.github_app_credentials.AppJwtClaims { app_id: claims.app_id, iat: claims.iat, exp: claims.exp },
+        now,
+    ) {
+        Result.Ok { value: _ } => Result.Ok { value: claims },
+        Result.Err { error } => {
+            if error == mill.github_app_credentials.GrantError.GrantExpired {
+                Result.Err { error: KmsError.ClaimsExpired }
+            } else {
+                Result.Err { error: KmsError.InvalidClaims }
+            }
+        }
+    }
+}
+
+pub fn base64url(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad)
+}
+
+pub fn base64Standard(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.Standard)
+}
+
+priv fn base64url_decode(value: str) -> Option<Vec<u8>> {
+    let bytes: [u8] = value
+    try {
+        Option.Some { value: std.enc.base64_decode_vec_with(bytes, std.enc.Base64.UrlNoPad, std.enc.Base64Mode.Strict)? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+pub fn base64_standard_decode(value: str) -> Option<Vec<u8>> {
+    let bytes: [u8] = value
+    try {
+        Option.Some { value: std.enc.base64_decode_vec_with(bytes, std.enc.Base64.Standard, std.enc.Base64Mode.Strict)? }
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+/// Builds the bounded JWT signing input `base64url(header).base64url(payload)` after validating
+/// the claims through the existing ±60s/600s contract.
+pub fn app_jwt_signing_input(claims: AppJwtClaims, now: u64) -> Result<str, KmsError> {
+    match mill.github_app_credentials.validate_app_jwt_claims(
+        mill.github_app_credentials.AppJwtClaims { app_id: claims.app_id, iat: claims.iat, exp: claims.exp },
+        now,
+    ) {
+        Result.Ok { value: _ } => {}
+        Result.Err { error } => {
+            if error == mill.github_app_credentials.GrantError.GrantExpired {
+                return Result.Err { error: KmsError.ClaimsExpired }
+            }
+            return Result.Err { error: KmsError.InvalidClaims }
+        }
+    }
+    let header_bytes: [u8] = APP_JWT_HEADER_JSON.clone()
+    let header: str = base64url(header_bytes)
+    let payload_json: str = "{\"iss\":${claims.app_id},\"iat\":${claims.iat},\"exp\":${claims.exp}}"
+    let payload: str = base64url(payload_json)
+    let input: str = "${header}.${payload}"
+    if input.len() == 0u64 || input.len() > MAX_JWT_TOKEN_LEN {
+        return Result.Err { error: KmsError.InvalidClaims }
+    }
+    Result.Ok { value: input }
+}
+
+pub fn sha256_bytes(bytes: [u8]) -> [u8; 32] {
+    std.crypto.sha256(bytes)
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let digest: [u8; 32] = sha256_bytes(bytes)
+    std.enc.hex_32(digest)
+}
+
+/// KMS Sign request body with the SHA-256 digest of the App JWT signing input. The request
+/// contains the key id, base64 digest and fixed algorithm; no private key material exists.
+pub fn sign_request_body(key_id: str, aws_region: str, digest: [u8; 32]) -> Result<str, KmsError> {
+    if !key_id_valid_for_region(key_id.clone(), aws_region) {
+        return Result.Err { error: KmsError.InvalidKeyId }
+    }
+    let key_json: str = mill.github_app_manifest.json_escape(key_id)
+    let message: str = base64Standard(digest)
+    let body: str = "{\"KeyId\":${key_json},\"Message\":\"${message}\",\"MessageType\":\"DIGEST\",\"SigningAlgorithm\":\"${AWS_KMS_ALGORITHM}\"}"
+    if body.len() == 0u64 || body.len() > MAX_KMS_REQUEST {
+        return Result.Err { error: KmsError.MalformedResponse }
+    }
+    Result.Ok { value: body }
+}
+
+/// Parses the bounded KMS Sign response JSON, checks the exact algorithm, the configured key
+/// id (including ARN form) and the RSA signature length for the configured key spec.
+pub fn parse_sign_response(body: [u8], cfg: KmsConfig) -> Result<KmsSignResponse, KmsError> {
+    if body.len() == 0u64 || body.len() > MAX_KMS_RESPONSE {
+        return Result.Err { error: KmsError.ResponseTooLarge }
+    }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => return Result.Err { error: KmsError.MalformedResponse },
+    }
+    let root = doc.root()
+    if !root.is_object() { return Result.Err { error: KmsError.MalformedResponse } }
+    let fields = root.fields()
+    let key_id: Option<str> = Option.None
+    let signature_text: Option<str> = Option.None
+    let algorithm: Option<str> = Option.None
+    let seen_key_id: bool = false
+    let seen_signature: bool = false
+    let seen_algorithm: bool = false
+    loop {
+        match fields.next(root) {
+            Option.Some { value: f } => {
+                let key: str = f.key_str()
+                if key == "KeyId" {
+                    if seen_key_id { return Result.Err { error: KmsError.MalformedResponse } }
+                    seen_key_id = true
+                    match f.value.as_str() {
+                        Option.Some { value: text } => key_id = Option.Some { value: text.clone() },
+                        Option.None => return Result.Err { error: KmsError.MalformedResponse },
+                    }
+                } else if key == "Signature" {
+                    if seen_signature { return Result.Err { error: KmsError.MalformedResponse } }
+                    seen_signature = true
+                    match f.value.as_str() {
+                        Option.Some { value: text } => signature_text = Option.Some { value: text.clone() },
+                        Option.None => return Result.Err { error: KmsError.MalformedResponse },
+                    }
+                } else if key == "SigningAlgorithm" {
+                    if seen_algorithm { return Result.Err { error: KmsError.MalformedResponse } }
+                    seen_algorithm = true
+                    match f.value.as_str() {
+                        Option.Some { value: text } => algorithm = Option.Some { value: text.clone() },
+                        Option.None => return Result.Err { error: KmsError.MalformedResponse },
+                    }
+                } else {
+                    return Result.Err { error: KmsError.MalformedResponse }
+                }
+            }
+            Option.None => break,
+        }
+    }
+    let key_id_text: str = match key_id {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: KmsError.MalformedResponse },
+    }
+    let signature_b64: str = match signature_text {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: KmsError.MalformedResponse },
+    }
+    let algorithm_text: str = match algorithm {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: KmsError.MalformedResponse },
+    }
+    if algorithm_text != AWS_KMS_ALGORITHM {
+        return Result.Err { error: KmsError.AlgorithmMismatch }
+    }
+    if !key_id_matches(cfg.key_id.clone(), cfg.aws_region.clone(), key_id_text.clone()) {
+        return Result.Err { error: KmsError.KeyIdMismatch }
+    }
+    let signature: Vec<u8> = match base64_standard_decode(signature_b64) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: KmsError.InvalidSignature },
+    }
+    if signature.len() != signature_len(cfg.key_spec) {
+        return Result.Err { error: KmsError.InvalidSignature }
+    }
+    Result.Ok { value: KmsSignResponse {
+        key_id: key_id_text,
+        signature: signature,
+        signing_algorithm: algorithm_text,
+    } }
+}
+
+// ---------------------------------------------------------------------------
+// SigV4 (HMAC-SHA256 via injected crypto.Crypto; SHA-256 from pinned std.crypto).
+
+priv fn hmac_sha256(key: [u8], data: [u8]) -> Option<[u8; 32]> needs { crypto.Crypto } {
+    let tag: Option<[u8; 32]> = try {
+        Option.Some { value: crypto.hmac.sha256(key, data)? }
+    } catch {
+        crypto.Error.AuthFailed | crypto.Error.InputTooLong | crypto.Error.InvalidKeyLength
+        | crypto.Error.InvalidNonceLength | crypto.Error.InvalidSignatureLength
+        | crypto.Error.InvalidOutputLength | crypto.Error.InvalidParams
+        | crypto.Error.Unsupported | crypto.Error.Backend => Option.None,
+    }
+    tag
+}
+
+pub fn amz_date_ok(value: str) -> bool {
+    if value.len() != 16u64 { return false }
+    for i: u64 in 0u64..16u64 {
+        let b: u8 = value.byte(i)
+        if i == 8u64 {
+            if b != 84u8 { return false }
+        } else if i == 15u64 {
+            if b != 90u8 { return false }
+        } else if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    let month: str = value[4u64..6u64].clone()
+    let day: str = value[6u64..8u64].clone()
+    let hour: str = value[9u64..11u64].clone()
+    let minute: str = value[11u64..13u64].clone()
+    let second: str = value[13u64..15u64].clone()
+    let m: u64 = std.num.parse_u64(month) ?? 0u64
+    let d: u64 = std.num.parse_u64(day) ?? 0u64
+    let h: u64 = std.num.parse_u64(hour) ?? 99u64
+    let mi: u64 = std.num.parse_u64(minute) ?? 99u64
+    let s: u64 = std.num.parse_u64(second) ?? 99u64
+    m >= 1u64 && m <= 12u64 && d >= 1u64 && d <= 31u64
+        && h < 24u64 && mi < 60u64 && s < 60u64
+}
+
+pub fn amz_date_from_epoch(now_secs: u64) -> Option<str> {
+    if now_secs > MAX_EPOCH_SECS { return Option.None }
+    let ns: i64 = now_secs.to_i64() * 1_000_000_000i64
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: ns }
+    let dt: std.time.DateTime = std.time.utc(ts)
+    let text: str = std.time.format_civil(dt, "%Y%m%dT%H%M%SZ")
+    if amz_date_ok(text.clone()) { Option.Some { value: text } } else { Option.None }
+}
+
+/// Generic SigV4 canonical request builder. `canonical_headers` is the already-sorted lower-case
+/// header block including its final LF; no hand-written crypto is involved.
+pub fn canonical_request(
+    method: str,
+    path: str,
+    query: str,
+    canonical_headers: str,
+    signed_headers: str,
+    payload_hash: str,
+) -> Option<str> {
+    if method.is_empty() || path.is_empty() || signed_headers.is_empty() { return Option.None }
+    if payload_hash.len() != 64u64 { return Option.None }
+    if !canonical_headers.ends_with("\n") { return Option.None }
+    let out: str = "${method}\n${path}\n${query}\n${canonical_headers}\n${signed_headers}\n${payload_hash}"
+    if out.len() > 4096u64 { return Option.None }
+    Option.Some { value: out }
+}
+
+/// Computes the AWS4-HMAC-SHA256 Authorization header. HMAC-SHA256 uses the injected
+/// `crypto.Crypto` service (root-wired to audited `crypto.awslc`).
+pub fn sigv4_authorization(
+    method: str,
+    path: str,
+    query: str,
+    canonical_headers: str,
+    signed_headers: str,
+    payload_hash: str,
+    access_key_id: str,
+    secret_access_key: str,
+    aws_region: str,
+    service: str,
+    amz_date: str,
+) -> Option<str> needs { crypto.Crypto } {
+    if !amz_date_ok(amz_date.clone()) { return Option.None }
+    if !region_ok(aws_region.clone()) || service.is_empty() { return Option.None }
+    if access_key_id.is_empty() || access_key_id.len() > MAX_ACCESS_KEY_LEN
+        || secret_access_key.is_empty() { return Option.None }
+    let date: str = amz_date[0u64..8u64].clone()
+    let canonical: str = canonical_request(
+        method, path, query, canonical_headers.clone(), signed_headers.clone(), payload_hash.clone())?
+    let canonical_hash: str = sha256_hex(canonical)
+    let scope: str = "${date}/${aws_region}/${service}/aws4_request"
+    let string_to_sign: str = "AWS4-HMAC-SHA256\n${amz_date}\n${scope}\n${canonical_hash}"
+    let prefix: str = "AWS4${secret_access_key}"
+    defer std.text.zeroize(mut prefix)
+    let k_date: [u8; 32] = hmac_sha256(prefix, date)?
+    let k_region: [u8; 32] = hmac_sha256(k_date, aws_region)?
+    let k_service: [u8; 32] = hmac_sha256(k_region, service)?
+    let k_signing: [u8; 32] = hmac_sha256(k_service, "aws4_request")?
+    let sig_bytes: [u8; 32] = hmac_sha256(k_signing, string_to_sign)?
+    let signature: str = std.enc.hex_32(sig_bytes)
+    Option.Some { value: "AWS4-HMAC-SHA256 Credential=${access_key_id}/${scope}, SignedHeaders=${signed_headers}, Signature=${signature}" }
+}
+
+priv fn kms_canonical_headers(cfg: KmsConfig, amz_date: str, session_token: Option<str>) -> str {
+    let out: str = "content-type:${AWS_KMS_CONTENT_TYPE}\nhost:${cfg.host}\nx-amz-date:${amz_date}\n"
+    match session_token {
+        Option.Some { value } => {
+            out.push("x-amz-security-token:")
+            out.push(value)
+            out.push("\n")
+        }
+        Option.None => (),
+    }
+    out.push("x-amz-target:${AWS_KMS_TARGET}\n")
+    out
+}
+
+priv fn kms_signed_headers(session_token: Option<str>) -> str {
+    match session_token {
+        Option.Some { value: _ } => "content-type;host;x-amz-date;x-amz-security-token;x-amz-target",
+        Option.None => "content-type;host;x-amz-date;x-amz-target",
+    }
+}
+
+/// Derives bounded App JWT claims for one validated grant/lease binding. The signing TTL never
+/// exceeds the grant expiry or the 600s App JWT cap, and any binding/trust/expiry failure fails
+/// closed before a signing request is built.
+pub fn grant_app_jwt_claims(
+    grant: mill.github_app_credentials.GithubAppGrant,
+    lease: mill.github_app_credentials.LeaseBinding,
+    now: u64,
+) -> Result<AppJwtClaims, KmsError> {
+    let checked: mill.github_app_credentials.GithubAppGrant =
+        match mill.github_app_credentials.validate_grant_binding(grant, lease, now) {
+            Result.Ok { value } => value,
+            Result.Err { error: _ } => return Result.Err { error: KmsError.InvalidGrant },
+        }
+    let remaining: u64 = checked.expires_at - now
+    let cap: u64 = mill.github_app_credentials.APP_JWT_MAX_EXP_SECS
+    let ttl: u64 = if remaining < cap { remaining } else { cap }
+    new_app_jwt_claims(checked.app_id, now, ttl)
+}
+
+/// Grant-scoped KMS signing entry point: validates the lease-bound grant metadata (app,
+/// installation, role, repo, workspace, TTL/expiry) before signing the short-lived App JWT.
+pub fn sign_grant_app_jwt(
+    cfg: KmsConfig,
+    creds: AwsCredentials,
+    grant: mill.github_app_credentials.GithubAppGrant,
+    lease: mill.github_app_credentials.LeaseBinding,
+    now: u64,
+) -> Result<GithubAppJwt, KmsError> needs { crypto.Crypto, http.Client } {
+    let claims: AppJwtClaims = match grant_app_jwt_claims(grant, lease, now) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: error },
+    }
+    sign_app_jwt(cfg, creds, claims, now)
+}
+
+/// Signs the bounded App JWT through AWS KMS `Sign`. The request is one fixed single-hop POST
+/// to the configured KMS endpoint (production `https://kms.<aws_region>.amazonaws.com`; loopback
+/// HTTP only for explicit dev tests) with bounded timeouts/response and no redirects. The
+/// returned JWT is a non-Show, non-serializable value.
+pub fn sign_app_jwt(
+    cfg: KmsConfig,
+    creds: AwsCredentials,
+    claims: AppJwtClaims,
+    now: u64,
+) -> Result<GithubAppJwt, KmsError> needs { crypto.Crypto, http.Client } {
+    if !region_ok(cfg.aws_region.clone()) {
+        return Result.Err { error: KmsError.InvalidRegion }
+    }
+    if !key_id_valid_for_region(cfg.key_id.clone(), cfg.aws_region.clone()) {
+        return Result.Err { error: KmsError.InvalidKeyId }
+    }
+    let default_endpoint: str = "https://kms.${cfg.aws_region}.amazonaws.com"
+    let expected_host: str = if cfg.endpoint == default_endpoint {
+        "kms.${cfg.aws_region}.amazonaws.com"
+    } else {
+        let prefix: str = "http://"
+        if !cfg.endpoint.starts_with(prefix.clone()) {
+            return Result.Err { error: KmsError.InvalidEndpoint }
+        }
+        cfg.endpoint[prefix.len()..cfg.endpoint.len()].clone()
+    }
+    if !endpoint_ok(cfg.aws_region.clone(), cfg.endpoint.clone(), cfg.dev_local)
+        || cfg.host != expected_host {
+        return Result.Err { error: KmsError.InvalidEndpoint }
+    }
+    let signing_input: str = match app_jwt_signing_input(claims, now) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: error },
+    }
+    defer std.text.zeroize(mut signing_input)
+    let input_bytes: [u8] = signing_input
+    let digest: [u8; 32] = sha256_bytes(input_bytes)
+    let body: str = match sign_request_body(cfg.key_id.clone(), cfg.aws_region.clone(), digest) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: error },
+    }
+    defer std.text.zeroize(mut body)
+    let amz_date: str = match amz_date_from_epoch(now) {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: KmsError.InvalidAmzDate },
+    }
+    let body_bytes: [u8] = body
+    let payload_hash: str = sha256_hex(body_bytes)
+    let session: Option<str> = creds.session_token.clone()
+    let canonical_headers: str = kms_canonical_headers(cfg.clone(), amz_date.clone(), session.clone())
+    let signed_headers: str = kms_signed_headers(session.clone())
+    let authorization: Option<str> = sigv4_authorization(
+        "POST",
+        AWS_KMS_SIGN_PATH,
+        "",
+        canonical_headers,
+        signed_headers.clone(),
+        payload_hash,
+        creds.access_key_id.clone(),
+        creds.secret_access_key.clone(),
+        cfg.aws_region.clone(),
+        AWS_SERVICE,
+        amz_date.clone(),
+    )
+    let auth: str = match authorization {
+        Option.Some { value } => value,
+        Option.None => return Result.Err { error: KmsError.SigningFailed },
+    }
+    defer std.text.zeroize(mut auth)
+    let built: Option<http.ClientRequest> = try {
+        let request = http.ClientRequest.post(cfg.endpoint.clone())
+            .with_header("Accept", "application/json")?
+            .with_header("Content-Type", AWS_KMS_CONTENT_TYPE.clone())?
+            .with_header("User-Agent", "weft-factory")?
+            .with_header("X-Amz-Date", amz_date.clone())?
+            .with_header("X-Amz-Target", AWS_KMS_TARGET.clone())?
+            .with_header("Authorization", auth.clone())?
+            .with_timeout(http.ClientTimeout {
+                connect_ms: 5000u64,
+                headers_ms: 10000u64,
+                total_ms: 15000u64,
+                idle_ms: 5000u64,
+            })
+            .with_max_response_bytes(MAX_KMS_RESPONSE)
+        match session.clone() {
+            Option.Some { value: token } => {
+                request = request.with_header("X-Amz-Security-Token", token)?
+            }
+            Option.None => (),
+        }
+        Option.Some { value: request.with_text_body(body.clone()) }
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken =>
+            Option.None,
+    }
+    let .Some { value: request } = built else {
+        return Result.Err { error: KmsError.InvalidEndpoint }
+    }
+    let response_opt: Option<http.ClientResponse> = try {
+        Option.Some { value: http.Client.execute(request)? }
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => Option.None,
+    }
+    let .Some { value: response } = response_opt else {
+        return Result.Err { error: KmsError.RequestFailed }
+    }
+    if response.status != 200u16 {
+        return Result.Err { error: KmsError.ResponseStatus }
+    }
+    let parsed: KmsSignResponse = match parse_sign_response(response.bytes(), cfg.clone()) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: error },
+    }
+    let sig_b64: str = base64url(parsed.signature.view_of())
+    let token: str = "${signing_input}.${sig_b64}"
+    if token.len() == 0u64 || token.len() > MAX_JWT_TOKEN_LEN {
+        return Result.Err { error: KmsError.InvalidToken }
+    }
+    Result.Ok { value: GithubAppJwt { token: token } }
+}

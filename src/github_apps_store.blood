@@ -28,6 +28,8 @@ pub const SQL_ADVISORY_INSTALLATION_LOCK: str = "SELECT pg_advisory_xact_lock($1
 pub const SQL_FIND_INSTALLATION_OWNER: str = "SELECT workspace_id, role FROM github_role_app WHERE installation_id = $1::bigint AND NOT (workspace_id = $2 AND role = $3) LIMIT 1"
 pub const SQL_UPDATE_SELF_HOST_PENDING: str = "UPDATE github_role_app SET installation_id = NULL, pending_installation_id = $3::bigint, installation_status = 'pending_verification', pending_claimed_at = now(), installed_at = NULL, updated_at = now() WHERE workspace_id = $1 AND role = $2 AND source = 'self_host' RETURNING role"
 pub const SQL_UPSERT_HOSTED_PENDING: str = "INSERT INTO github_role_app (workspace_id, role, source, app_id, app_slug, signing_key_ref, webhook_secret_ref, installation_id, pending_installation_id, installation_status, pending_claimed_at, configured_at, installed_at, updated_at) VALUES ($1, $2, 'hosted', $3::bigint, $4, $5, $6, NULL, $7::bigint, 'pending_verification', now(), now(), NULL, now()) ON CONFLICT (workspace_id, role) DO UPDATE SET source = 'hosted', app_id = EXCLUDED.app_id, app_slug = EXCLUDED.app_slug, signing_key_ref = EXCLUDED.signing_key_ref, webhook_secret_ref = EXCLUDED.webhook_secret_ref, installation_id = NULL, pending_installation_id = EXCLUDED.pending_installation_id, installation_status = 'pending_verification', pending_claimed_at = now(), configured_at = now(), installed_at = NULL, updated_at = now() RETURNING role"
+pub const SQL_LOCK_WORKSPACE: str = "SELECT id FROM workspace WHERE id = $1 FOR NO KEY UPDATE"
+pub const SQL_PROMOTE_INSTALLED: str = "UPDATE github_role_app SET installation_id = pending_installation_id, pending_installation_id = NULL, installation_status = 'installed', pending_claimed_at = NULL, installed_at = now(), updated_at = now() WHERE workspace_id = $1 AND role = $2 AND installation_status = 'pending_verification' AND pending_installation_id = $3::bigint AND app_id = $4::bigint AND app_slug = $5 AND installation_id IS NULL RETURNING role, source, app_id::text, app_slug, COALESCE(installation_id::text, ''), installation_status, (signing_key_ref IS NOT NULL), (webhook_secret_ref IS NOT NULL), COALESCE(pending_installation_id::text, '')"
 @derive(Eq, Show)
 pub struct WorkspaceContext {
     pub workspace_id: str,
@@ -91,6 +93,28 @@ pub enum BindOutcome {
     Forbidden,
     ConfigMissing,
     AppNotRegistered,
+    InstallationInUse,
+}
+
+/// Metadata-only promotion request: the verified identity comes from
+/// `mill.github_app_install` (GET /app + installation ownership) and must match the stored
+/// pending claim, approved workspace owner, app id/slug and installation id exactly.
+@derive(Eq, Show)
+pub struct PromoteRequest {
+    pub workspace_id: str,
+    pub github_user_id: u64,
+    pub role: str,
+    pub verified: mill.github_app_install.VerifiedInstallation,
+}
+
+@derive(Eq, Show)
+pub enum PromoteOutcome {
+    Promoted { app: RoleAppRow },
+    Invalid,
+    NotFound,
+    Forbidden,
+    NotPending,
+    Mismatch,
     InstallationInUse,
 }
 
@@ -566,5 +590,82 @@ pub fn bind_installation(
             }
         }
         BindOutcome.PendingVerification
+    })?
+}
+
+/// Atomically promotes a matching unverified pending claim to an active `installed` binding
+/// after GitHub ownership verification (ADR-0044). The transaction locks the workspace row
+/// (`FOR NO KEY UPDATE`), owner membership, role row (`FOR UPDATE`), then advisory-locks the
+/// installation id and rechecks global ownership before updating. Only exact app id, app slug,
+/// installation id and `pending_verification` state match; existing active bindings are never
+/// overwritten, and global active ownership conflicts return InstallationInUse with no partial
+/// write. No schema change is required: the existing `installation_id`/`pending_installation_id`
+/// columns and status checks remain the storage contract. The verified metadata is metadata-only
+/// (no token/JWT/credential value) and is never written to the database.
+pub fn promote_verified_installation(
+    mut conn: pg.Conn,
+    req: PromoteRequest,
+) -> PromoteOutcome needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if !mill.auth.workspace_id_ok(req.workspace_id.clone())
+        || !user_id_ok(req.github_user_id)
+        || !mill.github_apps.role_ok(req.role.clone())
+        || req.verified.role != req.role
+        || !id_ok(req.verified.app_id)
+        || !id_ok(req.verified.installation_id)
+        || !mill.github_apps.slug_ok(req.verified.app_slug.clone()) {
+        return PromoteOutcome.Invalid
+    }
+    conn.tx<PromoteOutcome>(|mut c: pg.Conn| -> PromoteOutcome {
+        let lock_res: pg.QueryResult = c.query(SQL_LOCK_WORKSPACE, [
+            pg.Param.text(req.workspace_id.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if !has_row(lock_res) { return PromoteOutcome.NotFound }
+        let member_res: pg.QueryResult = c.query(SQL_LOCK_MEMBERSHIP, [
+            pg.Param.text(req.workspace_id.clone()),
+            pg.Param.text("${req.github_user_id}"),
+        ], 0u64, pg.PrepareMode.None)?
+        if !has_row(member_res) { return PromoteOutcome.Forbidden }
+        let member_role: str = text_or_empty(member_res.rows[0u64][0u64].clone())
+        if member_role != "owner" { return PromoteOutcome.Forbidden }
+        let existing: Option<RoleAppRow> = decode_role_app_row(c.query(SQL_LOCK_ROLE_APP, [
+            pg.Param.text(req.workspace_id.clone()),
+            pg.Param.text(req.role.clone()),
+        ], 0u64, pg.PrepareMode.None)?)
+        let row: RoleAppRow = match existing {
+            Option.Some { value } => value,
+            Option.None => return PromoteOutcome.NotFound,
+        }
+        if row.installation_status != mill.github_apps.STATUS_PENDING_VERIFICATION {
+            return PromoteOutcome.NotPending
+        }
+        let pending_id: u64 = match row.pending_installation_id {
+            Option.Some { value } => value,
+            Option.None => return PromoteOutcome.NotPending,
+        }
+        if pending_id != req.verified.installation_id
+            || row.app_id != req.verified.app_id
+            || row.app_slug != req.verified.app_slug {
+            return PromoteOutcome.Mismatch
+        }
+        let _install_lock: pg.QueryResult = c.query(SQL_ADVISORY_INSTALLATION_LOCK, [
+            pg.Param.text("${req.verified.installation_id}"),
+        ], 0u64, pg.PrepareMode.None)?
+        let owner_res: pg.QueryResult = c.query(SQL_FIND_INSTALLATION_OWNER, [
+            pg.Param.text("${req.verified.installation_id}"),
+            pg.Param.text(req.workspace_id.clone()),
+            pg.Param.text(req.role.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        if has_row(owner_res) { return PromoteOutcome.InstallationInUse }
+        let updated: pg.QueryResult = c.query(SQL_PROMOTE_INSTALLED, [
+            pg.Param.text(req.workspace_id.clone()),
+            pg.Param.text(req.role.clone()),
+            pg.Param.text("${req.verified.installation_id}"),
+            pg.Param.text("${req.verified.app_id}"),
+            pg.Param.text(req.verified.app_slug.clone()),
+        ], 0u64, pg.PrepareMode.None)?
+        match decode_role_app_row(updated) {
+            Option.Some { value: app } => PromoteOutcome.Promoted { app: app },
+            Option.None => fail pg.Error.Protocol("github_role_app promote returned invalid row"),
+        }
     })?
 }
