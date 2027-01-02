@@ -62,7 +62,9 @@ development remote cannot receive a real credential.
 ## Interface
 
 `mill.repo_checkout.checkout(cfg, request)` needs `DockerCli`, `TreeRelay` and `CheckoutToken`
-and returns metadata (`sha`, file, byte, symlink and submodule counts) or a fixed error. The fetch
+and returns metadata (`sha`, file, byte, symlink and submodule counts) or a fixed error.
+`checkout_drive_begin`/`checkout_drive_next` run the same flow as a pumped step driver for the
+shim (`ADR-0034`). The fetch
 container carries a random per-run label: if `docker create` outlives its deadline, the container
 is removed only if the label matches, and `CleanupFailed` is returned if it cannot be read. Git
 output is never returned. Call it after the sandbox is started and before any job code; on any
@@ -84,14 +86,14 @@ worker host.
 
 ## Limits and follow-ups
 
-- Not wired. `mill.env_runner.run_environment` runs workspace creation and `prepare` in one
-  call, so the integrator needs a step between them.
+- Wired by `ADR-0034`: the shim runs the pumped driver (`checkout_drive_begin`/`_next`)
+  between sandbox start and `prepare`.
 - `lease_granted` carries no fork status, so until it does every real `pr` job is refused
   (`ADR-0027` has the same gap).
 - A non-PR job pinned to a SHA that its branch has moved past is refused.
 - The fetch container has unrestricted egress through its network; it runs only git.
-- A crashed worker can leave a fetch container; it stops at its deadline but is not removed, and
-  blocks that job and attempt. No orphan sweep exists.
+- A crashed worker can leave a fetch container; it stops at its deadline and the restarted
+  shim's leftover sweep removes `weft-fetch-*` containers (`ADR-0034`).
 - A `create` that completes only after that label check leaves an unstarted container behind.
 - The token is visible to the worker's own user and to whoever controls the Docker daemon.
 - A blocked relay write relies on the in-container timeout; a hung daemon can hang it.

@@ -90,6 +90,7 @@ Read [`AGENTS.md`](../AGENTS.md) first. Then load only the context packet and ca
 | [`adr/0031-worker-shim-docker-sandbox.md`](adr/0031-worker-shim-docker-sandbox.md) | Worker shim runs leased jobs in the Docker sandbox: lease upkeep, leftovers, dev-only stage |
 | [`adr/0032-model-credential-broker.md`](adr/0032-model-credential-broker.md) | Worker model-credential broker: per-job grants, chain allowlist, fail-closed metering and caps; proven and unproven |
 | [`adr/0033-worker-repository-checkout.md`](adr/0033-worker-repository-checkout.md) | Worker-side repository checkout into the sandbox: fetch container, dev-only token source; proven and unproven |
+| [`adr/0034-worker-shim-broker-checkout-opencode.md`](adr/0034-worker-shim-broker-checkout-opencode.md) | Shim wires pumped checkout, the per-attempt broker and the OpenCode stage through it; dev-only, proven and unproven |
 
 ## Invariants and context packets
 
