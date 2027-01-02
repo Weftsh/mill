@@ -17,7 +17,7 @@ Before contributing, read:
 - Add or update the Blood `pkg/verify` model or property tests for any changed invariant.
 - Update `docs/STATUS.md` when a milestone or open question changes.
 - Run `./scripts/gates.sh`; do not claim a proof or test passed unless you ran it and the verdict was `.Proved` or the test passed.
-- An Opus 5.6 reviewer and a separate Opus 5.6 QA agent check the PR; a separate merger agent lands it only through `scripts/agents/merge_pr.py --merge` after CI is green and both PASS verdicts match the head commit.
+- A Muse Ember 1.1 reviewer and a separate Hy4.1 flash QA agent check the PR; a separate merger agent lands it only through `scripts/agents/merge_pr.py --merge` after CI is green and both PASS verdicts match the head commit.
 - When a correction repeats or a mistake takes more than two tries to solve, add a lesson to [`docs/process/lessons.md`](docs/process/lessons.md) and a rule/check to [`RULES.md`](RULES.md).
 - By contributing, you agree your contribution is licensed under `FSL-1.1-ALv2`. Preserve third-party license notices for imported code.
 

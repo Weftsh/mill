@@ -1,7 +1,7 @@
 ---
 description: Lands a Weft Factory pull request only through the deterministic merge guard after CI is green.
 mode: subagent
-model: console-anthropic/claude-sonnet-5-6
+model: opencode-go/deepseek-v4.1-flash
 permissions:
   - action: read
     resource: "*"

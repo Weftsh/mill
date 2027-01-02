@@ -34,7 +34,7 @@ MERGER = (
     "---\n"
     "description: Merges pull requests\n"
     "mode: subagent\n"
-    "model: console-anthropic/claude-sonnet-5-6\n"
+    "model: opencode-go/deepseek-v4.1-flash\n"
     "permissions:\n"
     "  - action: read\n"
     '    resource: "*"\n'
@@ -58,7 +58,7 @@ REVIEWER = (
     "---\n"
     "description: Reviews pull requests\n"
     "mode: subagent\n"
-    "model: console-anthropic/claude-opus-5-6\n"
+    "model: opencode-go/muse-ember-1.1\n"
     "permissions:\n"
     "  - action: shell\n"
     '    resource: "*"\n'
@@ -77,7 +77,7 @@ QA = (
     "---\n"
     "description: Tests pull requests\n"
     "mode: subagent\n"
-    "model: console-anthropic/claude-opus-5-6\n"
+    "model: opencode-go/hy4-flash\n"
     "permissions:\n"
     "  - action: shell\n"
     '    resource: "*"\n'
@@ -713,9 +713,9 @@ class CheckRulesTests(unittest.TestCase):
 
     def test_r10_agent_model_is_pinned(self) -> None:
         for rel, expected in (
-            (".opencode/agents/reviewer.md", "console-anthropic/claude-opus-5-6"),
-            (".opencode/agents/qa.md", "console-anthropic/claude-opus-5-6"),
-            (".opencode/agents/merger.md", "console-anthropic/claude-sonnet-5-6"),
+            (".opencode/agents/reviewer.md", "opencode-go/muse-ember-1.1"),
+            (".opencode/agents/qa.md", "opencode-go/hy4-flash"),
+            (".opencode/agents/merger.md", "opencode-go/deepseek-v4.1-flash"),
         ):
             with self.subTest(rel=rel):
                 wrong = MINIMAL_FILES[rel].replace(expected, "opencode/free")
