@@ -1901,7 +1901,8 @@ fn docker_github_broker_start(mut docker: DockerHost, mut conn: http.WsConn,
     docker.github_broker_name = name.clone()
     docker.github_broker_admin_token = token.clone()
     if docker.broker_name.is_empty() {
-        docker.settings.config.network = mill.docker_runtime.Network.Broker { container: name.clone() }
+        docker.settings.config.network = mill.docker_runtime.Network.GithubBroker {
+            container: name.clone() }
     }
     let .Some { value: egress } = mill.worker_sandbox.github_broker_egress_name(job.clone(), attempt) else {
         return BrokerStart.Failed
@@ -2079,6 +2080,9 @@ fn docker_teardown(mut docker: DockerHost, mut conn: http.WsConn, mut state: Cli
             mill.docker_runtime.Network.Broker { container } => {
                 if container == gh_broker { mut_needs_disconnect = false }
             }
+            mill.docker_runtime.Network.GithubBroker { container } => {
+                if container == gh_broker { mut_needs_disconnect = false }
+            }
             mill.docker_runtime.Network.Offline => (),
         }
         if mut_needs_disconnect {
@@ -2239,15 +2243,22 @@ fn docker_prepare_env(mut docker: DockerHost, mut conn: http.WsConn, mut state: 
     }
     let seed: Vec<mill.docker_runtime.Invocation> = Vec.new<mill.docker_runtime.Invocation>()
     if !docker.github_broker_name.is_empty() {
-        let .Some { value: job_net } = mill.docker_runtime.network_name(
-            item.job_id.clone(), item.attempt) else {
-            docker_teardown(mut docker, mut conn, mut state, mut link,
-                item.job_id.clone(), item.attempt)
-            return Option.Some { value: EnvPrepareOutcome.Failed { completion: Completion {
-                outcome: "failed", error_class: "sandbox_failed" } } }
+        let attached_by_workspace: bool = match docker.settings.config.network.clone() {
+            mill.docker_runtime.Network.GithubBroker { container } =>
+                container == docker.github_broker_name,
+            _ => false,
         }
-        seed.push(mill.worker_sandbox.github_broker_connect_invocation(
-            job_net, docker.github_broker_name.clone()))
+        if !attached_by_workspace {
+            let .Some { value: job_net } = mill.docker_runtime.network_name(
+                item.job_id.clone(), item.attempt) else {
+                docker_teardown(mut docker, mut conn, mut state, mut link,
+                    item.job_id.clone(), item.attempt)
+                return Option.Some { value: EnvPrepareOutcome.Failed { completion: Completion {
+                    outcome: "failed", error_class: "sandbox_failed" } } }
+            }
+            seed.push(mill.worker_sandbox.github_broker_connect_invocation(
+                job_net, docker.github_broker_name.clone()))
+        }
     }
     let c_job: str = item.job_id.clone()
     let c_attempt: u64 = item.attempt

@@ -197,6 +197,44 @@ test "run argv hardens the container and mounts nothing from the host" {
     assert create.contains("gateway_mode_ipv4=isolated")
 }
 
+test "github-only network attaches the github broker once with its alias" {
+    let base: DockerConfig = brokered()
+    let cfg: DockerConfig = DockerConfig {
+        image: base.image.clone(), network: Network.GithubBroker { container: "weft-ghb-1" },
+        memory_mb: base.memory_mb, cpus_milli: base.cpus_milli, pids: base.pids,
+        workspace_mb: base.workspace_mb, home_mb: base.home_mb, tmp_mb: base.tmp_mb,
+        wall_secs: base.wall_secs, step_timeout_secs: base.step_timeout_secs,
+        health_attempts: base.health_attempts, require_rootless: true, owner: "",
+    }
+    assert config_check(cfg) is .None
+    let bad: DockerConfig = DockerConfig {
+        image: base.image.clone(), network: Network.GithubBroker { container: "--privileged" },
+        memory_mb: base.memory_mb, cpus_milli: base.cpus_milli, pids: base.pids,
+        workspace_mb: base.workspace_mb, home_mb: base.home_mb, tmp_mb: base.tmp_mb,
+        wall_secs: base.wall_secs, step_timeout_secs: base.step_timeout_secs,
+        health_attempts: base.health_attempts, require_rootless: true, owner: "",
+    }
+    assert config_check(bad) == Option.Some { value: ConfigError.InvalidBroker }
+    provide { DockerCli.Scripted("", 0u64) } {
+        let p: mill.env_runner.EnvPlan = plan("job-1") ?? { assert false; return }
+        let run: EnvRun = run_environment(cfg, p, values())
+        assert ready(run)
+        assert count(run.clone(), "network connect --alias weft-github weft-net-job-1-a1 weft-ghb-1") == 1u64
+        assert count(run.clone(), "network connect --alias weft-broker") == 0u64
+    }
+    let cleanup: Vec<Invocation> = cleanup_invocations(cfg, "weft-job-job-1-a1", "weft-net-job-1-a1")
+    let disconnected: bool = false
+    let removed: bool = false
+    for inv in cleanup {
+        let line: str = joined(inv)
+        if line.contains("network disconnect --force weft-net-job-1-a1 weft-ghb-1") {
+            disconnected = true
+        }
+        if line.contains("network rm weft-net-job-1-a1") { removed = true }
+    }
+    assert disconnected && removed
+}
+
 test "secret values and job-chosen secret names never reach the CLI" {
     let env: Vec<mill.env.ResolvedEntry> = [
         mill.env.ResolvedEntry { key: "DOCKER_HOST", value: SECRET_VALUE.clone(), secret: true },

@@ -136,7 +136,7 @@ role/action matrices, allow/deny tests and a seeded admission property. The serv
 9 offline contract tests for settings fail-closed startup, admin HMAC auth/register/revoke,
 sandbox auth/policy/quota/expiry/revocation, upstream URL/header/body construction without
 sandbox headers, response caps/error mapping and metadata-only logs. The wiring slice adds 8
-offline tests (636 total): settings/credential fail-closed and attachment, policy-derived
+offline tests (637 total): settings/credential fail-closed and attachment, policy-derived
 actions and registration trust/head/TTL, registration-body roundtrip, container/egress/admin
 invocations with no secret in argv, alias attach/disconnect, stage env token placement, sweep
 prefixes, shim registration-from-lease-metadata, OpenCode env injection, and a loopback stub

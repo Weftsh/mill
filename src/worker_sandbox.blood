@@ -838,6 +838,8 @@ pub fn leftover_invocations(config: mill.docker_runtime.DockerConfig, containers
             mill.docker_runtime.Network.Offline => (),
             mill.docker_runtime.Network.Broker { container } => out.push(invocation(
                 ["network", "disconnect", "--force", name.clone(), container].to_vec(), 60u64)),
+            mill.docker_runtime.Network.GithubBroker { container } => out.push(invocation(
+                ["network", "disconnect", "--force", name.clone(), container].to_vec(), 60u64)),
         }
         out.push(invocation(["network", "rm", name.clone()].to_vec(), 60u64))
     }
