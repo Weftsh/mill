@@ -29,7 +29,7 @@ The hosted console releases/updates metadata view adds evidence under `INV-META-
 | INV-PH-1, INV-PH-2, INV-PH-3 | [`control-plane.md`](control-plane.md) |
 | INV-USAGE-1, INV-USAGE-2 | [`control-plane.md`](control-plane.md) |
 | INV-MEM-1 | [`control-plane.md`](control-plane.md) |
-| INV-SEC-1, INV-SEC-2, INV-SEC-3, INV-SEC-4, INV-SEC-5, INV-SEC-6 | [`security.md`](security.md) |
+| INV-SEC-1, INV-SEC-2, INV-SEC-3, INV-SEC-4, INV-SEC-5, INV-SEC-6, INV-ART-1 | [`security.md`](security.md) |
 | INV-GATE-1 | [`security.md`](security.md) |
 | INV-ROUTE-1, INV-ROUTE-2, INV-ROUTE-3, INV-ROUTE-4 | [`routing-budgets.md`](routing-budgets.md) |
 | INV-BUDGET-1, INV-BUDGET-2, INV-BUDGET-3 | [`routing-budgets.md`](routing-budgets.md) |

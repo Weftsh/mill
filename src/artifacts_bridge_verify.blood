@@ -1,0 +1,1163 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.artifacts_bridge
+
+// Verification for the opt-in per-user Open Artifacts bridge policy (ADR-0042, INV-ART-1):
+// exhaustive finite-state models with mutants and ReachTracker anti-vacuity for connection
+// lifecycle and the fixed-order access gate, exhaustive implementation equivalence, and direct
+// tests for grant binding, token shape, action/path validation, quotas and metadata-only logs.
+
+// ---------------------------------------------------------------------------
+// Connection lifecycle model: default off, two keys, revocation terminal.
+
+@derive(Copy)
+struct ConnModel {
+    pub bug: u8,
+}
+
+@derive(Copy, Eq, Hash)
+struct ConnState {
+    pub status: u8,
+    pub cp: bool,
+    pub local: bool,
+    pub was_revoked: bool,
+    pub moved_after_revoke: bool,
+    pub last_check_usable: bool,
+}
+
+@derive(Copy, Eq, Hash)
+enum ConnAct {
+    HostReady,
+    Enable,
+    Disable,
+    Revoke,
+    ControlPlaneOn,
+    ControlPlaneOff,
+    LocalEnrolled,
+    LocalRemoved,
+    Check,
+}
+
+priv fn conn_acts() -> [ConnAct; 9] {
+    [ConnAct.HostReady, ConnAct.Enable, ConnAct.Disable, ConnAct.Revoke,
+        ConnAct.ControlPlaneOn, ConnAct.ControlPlaneOff, ConnAct.LocalEnrolled,
+        ConnAct.LocalRemoved, ConnAct.Check]
+}
+
+priv fn status_of(code: u8) -> ConnectionStatus {
+    if code == 0u8 { return ConnectionStatus.NotConnected }
+    if code == 1u8 { return ConnectionStatus.HostReady }
+    if code == 2u8 { return ConnectionStatus.Enabled }
+    if code == 3u8 { return ConnectionStatus.Disabled }
+    ConnectionStatus.Revoked
+}
+
+priv fn status_code(status: ConnectionStatus) -> u8 {
+    match status {
+        ConnectionStatus.NotConnected => 0u8,
+        ConnectionStatus.HostReady => 1u8,
+        ConnectionStatus.Enabled => 2u8,
+        ConnectionStatus.Disabled => 3u8,
+        ConnectionStatus.Revoked => 4u8,
+    }
+}
+
+/// Independent model of two-key usability. Bug 1 ignores revocation, 2 ignores the
+/// control-plane key, 3 ignores local enrollment, 4 ignores the Enabled status (allowing
+/// HostReady/Disabled), 6 treats the default NotConnected state as usable.
+priv fn m_flags_usable(bug: u8, status: u8, cp: bool, local: bool) -> bool {
+    if bug == 6u8 && status == 0u8 { return true }
+    let revoked_ok: bool = status != 4u8 || bug == 1u8
+    let cp_ok: bool = cp || bug == 2u8
+    let local_ok: bool = local || bug == 3u8
+    let status_ok: bool = status == 2u8
+        || (bug == 4u8 && status != 0u8 && status != 4u8)
+        || (bug == 1u8 && status == 4u8)
+    revoked_ok && cp_ok && local_ok && status_ok
+}
+
+/// Independent model of lifecycle transitions. Bug 5 leaves the status unchanged on Revoke
+/// (revocation undone); bug 7 permits actions after Revoked (not terminal).
+priv fn m_step(m: ConnModel, s: ConnState, a: ConnAct) -> Option<ConnState> {
+    let n: ConnState = s
+    if s.status == 4u8 && a != ConnAct.Check {
+        if m.bug != 7u8 { return Option.None }
+        n.moved_after_revoke = true
+        return match a {
+            ConnAct.ControlPlaneOn => { n.cp = true; Option.Some { value: n } }
+            ConnAct.ControlPlaneOff => { n.cp = false; Option.Some { value: n } }
+            ConnAct.LocalEnrolled => { n.local = true; Option.Some { value: n } }
+            ConnAct.LocalRemoved => { n.local = false; Option.Some { value: n } }
+            ConnAct.Revoke => Option.Some { value: n }
+            _ => Option.None,
+        }
+    }
+    n.last_check_usable = false
+    match a {
+        ConnAct.Check => {
+            n.last_check_usable = m_flags_usable(m.bug, s.status, s.cp, s.local)
+            Option.Some { value: n }
+        }
+        ConnAct.HostReady => {
+            if s.status != 0u8 { return Option.None }
+            n.status = 1u8
+            Option.Some { value: n }
+        }
+        ConnAct.Enable => {
+            if s.status != 1u8 && s.status != 3u8 { return Option.None }
+            n.status = 2u8
+            Option.Some { value: n }
+        }
+        ConnAct.Disable => {
+            if s.status != 2u8 { return Option.None }
+            n.status = 3u8
+            Option.Some { value: n }
+        }
+        ConnAct.Revoke => {
+            if s.status == 4u8 { return Option.None }
+            n.was_revoked = true
+            if m.bug != 5u8 { n.status = 4u8 }
+            Option.Some { value: n }
+        }
+        ConnAct.ControlPlaneOn => {
+            n.cp = true
+            Option.Some { value: n }
+        }
+        ConnAct.ControlPlaneOff => {
+            n.cp = false
+            Option.Some { value: n }
+        }
+        ConnAct.LocalEnrolled => {
+            n.local = true
+            Option.Some { value: n }
+        }
+        ConnAct.LocalRemoved => {
+            n.local = false
+            Option.Some { value: n }
+        }
+    }
+}
+
+impl verify.Named<ConnAct> for ConnModel {
+    fn action_name(_m: Self, a: ConnAct) -> str {
+        match a {
+            ConnAct.HostReady => "host ready",
+            ConnAct.Enable => "enable",
+            ConnAct.Disable => "disable",
+            ConnAct.Revoke => "revoke",
+            ConnAct.ControlPlaneOn => "control plane on",
+            ConnAct.ControlPlaneOff => "control plane off",
+            ConnAct.LocalEnrolled => "local enrolled",
+            ConnAct.LocalRemoved => "local removed",
+            ConnAct.Check => "check usable",
+        }
+    }
+}
+
+impl verify.Model<ConnState, ConnAct> for ConnModel {
+    fn init(_m: Self, mut out: Vec<ConnState>) {
+        out.push(ConnState {
+            status: 0u8, cp: false, local: false, was_revoked: false,
+            moved_after_revoke: false, last_check_usable: false,
+        })
+    }
+
+    fn actions(_m: Self, _s: ConnState, mut out: Vec<ConnAct>) {
+        for a in conn_acts() { out.push(a) }
+    }
+
+    fn step(m: Self, s: ConnState, a: ConnAct) -> Option<ConnState> {
+        m_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: ConnState, mut broken: Vec<verify.FailureId>) {
+        if s.moved_after_revoke {
+            broken.push(verify.FailureId.invariant("INV-ART-1",
+                verify.FailureKind.Custom("revoked-not-terminal")))
+            return
+        }
+        if s.was_revoked && s.status != 4u8 {
+            broken.push(verify.FailureId.invariant("INV-ART-1",
+                verify.FailureKind.Custom("revocation-undone")))
+            return
+        }
+        if !s.last_check_usable { return }
+        if s.status == 4u8 {
+            broken.push(verify.FailureId.invariant("INV-ART-1",
+                verify.FailureKind.Custom("revoked-usable")))
+        } else if s.status == 0u8 {
+            broken.push(verify.FailureId.invariant("INV-ART-1",
+                verify.FailureKind.Custom("default-usable")))
+        } else if !s.cp {
+            broken.push(verify.FailureId.invariant("INV-ART-1",
+                verify.FailureKind.Custom("control-plane-disabled-usable")))
+        } else if !s.local {
+            broken.push(verify.FailureId.invariant("INV-ART-1",
+                verify.FailureKind.Custom("enrollment-missing-usable")))
+        } else if s.status != 2u8 {
+            broken.push(verify.FailureId.invariant("INV-ART-1",
+                verify.FailureKind.Custom("not-enabled-usable")))
+        }
+    }
+}
+
+test "INV-ART-1: exhaustive connection lifecycle model is proved" {
+    let found = verify.spec<ConnModel, ConnState, ConnAct>(ConnModel { bug: 0u8 })
+        .try_explore(.{ name: "artifacts_connection" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+}
+
+priv fn conn_break(label: str, bug: u8) -> verify.BreakVerdict {
+    let proof = verify.spec<ConnModel, ConnState, ConnAct>(ConnModel { bug: bug })
+        .try_explore(.{ name: "artifacts_connection_mutant" }).verdict
+    verify.breaks(label, proof, op: .Some("INV-ART-1"),
+        kind: .Some(verify.FailureKind.Custom(label.clone())))
+}
+
+test "INV-ART-1 mutations: default-off, two-key and revocation mutants are caught" {
+    verify.assert_all_break([
+        conn_break("revoked-usable", 1u8),
+        conn_break("control-plane-disabled-usable", 2u8),
+        conn_break("enrollment-missing-usable", 3u8),
+        conn_break("not-enabled-usable", 4u8),
+        conn_break("revocation-undone", 5u8),
+        conn_break("default-usable", 6u8),
+        conn_break("revoked-not-terminal", 7u8),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Access gate model: every condition and binding field fails closed.
+
+@derive(Copy)
+struct AccessModel {
+    pub bug: u8,
+}
+
+@derive(Copy, Eq, Hash)
+struct AccessState {
+    pub bits: u16,
+    pub binding: u8,
+    pub decided_allow: bool,
+}
+
+@derive(Copy, Eq, Hash)
+enum AccessAct {
+    Request,
+}
+
+priv fn bit(bits: u16, i: u16) -> bool {
+    ((bits >> i) & 1u16) == 1u16
+}
+
+/// Independent restatement of the fixed-order gate. Bugs: 1 ignores connection usability, 2
+/// ignored lease revocation, 3 lease expiry, 4 grant expiry, 5 ttl/lease bound, 6 any binding
+/// mismatch, 7 action allowlist, 8 path validation, 9 quota.
+priv fn m_decide(bug: u8, bits: u16, binding: u8) -> u8 {
+    if !bit(bits, 0u16) && bug != 1u8 { return 1u8 }
+    if bit(bits, 1u16) && bug != 2u8 { return 2u8 }
+    if bit(bits, 2u16) && bug != 3u8 { return 3u8 }
+    if bit(bits, 3u16) && bug != 4u8 { return 4u8 }
+    if !bit(bits, 4u16) && bug != 5u8 { return 5u8 }
+    if binding != 0u8 && bug != 6u8 { return 6u8 }
+    if !bit(bits, 5u16) && bug != 7u8 { return 7u8 }
+    if !bit(bits, 6u16) && bug != 8u8 { return 8u8 }
+    if !bit(bits, 7u16) && bug != 9u8 { return 9u8 }
+    0u8
+}
+
+impl verify.Named<AccessAct> for AccessModel {
+    fn action_name(_m: Self, _a: AccessAct) -> str {
+        "request"
+    }
+}
+
+impl verify.Model<AccessState, AccessAct> for AccessModel {
+    fn init(_m: Self, mut out: Vec<AccessState>) {
+        for bits: u16 in 0u16..256u16 {
+            for binding: u8 in 0u8..9u8 {
+                out.push(AccessState { bits: bits, binding: binding, decided_allow: false })
+            }
+        }
+    }
+
+    fn actions(_m: Self, _s: AccessState, mut out: Vec<AccessAct>) {
+        out.push(AccessAct.Request)
+    }
+
+    fn step(m: Self, s: AccessState, a: AccessAct) -> Option<AccessState> {
+        match a {
+            AccessAct.Request => {
+                let n: AccessState = s
+                n.decided_allow = m_decide(m.bug, s.bits, s.binding) == 0u8
+                Option.Some { value: n }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: AccessState, mut broken: Vec<verify.FailureId>) {
+        if !s.decided_allow { return }
+        if !bit(s.bits, 0u16) {
+            broken.push(verify.FailureId.invariant("INV-ART-1",
+                verify.FailureKind.Custom("unusable-connection-admitted")))
+        } else if bit(s.bits, 1u16) {
+            broken.push(verify.FailureId.invariant("INV-ART-1",
+                verify.FailureKind.Custom("revoked-lease-admitted")))
+        } else if bit(s.bits, 2u16) {
+            broken.push(verify.FailureId.invariant("INV-ART-1",
+                verify.FailureKind.Custom("expired-lease-admitted")))
+        } else if bit(s.bits, 3u16) {
+            broken.push(verify.FailureId.invariant("INV-ART-1",
+                verify.FailureKind.Custom("expired-grant-admitted")))
+        } else if !bit(s.bits, 4u16) {
+            broken.push(verify.FailureId.invariant("INV-ART-1",
+                verify.FailureKind.Custom("unbounded-ttl-admitted")))
+        } else if s.binding != 0u8 {
+            broken.push(verify.FailureId.invariant("INV-ART-1",
+                verify.FailureKind.Custom("wrong-binding-admitted")))
+        } else if !bit(s.bits, 5u16) {
+            broken.push(verify.FailureId.invariant("INV-ART-1",
+                verify.FailureKind.Custom("denied-action-admitted")))
+        } else if !bit(s.bits, 6u16) {
+            broken.push(verify.FailureId.invariant("INV-ART-1",
+                verify.FailureKind.Custom("unsafe-path-admitted")))
+        } else if !bit(s.bits, 7u16) {
+            broken.push(verify.FailureId.invariant("INV-ART-1",
+                verify.FailureKind.Custom("quota-exceeded-admitted")))
+        }
+    }
+}
+
+test "INV-ART-1: exhaustive access gate model is proved" {
+    let found = verify.spec<AccessModel, AccessState, AccessAct>(AccessModel { bug: 0u8 })
+        .try_explore(.{ name: "artifacts_access" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+}
+
+priv fn access_break(label: str, bug: u8) -> verify.BreakVerdict {
+    let proof = verify.spec<AccessModel, AccessState, AccessAct>(AccessModel { bug: bug })
+        .try_explore(.{ name: "artifacts_access_mutant" }).verdict
+    verify.breaks(label, proof, op: .Some("INV-ART-1"),
+        kind: .Some(verify.FailureKind.Custom(label.clone())))
+}
+
+test "INV-ART-1 mutations: every gate condition mutant is caught" {
+    verify.assert_all_break([
+        access_break("unusable-connection-admitted", 1u8),
+        access_break("revoked-lease-admitted", 2u8),
+        access_break("expired-lease-admitted", 3u8),
+        access_break("expired-grant-admitted", 4u8),
+        access_break("unbounded-ttl-admitted", 5u8),
+        access_break("wrong-binding-admitted", 6u8),
+        access_break("denied-action-admitted", 7u8),
+        access_break("unsafe-path-admitted", 8u8),
+        access_break("quota-exceeded-admitted", 9u8),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Implementation equivalence and anti-vacuity walks.
+
+priv fn all_statuses() -> [ConnectionStatus; 5] {
+    [ConnectionStatus.NotConnected, ConnectionStatus.HostReady, ConnectionStatus.Enabled,
+        ConnectionStatus.Disabled, ConnectionStatus.Revoked]
+}
+
+priv fn all_actions() -> [ConnectionAction; 4] {
+    [ConnectionAction.HostReady, ConnectionAction.Enable, ConnectionAction.Disable,
+        ConnectionAction.Revoke]
+}
+
+test "INV-ART-1: connection implementation matches the model exhaustively" {
+    let checked: u64 = 0u64
+    for status in all_statuses() {
+        for cp: bool in [false, true] {
+            for local: bool in [false, true] {
+                let impl_usable: bool = connection_flags_usable(status, cp, local)
+                assert impl_usable == m_flags_usable(0u8, status_code(status), cp, local)
+                assert (effective_status(ArtifactConnection {
+                    connection_id: "conn_1", workspace_id: "ws_1", user_id: 7u64,
+                    status: status, control_plane_enabled: cp, local_enrollment_present: local,
+                }) == ConnectionStatus.Enabled) == impl_usable
+                checked = checked + 1u64
+            }
+        }
+    }
+    assert checked == 20u64
+    let transitions: u64 = 0u64
+    for from in all_statuses() {
+        for action in all_actions() {
+            let m: Option<ConnState> = m_step(ConnModel { bug: 0u8 }, ConnState {
+                status: status_code(from), cp: true, local: true, was_revoked: false,
+                moved_after_revoke: false, last_check_usable: false,
+            }, match action {
+                ConnectionAction.HostReady => ConnAct.HostReady,
+                ConnectionAction.Enable => ConnAct.Enable,
+                ConnectionAction.Disable => ConnAct.Disable,
+                ConnectionAction.Revoke => ConnAct.Revoke,
+            })
+            let expected: Option<ConnectionStatus> = match m {
+                Option.Some { value: next } => Option.Some { value: status_of(next.status) },
+                Option.None => Option.None,
+            }
+            let got: Option<ConnectionStatus> = match apply_connection_action(from, action) {
+                Result.Ok { value: next } => Option.Some { value: next },
+                Result.Err { .. } => Option.None,
+            }
+            assert got == expected
+            transitions = transitions + 1u64
+        }
+    }
+    assert transitions == 20u64
+}
+
+priv fn access_input(bits: u16, binding: u8) -> AccessInput {
+    AccessInput {
+        connection_usable: bit(bits, 0u16),
+        lease_revoked: bit(bits, 1u16),
+        lease_expired: bit(bits, 2u16),
+        grant_expired: bit(bits, 3u16),
+        ttl_bounded: bit(bits, 4u16),
+        connection_matches: binding != 1u8,
+        workspace_matches: binding != 2u8,
+        user_matches: binding != 3u8,
+        project_matches: binding != 4u8,
+        job_matches: binding != 5u8,
+        attempt_matches: binding != 6u8,
+        role_matches: binding != 7u8,
+        repo_matches: binding != 8u8,
+        action_allowed: bit(bits, 5u16),
+        path_allowed: bit(bits, 6u16),
+        quota_ok: bit(bits, 7u16),
+    }
+}
+
+priv fn gate_code(input: AccessInput) -> u8 {
+    match gate_error(input) {
+        Option.None => 0u8,
+        Option.Some { value: error } => match error {
+            ArtifactError.ConnectionNotReady => 1u8,
+            ArtifactError.LeaseRevoked => 2u8,
+            ArtifactError.LeaseExpired => 3u8,
+            ArtifactError.GrantExpired => 4u8,
+            ArtifactError.TtlExceedsLease => 5u8,
+            ArtifactError.ConnectionMismatch | ArtifactError.WorkspaceMismatch
+                | ArtifactError.UserMismatch | ArtifactError.ProjectMismatch
+                | ArtifactError.JobMismatch | ArtifactError.AttemptMismatch
+                | ArtifactError.RoleMismatch | ArtifactError.RepoMismatch => 6u8,
+            ArtifactError.ActionDenied => 7u8,
+            ArtifactError.PathDenied => 8u8,
+            ArtifactError.QuotaExceeded => 9u8,
+            _ => 10u8,
+        },
+    }
+}
+
+test "INV-ART-1: access gate implementation matches the model on every input" {
+    let checked: u64 = 0u64
+    for bits: u16 in 0u16..256u16 {
+        for binding: u8 in 0u8..9u8 {
+            let input: AccessInput = access_input(bits, binding)
+            assert gate_code(input) == m_decide(0u8, bits, binding)
+            assert access_allowed(input) == (gate_error(input) is .None)
+            assert access_allowed(input) == (m_decide(0u8, bits, binding) == 0u8)
+            checked = checked + 1u64
+        }
+    }
+    assert checked == 2304u64
+}
+
+priv fn conn_reach_body(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    let status: ConnectionStatus = ConnectionStatus.NotConnected
+    let cp: bool = false
+    let local: bool = false
+    rt.sometimes("default_blocked", !connection_flags_usable(status, cp, local))
+    for _i: u64 in 0u64..96u64 {
+        let pick: u64 = t.pick(9u64)
+        if pick == 0u64 {
+            match apply_connection_action(status, ConnectionAction.HostReady) {
+                Result.Ok { value: next } => status = next,
+                Result.Err { .. } => (),
+            }
+        } else if pick == 1u64 {
+            match apply_connection_action(status, ConnectionAction.Enable) {
+                Result.Ok { value: next } => status = next,
+                Result.Err { .. } => (),
+            }
+        } else if pick == 2u64 {
+            match apply_connection_action(status, ConnectionAction.Disable) {
+                Result.Ok { value: next } => status = next,
+                Result.Err { .. } => (),
+            }
+        } else if pick == 3u64 {
+            match apply_connection_action(status, ConnectionAction.Revoke) {
+                Result.Ok { value: next } => status = next,
+                Result.Err { .. } => (),
+            }
+        } else if status != ConnectionStatus.Revoked {
+            if pick == 4u64 { cp = true }
+            else if pick == 5u64 { cp = false }
+            else if pick == 6u64 { local = true }
+            else if pick == 7u64 { local = false }
+            else {
+                let impl_usable: bool = connection_flags_usable(status, cp, local)
+                if impl_usable != m_flags_usable(0u8, status_code(status), cp, local) {
+                    return verify.Check.fail("artifacts_connection_reach",
+                        verify.FailureKind.Custom("connection-drift"),
+                        "implementation/model disagree")
+                }
+            }
+        }
+        let usable: bool = connection_flags_usable(status, cp, local)
+        rt.sometimes("usable", usable)
+        rt.sometimes("disabled", status == ConnectionStatus.Disabled)
+        rt.sometimes("revoked", status == ConnectionStatus.Revoked)
+        rt.sometimes("control_plane_off_blocked", !cp && !usable)
+        rt.sometimes("enrollment_missing_blocked", !local && !usable)
+    }
+    verify.Check.Pass
+}
+
+test "INV-ART-1 anti-vacuity: connection walk reaches usable, disabled, revoked and both blocked keys" {
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "default_blocked")
+    reach.expect(.Sometimes, "usable")
+    reach.expect(.Sometimes, "disabled")
+    reach.expect(.Sometimes, "revoked")
+    reach.expect(.Sometimes, "control_plane_off_blocked")
+    reach.expect(.Sometimes, "enrollment_missing_blocked")
+    let proof = verify.simulate_with(
+        "artifacts_connection_reach",
+        verify.CampaignOptions { seed: 61u64, trials: 256u64, shrink_replays: 64u64 },
+        mut reach,
+        conn_reach_body,
+    )
+    proof.assert_ok()
+    reach.assert_all()
+}
+
+priv fn access_reach_body(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    for _i: u64 in 0u64..160u64 {
+        let bits: u16 = t.pick(256u64).to_u16()
+        let binding: u8 = t.pick(9u64).to_u8()
+        let input: AccessInput = access_input(bits, binding)
+        let got: u8 = gate_code(input)
+        if got != m_decide(0u8, bits, binding) {
+            return verify.Check.fail("artifacts_access_reach",
+                verify.FailureKind.Custom("gate-drift"), "implementation/model disagree")
+        }
+        if got == 0u8 { rt.sometimes("allowed", true) }
+        else if got == 1u8 { rt.sometimes("unusable_connection", true) }
+        else if got == 2u8 { rt.sometimes("revoked_lease", true) }
+        else if got == 3u8 { rt.sometimes("expired_lease", true) }
+        else if got == 4u8 { rt.sometimes("expired_grant", true) }
+        else if got == 5u8 { rt.sometimes("unbounded_ttl", true) }
+        else if got == 6u8 { rt.sometimes("wrong_binding", true) }
+        else if got == 7u8 { rt.sometimes("denied_action", true) }
+        else if got == 8u8 { rt.sometimes("unsafe_path", true) }
+        else if got == 9u8 { rt.sometimes("quota_exceeded", true) }
+    }
+    verify.Check.Pass
+}
+
+test "INV-ART-1 anti-vacuity: gate walk reaches allow and every deny reason" {
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "allowed")
+    reach.expect(.Sometimes, "unusable_connection")
+    reach.expect(.Sometimes, "revoked_lease")
+    reach.expect(.Sometimes, "expired_lease")
+    reach.expect(.Sometimes, "expired_grant")
+    reach.expect(.Sometimes, "unbounded_ttl")
+    reach.expect(.Sometimes, "wrong_binding")
+    reach.expect(.Sometimes, "denied_action")
+    reach.expect(.Sometimes, "unsafe_path")
+    reach.expect(.Sometimes, "quota_exceeded")
+    let proof = verify.simulate_with(
+        "artifacts_access_reach",
+        verify.CampaignOptions { seed: 62u64, trials: 256u64, shrink_replays: 64u64 },
+        mut reach,
+        access_reach_body,
+    )
+    proof.assert_ok()
+    reach.assert_all()
+}
+
+// ---------------------------------------------------------------------------
+// Direct policy tests.
+
+priv fn sample_grant() -> ArtifactGrant {
+    ArtifactGrant {
+        connection_id: "conn_1",
+        workspace_id: "ws_1",
+        user_id: 42u64,
+        project_id: "proj_1",
+        job_id: "job_1",
+        attempt: 1u64,
+        role: "build",
+        repo: "Weftsh/mill",
+        ttl_secs: 600u64,
+        expires_at: 1600u64,
+    }
+}
+
+priv fn sample_lease() -> ArtifactLease {
+    ArtifactLease {
+        connection_id: "conn_1",
+        workspace_id: "ws_1",
+        user_id: 42u64,
+        project_id: "proj_1",
+        job_id: "job_1",
+        attempt: 1u64,
+        role: "build",
+        repo: "Weftsh/mill",
+        expires_at: 5000u64,
+        revoked: false,
+    }
+}
+
+priv fn enabled_conn() -> ArtifactConnection {
+    ArtifactConnection {
+        connection_id: "conn_1",
+        workspace_id: "ws_1",
+        user_id: 42u64,
+        status: ConnectionStatus.Enabled,
+        control_plane_enabled: true,
+        local_enrollment_present: true,
+    }
+}
+
+priv fn read_plan() -> RequestPlan {
+    RequestPlan {
+        action: Action.Read,
+        request_bytes: 128u64,
+        files: 0u64,
+        max_file_bytes: 0u64,
+        timeout_secs: 10u64,
+    }
+}
+
+priv fn auth_err(conn: ArtifactConnection, lease: ArtifactLease, grant: ArtifactGrant,
+    plan: RequestPlan, path: str, quota: QuotaUsage, now: u64) -> Option<ArtifactError> {
+    match authorize_request(conn, lease, grant, plan, path, quota, now) {
+        Result.Ok { .. } => Option.None,
+        Result.Err { error } => Option.Some { value: error },
+    }
+}
+
+test "connection metadata is default off, two-key and revocation terminal" {
+    let created: ArtifactConnection = match default_connection("conn_1", "ws_1", 42u64) {
+        Result.Ok { value } => value,
+        Result.Err { .. } => {
+            assert false
+            return
+        }
+    }
+    assert created.status == ConnectionStatus.NotConnected
+    assert !created.control_plane_enabled && !created.local_enrollment_present
+    assert !connection_usable(created.clone())
+    assert effective_status(created.clone()) == ConnectionStatus.NotConnected
+    assert connection_access_error(created.clone()) == Option.Some {
+        value: ArtifactError.ConnectionNotReady,
+    }
+    assert default_connection("bad/id", "ws_1", 42u64) is Result.Err {
+        error: ArtifactError.InvalidConnectionId,
+    }
+    assert default_connection("conn_1", "ws 1", 42u64) is Result.Err {
+        error: ArtifactError.InvalidWorkspaceId,
+    }
+    assert default_connection("conn_1", "ws_1", 0u64) is Result.Err {
+        error: ArtifactError.InvalidUserId,
+    }
+    assert status_from_name(status_name(ConnectionStatus.Enabled)) == Option.Some {
+        value: ConnectionStatus.Enabled,
+    }
+    assert status_from_name("Enabled") is Option.None
+    assert !can_transition(ConnectionStatus.Revoked, ConnectionStatus.Enabled)
+    assert can_transition(ConnectionStatus.HostReady, ConnectionStatus.Enabled)
+    assert can_transition(ConnectionStatus.Enabled, ConnectionStatus.Disabled)
+    assert can_transition(ConnectionStatus.Disabled, ConnectionStatus.Enabled)
+    assert can_transition(ConnectionStatus.NotConnected, ConnectionStatus.Revoked)
+    assert !can_transition(ConnectionStatus.NotConnected, ConnectionStatus.Enabled)
+
+    // Two-key usability: both keys and Enabled status are required.
+    let enabled: ArtifactConnection = enabled_conn()
+    assert connection_usable(enabled.clone())
+    assert connection_access_error(enabled.clone()) is .None
+    enabled.control_plane_enabled = false
+    assert !connection_usable(enabled.clone())
+    assert effective_status(enabled.clone()) == ConnectionStatus.Disabled
+    assert connection_access_error(enabled.clone()) == Option.Some {
+        value: ArtifactError.ControlPlaneDisabled,
+    }
+    enabled.control_plane_enabled = true
+    enabled.local_enrollment_present = false
+    assert !connection_usable(enabled.clone())
+    assert effective_status(enabled.clone()) == ConnectionStatus.HostReady
+    assert connection_access_error(enabled.clone()) == Option.Some {
+        value: ArtifactError.EnrollmentMissing,
+    }
+    enabled.local_enrollment_present = true
+    enabled.status = ConnectionStatus.Disabled
+    assert connection_access_error(enabled.clone()) == Option.Some {
+        value: ArtifactError.ConnectionDisabled,
+    }
+    enabled.status = ConnectionStatus.HostReady
+    assert connection_access_error(enabled.clone()) == Option.Some {
+        value: ArtifactError.ConnectionNotReady,
+    }
+    enabled.status = ConnectionStatus.Revoked
+    assert !connection_usable(enabled.clone())
+    assert connection_access_error(enabled.clone()) == Option.Some {
+        value: ArtifactError.ConnectionRevoked,
+    }
+    assert apply_connection_action(ConnectionStatus.Revoked, ConnectionAction.Enable)
+        is Result.Err { error: ArtifactError.ConnectionRevoked }
+    assert apply_connection_action(ConnectionStatus.NotConnected, ConnectionAction.Enable)
+        is Result.Err { error: ArtifactError.InvalidConnectionState }
+
+    let view: ConnectionView = match connection_view(created) {
+        Option.Some { value } => value,
+        Option.None => {
+            assert false
+            return
+        }
+    }
+    assert view.status == "not_connected" && !view.usable
+    let json_text: str = std.json.encode(view)
+    assert json_text.contains("\"usable\":false")
+    assert !json_text.contains("token") && !json_text.contains("daemon")
+    assert !json_text.contains("connections/")
+}
+
+test "connection folders are dedicated and path-safe" {
+    assert connection_folder("conn_1") == Option.Some { value: "connections/conn_1" }
+    assert connection_folder("conn_2") == Option.Some { value: "connections/conn_2" }
+    assert connection_folder("../conn_1") is Option.None
+    assert connection_folder(".conn") is Option.None
+    assert connection_folder("conn/1") is Option.None
+    assert connection_folder("") is Option.None
+    assert connection_folder("conn 1") is Option.None
+}
+
+test "action matrix is an exact allowlist with deny-by-default" {
+    assert action_from_name("read") == Action.Read && action_allowed(Action.Read)
+    assert action_from_name("list") == Action.List && action_allowed(Action.List)
+    assert action_from_name("create") == Action.Create && action_allowed(Action.Create)
+    assert action_from_name("update") == Action.Update && action_allowed(Action.Update)
+    assert action_from_name("comment") == Action.Comment && action_allowed(Action.Comment)
+    for denied in [
+        "delete", "share", "move", "send", "import", "sync", "open", "external",
+        "marketplace", "shell", "publish", "unknown", "READ", "read ", "", "list\n",
+    ] {
+        let action: Action = action_from_name(denied)
+        assert !action_allowed(action)
+    }
+    assert action_from_name("delete") == Action.Delete
+    assert action_from_name("share") == Action.Share
+    assert action_from_name("move") == Action.Move
+    assert action_from_name("send") == Action.Send
+    assert action_from_name("import") == Action.Import
+    assert action_from_name("sync") == Action.Sync
+    assert action_from_name("open") == Action.Open
+    assert action_from_name("external") == Action.External
+    assert action_from_name("marketplace") == Action.Marketplace
+    assert action_from_name("shell") == Action.Shell
+    assert action_from_name("publish") == Action.Publish
+    assert action_from_name("anything-else") == Action.Unknown
+    assert !action_allowed(Action.Unknown)
+    assert action_name(Action.Comment) == "comment"
+    assert action_name(Action.Marketplace) == "marketplace"
+}
+
+test "relative paths never escape the dedicated connection root" {
+    for good in ["designs/a.png", "a/b/c-deck_v2.html", "file.md", "dir/sub/file-1.txt"] {
+        assert relative_path_ok(good)
+    }
+    for bad in [
+        "", "/abs/path", "a/", "a//b", ".", "..", "a/../b", "a/./b", "./a",
+        "a\\b", "a:b", "a b", "a\u{0}b", "a\nb", "a\u{7f}b", "a\tb", "ré.md",
+        ".git", "a/.git/config", "a/b/..", "~/secret", "-flag.png",
+    ] {
+        assert !relative_path_ok(bad)
+    }
+    let long: str = "a"
+    for _i: u64 in 0u64..512u64 { long.push("a") }
+    assert long.len() == 513u64 && !relative_path_ok(long)
+    let deep: str = "a"
+    for _i: u64 in 0u64..33u64 { deep.push("/a") }
+    assert !relative_path_ok(deep)
+}
+
+test "per-job token shape and digest handling reuse audited-boundary helpers" {
+    let token: str = "woa_"
+    for _i: u64 in 0u64..32u64 { token.push("a") }
+    assert token.len() == TOKEN_MIN_BYTES && token_shape_ok(token.clone())
+    let max_token: str = "woa_"
+    for _i: u64 in 0u64..128u64 { max_token.push("Z") }
+    assert max_token.len() == TOKEN_MAX_BYTES && token_shape_ok(max_token)
+    let long_token: str = "woa_"
+    for _i: u64 in 0u64..129u64 { long_token.push("a") }
+    assert !token_shape_ok(long_token)
+    for bad in [
+        "woa_short", "wob_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "woa_aaaaaaaa/aaaaaaaaaaaaaaaaaaaaaaaa",
+        "woa_aaaaaaaa aaaaaaaaaaaaaaaaaaaaaaaa", "woa_aaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaa",
+        "woa_aaaaaaaa\u{0}aaaaaaaaaaaaaaaaaaaaaaaa", "woa_aaaaaaaaéaaaaaaaaaaaaaaaaaaaaaaa",
+    ] {
+        assert !token_shape_ok(bad)
+    }
+    assert !token_shape_ok("")
+    let digest_a: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let digest_b: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    assert token_digest_ok(digest_a.clone())
+    assert !token_digest_ok("abc")
+    assert token_digest_eq(digest_a.clone(), digest_a.clone())
+    assert !token_digest_eq(digest_a.clone(), digest_b)
+    assert !token_digest_eq(digest_a.clone(), "aaaa")
+}
+
+test "grant binding binds connection, workspace, user, project, job, attempt, role and repo" {
+    let now: u64 = 1000u64
+    assert validate_grant(sample_grant(), now) is Result.Ok { value: _ }
+    assert grant_shape_ok(sample_grant())
+    assert validate_grant_binding(sample_grant(), sample_lease(), now) is Result.Ok { value: _ }
+    assert validate_grant(sample_grant(), 1600u64) is Result.Err {
+        error: ArtifactError.GrantExpired,
+    }
+    assert validate_grant(sample_grant(), MAX_EPOCH_SECS + 1u64) is Result.Err {
+        error: ArtifactError.InvalidExpiresAt,
+    }
+    let expired_grant: ArtifactGrant = sample_grant()
+    expired_grant.ttl_secs = 0u64
+    assert validate_grant(expired_grant, now) is Result.Err { error: ArtifactError.InvalidTtl }
+    let bad_grant: ArtifactGrant = sample_grant()
+    bad_grant.repo = "not a repo"
+    assert validate_grant(bad_grant, now) is Result.Err { error: ArtifactError.InvalidRepo }
+    let bad_role: ArtifactGrant = sample_grant()
+    bad_role.role = "admin"
+    assert validate_grant(bad_role, now) is Result.Err { error: ArtifactError.InvalidRole }
+    let bad_attempt: ArtifactGrant = sample_grant()
+    bad_attempt.attempt = 0u64
+    assert validate_grant(bad_attempt, now) is Result.Err {
+        error: ArtifactError.InvalidAttempt,
+    }
+    let bad_user: ArtifactGrant = sample_grant()
+    bad_user.user_id = 0u64
+    assert validate_grant(bad_user, now) is Result.Err { error: ArtifactError.InvalidUserId }
+    let bad_project: ArtifactGrant = sample_grant()
+    bad_project.project_id = "bad/project"
+    assert validate_grant(bad_project, now) is Result.Err {
+        error: ArtifactError.InvalidProjectId,
+    }
+    let revoked: ArtifactLease = sample_lease()
+    revoked.revoked = true
+    assert validate_grant_binding(sample_grant(), revoked, now) is Result.Err {
+        error: ArtifactError.LeaseRevoked,
+    }
+    let expired_lease: ArtifactLease = sample_lease()
+    expired_lease.expires_at = 1000u64
+    assert validate_grant_binding(sample_grant(), expired_lease, now) is Result.Err {
+        error: ArtifactError.LeaseExpired,
+    }
+    // Expiry checks stay fail-closed without unsigned subtraction underflow.
+    assert validate_grant_binding(sample_grant(), sample_lease(), 2000u64) is Result.Err {
+        error: ArtifactError.GrantExpired,
+    }
+    let lease_1500_expired: ArtifactLease = sample_lease()
+    lease_1500_expired.expires_at = 1500u64
+    assert validate_grant_binding(sample_grant(), lease_1500_expired, 2000u64) is Result.Err {
+        error: ArtifactError.LeaseExpired,
+    }
+    let bad_lease: ArtifactLease = sample_lease()
+    bad_lease.job_id = ""
+    assert validate_grant_binding(sample_grant(), bad_lease, now) is Result.Err {
+        error: ArtifactError.InvalidLease,
+    }
+
+    let mismatches: [ArtifactError; 8] = [
+        ArtifactError.ConnectionMismatch, ArtifactError.WorkspaceMismatch,
+        ArtifactError.UserMismatch, ArtifactError.ProjectMismatch, ArtifactError.JobMismatch,
+        ArtifactError.AttemptMismatch, ArtifactError.RoleMismatch, ArtifactError.RepoMismatch,
+    ]
+    for i: u64 in 0u64..8u64 {
+        let grant: ArtifactGrant = sample_grant()
+        if i == 0u64 { grant.connection_id = "conn_2" }
+        else if i == 1u64 { grant.workspace_id = "ws_2" }
+        else if i == 2u64 { grant.user_id = 43u64 }
+        else if i == 3u64 { grant.project_id = "proj_2" }
+        else if i == 4u64 { grant.job_id = "job_2" }
+        else if i == 5u64 { grant.attempt = 2u64 }
+        else if i == 6u64 { grant.role = "review" }
+        else { grant.repo = "Weftsh/other" }
+        assert validate_grant_binding(grant, sample_lease(), now) == Result.Err {
+            error: mismatches[i],
+        }
+    }
+    let ttl_too_long: ArtifactGrant = sample_grant()
+    ttl_too_long.ttl_secs = 3601u64
+    assert validate_grant(ttl_too_long, now) is Result.Err { error: ArtifactError.InvalidTtl }
+    let lease_short: ArtifactLease = sample_lease()
+    lease_short.expires_at = 1500u64
+    assert validate_grant_binding(sample_grant(), lease_short, now) is Result.Err {
+        error: ArtifactError.TtlExceedsLease,
+    }
+    let long_grant: ArtifactGrant = sample_grant()
+    long_grant.ttl_secs = 700u64
+    long_grant.expires_at = 1700u64
+    assert validate_grant(long_grant.clone(), now) is Result.Ok { value: _ }
+    let lease_1500: ArtifactLease = sample_lease()
+    lease_1500.expires_at = 1500u64
+    assert validate_grant_binding(long_grant.clone(), lease_1500, now) is Result.Err {
+        error: ArtifactError.TtlExceedsLease,
+    }
+    let beyond_ttl: ArtifactGrant = sample_grant()
+    beyond_ttl.ttl_secs = 500u64
+    assert validate_grant(beyond_ttl, now) is Result.Err {
+        error: ArtifactError.InvalidExpiresAt,
+    }
+    let lease_1400: ArtifactLease = sample_lease()
+    lease_1400.expires_at = 1400u64
+    assert validate_grant_binding(sample_grant(), lease_1400, now) is Result.Err {
+        error: ArtifactError.TtlExceedsLease,
+    }
+}
+
+test "authorize_request fails closed for every lifecycle, binding, action, path and quota case" {
+    let now: u64 = 1000u64
+    assert auth_err(enabled_conn(), sample_lease(), sample_grant(), read_plan(),
+        "designs/a.png", new_quota(), now) is .None
+    assert auth_err(enabled_conn(), sample_lease(), sample_grant(), read_plan(),
+        "a/../b", new_quota(), now) == Option.Some { value: ArtifactError.PathDenied }
+    let delete_plan: RequestPlan = read_plan()
+    delete_plan.action = Action.Delete
+    assert auth_err(enabled_conn(), sample_lease(), sample_grant(), delete_plan,
+        "designs/a.png", new_quota(), now) == Option.Some { value: ArtifactError.ActionDenied }
+
+    let c_not: ArtifactConnection = enabled_conn()
+    c_not.status = ConnectionStatus.NotConnected
+    assert auth_err(c_not, sample_lease(), sample_grant(), read_plan(), "a.png", new_quota(), now)
+        == Option.Some { value: ArtifactError.ConnectionNotReady }
+    let c_cp: ArtifactConnection = enabled_conn()
+    c_cp.control_plane_enabled = false
+    assert auth_err(c_cp, sample_lease(), sample_grant(), read_plan(), "a.png", new_quota(), now)
+        == Option.Some { value: ArtifactError.ControlPlaneDisabled }
+    let c_local: ArtifactConnection = enabled_conn()
+    c_local.local_enrollment_present = false
+    assert auth_err(c_local, sample_lease(), sample_grant(), read_plan(), "a.png", new_quota(), now)
+        == Option.Some { value: ArtifactError.EnrollmentMissing }
+    let c_dis: ArtifactConnection = enabled_conn()
+    c_dis.status = ConnectionStatus.Disabled
+    assert auth_err(c_dis, sample_lease(), sample_grant(), read_plan(), "a.png", new_quota(), now)
+        == Option.Some { value: ArtifactError.ConnectionDisabled }
+    let c_rev: ArtifactConnection = enabled_conn()
+    c_rev.status = ConnectionStatus.Revoked
+    assert auth_err(c_rev, sample_lease(), sample_grant(), read_plan(), "a.png", new_quota(), now)
+        == Option.Some { value: ArtifactError.ConnectionRevoked }
+
+    let l_rev: ArtifactLease = sample_lease()
+    l_rev.revoked = true
+    assert auth_err(enabled_conn(), l_rev, sample_grant(), read_plan(), "a.png", new_quota(), now)
+        == Option.Some { value: ArtifactError.LeaseRevoked }
+    let l_exp: ArtifactLease = sample_lease()
+    l_exp.expires_at = 1000u64
+    assert auth_err(enabled_conn(), l_exp, sample_grant(), read_plan(), "a.png", new_quota(), now)
+        == Option.Some { value: ArtifactError.LeaseExpired }
+    let g_exp: ArtifactGrant = sample_grant()
+    g_exp.expires_at = 1000u64
+    assert auth_err(enabled_conn(), sample_lease(), g_exp, read_plan(), "a.png", new_quota(), now)
+        == Option.Some { value: ArtifactError.GrantExpired }
+    let l_short: ArtifactLease = sample_lease()
+    l_short.expires_at = 1500u64
+    assert auth_err(enabled_conn(), l_short, sample_grant(), read_plan(), "a.png", new_quota(), now)
+        == Option.Some { value: ArtifactError.TtlExceedsLease }
+
+    let c_id2: ArtifactConnection = enabled_conn()
+    c_id2.connection_id = "conn_2"
+    assert auth_err(c_id2, sample_lease(), sample_grant(), read_plan(), "a.png",
+        new_quota(), now) == Option.Some { value: ArtifactError.ConnectionMismatch }
+    let c_ws2: ArtifactConnection = enabled_conn()
+    c_ws2.workspace_id = "ws_2"
+    assert auth_err(c_ws2, sample_lease(), sample_grant(), read_plan(), "a.png",
+        new_quota(), now) == Option.Some { value: ArtifactError.WorkspaceMismatch }
+    let c_user2: ArtifactConnection = enabled_conn()
+    c_user2.user_id = 43u64
+    assert auth_err(c_user2, sample_lease(), sample_grant(), read_plan(), "a.png",
+        new_quota(), now) == Option.Some { value: ArtifactError.UserMismatch }
+
+    let mismatch_errors: [ArtifactError; 8] = [
+        ArtifactError.ConnectionMismatch, ArtifactError.WorkspaceMismatch,
+        ArtifactError.UserMismatch, ArtifactError.ProjectMismatch, ArtifactError.JobMismatch,
+        ArtifactError.AttemptMismatch, ArtifactError.RoleMismatch, ArtifactError.RepoMismatch,
+    ]
+    for i: u64 in 0u64..8u64 {
+        let grant: ArtifactGrant = sample_grant()
+        if i == 0u64 { grant.connection_id = "conn_2" }
+        else if i == 1u64 { grant.workspace_id = "ws_2" }
+        else if i == 2u64 { grant.user_id = 43u64 }
+        else if i == 3u64 { grant.project_id = "proj_2" }
+        else if i == 4u64 { grant.job_id = "job_2" }
+        else if i == 5u64 { grant.attempt = 2u64 }
+        else if i == 6u64 { grant.role = "review" }
+        else { grant.repo = "Weftsh/other" }
+        assert auth_err(enabled_conn(), sample_lease(), grant, read_plan(), "a.png",
+            new_quota(), now) == Option.Some { value: mismatch_errors[i] }
+    }
+
+    let full_quota: QuotaUsage = new_quota()
+    full_quota.actions = MAX_ACTIONS_PER_JOB
+    assert auth_err(enabled_conn(), sample_lease(), sample_grant(), read_plan(), "a.png",
+        full_quota, now) == Option.Some { value: ArtifactError.QuotaExceeded }
+    let big_plan: RequestPlan = read_plan()
+    big_plan.request_bytes = MAX_REQUEST_BYTES + 1u64
+    assert auth_err(enabled_conn(), sample_lease(), sample_grant(), big_plan, "a.png",
+        new_quota(), now) == Option.Some { value: ArtifactError.QuotaExceeded }
+}
+
+test "bounded request plans and job quotas fail closed" {
+    assert request_plan_error(read_plan()) is .None
+    let over_bytes: RequestPlan = read_plan()
+    over_bytes.request_bytes = MAX_REQUEST_BYTES + 1u64
+    assert request_plan_error(over_bytes) == Option.Some { value: ArtifactError.RequestTooLarge }
+    let over_files: RequestPlan = read_plan()
+    over_files.files = MAX_FILES_PER_REQUEST + 1u64
+    assert request_plan_error(over_files) == Option.Some { value: ArtifactError.TooManyFiles }
+    let over_file: RequestPlan = read_plan()
+    over_file.max_file_bytes = MAX_FILE_BYTES + 1u64
+    assert request_plan_error(over_file) == Option.Some { value: ArtifactError.FileTooLarge }
+    let over_time: RequestPlan = read_plan()
+    over_time.timeout_secs = MAX_REQUEST_SECS + 1u64
+    assert request_plan_error(over_time) == Option.Some { value: ArtifactError.TimeoutTooLong }
+    let zero_time: RequestPlan = read_plan()
+    zero_time.timeout_secs = 0u64
+    assert request_plan_error(zero_time) == Option.Some { value: ArtifactError.TimeoutTooLong }
+    let denied: RequestPlan = read_plan()
+    denied.action = Action.Share
+    assert request_plan_error(denied) == Option.Some { value: ArtifactError.ActionDenied }
+
+    let quota0: QuotaUsage = new_quota()
+    let create_plan: RequestPlan = read_plan()
+    create_plan.action = Action.Create
+    create_plan.request_bytes = 1024u64
+    create_plan.files = 2u64
+    create_plan.max_file_bytes = 512u64
+    let quota1: QuotaUsage = match admit_plan(quota0, create_plan) {
+        Result.Ok { value } => value,
+        Result.Err { .. } => {
+            assert false
+            return
+        }
+    }
+    assert quota1.actions == 1u64 && quota1.in_flight == 1u64
+    assert quota1.files == 2u64 && quota1.bytes_written == 1024u64
+    let quota2: QuotaUsage = match admit_plan(quota1, create_plan) {
+        Result.Ok { value } => value,
+        Result.Err { .. } => {
+            assert false
+            return
+        }
+    }
+    assert quota2.in_flight == 2u64
+    assert admit_plan(quota2, create_plan) is Result.Err {
+        error: ArtifactError.InFlightLimit,
+    }
+    let quota2_done: QuotaUsage = finish_action(quota2)
+    assert quota2_done.in_flight == 1u64 && quota2_done.actions == 2u64
+    assert admit_plan(quota2_done, create_plan) is Result.Ok { value: _ }
+    let capped_actions: QuotaUsage = new_quota()
+    capped_actions.actions = MAX_ACTIONS_PER_JOB
+    assert admit_plan(capped_actions, read_plan()) is Result.Err {
+        error: ArtifactError.QuotaExceeded,
+    }
+    let capped_files: QuotaUsage = new_quota()
+    capped_files.files = MAX_FILES_PER_JOB
+    assert admit_plan(capped_files, create_plan) is Result.Err {
+        error: ArtifactError.QuotaExceeded,
+    }
+    let capped_bytes: QuotaUsage = new_quota()
+    capped_bytes.bytes_written = MAX_BYTES_PER_JOB
+    assert admit_plan(capped_bytes, create_plan) is Result.Err {
+        error: ArtifactError.QuotaExceeded,
+    }
+    assert finish_action(new_quota()).in_flight == 0u64
+    let huge_plan: RequestPlan = read_plan()
+    huge_plan.files = u64.MAX
+    assert !quota_allows(new_quota(), huge_plan)
+}
+
+test "metadata-only log line carries only fixed fields and rejects unknown actions" {
+    let log: AccessLog = AccessLog {
+        connection_id: "conn_1",
+        job_id: "job_1",
+        attempt: 1u64,
+        action: Action.Update,
+        outcome: AccessOutcome.Denied { error: ArtifactError.PathDenied },
+    }
+    let line: str = match access_log_line(log.clone()) {
+        Option.Some { value } => value,
+        Option.None => {
+            assert false
+            return
+        }
+    }
+    assert line == "weft-open-artifacts access connection=conn_1 job=job_1 attempt=1 action=update result=path_denied"
+    let sentinel_title: str = "SECRET_TITLE_SENTINEL"
+    let sentinel_url: str = "https://example.test/artifacts/secret"
+    let sentinel_path: str = "connections/conn_1/private.html"
+    let sentinel_token: str = "woa_sentinel"
+    assert !line.contains(sentinel_title) && !line.contains(sentinel_url)
+    assert !line.contains(sentinel_path) && !line.contains(sentinel_token)
+    assert !line.contains("SECRET") && !line.contains("private.html")
+
+    let ok_log: AccessLog = log.clone()
+    ok_log.action = Action.Comment
+    ok_log.outcome = AccessOutcome.Ok
+    assert access_log_line(ok_log) == Option.Some {
+        value: "weft-open-artifacts access connection=conn_1 job=job_1 attempt=1 action=comment result=ok",
+    }
+    let bad_conn: AccessLog = log.clone()
+    bad_conn.connection_id = "conn/1"
+    assert access_log_line(bad_conn) is Option.None
+    let bad_job: AccessLog = log.clone()
+    bad_job.job_id = "job 1"
+    assert access_log_line(bad_job) is Option.None
+    let bad_attempt: AccessLog = log.clone()
+    bad_attempt.attempt = 0u64
+    assert access_log_line(bad_attempt) is Option.None
+    let unknown: AccessLog = log.clone()
+    unknown.action = Action.Unknown
+    assert access_log_line(unknown) is Option.None
+    for error in [
+        ArtifactError.InvalidConnectionId, ArtifactError.ControlPlaneDisabled,
+        ArtifactError.EnrollmentMissing, ArtifactError.ConnectionRevoked,
+        ArtifactError.LeaseRevoked, ArtifactError.LeaseExpired, ArtifactError.GrantExpired,
+        ArtifactError.TtlExceedsLease, ArtifactError.ActionDenied, ArtifactError.PathDenied,
+        ArtifactError.QuotaExceeded,
+    ] {
+        assert error_label(error) != ""
+    }
+}
+
+test "INV-ART-1 property: admitted input satisfies every gate condition and safe labels are bounded" {
+    verify.property(name: "artifacts_gate_safe", seed: 83u64, trials: 256u64, shrink_replays: 32u64) { mut t =>
+        let bits: u16 = t.pick(256u64).to_u16()
+        let binding: u8 = t.pick(9u64).to_u8()
+        let input: AccessInput = access_input(bits, binding)
+        let allowed: bool = access_allowed(input)
+        if allowed {
+            if !(input.connection_usable && !input.lease_revoked && !input.lease_expired
+                && !input.grant_expired && input.ttl_bounded && input.connection_matches
+                && input.workspace_matches && input.user_matches && input.project_matches
+                && input.job_matches && input.attempt_matches && input.role_matches
+                && input.repo_matches && input.action_allowed && input.path_allowed
+                && input.quota_ok) {
+                return false
+            }
+        }
+        match gate_error(input) {
+            Option.None => true,
+            Option.Some { value: error } => {
+                let label: str = error_label(error)
+                label.len() > 0u64 && label.len() <= 64u64
+            }
+        }
+    }
+    assert !relative_path_ok("../escape")
+}
