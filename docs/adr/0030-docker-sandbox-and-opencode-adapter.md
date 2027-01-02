@@ -108,7 +108,7 @@ Not proven:
   to anyone who controls the daemon.
 - A crashed worker leaves its objects until it restarts and sweeps them (`ADR-0031`); a
   container also exits at its wall clock.
-- Debian packages in the image are not version pinned, and the image is not published.
+- Debian packages in the image (including `python3` for repository tests) are not version pinned, and the image is not published.
 - Events outside the capture window are missed; live streaming is not implemented.
 
 ## Reuse (R-15, ADR-0013)
