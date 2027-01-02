@@ -944,6 +944,13 @@ fn served_model_refs(broker: Option<mill.worker_sandbox.BrokerSettings>)
     }
 }
 
+// Checkout fills the Docker sandbox, so configured checkout is refused without Docker settings.
+priv fn checkout_runtime_ok(settings: Option<mill.worker_sandbox.SandboxSettings>,
+    checkout: Option<mill.worker_sandbox.CheckoutSettings>) -> bool {
+    if checkout is .None { return true }
+    settings is .Some(_)
+}
+
 fn env_u64(name: str, default_value: u64) -> u64 needs { std.sys.Env } {
     match std.sys.Env.var(name) {
         Option.Some { value } => try {
@@ -1121,6 +1128,10 @@ pub fn main() -> u8 needs {
             std.sys.Stdio.eprintln("weft-worker-shim config error: checkout ${e}")
             return 1u8
         }
+    }
+    if !checkout_runtime_ok(settings_opt.clone(), checkout_cfg.clone()) {
+        std.sys.Stdio.eprintln("weft-worker-shim config error: checkout_requires_docker")
+        return 1u8
     }
     if checkout_cfg is .Some(_) {
         let .Some { value: c } = checkout_cfg.clone() else { return 1u8 }

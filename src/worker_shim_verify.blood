@@ -809,3 +809,20 @@ test "capabilities add the broker's served provider and models without duplicate
     let none: Option<mill.worker_sandbox.BrokerSettings> = Option.None
     assert served_model_refs(none).len() == 0u64
 }
+
+test "configured checkout requires the Docker sandbox" {
+    let none_settings: Option<mill.worker_sandbox.SandboxSettings> = Option.None
+    let none_checkout: Option<mill.worker_sandbox.CheckoutSettings> = Option.None
+    assert checkout_runtime_ok(none_settings.clone(), none_checkout)
+    let checkout: Option<mill.worker_sandbox.CheckoutSettings> = Option.Some {
+        value: mill.worker_sandbox.CheckoutSettings {
+            image: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            network: "bridge", remote: mill.repo_checkout.Remote.GitHub,
+        },
+    }
+    assert !checkout_runtime_ok(none_settings, checkout.clone())
+    let settings: Option<mill.worker_sandbox.SandboxSettings> = Option.Some {
+        value: mill.worker_sandbox.empty_sandbox_settings(),
+    }
+    assert checkout_runtime_ok(settings, checkout)
+}

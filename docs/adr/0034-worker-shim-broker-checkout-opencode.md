@@ -83,9 +83,9 @@ network are removed on restart.
 Offline: `src/repo_checkout_verify.blood` drives the pumped driver through success, hostile
 request, credential-missing, fail-closed loop, relay-failure and cleanup paths (7 new tests);
 sandbox/shim/docker tests cover the new settings, broker invocations (no secret in argv),
-checkout ordering and capability lists.
+checkout ordering, the checkout-needs-Docker startup guard and capability lists.
 
-Live: `scripts/testing/shim_broker.py` (38 checks, rootful OrbStack, arm64, outside CI) runs Postgres, the
+Live: `scripts/testing/shim_broker.py` (39 checks, rootful OrbStack, arm64, outside CI) runs Postgres, the
 real gateway and `mill.worker_shim.main` against a local HTTPS git fixture, a local model
 server on loopback and real images: checkout lands before the stage, the broker joins the
 internal job network as `weft-broker` only, OpenCode calls the model through broker and

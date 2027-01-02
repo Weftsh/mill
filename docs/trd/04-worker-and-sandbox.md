@@ -36,7 +36,7 @@ Required properties:
 
 Implemented in part by `ADR-0030` (`src/docker_runtime.blood`, `src/opencode_adapter.blood`): Docker containers with broker-only egress and `opencode serve` 2.7.0 on sandbox loopback. There the server password is generated per server start, stricter than per worker. The shim runs leased jobs in it for local development (`ADR-0031`); not proven on a rootless host.
 
-Repository checkout is implemented in part by `ADR-0033` (`src/repo_checkout.blood`): git runs in a separate fetch container and the files are streamed into the sandbox, with a development-only token source. Not yet wired.
+Repository checkout is implemented in part by `ADR-0033` (`src/repo_checkout.blood`): git runs in a separate fetch container and the files are streamed into the sandbox, with a development-only token source. The shim runs it between sandbox start and `prepare` (`ADR-0034`).
 
 ## Credential broker
 
@@ -48,7 +48,7 @@ The broker is worker-side first-party Blood code:
 - For local CLIs that cannot use a proxy endpoint, issues a per-job short-lived credential copy scoped to the selected CLI and provider; the credential is destroyed with the sandbox.
 - Never returns secret values to the control plane, console, logs or job payload.
 
-Implemented in part by `ADR-0032` (`src/model_broker.blood`, `src/model_broker_service.blood`, `broker/Dockerfile`): the model endpoint, per-job grants, chain allowlist, caps and metering, one broker container per attempt. The endpoint is reachable only on the job's internal network (`ADR-0030`), not on localhost. Review/QA endpoints, local CLI credentials and worker shim wiring are not implemented.
+Implemented in part by `ADR-0032` (`src/model_broker.blood`, `src/model_broker_service.blood`, `broker/Dockerfile`): the model endpoint, per-job grants, chain allowlist, caps and metering, one broker container per attempt. The endpoint is reachable only on the job's internal network (`ADR-0030`), not on localhost. The shim starts one broker per attempt, registers the leased chain and drives OpenCode through it (`ADR-0034`). Review/QA endpoints and local CLI credentials are not implemented.
 
 ## Job payload
 

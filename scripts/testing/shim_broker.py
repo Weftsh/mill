@@ -365,6 +365,18 @@ VALUES ('{server}', 'ws_a', '{server}', 'offline', '{digest_for(server, credenti
 
             refused("prompt", "", "broker_needs_stage_prompt")
             refused("checkout", "checkout", "broker_needs_checkout")
+            env_no_docker = shim_env(f"w-ref-{run_id}",
+                                     WEFT_WORKER_URL="wss://gateway.invalid/worker/ws",
+                                     WEFT_WORKER_RUNTIME="spy")
+            for key in ("WEFT_WORKER_BROKER_IMAGE", "WEFT_WORKER_BROKER_MODELS",
+                        "WEFT_WORKER_BROKER_DEV_LOOPBACK", "WEFT_WORKER_BROKER_FORWARD_SCRIPT",
+                        "WEFT_WORKER_BROKER_FORWARD_IMAGE"):
+                env_no_docker.pop(key)
+            done = run([str(binaries["worker_shim"])], env=env_no_docker, timeout=30)
+            text = done.stdout + done.stderr
+            check(done.returncode == 1 and "checkout_requires_docker" in text
+                  and sentinel not in text,
+                  "shim refuses checkout configuration without the Docker runtime", text)
 
             # --- broker + checkout + OpenCode against the local model ------------------
             job = f"main-{run_id}"
