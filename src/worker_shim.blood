@@ -38,6 +38,7 @@ pub struct WorkItem {
     pub provider: Option<str>,
     pub slot_weight: u64,
     pub head_sha: Option<str>,
+    pub from_fork: Option<bool>,
     pub release_version: Option<str>,
     pub repo_full_name: str,
     pub default_branch: str,
@@ -475,7 +476,8 @@ pub fn client_grant(mut state: ClientState, granted: mill.worker.LeaseGranted, n
         job_id: granted.job_id.clone(), attempt: granted.attempt, repo_id: granted.repo_id.clone(),
         stage: granted.stage.clone(), kind: granted.kind.clone(), number: granted.number,
         model: granted.model.clone(), provider: granted.provider.clone(), slot_weight: granted.slot_weight,
-        head_sha: granted.head_sha.clone(), release_version: granted.release_version.clone(),
+        head_sha: granted.head_sha.clone(), from_fork: granted.from_fork,
+        release_version: granted.release_version.clone(),
         repo_full_name: granted.repo_full_name.clone(), default_branch: granted.default_branch.clone(),
         model_chain: granted.model_chain.clone(), budget_reservation_id: granted.budget_reservation_id,
         budget_amount_micro_usd: granted.budget_amount_micro_usd, max_tokens: granted.max_tokens,
@@ -1600,7 +1602,7 @@ priv fn checkout_log(job_id: str, result: str) -> () needs { std.sys.Stdio } {
 /// None means the lease was lost; any fetch container this run created is removed first.
 fn docker_checkout(mut docker: DockerHost, mut conn: http.WsConn, mut state: ClientState,
     mut link: Link, job_id: str, attempt: u64, repo: str, default_branch: str, kind: str,
-    head_sha: Option<str>)
+    head_sha: Option<str>, from_fork: Option<bool>)
     -> Option<Result<mill.repo_checkout.CheckoutReport, mill.repo_checkout.CheckoutError>> needs {
     std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock,
     std.sys.Random, tls.Tls,
@@ -1630,7 +1632,7 @@ fn docker_checkout(mut docker: DockerHost, mut conn: http.WsConn, mut state: Cli
     let req: mill.repo_checkout.CheckoutRequest = mill.repo_checkout.CheckoutRequest {
         job_id: job_id.clone(), attempt: attempt, repo: repo.clone(),
         default_branch: default_branch.clone(), kind: kind.clone(),
-        head_sha: head_sha.clone(), from_fork: Option.None,
+        head_sha: head_sha.clone(), from_fork: from_fork,
     }
     let drive: mill.repo_checkout.CheckoutDrive =
         mill.repo_checkout.checkout_drive_begin(cfg, req, token, rid,
@@ -1970,6 +1972,7 @@ fn docker_prepare_env(mut docker: DockerHost, mut conn: http.WsConn, mut state: 
     let c_branch: str = item.default_branch.clone()
     let c_kind: str = item.kind.clone()
     let c_sha: Option<str> = item.head_sha.clone()
+    let c_fork: Option<bool> = item.from_fork
     let drive: mill.docker_runtime.EnvDrive = if docker.settings.checkout is .Some(_) {
         mill.docker_runtime.env_drive_checkout(docker.settings.config.clone(), plan,
             Vec.new<mill.env.SecretValue>(), Vec.new<mill.docker_runtime.Invocation>())
@@ -1994,7 +1997,7 @@ fn docker_prepare_env(mut docker: DockerHost, mut conn: http.WsConn, mut state: 
             }
             mill.docker_runtime.EnvNext.Checkout => {
                 match docker_checkout(mut docker, mut conn, mut state, mut link, c_job, c_attempt,
-                    c_repo, c_branch, c_kind, c_sha) {
+                    c_repo, c_branch, c_kind, c_sha, c_fork) {
                     Option.None => {
                         std.sys.Stdio.eprintln(shim_runtime_log(
                             "sandbox_abort", item.job_id.clone(), "lease_not_held"))

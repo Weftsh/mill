@@ -68,7 +68,8 @@ priv fn sample_grant() -> mill.worker.LeaseGranted {
         kind: "pr", number: Option.Some { value: 7u64 },
         model: Option.Some { value: "stub-model" },
         provider: Option.Some { value: "stub-provider" },
-        head_sha: Option.Some { value: sha }, release_version: Option.Some { value: "2027.1.0" },
+        head_sha: Option.Some { value: sha }, from_fork: Option.Some { value: false },
+        release_version: Option.Some { value: "2027.1.0" },
         repo_full_name: "Weftsh/mill", default_branch: "main",
         model_chain: [ref("stub-provider", "stub-model")].to_vec(),
         budget_reservation_id: 1u64, budget_amount_micro_usd: 500u64,
@@ -212,7 +213,17 @@ test "lease_granted validates exact metadata bounds, PR head_sha and no raw secr
     let issue_no_sha: mill.worker.LeaseGranted = good.clone()
     issue_no_sha.kind = "issue"
     issue_no_sha.head_sha = Option.None
-    assert lease_granted_ok(issue_no_sha)
+    issue_no_sha.from_fork = Option.None
+    assert lease_granted_ok(issue_no_sha.clone())
+    let issue_fork: mill.worker.LeaseGranted = issue_no_sha.clone()
+    issue_fork.from_fork = Option.Some { value: false }
+    assert !lease_granted_ok(issue_fork)
+    let pr_fork_unknown: mill.worker.LeaseGranted = good.clone()
+    pr_fork_unknown.from_fork = Option.None
+    assert lease_granted_ok(pr_fork_unknown)
+    let pr_fork_true: mill.worker.LeaseGranted = good.clone()
+    pr_fork_true.from_fork = Option.Some { value: true }
+    assert lease_granted_ok(pr_fork_true)
     let bad_sha: mill.worker.LeaseGranted = good.clone()
     bad_sha.head_sha = Option.Some { value: "HEAD" }
     assert !lease_granted_ok(bad_sha)
@@ -220,6 +231,7 @@ test "lease_granted validates exact metadata bounds, PR head_sha and no raw secr
     schedule.kind = "schedule"
     schedule.number = Option.None
     schedule.head_sha = Option.None
+    schedule.from_fork = Option.None
     assert lease_granted_ok(schedule)
     let schedule_number: mill.worker.LeaseGranted = good.clone()
     schedule_number.kind = "schedule"
@@ -366,4 +378,32 @@ test "ready_chain keeps only the ready entries in chain order" {
     assert ready_chain(chain.clone(), [false, false, false].to_vec()).len() == 0u64
     // A missing flag is not ready.
     assert ready_chain(chain, [true].to_vec()).len() == 1u64
+}
+
+test "lease_granted from_fork is head-bound PR metadata and refused for non-PR jobs" {
+    let good: mill.worker.LeaseGranted = sample_grant()
+    let unknown: mill.worker.LeaseGranted = good.clone()
+    unknown.from_fork = Option.None
+    assert lease_granted_ok(unknown)
+    let fork: mill.worker.LeaseGranted = good.clone()
+    fork.from_fork = Option.Some { value: true }
+    assert lease_granted_ok(fork)
+    let issue: mill.worker.LeaseGranted = good.clone()
+    issue.kind = "issue"
+    issue.number = Option.Some { value: 1u64 }
+    issue.head_sha = Option.None
+    let issue_true: mill.worker.LeaseGranted = issue.clone()
+    issue_true.from_fork = Option.Some { value: true }
+    assert !lease_granted_ok(issue_true)
+    let issue_false: mill.worker.LeaseGranted = issue.clone()
+    issue_false.from_fork = Option.Some { value: false }
+    assert !lease_granted_ok(issue_false)
+    issue.from_fork = Option.None
+    assert lease_granted_ok(issue)
+    // Strict JSON requires the from_fork key alongside model_chain.
+    let text: str = std.json.encode(good)
+    assert lease_granted_json_strict(text.clone())
+    let missing: str = text.replace("\"from_fork\":false,", "")
+    assert missing != text
+    assert !lease_granted_json_strict(missing)
 }
