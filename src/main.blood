@@ -732,6 +732,47 @@ priv fn env_runner_smoke() -> bool {
     }
 }
 
+
+/// Checks the pure GitHub broker policy without any container, token minting or I/O.
+priv fn github_broker_smoke() -> bool {
+    let head: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let reg = mill.github_broker.Registration {
+        job_id: "job_smoke", attempt: 1u64, repo: "Weftsh/mill", stage: "reviewer",
+        kind: "pr", head_sha: Option.Some { value: head.clone() },
+        from_fork: Option.Some { value: false },
+        actions: [mill.github_broker.Action.ReadPull, mill.github_broker.Action.CreateComment].to_vec(),
+        ttl_seconds: 60u64,
+    }
+    let grant = match mill.github_broker.register_grant(reg, 100u64) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => return false,
+    }
+    let req = mill.github_broker.Request {
+        action: mill.github_broker.Action.CreateComment, repo: "Weftsh/mill", number: 1u64,
+        is_pull: true, head_sha: Option.Some { value: head.clone() }, label: "", body: "ok",
+    }
+    let admitted = match mill.github_broker.admit_request(grant, req, 101u64) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => return false,
+    }
+    let revoked = mill.github_broker.revoke_grant(admitted)
+    let denied = match mill.github_broker.admit_request(revoked, req, 102u64) {
+        Result.Err { error } => error == mill.github_broker.Deny.Revoked,
+        Result.Ok { .. } => false,
+    }
+    let token: str = mill.github_broker.TOKEN_PREFIX
+    for _i: u64 in 0u64..mill.github_broker.TOKEN_HEX_LEN { token.push("a") }
+    let logged: bool = mill.github_broker.log_line("job_smoke", 1u64, mill.broker.Role.Review,
+        mill.github_broker.Action.CreateComment, "revoked") is Option.Some { .. }
+    mill.github_broker.all_actions().len() == 6u64
+        && denied
+        && mill.github_broker.opaque_token_ok(token)
+        && logged
+        && mill.github_broker.deny_code(mill.github_broker.Deny.Revoked) == "revoked"
+        && mill.github_broker.deny_status(mill.github_broker.Deny.Revoked) == 401u16
+        && mill.github_broker.register_error_code(mill.github_broker.RegisterError.InvalidJob) == "invalid_job"
+}
+
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     assert budget_self_check()
     if !sample_builder_starts() {
@@ -775,5 +816,6 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let auth: str = if auth_smoke() { "" } else { " auth=broken" }
     let manifest: str = if github_app_manifest_smoke() { "" } else { " manifest=broken" }
     let github_app_credentials: str = if github_app_credentials_smoke() { "" } else { " github-app-credentials=broken" }
-    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${console_tui}${hook}${env}${env_runner}${broker}${usage}${posthog}${store}${http_service}${ledger}${auth}${manifest}${github_app_credentials}\n")?
+    let github_broker: str = if github_broker_smoke() { "" } else { " github-broker=broken" }
+    std.sys.Stdio.write_out("weft-mill slots=${cap} sample_free_after_release=${mill.slots.free_slots(cap, released.slots)}${jobs}${console}${console_tui}${hook}${env}${env_runner}${broker}${usage}${posthog}${store}${http_service}${ledger}${auth}${manifest}${github_app_credentials}${github_broker}\n")?
 }

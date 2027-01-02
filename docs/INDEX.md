@@ -97,6 +97,7 @@ Read [`AGENTS.md`](../AGENTS.md) first. Then load only the context packet and ca
 | [`adr/0038-broker-upstream-identity-headers.md`](adr/0038-broker-upstream-identity-headers.md) | Broker upstream requests add fixed `User-Agent` and per-attempt `x-opencode-session` headers for hosted routing |
 | [`adr/0039-worker-builder-publish.md`](adr/0039-worker-builder-publish.md) | Worker-side builder publish: pumped diff into a hardened push container, unique branch push, host GitHub API PR |
 | [`adr/0040-review-qa-verdicts-and-merger-gate.md`](adr/0040-review-qa-verdicts-and-merger-gate.md) | Reviewer/QA verdict files posted as head-bound PR comments; merger script stage checks PASS/PASS + green CI on exact head before squash merge |
+| [`adr/0041-broker-scoped-github-access.md`](adr/0041-broker-scoped-github-access.md) | Per-attempt sandbox GitHub broker: narrow allowlisted API actions, lease/role/repo/head-bound grants, opaque per-job token, pure policy/model first; alternatives evaluated and reuse notes |
 
 ## Invariants and context packets
 

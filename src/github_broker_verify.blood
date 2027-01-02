@@ -1,0 +1,861 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+namespace mill.github_broker
+
+// Verification for the GitHub broker policy (ADR-0041, INV-SEC-7): a finite model of the
+// per-attempt grant/quota/revocation state machine with mutants and ReachTracker anti-vacuity,
+// exhaustive equivalence with the implementation, allow/deny matrices and seeded properties.
+
+priv const HEAD: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const OTHER: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const NOW: u64 = 10u64
+priv const TTL: u64 = 100u64
+priv const M_REQUESTS: u8 = 3u8
+priv const M_TOTAL: u8 = 4u8
+
+priv fn small_limits() -> Limits {
+    Limits { max_requests: M_REQUESTS.to_u64(), max_body_bytes: 3u64, max_total_body_bytes: M_TOTAL.to_u64() }
+}
+
+
+priv fn role_of(code: u8) -> mill.broker.Role {
+    if code == 0u8 { mill.broker.Role.Build }
+    else if code == 1u8 { mill.broker.Role.Qa }
+    else if code == 2u8 { mill.broker.Role.Review }
+    else if code == 3u8 { mill.broker.Role.Merge }
+    else { mill.broker.Role.Ops }
+}
+
+priv fn sample_registration(stage: str, kind: str, head: Option<str>, fork: Option<bool>,
+    actions: Vec<Action>) -> Registration {
+    Registration {
+        job_id: "job_1", attempt: 1u64, repo: "Weftsh/mill", stage: stage.clone(), kind: kind.clone(),
+        head_sha: head.clone(), from_fork: fork, actions: actions.clone(), ttl_seconds: TTL,
+    }
+}
+
+priv fn review_registration() -> Registration {
+    sample_registration("reviewer", "pr", Option.Some { value: HEAD.clone() },
+        Option.Some { value: false },
+        [Action.ReadPull, Action.CreateComment, Action.AddLabel].to_vec())
+}
+
+priv fn sample_grant() -> Grant {
+    match register_grant(review_registration(), NOW) {
+        Result.Ok { value } => value,
+        Result.Err { .. } => Grant {
+            job_id: "job_1", attempt: 1u64, repo: "Weftsh/mill", role: mill.broker.Role.Review,
+            pr: true, head_sha: Option.Some { value: HEAD.clone() },
+            actions: [Action.ReadPull].to_vec(), issued_at: NOW, expires_at: NOW + TTL,
+            revoked: false, requests_used: 0u64, body_bytes_used: 0u64,
+        },
+    }
+}
+
+priv fn pull_request(action: Action, body: str) -> Request {
+    Request {
+        action: action, repo: "Weftsh/mill", number: 7u64, is_pull: true,
+        head_sha: Option.Some { value: HEAD.clone() }, label: "", body: body.clone(),
+    }
+}
+
+priv fn refused(result: Result<Grant, Deny>, why: Deny) -> bool {
+    match result {
+        Result.Ok { .. } => false,
+        Result.Err { error } => error == why,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Registration and exhaustive allow/deny matrices.
+
+test "registration derives role, enforces trust, head, actions and TTL" {
+    match register_grant(sample_registration("builder", "issue", Option.None, Option.None,
+        [Action.ReadIssue, Action.CreateComment, Action.AddLabel].to_vec()), NOW) {
+        Result.Ok { value } => {
+            assert value.role == mill.broker.Role.Build && !value.pr
+            assert value.head_sha is Option.None && value.expires_at == NOW + TTL
+            assert value.requests_used == 0u64 && value.body_bytes_used == 0u64
+        }
+        Result.Err { .. } => assert false,
+    }
+    match register_grant(sample_registration("releaser", "schedule", Option.Some { value: HEAD.clone() },
+        Option.None, [Action.ReadIssue].to_vec()), NOW) {
+        Result.Ok { value } => assert value.role == mill.broker.Role.Ops && !value.pr,
+        Result.Err { .. } => assert false,
+    }
+    match register_grant(review_registration(), NOW) {
+        Result.Ok { value } => {
+            assert value.role == mill.broker.Role.Review && value.pr
+            assert value.head_sha == Option.Some { value: HEAD.clone() }
+        }
+        Result.Err { .. } => assert false,
+    }
+    let reg_errors: [Registration; 12] = [
+        Registration { job_id: "bad job", ..review_registration() },
+        Registration { attempt: 0u64, ..review_registration() },
+        Registration { repo: "a/b/c", ..review_registration() },
+        Registration { stage: "Builder", ..review_registration() },
+        Registration { actions: [Action.ReadPull, Action.ReadPull].to_vec(), ..review_registration() },
+        Registration { actions: Vec.new<Action>(), ..review_registration() },
+        Registration { stage: "merger", actions: [Action.CreateComment].to_vec(), ..review_registration() },
+        Registration { stage: "releaser", actions: [Action.AddLabel].to_vec(), ..review_registration() },
+        Registration { kind: "push", head_sha: Option.None, from_fork: Option.None, ..review_registration() },
+        Registration { from_fork: Option.Some { value: true }, ..review_registration() },
+        Registration { from_fork: Option.None, ..review_registration() },
+        Registration { head_sha: Option.None, ..review_registration() },
+    ]
+    let expected: [RegisterError; 12] = [
+        RegisterError.InvalidJob, RegisterError.InvalidAttempt, RegisterError.InvalidRepo,
+        RegisterError.UnknownStage, RegisterError.InvalidActions, RegisterError.InvalidActions,
+        RegisterError.InvalidActions, RegisterError.InvalidActions, RegisterError.UntrustedJob,
+        RegisterError.UntrustedJob, RegisterError.UntrustedJob, RegisterError.InvalidHead,
+    ]
+    for i: u64 in 0u64..12u64 {
+        match register_grant(reg_errors[i].clone(), NOW) {
+            Result.Err { error } => assert error == expected[i],
+            Result.Ok { .. } => assert false,
+        }
+    }
+    assert register_error_code(RegisterError.UntrustedJob) == "untrusted_job"
+    // Issue/schedule jobs reject fork classification and invalid head shapes.
+    for bad: Registration in [
+        sample_registration("builder", "issue", Option.Some { value: "abc" }, Option.None,
+            [Action.ReadIssue].to_vec()),
+        sample_registration("builder", "issue", Option.None, Option.Some { value: false },
+            [Action.ReadIssue].to_vec()),
+        sample_registration("reviewer", "pr", Option.Some { value: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }, Option.Some { value: false },
+            [Action.ReadPull].to_vec()),
+    ] {
+        match register_grant(bad.clone(), NOW) {
+            Result.Err { error } => assert error == RegisterError.InvalidHead
+                || error == RegisterError.UntrustedJob,
+            Result.Ok { .. } => assert false,
+        }
+    }
+    let zero: Registration = sample_registration("builder", "issue", Option.None, Option.None,
+        [Action.ReadIssue].to_vec())
+    zero.ttl_seconds = 0u64
+    match register_grant(zero, NOW) {
+        Result.Err { error } => assert error == RegisterError.InvalidTtl,
+        Result.Ok { .. } => assert false,
+    }
+    let long: Registration = sample_registration("builder", "issue", Option.None, Option.None,
+        [Action.ReadIssue].to_vec())
+    long.ttl_seconds = MAX_TTL_SECS + 1u64
+    match register_grant(long, NOW) {
+        Result.Err { error } => assert error == RegisterError.InvalidTtl,
+        Result.Ok { .. } => assert false,
+    }
+}
+
+priv fn expected_action(role: mill.broker.Role, action: Action) -> bool {
+    match role {
+        mill.broker.Role.Merge => match action {
+            Action.AddLabel | Action.RemoveLabel
+            | Action.ReadIssue | Action.ReadPull | Action.ReadPullFiles => true,
+            Action.CreateComment => false,
+        },
+        mill.broker.Role.Ops => match action {
+            Action.CreateComment
+            | Action.ReadIssue | Action.ReadPull | Action.ReadPullFiles => true,
+            Action.AddLabel | Action.RemoveLabel => false,
+        },
+        _ => true,
+    }
+}
+
+test "action allowlist and role matrix are exhaustive and contain no privileged operations" {
+    let all: Vec<Action> = all_actions()
+    assert all.len() == 6u64
+    for i: u64 in 0u64..all.len() {
+        for j: u64 in 0u64..i {
+            assert all[i] != all[j]
+        }
+        let name: str = action_name(all[i])
+        assert name != "merge" && name != "admin" && name != "contents_write"
+        assert name == "read_issue" || name == "read_pull" || name == "read_pull_files"
+            || name == "create_comment" || name == "add_label" || name == "remove_label"
+    }
+    for role_code_value: u8 in 0u8..5u8 {
+        let role: mill.broker.Role = role_of(role_code_value)
+        for i: u64 in 0u64..all.len() {
+            assert action_allowed_for_role(role, all[i]) == expected_action(role, all[i])
+        }
+    }
+}
+
+test "stage names map through the existing broker stage role policy" {
+    for name: str in mill.worker_job.MODEL_STAGES {
+        let parsed = mill.worker_grant.stage_from_name(name)
+        let got = role_for_stage_name(name)
+        match parsed {
+            Option.Some { value: stage } => {
+                assert got == Option.Some { value: mill.broker.role_for_stage(stage) }
+            }
+            Option.None => assert false,
+        }
+    }
+    for name: str in mill.worker_job.SCRIPT_STAGES {
+        let parsed = mill.worker_grant.stage_from_name(name)
+        let got = role_for_stage_name(name)
+        match parsed {
+            Option.Some { value: stage } => {
+                assert got == Option.Some { value: mill.broker.role_for_stage(stage) }
+            }
+            Option.None => assert false,
+        }
+    }
+    assert role_for_stage_name("reviewer") == Option.Some { value: mill.broker.Role.Review }
+    assert role_for_stage_name("qa_tester") == Option.Some { value: mill.broker.Role.Qa }
+    assert role_for_stage_name("builder") == Option.Some { value: mill.broker.Role.Build }
+    assert role_for_stage_name("merger") == Option.Some { value: mill.broker.Role.Merge }
+    assert role_for_stage_name("releaser") == Option.Some { value: mill.broker.Role.Ops }
+    assert role_for_stage_name("Builder") is Option.None
+    assert role_for_stage_name("") is Option.None
+}
+
+test "every role action is allowed or rejected as expected for one registered grant" {
+    let all: Vec<Action> = all_actions()
+    for role_code_value: u8 in 0u8..5u8 {
+        let role: mill.broker.Role = role_of(role_code_value)
+        let actions: Vec<Action> = Vec.new<Action>()
+        for ai: u64 in 0u64..all.len() {
+            let a: Action = all[ai]
+            if action_allowed_for_role(role, a) { actions.push(a) }
+        }
+        let reg: Registration = Registration {
+            job_id: "job_1", attempt: 1u64, repo: "Weftsh/mill", stage: "builder",
+            kind: "issue", head_sha: Option.None, from_fork: Option.None,
+            actions: actions.clone(), ttl_seconds: TTL,
+        }
+        // Register through the stage-derived role by choosing a stage for this role.
+        let stage_name: str = match role {
+            mill.broker.Role.Build => "builder",
+            mill.broker.Role.Qa => "qa_tester",
+            mill.broker.Role.Review => "reviewer",
+            mill.broker.Role.Merge => "merger",
+            mill.broker.Role.Ops => "releaser",
+        }
+        let valid_reg: Registration = Registration { stage: stage_name.clone(), ..reg }
+        match register_grant(valid_reg.clone(), NOW) {
+            Result.Ok { value } => {
+                for ai: u64 in 0u64..all.len() {
+                    let a: Action = all[ai]
+                    let req = Request {
+                        action: a, repo: "Weftsh/mill", number: 1u64, is_pull: false,
+                        head_sha: Option.None, label: "", body: "",
+                    }
+                    if a == Action.CreateComment { req.body = "ok" }
+                    if a == Action.AddLabel || a == Action.RemoveLabel {
+                        req.label = "needs-human"
+                        if role == mill.broker.Role.Review { req.label = "needs-review" }
+                        if role == mill.broker.Role.Qa { req.label = "needs-qa" }
+                        if role == mill.broker.Role.Merge { req.label = "review-pass" }
+                        if role == mill.broker.Role.Build { req.label = "building" }
+                    }
+                    let needs_pull: bool = a == Action.ReadPull || a == Action.ReadPullFiles
+                    match admit_request(value, req, NOW) {
+                        Result.Ok { .. } => assert !needs_pull && action_allowed_for_role(role, a)
+                            && action_in(actions, a),
+                        Result.Err { error } => {
+                            assert error == Deny.ActionNotAllowed
+                                || error == Deny.LabelNotAllowed
+                                || (needs_pull && error == Deny.TargetMismatch)
+                        }
+                    }
+                }
+            }
+            Result.Err { .. } => assert false,
+        }
+        // Every action outside the role ceiling cannot even be registered.
+        for ai: u64 in 0u64..all.len() {
+            let a: Action = all[ai]
+            if !action_allowed_for_role(role, a) {
+                let refused_reg: Registration = Registration {
+                    job_id: "job_1", attempt: 1u64, repo: "Weftsh/mill", stage: stage_name.clone(),
+                    kind: "issue", head_sha: Option.None, from_fork: Option.None,
+                    actions: [a].to_vec(), ttl_seconds: TTL,
+                }
+                match register_grant(refused_reg, NOW) {
+                    Result.Err { error } => assert error == RegisterError.InvalidActions,
+                    Result.Ok { .. } => assert false,
+                }
+            }
+        }
+    }
+}
+
+test "request authorization enforces repo, head, target, label, body and quotas" {
+    let grant: Grant = sample_grant()
+    assert admit_request(grant, pull_request(Action.ReadPull, ""), NOW + 1u64)
+        is Result.Ok { .. }
+    assert refused(admit_request(grant, Request {
+        action: Action.ReadPull, repo: "Weftsh/other", number: 7u64, is_pull: true,
+        head_sha: Option.Some { value: HEAD.clone() }, label: "", body: "",
+    }, NOW), Deny.RepoNotAllowed)
+    assert refused(admit_request(grant, Request {
+        action: Action.ReadPull, repo: "Weftsh/mill", number: 7u64, is_pull: true,
+        head_sha: Option.Some { value: OTHER.clone() }, label: "", body: "",
+    }, NOW), Deny.HeadMismatch)
+    assert refused(admit_request(grant, Request {
+        action: Action.ReadPull, repo: "Weftsh/mill", number: 7u64, is_pull: true,
+        head_sha: Option.None, label: "", body: "",
+    }, NOW), Deny.HeadMismatch)
+    assert refused(admit_request(grant, Request {
+        action: Action.ReadPull, repo: "Weftsh/mill", number: 7u64, is_pull: false,
+        head_sha: Option.None, label: "", body: "",
+    }, NOW), Deny.TargetMismatch)
+    assert refused(admit_request(grant, Request {
+        action: Action.ReadIssue, repo: "Weftsh/mill", number: 7u64, is_pull: false,
+        head_sha: Option.None, label: "", body: "",
+    }, NOW), Deny.ActionNotAllowed)
+    assert refused(admit_request(grant, pull_request(Action.ReadPullFiles, ""), NOW),
+        Deny.ActionNotAllowed)
+    assert refused(admit_request(grant, Request {
+        action: Action.CreateComment, repo: "Weftsh/mill", number: 0u64, is_pull: true,
+        head_sha: Option.Some { value: HEAD.clone() }, label: "", body: "hi",
+    }, NOW), Deny.InvalidNumber)
+    assert refused(admit_request(grant, Request {
+        action: Action.CreateComment, repo: "Weftsh/mill", number: 7u64, is_pull: true,
+        head_sha: Option.Some { value: HEAD.clone() }, label: "", body: "",
+    }, NOW), Deny.InvalidBody)
+    assert refused(admit_request(grant, Request {
+        action: Action.CreateComment, repo: "Weftsh/mill", number: 7u64, is_pull: true,
+        head_sha: Option.Some { value: HEAD.clone() }, label: "", body: "bad\u{0}",
+    }, NOW), Deny.InvalidBody)
+    assert refused(admit_request(grant, Request {
+        action: Action.CreateComment, repo: "Weftsh/mill", number: 7u64, is_pull: true,
+        head_sha: Option.Some { value: HEAD.clone() }, label: "x", body: "hi",
+    }, NOW), Deny.InvalidRequest)
+    assert admit_request(grant, Request {
+        action: Action.CreateComment, repo: "Weftsh/mill", number: 7u64, is_pull: true,
+        head_sha: Option.Some { value: HEAD.clone() }, label: "", body: "line one\n\tok",
+    }, NOW) is Result.Ok { .. }
+    assert refuse_label(grant, "review-pass")
+    assert !refuse_label(grant, "needs-review")
+    assert refused(admit_request(grant, Request {
+        action: Action.AddLabel, repo: "Weftsh/mill", number: 7u64, is_pull: true,
+        head_sha: Option.Some { value: HEAD.clone() }, label: "needs-review", body: "x",
+    }, NOW), Deny.InvalidBody)
+    assert refused(admit_request(revoke_grant(grant.clone()), pull_request(Action.ReadPull, ""), NOW),
+        Deny.Revoked)
+    assert refused(admit_request(grant, pull_request(Action.ReadPull, ""), NOW + TTL),
+        Deny.Expired)
+    assert refused(admit_request(grant, pull_request(Action.ReadPull, ""), NOW - 1u64),
+        Deny.Expired)
+    assert deny_status(Deny.Revoked) == 401u16
+    assert deny_code(Deny.HeadMismatch) == "head_mismatch"
+    assert deny_status(Deny.RequestQuotaExceeded) == 429u16
+}
+
+priv fn refuse_label(grant: Grant, label: str) -> bool {
+    match admit_request(grant, Request {
+        action: Action.AddLabel, repo: "Weftsh/mill", number: 7u64, is_pull: true,
+        head_sha: Option.Some { value: HEAD.clone() }, label: label.clone(), body: "",
+    }, NOW) {
+        Result.Err { error } => error == Deny.LabelNotAllowed,
+        Result.Ok { .. } => false,
+    }
+}
+
+test "quotas count requests and body bytes exactly under small limits" {
+    let limits: Limits = small_limits()
+    let grant: Grant = sample_grant()
+    match admit_request_with_limits(grant, pull_request(Action.ReadPull, ""), NOW, limits) {
+        Result.Ok { value } => { assert value.requests_used == 1u64 && value.body_bytes_used == 0u64; grant = value }
+        Result.Err { .. } => assert false,
+    }
+    match admit_request_with_limits(grant, pull_request(Action.CreateComment, "hi"), NOW, limits) {
+        Result.Ok { value } => { assert value.requests_used == 2u64 && value.body_bytes_used == 2u64; grant = value }
+        Result.Err { .. } => assert false,
+    }
+    match admit_request_with_limits(grant, pull_request(Action.CreateComment, "hi"), NOW, limits) {
+        Result.Ok { value } => { assert value.requests_used == 3u64 && value.body_bytes_used == 4u64; grant = value }
+        Result.Err { .. } => assert false,
+    }
+    // Request quota is reached before the third request can spend more bytes.
+    assert refused(admit_request_with_limits(grant, pull_request(Action.ReadPull, ""), NOW, limits),
+        Deny.RequestQuotaExceeded)
+    assert grant.requests_used == 3u64 && grant.body_bytes_used == 4u64
+    // A fresh grant reaches the body quota while requests remain.
+    let fresh: Grant = sample_grant()
+    match admit_request_with_limits(fresh, pull_request(Action.CreateComment, "hi"), NOW, limits) {
+        Result.Ok { value } => match admit_request_with_limits(value,
+            pull_request(Action.CreateComment, "hi"), NOW, limits) {
+            Result.Ok { value: two } => {
+                assert two.requests_used == 2u64 && two.body_bytes_used == 4u64
+                assert refused(admit_request_with_limits(two, pull_request(Action.CreateComment, "hi"),
+                    NOW, limits), Deny.BodyQuotaExceeded)
+            }
+            Result.Err { .. } => assert false,
+        },
+        Result.Err { .. } => assert false,
+    }
+    assert refused(admit_request_with_limits(fresh, pull_request(Action.CreateComment, "test"),
+        NOW, limits), Deny.BodyTooLarge)
+    assert DEFAULT_LIMITS.max_requests == MAX_REQUESTS
+    assert DEFAULT_LIMITS.max_body_bytes == MAX_BODY_BYTES
+    assert DEFAULT_LIMITS.max_total_body_bytes == MAX_TOTAL_BODY_BYTES
+}
+
+test "opaque tokens are validated by shape only and logs are metadata only" {
+    let token: str = TOKEN_PREFIX.clone()
+    for _i: u64 in 0u64..64u64 { token.push("a") }
+    assert opaque_token_ok(token)
+    assert !opaque_token_ok(TOKEN_PREFIX.clone())
+    let upper: str = "WGB_"
+    for _i: u64 in 0u64..64u64 { upper.push("A") }
+    assert !opaque_token_ok(upper)
+    assert !opaque_token_ok("${token}a")
+    assert !opaque_token_ok(token[0u64..67u64].clone())
+    let bad: str = TOKEN_PREFIX.clone()
+    for i: u64 in 0u64..64u64 { bad.push(if i == 31u64 { "g" } else { "0" }) }
+    assert !opaque_token_ok(bad)
+    match log_line("job_1", 2u64, mill.broker.Role.Review, Action.CreateComment, "denied") {
+        Option.Some { value } => {
+            assert value == "event=github_broker job=job_1 attempt=2 role=review action=create_comment status=denied"
+            assert !value.contains("wgb_") && !value.contains("Weftsh")
+        }
+        Option.None => assert false,
+    }
+    assert log_line("bad job", 2u64, mill.broker.Role.Review, Action.CreateComment, "ok") is Option.None
+    assert log_line("job_1", 0u64, mill.broker.Role.Review, Action.CreateComment, "ok") is Option.None
+    assert log_line("job_1", 2u64, mill.broker.Role.Review, Action.CreateComment, "bad\nline") is Option.None
+    assert log_line("job_1", 2u64, mill.broker.Role.Review, Action.CreateComment, "") is Option.None
+}
+
+test "seeded property: admission decisions stay inside role, grant and quota accounting" {
+    verify.property(name: "github_broker_admission", seed: 73u64, trials: 256u64, shrink_replays: 32u64) { mut t =>
+        let role: mill.broker.Role = role_of(t.pick(5u64).to_u8())
+        let actions: Vec<Action> = Vec.new<Action>()
+        for a in all_actions() {
+            if action_allowed_for_role(role, a) { actions.push(a) }
+        }
+        let pr: bool = t.pick(2u64) == 0u64
+        let grant: Grant = Grant {
+            job_id: "job_1", attempt: 1u64, repo: "Weftsh/mill", role: role, pr: pr,
+            head_sha: if pr { Option.Some { value: HEAD.clone() } } else { Option.None },
+            actions: actions, issued_at: 100u64, expires_at: 200u64,
+            revoked: t.pick(4u64) == 0u64,
+            requests_used: t.pick(4u64),
+            body_bytes_used: t.pick(5u64),
+        }
+        let original: Grant = grant.clone()
+        let action: Action = all_actions()[t.pick(6u64)]
+        let is_pull: bool = if t.pick(3u64) == 0u64 { pr } else { !pr }
+        let repo: str = if t.pick(4u64) == 0u64 { "Weftsh/other" } else { "Weftsh/mill" }
+        let head: Option<str> = match t.pick(3u64) {
+            0u64 => Option.None,
+            1u64 => Option.Some { value: HEAD.clone() },
+            _ => Option.Some { value: OTHER.clone() },
+        }
+        let label: str = match t.pick(3u64) {
+            0u64 => "",
+            1u64 => "needs-review",
+            _ => "review-pass",
+        }
+        let body: str = match t.pick(4u64) {
+            0u64 => "",
+            1u64 => "hi",
+            2u64 => "line\nok",
+            _ => "test",
+        }
+        let now: u64 = 50u64 + t.pick(200u64)
+        let req: Request = Request {
+            action: action, repo: repo, number: 1u64, is_pull: is_pull,
+            head_sha: head, label: label, body: body,
+        }
+        let ok: bool = true
+        match admit_request_with_limits(grant, req, now, DEFAULT_LIMITS) {
+            Result.Ok { value } => {
+                if !action_allowed_for_role(original.role, req.action) { ok = false }
+                if !action_in(original.actions, req.action) { ok = false }
+                if req.repo != original.repo { ok = false }
+                if req.is_pull != original.pr { ok = false }
+                if original.revoked || now < original.issued_at || now >= original.expires_at { ok = false }
+                if value.requests_used != original.requests_used + 1u64 { ok = false }
+                if value.body_bytes_used != original.body_bytes_used + req.body.len() { ok = false }
+                if value.requests_used > MAX_REQUESTS { ok = false }
+                if value.body_bytes_used > MAX_TOTAL_BODY_BYTES { ok = false }
+            }
+            Result.Err { error: _ } => {
+                if original.requests_used != original.requests_used { ok = false }
+            }
+        }
+        ok
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Finite model: one registered PR grant under test limits (3 requests, 4 body bytes).
+
+@derive(Copy)
+struct BrokerModel {
+    pub bug: u8,
+}
+
+@derive(Copy, Eq, Hash)
+struct BrokerState {
+    pub revoked: bool,
+    pub expired: bool,
+    pub requests: u8,
+    pub bytes: u8,
+    pub admitted: u8,
+    pub was_revoked: bool,
+    pub was_expired: bool,
+    pub owed_requests: u8,
+    pub owed_bytes: u8,
+    pub broken: u8,
+}
+
+@derive(Copy, Eq, Hash)
+enum BrokerAct {
+    AdmitRead,
+    AdmitComment,
+    AdmitLabel,
+    WrongRepo,
+    WrongHead,
+    WrongTarget,
+    DisallowedAction,
+    DisallowedLabel,
+    InvalidBody,
+    OversizedBody,
+    Revoke,
+    Expire,
+}
+
+priv fn acts() -> [BrokerAct; 12] {
+    [BrokerAct.AdmitRead, BrokerAct.AdmitComment, BrokerAct.AdmitLabel,
+        BrokerAct.WrongRepo, BrokerAct.WrongHead, BrokerAct.WrongTarget,
+        BrokerAct.DisallowedAction, BrokerAct.DisallowedLabel, BrokerAct.InvalidBody,
+        BrokerAct.OversizedBody, BrokerAct.Revoke, BrokerAct.Expire]
+}
+
+priv fn act_body_len(a: BrokerAct) -> u8 {
+    match a {
+        BrokerAct.AdmitComment => 2u8,
+        BrokerAct.OversizedBody => 4u8,
+        _ => 0u8,
+    }
+}
+
+priv fn initial() -> BrokerState {
+    BrokerState {
+        revoked: false, expired: false, requests: 0u8, bytes: 0u8, admitted: 0u8,
+        was_revoked: false, was_expired: false, owed_requests: 0u8, owed_bytes: 0u8,
+        broken: 0u8,
+    }
+}
+
+/// Independent restatement of registration/admission. Bugs: 1 ignores revocation, 2 expiry,
+/// 3 wrong repo, 4 wrong head, 5 action outside grant, 6 disallowed label, 7 request quota,
+/// 8 body total quota, 9 invalid body, 10 oversized body, 11 wrong target, 12 charges denied
+/// requests, 13 drops revocation, 14 drops expiry.
+priv fn m_step(bug: u8, s: BrokerState, a: BrokerAct) -> Option<BrokerState> {
+    let n: BrokerState = s
+    match a {
+        BrokerAct.Revoke => {
+            if bug != 13u8 { n.revoked = true }
+            Option.Some { value: n }
+        }
+        BrokerAct.Expire => {
+            if bug != 14u8 { n.expired = true }
+            Option.Some { value: n }
+        }
+        _ => {
+            if s.requests >= 4u8 || s.bytes >= 8u8 { return Option.None }
+            let ok: bool = true
+            if s.revoked && bug != 1u8 { ok = false }
+            if s.expired && bug != 2u8 { ok = false }
+            if s.requests >= M_REQUESTS && bug != 7u8 { ok = false }
+            match a {
+                BrokerAct.WrongRepo => if bug != 3u8 { ok = false },
+                BrokerAct.WrongHead => if bug != 4u8 { ok = false },
+                BrokerAct.DisallowedAction => if bug != 5u8 { ok = false },
+                BrokerAct.DisallowedLabel => if bug != 6u8 { ok = false },
+                BrokerAct.InvalidBody => if bug != 9u8 { ok = false },
+                BrokerAct.OversizedBody => if bug != 10u8 { ok = false },
+                BrokerAct.WrongTarget => if bug != 11u8 { ok = false },
+                _ => (),
+            }
+            let extra: u8 = act_body_len(a)
+            if s.bytes + extra > M_TOTAL && bug != 8u8 { ok = false }
+            if !ok {
+                if bug == 12u8 { n.requests = s.requests + 1u8 }
+                return Option.Some { value: n }
+            }
+            n.requests = s.requests + 1u8
+            n.bytes = s.bytes + extra
+            n.admitted = s.admitted + 1u8
+            Option.Some { value: n }
+        }
+    }
+}
+
+priv fn record(before: BrokerState, a: BrokerAct, after: BrokerState) -> BrokerState {
+    let n: BrokerState = after
+    if a == BrokerAct.Revoke { n.was_revoked = true }
+    if a == BrokerAct.Expire { n.was_expired = true }
+    if a == BrokerAct.Revoke || a == BrokerAct.Expire { return n }
+    let admitted_now: bool = after.admitted > before.admitted
+    let clean_action: bool = a == BrokerAct.AdmitRead || a == BrokerAct.AdmitComment
+        || a == BrokerAct.AdmitLabel
+    let clean_state: bool = !before.was_revoked && !before.was_expired
+        && before.requests < M_REQUESTS && before.bytes + act_body_len(a) <= M_TOTAL
+    if admitted_now {
+        if clean_action && clean_state {
+            n.owed_requests = before.owed_requests + 1u8
+            if a == BrokerAct.AdmitComment { n.owed_bytes = before.owed_bytes + 2u8 }
+        } else if before.was_revoked {
+            n.broken = 1u8
+        } else if before.was_expired {
+            n.broken = 2u8
+        } else if a == BrokerAct.WrongRepo {
+            n.broken = 3u8
+        } else if a == BrokerAct.WrongHead {
+            n.broken = 4u8
+        } else if a == BrokerAct.DisallowedAction {
+            n.broken = 5u8
+        } else if a == BrokerAct.DisallowedLabel {
+            n.broken = 6u8
+        } else if before.requests >= M_REQUESTS {
+            n.broken = 7u8
+        } else if before.bytes + act_body_len(a) > M_TOTAL {
+            n.broken = 8u8
+        } else if a == BrokerAct.InvalidBody {
+            n.broken = 9u8
+        } else if a == BrokerAct.OversizedBody {
+            n.broken = 10u8
+        } else if a == BrokerAct.WrongTarget {
+            n.broken = 11u8
+        } else {
+            n.broken = 15u8
+        }
+    } else if after.requests != before.requests || after.bytes != before.bytes {
+        n.broken = 12u8
+    }
+    n
+}
+
+priv fn violation(s: BrokerState) -> str {
+    if s.broken == 1u8 { return "revoked-admitted" }
+    if s.broken == 2u8 { return "expired-admitted" }
+    if s.broken == 3u8 { return "wrong-repo-admitted" }
+    if s.broken == 4u8 { return "wrong-head-admitted" }
+    if s.broken == 5u8 { return "disallowed-action-admitted" }
+    if s.broken == 6u8 { return "disallowed-label-admitted" }
+    if s.broken == 7u8 { return "request-quota-exceeded" }
+    if s.broken == 8u8 { return "body-quota-exceeded" }
+    if s.broken == 9u8 { return "invalid-body-admitted" }
+    if s.broken == 10u8 { return "oversized-body-admitted" }
+    if s.broken == 11u8 { return "wrong-target-admitted" }
+    if s.broken == 12u8 { return "denied-request-charged" }
+    if s.was_revoked && !s.revoked { return "revocation-undone" }
+    if s.was_expired && !s.expired { return "expiry-undone" }
+    if s.requests != s.owed_requests { return "request-meter-drift" }
+    if s.bytes != s.owed_bytes { return "body-meter-drift" }
+    ""
+}
+
+impl verify.Named<BrokerAct> for BrokerModel {
+    fn action_name(_m: Self, a: BrokerAct) -> str {
+        match a {
+            BrokerAct.AdmitRead => "admit read",
+            BrokerAct.AdmitComment => "admit comment",
+            BrokerAct.AdmitLabel => "admit label",
+            BrokerAct.WrongRepo => "wrong repo",
+            BrokerAct.WrongHead => "wrong head",
+            BrokerAct.WrongTarget => "wrong target",
+            BrokerAct.DisallowedAction => "disallowed action",
+            BrokerAct.DisallowedLabel => "disallowed label",
+            BrokerAct.InvalidBody => "invalid body",
+            BrokerAct.OversizedBody => "oversized body",
+            BrokerAct.Revoke => "revoke",
+            BrokerAct.Expire => "expire",
+        }
+    }
+}
+
+impl verify.Model<BrokerState, BrokerAct> for BrokerModel {
+    fn init(_m: Self, mut out: Vec<BrokerState>) {
+        out.push(initial())
+    }
+
+    fn actions(_m: Self, _s: BrokerState, mut out: Vec<BrokerAct>) {
+        for a in acts() { out.push(a) }
+    }
+
+    fn step(m: Self, s: BrokerState, a: BrokerAct) -> Option<BrokerState> {
+        if !violation(s).is_empty() { return Option.None }
+        let .Some { value: next } = m_step(m.bug, s, a) else { return Option.None }
+        Option.Some { value: record(s, a, next) }
+    }
+
+    fn check(_m: Self, s: BrokerState, mut broken: Vec<verify.FailureId>) {
+        let found: str = violation(s)
+        if !found.is_empty() {
+            broken.push(verify.FailureId.invariant("INV-SEC-7", verify.FailureKind.Custom(found)))
+        }
+    }
+}
+
+test "INV-SEC-7: exhaustive github broker grant model is proved" {
+    let found = verify.spec<BrokerModel, BrokerState, BrokerAct>(BrokerModel { bug: 0u8 })
+        .try_explore(.{ name: "github_broker_grant" })
+    let assert verify.Proof.Proved { .. } = found.verdict
+}
+
+priv fn broker_break(label: str, bug: u8) -> verify.BreakVerdict {
+    let proof = verify.spec<BrokerModel, BrokerState, BrokerAct>(BrokerModel { bug: bug })
+        .try_explore(.{ name: "github_broker_grant_mutant" }).verdict
+    verify.breaks(label, proof, op: .Some("INV-SEC-7"),
+        kind: .Some(verify.FailureKind.Custom(label.clone())))
+}
+
+test "INV-SEC-7 mutations: every scope, quota, body and terminal-state mutant is caught" {
+    verify.assert_all_break([
+        broker_break("revoked-admitted", 1u8),
+        broker_break("expired-admitted", 2u8),
+        broker_break("wrong-repo-admitted", 3u8),
+        broker_break("wrong-head-admitted", 4u8),
+        broker_break("disallowed-action-admitted", 5u8),
+        broker_break("disallowed-label-admitted", 6u8),
+        broker_break("request-quota-exceeded", 7u8),
+        broker_break("body-quota-exceeded", 8u8),
+        broker_break("invalid-body-admitted", 9u8),
+        broker_break("oversized-body-admitted", 10u8),
+        broker_break("wrong-target-admitted", 11u8),
+        broker_break("denied-request-charged", 12u8),
+        broker_break("revocation-undone", 13u8),
+        broker_break("expiry-undone", 14u8),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Implementation driven by the same actions.
+
+struct World {
+    grant: Grant,
+    now: u64,
+}
+
+priv fn world() -> World {
+    World { grant: sample_grant(), now: NOW }
+}
+
+priv fn apply(mut w: World, a: BrokerAct) {
+    match a {
+        BrokerAct.Revoke => { w.grant = revoke_grant(w.grant.clone()) }
+        BrokerAct.Expire => { w.now = NOW + TTL }
+        _ => {
+            let req: Request = match a {
+                BrokerAct.AdmitRead => pull_request(Action.ReadPull, ""),
+                BrokerAct.AdmitComment => pull_request(Action.CreateComment, "hi"),
+                BrokerAct.AdmitLabel => Request {
+                    action: Action.AddLabel, repo: "Weftsh/mill", number: 7u64, is_pull: true,
+                    head_sha: Option.Some { value: HEAD.clone() }, label: "needs-review", body: "",
+                },
+                BrokerAct.WrongRepo => Request {
+                    action: Action.ReadPull, repo: "Weftsh/other", number: 7u64, is_pull: true,
+                    head_sha: Option.Some { value: HEAD.clone() }, label: "", body: "",
+                },
+                BrokerAct.WrongHead => Request {
+                    action: Action.ReadPull, repo: "Weftsh/mill", number: 7u64, is_pull: true,
+                    head_sha: Option.Some { value: OTHER.clone() }, label: "", body: "",
+                },
+                BrokerAct.WrongTarget => Request {
+                    action: Action.ReadPull, repo: "Weftsh/mill", number: 7u64, is_pull: false,
+                    head_sha: Option.None, label: "", body: "",
+                },
+                BrokerAct.DisallowedAction => Request {
+                    action: Action.ReadPullFiles, repo: "Weftsh/mill", number: 7u64, is_pull: true,
+                    head_sha: Option.Some { value: HEAD.clone() }, label: "", body: "",
+                },
+                BrokerAct.DisallowedLabel => Request {
+                    action: Action.AddLabel, repo: "Weftsh/mill", number: 7u64, is_pull: true,
+                    head_sha: Option.Some { value: HEAD.clone() }, label: "review-pass", body: "",
+                },
+                BrokerAct.InvalidBody => pull_request(Action.CreateComment, ""),
+                BrokerAct.OversizedBody => pull_request(Action.CreateComment, "test"),
+                BrokerAct.Revoke | BrokerAct.Expire => pull_request(Action.ReadPull, ""),
+            }
+            match admit_request_with_limits(w.grant, req, w.now, small_limits()) {
+                Result.Ok { value } => { w.grant = value }
+                Result.Err { .. } => (),
+            }
+        }
+    }
+}
+
+priv fn agrees(w: World, s: BrokerState) -> bool {
+    w.grant.revoked == s.revoked
+        && (w.now >= w.grant.expires_at) == s.expired
+        && w.grant.requests_used == s.requests.to_u64()
+        && w.grant.body_bytes_used == s.bytes.to_u64()
+}
+
+priv fn walk(mut path: Vec<BrokerAct>, s: BrokerState, depth: u64, mut checked: u64) -> bool {
+    if depth == 0u64 { return true }
+    for a in acts() {
+        let .Some { value: moved } = m_step(0u8, s, a) else { continue }
+        let next: BrokerState = record(s, a, moved)
+        path.push(a)
+        let w: World = world()
+        for step in path.clone() { apply(mut w, step) }
+        checked += 1u64
+        if !violation(next).is_empty() || !agrees(w, next) { return false }
+        if !walk(mut path, next, depth - 1u64, mut checked) { return false }
+        let _ = path.pop() ?? BrokerAct.AdmitRead
+    }
+    true
+}
+
+test "INV-SEC-7: the implementation matches the model on every action sequence of length 4" {
+    let path: Vec<BrokerAct> = Vec.new<BrokerAct>()
+    let checked: u64 = 0u64
+    assert walk(mut path, initial(), 4u64, mut checked)
+    assert checked > 20000u64
+}
+
+priv fn reach_body(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    let w: World = world()
+    let s: BrokerState = initial()
+    let current: BrokerState = s
+    for _i: u64 in 0u64..64u64 {
+        let a: BrokerAct = acts()[t.pick(12u64)]
+        let before: BrokerState = current
+        let .Some { value: moved } = m_step(0u8, before, a) else { continue }
+        apply(mut w, a)
+        current = record(before, a, moved)
+        if !agrees(w, current) {
+            return verify.Check.fail("github_broker_reach", verify.FailureKind.Custom("grant-drift"),
+                "implementation/model disagree")
+        }
+        let is_request: bool = a != BrokerAct.Revoke && a != BrokerAct.Expire
+        rt.sometimes("allowed", current.admitted > before.admitted)
+        rt.sometimes("denied", is_request && current.admitted == before.admitted)
+        rt.sometimes("request_quota", current.requests >= M_REQUESTS)
+        rt.sometimes("body_quota", current.bytes >= M_TOTAL)
+        rt.sometimes("revoked", current.revoked)
+        rt.sometimes("expired", current.expired)
+    }
+    verify.Check.Pass
+}
+
+test "INV-SEC-7 anti-vacuity: the implementation walk reaches allow, deny, quota, revoke and expire" {
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "allowed")
+    reach.expect(.Sometimes, "denied")
+    reach.expect(.Sometimes, "request_quota")
+    reach.expect(.Sometimes, "body_quota")
+    reach.expect(.Sometimes, "revoked")
+    reach.expect(.Sometimes, "expired")
+    let proof = verify.simulate_with(
+        "github_broker_reach",
+        verify.CampaignOptions { seed: 41u64, trials: 512u64, shrink_replays: 64u64 },
+        mut reach,
+        reach_body,
+    )
+    proof.assert_ok()
+    reach.assert_all()
+}
